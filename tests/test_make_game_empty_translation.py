@@ -247,7 +247,7 @@ class ShadersStageTest(unittest.TestCase):
 
         def fake_translate(disasm, spirv, jobs, emulate=False, fallbacks=()):
             ran.append("translate")
-            write(os.path.join(self.spirv, "index.json"), json.dumps({"shader_0": {"stage": "ps"}}))
+            write(os.path.join(self.spirv, "index.json"), json.dumps({"shader": {"stage": "ps"}}))
 
         with mock.patch.object(make_game, "py", fake_py), \
                 mock.patch.object(make_game, "need", lambda *a: None), \
@@ -268,12 +268,12 @@ class ShadersStageTest(unittest.TestCase):
         self.run_stage()
         self.assertEqual(self.run_stage(), [])
         with open(self.index(), encoding="utf-8") as f:
-            self.assertEqual(json.load(f), {"shader_0": {"stage": "ps"}})
+            self.assertEqual(json.load(f), {"shader": {"stage": "ps"}})
 
     def test_damaged_index_is_regenerated_and_its_shards_can_be_reused(self):
         self.run_stage()
         write(self.plan(), '{"jobs":2}')
-        for damaged in ('{"shader_0":', '["shader_0"]', 'null', b'\xff'):
+        for damaged in ('{"shader":', '["shader"]', 'null', b'\xff'):
             with self.subTest(damaged=damaged):
                 with open(self.index(), "wb") as f:
                     f.write(damaged if isinstance(damaged, bytes) else damaged.encode())
@@ -285,7 +285,7 @@ class ShadersStageTest(unittest.TestCase):
 
     def test_utf8_bom_index_remains_reusable(self):
         self.run_stage()
-        write(self.index(), '\ufeff{"shader_0":{"stage":"ps"}}')
+        write(self.index(), '\ufeff{"shader":{"stage":"ps"}}')
         self.assertEqual(self.run_stage(), [])
         with mock.patch.object(make_game, "llvm_mc_signature", return_value="test llvm-mc 21"):
             self.assertTrue(make_game.shader_outputs_reusable(self.work, False, False))

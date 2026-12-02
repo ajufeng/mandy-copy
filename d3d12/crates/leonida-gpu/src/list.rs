@@ -163,6 +163,49 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     crate::copystat::recorded(started);
 }
 
+/// Work of ours at this place of a title list ([`external`]): it records on
+/// the host list and says whether the title's binding must be set again.
+#[cfg(windows)]
+pub(crate) type External = Box<dyn FnOnce(&crate::host::HostList) -> bool + Send>;
+
+/// Runs `work` at this place of title list `this`: now, or, with
+/// `LEONIDA_THIN=1`, when the list's calls are translated (in their order).
+/// False if the list records nowhere. (After trustno1-coder/VIctory-NVIDIA's
+/// `list::external`.)
+#[cfg(windows)]
+pub(crate) fn external(this: This, work: External) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let work = match thin::put_external(this, work) {
+        Ok(()) => return true,
+        Err(work) => work,
+    };
+    if host_list(this).is_none() {
+        return false;
+    }
+    run_external(this, work);
+    true
+}
+
+/// [`external`]'s work on the list that records `this`'s calls; the title's
+/// binding is set again after it when it asks.
+#[cfg(windows)]
+fn run_external(this: This, work: External) {
+    with_state(this, |host, state| {
+        if work(host) {
+            state.replay(host);
+        }
+    });
+}
+
+/// A hardware ray-tracing structure operation (`LEONIDA_HW_RT=1`,
+/// [`crate::hwrt`]) at this place of title list `this` ([`external`]).
+#[cfg(windows)]
+pub(crate) fn record_hwrt(this: This, op: crate::hwrt::HwRtOp) {
+    external(this, Box::new(move |host| crate::hwrt::execute_op(host, op)));
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.
@@ -884,6 +927,25 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
+/// Leonida: with the title's unordered access barrier on a depth texture that has a stencil plane, the same
+/// barrier on its depth plane's twin ([`crate::resource::twin_plane_resource`]), which shaders write through
+/// unordered access views of that plane as well; [`host_barrier`] names the colour twin alone.
+///
+/// The tiled lighting writes its material classes through the depth plane, so with the barrier on one twin a
+/// later pass could read classes still being written, or the frame before's, and the deferred lighting shaded
+/// tiles with the wrong class: a dark patch with blocky edges on a wall. After KyleS98/VIctory-Neo d533ce6, taken
+/// there from sub-north/Subsystem 664d7ec6 ("Wait for a depth plane's twin in a UAV barrier", GPL-3.0), whose
+/// tracer (gtport646, on an RTX 4090) saw the patch in 2 launches of 5 before and in none of 25 after.
+#[cfg(windows)]
+fn plane_twin_barrier(b: &Barrier) -> Option<Barrier> {
+    use windows::core::Interface;
+    if b.kind != 2 || b.first.is_null() {
+        return None;
+    }
+    let plane = crate::resource::twin_plane_resource(b.first)?;
+    Some(Barrier { first: plane.as_raw().cast_const().cast(), ..*b })
+}
+
 /// Whether a wait for every earlier shader write that the title asks for is
 /// recorded into its host list (`crate::draw::State::wait_for_writes`; always,
 /// unless `LEONIDA_BARRIER_MERGE=1`).
@@ -917,7 +979,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
             .iter()
-            .filter_map(|b| host_barrier(list, b))
+            .flat_map(|b| host_barrier(list, b).into_iter().chain(plane_twin_barrier(b)))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it (unless

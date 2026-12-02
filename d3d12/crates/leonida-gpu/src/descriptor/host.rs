@@ -312,6 +312,23 @@ pub(crate) struct HostHeap {
     /// Last remap the heap's texture pass took ([`RemapQueue`]); the lock
     /// also serializes its passes. Ported from fxceless/victory-fork 42be495.
     remap_cursor: Mutex<u64>,
+    /// Hardware ray tracing (`LEONIDA_HW_RT=1`): the title's slots holding a
+    /// ray-tracing structure's view, by the console structure's address, so
+    /// [`HostHeap::refresh_tlas`] points them at the host structure when it
+    /// is built or made again elsewhere. (After trustno1-coder/VIctory-NVIDIA
+    /// c7ec53a8; from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0, original by
+    /// dakisback2 ecc49d5b.)
+    has_tlas_slots: std::sync::atomic::AtomicBool,
+    tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
+    /// Whether this heap has its list in [`PAGE_WRITTEN`] (from its first
+    /// placed texture on; taken out when the heap goes).
+    page_writes_kept: std::sync::atomic::AtomicBool,
+    /// Physical-page writes retained for one-shot decoration/ped texture
+    /// bakes when `LEONIDA_PAGE_WRITES` bit 2 is off (the default): normal
+    /// frames stay free of queue flooding while every bake still sees
+    /// freshly DirectStorage-streamed texture bytes immediately instead of
+    /// waiting on `RECHECK_FRAMES`. This heap's own, as [`PAGE_WRITTEN`].
+    bake_page_written: Mutex<Vec<(u64, u64)>>,
     /// The shortest table that found no run of free slots since slots were
     /// last given back (changed under `next`'s lock; `u32::MAX`: none).
     /// Until something is given back the free runs only shrink, so a table
@@ -1180,15 +1197,17 @@ impl Spans {
 /// Title memory written behind the guards' back whose bytes are there
 /// (DirectStorage's reads into physical pages, at the addresses the title
 /// has them mapped; `crate::watch::title_memory_written`), since a texture
-/// pass last took the ranges ([`page_written`]). Kept apart from
-/// [`REMAPPED`] so that what such writes do is counted by itself.
-static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-/// Physical-page writes retained specifically for one-shot decoration/ped
-/// texture bakes when `LEONIDA_PAGE_WRITES` bit 2 is off (the default): normal
-/// frames stay free of queue flooding while every bake still sees freshly
-/// DirectStorage-streamed texture bytes immediately instead of waiting on
-/// `RECHECK_FRAMES`.
-static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// pass last took the ranges ([`page_written`]), for each view heap that
+/// holds placed textures (by its `lease_id`). Kept apart from [`REMAPPED`]
+/// so that what such writes do is counted by itself.
+///
+/// Each heap has its own list: the title binds more than one view heap,
+/// and with one list the first heap's pass took the ranges, so the placed
+/// textures of the others kept the bytes from before (as [`RemapQueue`]
+/// fixed for the remapped ranges). After TaynanGT's fix in
+/// TaynanGT/Vice-Tay (bc44a9f).
+static PAGE_WRITTEN: Mutex<std::collections::BTreeMap<u64, Vec<(u64, u64)>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 /// Since the start: such ranges kept for a pass; ranges that were in the
 /// list when it was full and was made smaller ([`compact`]: none is dropped);
@@ -1218,19 +1237,21 @@ pub(crate) fn page_written(at: usize, len: usize) {
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut heaps = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     PAGE_WRITES[0].fetch_add(1, Relaxed);
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    for ranges in heaps.values_mut() {
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
+            compact(ranges, MOST);
+        }
+        ranges.push((start, end));
     }
-    if ranges.len() >= MOST {
-        PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        compact(&mut ranges, MOST);
-    }
-    ranges.push((start, end));
 }
 
 /// Title memory the runtime mapped, unmapped or is about to write, kept for
@@ -1403,6 +1424,25 @@ fn compact(ranges: &mut Vec<(u64, u64)>, most: usize) {
     while ranges.len() > most / 2 && ranges.len() > 1 {
         let wide: Vec<(u64, u64)> = ranges.chunks(2).map(|pair| (pair[0].0, pair[pair.len() - 1].1)).collect();
         *ranges = wide;
+    }
+}
+
+/// Ranges kept for the next one-shot bake (`HostHeap::bake_page_written`).
+const BAKE_MOST: usize = 1 << 14;
+
+/// Keeps `ranges` for the next one-shot bake, at most [`BAKE_MOST`] of them.
+/// DirectStorage can finish many batches between two bakes: past the limit
+/// the ranges are made fewer ([`compact`]: neighbours joined, a bake looks
+/// at a little more memory than changed), not dropped, which left textures
+/// written in the dropped ranges with their old bytes through the bake.
+/// After TaynanGT's fix in TaynanGT/Vice-Tay (af7a9ed).
+fn retain_bake_writes(kept: &mut Vec<(u64, u64)>, ranges: Vec<(u64, u64)>) {
+    kept.extend(ranges);
+    if kept.len() > 256 {
+        join(kept);
+        if kept.len() > BAKE_MOST {
+            compact(kept, 2 * BAKE_MOST);
+        }
     }
 }
 
@@ -2450,6 +2490,14 @@ thread_local! {
     static IN_BUFFER_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        if *self.page_writes_kept.get_mut() {
+            PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.lease_id);
+        }
+    }
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2583,6 +2631,10 @@ impl HostHeap {
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             },
             remap_cursor: Mutex::new(REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest),
+            has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
+            tlas_slots: Mutex::default(),
+            page_writes_kept: std::sync::atomic::AtomicBool::new(false),
+            bake_page_written: Mutex::default(),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Slots::new(count as usize),
@@ -2849,14 +2901,19 @@ impl HostHeap {
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
-        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let written = PAGE_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.lease_id)
+            .is_some_and(|ranges| !ranges.is_empty());
+        let baked = !self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         let cursor = if crate::toggled!("LEONIDA_REMAP_HISTORY") {
             *self.remap_cursor.lock().unwrap_or_else(|e| e.into_inner())
         } else {
             *REMAP_SHARED_CURSOR.lock().unwrap_or_else(|e| e.into_inner())
         };
         let remapped = REMAPPED.lock().unwrap_or_else(|e| e.into_inner()).latest != cursor;
-        (writes, remapped || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        (writes, remapped || written || baked)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -3062,23 +3119,19 @@ impl HostHeap {
     /// are left to their draws. Counted either way; returns how many slots
     /// it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
-        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let ranges = PAGE_WRITTEN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.lease_id)
+            .map(std::mem::take)
+            .unwrap_or_default();
         if ranges.is_empty() {
             return 0;
         }
         let due = crate::watch::page_writes() & 2 != 0;
         let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-            kept.extend(ranges);
-            if kept.len() > 256 {
-                join(&mut kept);
-                const MOST: usize = 1 << 14;
-                if kept.len() > MOST {
-                    let drop_n = kept.len() - MOST;
-                    kept.drain(..drop_n);
-                }
-            }
+            retain_bake_writes(&mut self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner()), ranges);
         }
         made_due
     }
@@ -3087,7 +3140,7 @@ impl HostHeap {
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
     pub(crate) fn texture_slots_bake_written(&self, frame: u64) -> usize {
-        let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = std::mem::take(&mut *self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
         }
@@ -3910,6 +3963,9 @@ impl HostHeap {
             });
             match span {
                 Some((start, end, first, held)) => {
+                    if !self.page_writes_kept.swap(true, Relaxed) {
+                        PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).entry(self.lease_id).or_default();
+                    }
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
@@ -4124,8 +4180,10 @@ impl HostHeap {
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
                 let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                // (A constant buffer's bytes are copied for each draw; the host
+                // structure of a ray-tracing structure's view may change with a
+                // build in the same list.)
+                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) || (crate::hwrt::active() && tlas_view_va(&view).is_some()) {
                     return None;
                 }
                 let twin = twinned(&view);
@@ -4761,6 +4819,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
+                self.note_tlas_slot(index, None);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -4880,6 +4939,7 @@ impl HostHeap {
             }
             self.twin_made(index, is_made && twinned(&view));
             self.keep(index, kept.flatten());
+            self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
             self.note_cast_serial(index, cast_serial.filter(|&cs| is_made || cs != 0));
             self.quick_is(index, if later || cast_serial.is_some() { 0 } else { key });
             drop(held);
@@ -4907,6 +4967,55 @@ impl HostHeap {
             self.quick_is(index, 0);
         }
         Some(view)
+    }
+
+    /// Notes (or forgets) a slot holding a ray-tracing structure's view, for
+    /// [`HostHeap::refresh_tlas`]. Only with hardware ray tracing.
+    fn note_tlas_slot(&self, index: u32, console_va: Option<u64>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if let Some(va) = console_va.filter(|_| crate::hwrt::active()) {
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.insert(index, va);
+            self.has_tlas_slots.store(true, Release);
+        } else if self.has_tlas_slots.load(Acquire) {
+            let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.remove(&index);
+            if slots.is_empty() {
+                self.has_tlas_slots.store(false, Release);
+            }
+        }
+    }
+
+    /// Makes every slot whose view names the console structure at
+    /// `console_va` a view of the host structure at `host_va` (just built,
+    /// or made again in a larger buffer).
+    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+        if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let matching: Vec<u32> = {
+            let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.iter().filter_map(|(&idx, &va)| (va == console_va).then_some(idx)).collect()
+        };
+        if matching.is_empty() {
+            return;
+        }
+        let Some(host) = host() else { return };
+        let desc = tlas_srv(host_va);
+        for index in matching {
+            let _held = self.made.lock(index);
+            let still = {
+                let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
+                slots.get(&index) == Some(&console_va)
+            };
+            if !still {
+                continue;
+            }
+            // SAFETY: a slot of this heap and a live host structure.
+            unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+            self.put(index);
+            self.keep(index, Some(kept.clone()));
+        }
     }
 
     fn note_cast_serial(&self, index: u32, serial: Option<u64>) {
@@ -5194,6 +5303,30 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
 
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
+/// The console structure's address in a ray-tracing structure's view (an
+/// SRV of no resource whose description holds it), or none for any other view.
+fn tlas_view_va(view: &View) -> Option<u64> {
+    const STRUCTURE: u32 = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+    match view {
+        View::Shader(_, Some(desc)) if desc[1] == STRUCTURE => {
+            Some(u64::from(desc[4]) | u64::from(desc[5]) << 32).filter(|&va| va != 0)
+        }
+        _ => None,
+    }
+}
+
+/// A view of the host structure at `host_va`.
+fn tlas_srv(host_va: u64) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: host_va },
+        },
+    }
+}
+
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
     let (base, words): (u64, &[u32; 10]) = match view {
         View::Shader(r, Some(desc)) => (
@@ -6043,6 +6176,19 @@ fn make_twinned_info(
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            // Hardware ray tracing: the view of a console structure is a view
+            // of the host structure built for it (an empty one until then).
+            // Never a raw twin: a shader picks it from the heap as a structure.
+            if let Some(console_va) = tlas_view_va(view)
+                && crate::hwrt::active()
+            {
+                let Some((host_va, kept)) = crate::hwrt::tlas_for_descriptor(console_va) else {
+                    return (None, None);
+                };
+                // SAFETY: a slot of our heap and a live host structure.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
+                return (Some(Some(kept)), None);
+            }
             if let Some((_held, copy)) = crate::resource::cast_alias_of(resource) {
                 let texture = &copy.texture;
                 let mut srv = r9g9b9e5_srv_desc(texture, *desc);
@@ -6986,6 +7132,32 @@ mod tests {
         // SAFETY: live heap query.
         assert_eq!(unsafe { full.heap.GetDesc().NumDescriptors }, 2048);
         assert_eq!(full.count, 2048);
+    }
+
+    /// DirectStorage can finish many batches between two one-shot bakes:
+    /// past the limit the kept ranges are made fewer, not dropped, so every
+    /// byte written is still in one of them for the bake. After TaynanGT's
+    /// fix in TaynanGT/Vice-Tay (af7a9ed).
+    #[test]
+    fn bake_writes_keep_every_change_across_batches() {
+        let mut kept = Vec::new();
+        let mut changes = Vec::new();
+        for batch in 0..3u64 {
+            let ranges: Vec<(u64, u64)> = (0..BAKE_MOST as u64 * 2)
+                .map(|i| {
+                    let start = (3 * i + batch) * 8;
+                    (start, start + 2)
+                })
+                .collect();
+            changes.extend_from_slice(&ranges);
+            retain_bake_writes(&mut kept, ranges);
+            assert!(kept.len() <= BAKE_MOST, "batch {batch}: {} kept", kept.len());
+            let lost = changes
+                .iter()
+                .filter(|&&(s, e)| !kept.iter().any(|&(ks, ke)| ks <= s && e <= ke))
+                .count();
+            assert_eq!(lost, 0, "batch {batch}: changed ranges no kept range covers");
+        }
     }
 
     /// A view of a host copy that begins at a later level shows the same
@@ -8062,6 +8234,42 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1, 1]);
         assert_eq!(slots(61), []);
         assert_eq!(slots(62), [1]);
+    }
+
+    /// A write behind the guards' back reaches every view heap's texture
+    /// pass, and every heap's bake: the title binds more than one, and the
+    /// first heap's pass took the ranges for all of them. After TaynanGT's
+    /// fix in TaynanGT/Vice-Tay (bc44a9f).
+    #[test]
+    fn a_page_write_reaches_each_view_heap() {
+        // 64x64 BC7, one mip, uploaded, at an address no test and no title uses.
+        let uploaded = |slot: u32, at: u64| -> Option<HostHeap> {
+            let heap = HostHeap::new(false, 8)?;
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+            assert!(heap.note_buffer(slot, Some(&view), false).is_empty());
+            let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+            assert_eq!(queued, slot);
+            heap.texture_slot_done(slot, write, None);
+            Some(heap)
+        };
+        let at = 0x7fee_0000_0000u64;
+        let (Some(first), Some(second)) = (uploaded(1, at), uploaded(3, at)) else {
+            return; // no host GPU
+        };
+        page_written(at as usize, 0x1000);
+        for heap in [&first, &second] {
+            heap.texture_slots_page_written(50);
+        }
+        for (heap, slot) in [(&first, 1), (&second, 3)] {
+            if crate::watch::page_writes() & 2 == 0 {
+                // Counted only: the bake before a one-shot draw makes it due.
+                assert_eq!(heap.texture_slots_bake_written(51), 1, "slot {slot}'s bake");
+            }
+            let due: Vec<u32> = heap.texture_slots_due(52, 8).0.into_iter().map(|d| d.0).collect();
+            assert_eq!(due, [slot]);
+        }
     }
 
     /// `LEONIDA_STALE_TEXTURES=0`: nothing is ever stale, and a view that

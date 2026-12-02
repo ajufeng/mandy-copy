@@ -137,6 +137,12 @@ range are refused. Patterns are hex bytes with `??` (or `?`) for any byte, space
 most `max` (default 100, ceiling 10,000) addresses in order. A scan of the 114 MB image reads it once in 1 MiB steps
 on the Lua thread, and the time it takes does not count against the mod's time budget.
 
+`start`, `size` and `max` are whole numbers (a string that names one is taken as that number); anything else - a negative
+number, a fraction, a string that is not a number - is refused with the reason, not taken for something else. Without a
+`size`, the range reaches the end of the image (it is empty when `start` is already past it). One scan covers at most
+256 MiB (the whole image, when it is bigger): a mod may not make the runtime read the whole address space, which would
+keep the mods' thread busy for hours.
+
 What it does not do: it does not know what the title keeps where. There is no table of the title's data here (the
 title's own script natives were not found, `docs/mod-menu.md`); a mod author finds addresses with `scan` and their
 own tools and takes the risk that a write corrupts the title. A write is checked to land on a page that can be
@@ -159,7 +165,7 @@ require("helper")         -- helper.lua (or helper/init.lua; dots are folders) o
 
 Files: only the mod's own folder, plain relative paths (no `..`, drive letters, streams or reserved device names; a
 link that leads out is refused), reads up to 4 MiB, writes up to 1 MiB, never `mod.json` or a program (`.exe`, `.dll`,
-`.bat`, ...). There is no `io`.
+`.bat`, ...). There is no `io`. The rule holds for `require` and for the script the manifest names, too.
 
 ## The sandbox
 

@@ -672,6 +672,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    raw: usize,
 }
 
 struct Methods([*const (); 3]);
@@ -708,6 +709,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
+            forget_released(gone.raw);
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             lock(&TEXTURES).give(gone.piece, now());
         }
@@ -717,6 +719,13 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
 
 /// Textures made in the last second ([`fresh`]), and when.
 static RECENT: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
+
+/// Removes a released pooled texture pointer from `RECENT` and `UNSEEN`
+/// so a new resource allocated at the same address is not mistaken for it.
+fn forget_released(raw: usize) {
+    RECENT.lock().unwrap_or_else(|e| e.into_inner()).retain(|r| r.0 != raw);
+    UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&raw);
+}
 
 /// Whether `texture` was made in a block in the last second.
 pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
@@ -788,7 +797,12 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        raw: texture.as_raw() as usize,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -1268,5 +1282,67 @@ mod tests {
         assert_eq!(lock(&POOL).growing, 0);
         let (piece, memory, _) = take_unlocked(&POOL, &GROWN, &BLOCKS, (65536, 65536, Ripe::ALL), || Some(3)).unwrap();
         assert_eq!((piece.block, memory), (0, 3));
+    }
+
+    /// `forget_released` removes a raw texture pointer from both `RECENT` and
+    /// `UNSEEN` (the COM last-reference release path is covered by
+    /// `dropping_last_pooled_texture_reference_forgets_recent_and_unseen`).
+    #[test]
+    fn released_texture_pointer_is_not_kept_in_recent_or_unseen() {
+        let raw = 0xDEAD_BEEF_0000usize;
+        RECENT.lock().unwrap_or_else(|e| e.into_inner()).push_back((raw, now()));
+        // Insert directly instead of calling `note_unseen(..., finished)` so we do
+        // not evict other parallel tests' entries from process-global `UNSEEN`.
+        UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(raw, u64::MAX);
+        forget_released(raw);
+        assert!(!RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.0 == raw));
+        assert!(!UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&raw));
+    }
+
+    /// Dropping the last COM reference to a pooled texture runs `Reclaim::release`
+    /// and removes its raw pointer from `RECENT` and `UNSEEN`.
+    #[test]
+    fn dropping_last_pooled_texture_reference_forgets_recent_and_unseen() {
+        struct ForcePool(bool);
+        impl Drop for ForcePool {
+            fn drop(&mut self) {
+                TEST_POOL_FORCE.set(self.0);
+            }
+        }
+
+        let Some(host) = crate::host::host() else { return };
+        let _force = ForcePool(TEST_POOL_FORCE.replace(true));
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28),
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // SAFETY: a valid 32x32 RGBA8_UNORM texture description.
+        let tex = unsafe { texture(&host.device, &desc, D3D12_RESOURCE_STATE_COMMON) }
+            .expect("pooled texture allocation");
+        let raw = tex.as_raw() as usize;
+        // Keep our UNSEEN entry pinned above any finished submission count so
+        // concurrent `made_now` calls cannot evict it before `Reclaim::release`.
+        UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(raw, u64::MAX);
+        let second_ref = tex.clone();
+
+        assert!(fresh(&tex));
+        assert!(UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&raw));
+
+        // Dropping the first of two COM references must not trigger `Reclaim::release`.
+        drop(tex);
+        assert!(fresh(&second_ref));
+        assert!(UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&raw));
+
+        // Dropping the final COM reference destroys the resource and calls
+        // `Reclaim::release` -> `forget_released(gone.raw)`.
+        drop(second_ref);
+        assert!(!RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.0 == raw));
+        assert!(!UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&raw));
     }
 }

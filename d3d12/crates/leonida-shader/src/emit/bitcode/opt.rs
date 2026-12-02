@@ -40,8 +40,6 @@
 //! Which passes run is `emit::shader_opt()` (`LEONIDA_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
-
 use crate::fxhash::FxHashMap;
 
 use super::{
@@ -103,6 +101,8 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// DXR 1.1 inline ray tracing (`RayQuery`, `LEONIDA_HW_RT`).
+    pub raytracing_tier_1_1: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -461,51 +461,91 @@ impl Module {
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
+        let mut budget = 64;
+        self.bounded_inner(v, depth, &mut budget)
+    }
+
+    fn bounded_inner(&self, v: V, depth: u32, budget: &mut u32) -> Option<f32> {
         if let Some(k) = self.float_k(v) {
             return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
         }
         let V::Inst(i) = v else { return None };
         let depth = depth.checked_sub(1)?;
-        let of = |v: V| self.bounded(v, depth);
+        *budget = budget.checked_sub(1)?;
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
             Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
             Op::Cast(Cast::Bitcast, x) => match *x {
                 V::Inst(j) => match self.insts[j as usize].op {
-                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
+                    Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => {
+                        self.bounded_inner(y, depth, budget)
+                    }
                     _ => None,
                 },
                 _ => None,
             },
-            Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
-            Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
-            Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
+            Op::Bin(Bin::Mul, a, b) => {
+                held(self.bounded_inner(*a, depth, budget)? + self.bounded_inner(*b, depth, budget)?)
+            }
+            Op::Bin(Bin::Add | Bin::Sub, a, b) => {
+                if self.float_k(*a) == Some(0.0) {
+                    self.bounded_inner(*b, depth, budget)
+                } else if self.float_k(*b) == Some(0.0) {
+                    self.bounded_inner(*a, depth, budget)
+                } else {
+                    held(
+                        self.bounded_inner(*a, depth, budget)?
+                            .max(self.bounded_inner(*b, depth, budget)?)
+                            + 1.0,
+                    )
+                }
+            }
+            Op::Select(_, a, b) => {
+                Some(self.bounded_inner(*a, depth, budget)?.max(self.bounded_inner(*b, depth, budget)?))
+            }
+            Op::Phi(inc) if !inc.is_empty() && inc.len() <= 64 => {
+                let mut hi = f32::NEG_INFINITY;
+                for (idx, &(val, _)) in inc.iter().enumerate() {
+                    if inc[..idx].iter().any(|&(prev, _)| prev == val) {
+                        continue;
+                    }
+                    hi = hi.max(self.bounded_inner(val, depth, budget)?);
+                }
+                Some(hi)
+            }
             Op::Call(_, args) => {
                 let (_, code) = self.int_k(*args.first()?)?;
                 match (code, &args[1..]) {
                     // Saturated, a fraction, a cosine or sine (of a number).
                     (7, [_]) => Some(0.0),
-                    (6, [x]) => of(*x),
-                    (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
-                    (26..=29, [x]) => held(of(*x)? + 1.0),
+                    (6, [x]) => self.bounded_inner(*x, depth, budget),
+                    (22 | 12 | 13, [x]) => self.bounded_inner(*x, depth, budget).map(|_| 0.0),
+                    (26..=29, [x]) => held(self.bounded_inner(*x, depth, budget)? + 1.0),
                     // Of two numbers; or one of them the other way round: the
                     // minimum (36) of a constant and a maximum of another.
-                    (35 | 36, [a, b]) => match (of(*a), of(*b)) {
+                    (35 | 36, [a, b]) => match (
+                        self.bounded_inner(*a, depth, budget),
+                        self.bounded_inner(*b, depth, budget),
+                    ) {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         _ => {
                             let other = if code == 35 { 36 } else { 35 };
                             let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
-                            let k = self.float_k(k).and_then(|_| of(k))?;
+                            let k = self.float_k(k).and_then(|_| self.bounded_inner(k, depth, budget))?;
                             let V::Inst(j) = inner else { return None };
                             let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
                             let (_, code) = self.int_k(*inner.first()?)?;
                             let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
                             (code == other).then_some(())?;
-                            Some(k.max(of(*low)?))
+                            Some(k.max(self.bounded_inner(*low, depth, budget)?))
                         }
                     },
-                    (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
+                    (46, [a, b, c]) => held(
+                        (self.bounded_inner(*a, depth, budget)? + self.bounded_inner(*b, depth, budget)?)
+                            .max(self.bounded_inner(*c, depth, budget)?)
+                            + 1.0,
+                    ),
                     _ => None,
                 }
             }
@@ -1393,8 +1433,9 @@ impl Module {
             }
             Some(cur) == terms[0].existing
         };
-        let mut plans: Vec<(usize, u32, Vec<Cond>)> = Vec::new();
+        let mut by_block: Vec<(usize, Vec<(u32, Vec<Cond>)>)> = Vec::new();
         for &b in &tree.order {
+            let mut block_plans: Vec<(u32, Vec<Cond>)> = Vec::new();
             for &i in &self.blocks[b].body {
                 let inst = &self.insts[i as usize];
                 let candidate = inst.ty == i1
@@ -1411,24 +1452,23 @@ impl Module {
                 if let Some(terms) = terms_of(self, i)
                     && !canonical(self, i, &terms)
                 {
-                    plans.push((b, i, terms));
+                    block_plans.push((i, terms));
                 }
             }
+            if !block_plans.is_empty() {
+                by_block.push((b, block_plans));
+            }
         }
-        if plans.is_empty() {
+        if by_block.is_empty() {
             return false;
         }
         let mut repl: Vec<Option<V>> = vec![None; n];
-        let mut by_block: HashMap<usize, Vec<(u32, Vec<Cond>)>> = HashMap::new();
-        for (b, i, terms) in plans {
-            by_block.entry(b).or_default().push((i, terms));
-        }
         for (b, plans) in by_block {
             let old = std::mem::take(&mut self.blocks[b].body);
             let mut body = Vec::with_capacity(old.len() + 2 * plans.len());
-            let mut plans: HashMap<u32, Vec<Cond>> = plans.into_iter().collect();
+            let mut plans = plans.into_iter().peekable();
             for i in old {
-                let Some(terms) = plans.remove(&i) else {
+                let Some((_, terms)) = plans.next_if(|&(id, _)| id == i) else {
                     body.push(i);
                     continue;
                 };
@@ -1615,6 +1655,8 @@ impl Module {
                     u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
                     u.atomic64 = true;
+                } else if name == "allocateRayQuery" || name.starts_with("rayQuery_") {
+                    u.raytracing_tier_1_1 = true;
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                     u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                         |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
@@ -3063,5 +3105,202 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn bounded_tracks_zero_identity_and_acyclic_phi() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        m.ptr(unary_ty);
+        let unary_fn = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(f32t, vec![i32t]);
+        m.ptr(load_ty);
+        let load_fn = m.function("dx.op.loadInput.f32", load_ty, Some(Attr::ReadOnly), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+        let b2 = m.new_block();
+        let join = m.new_block();
+        let loop_bb = m.new_block();
+
+        let zero_i = m.i32(0);
+        let x = m.call(b0, load_fn, vec![zero_i]);
+        let sat_op = m.i32(7);
+        let sat = m.call(b0, unary_fn, vec![sat_op, x]);
+        assert_eq!(m.bounded(x, 12), None);
+        assert_eq!(m.bounded(sat, 12), Some(0.0));
+
+        // Zero-identity Add/Sub preserves the exact bound without adding +1.0
+        // (including IEEE negation `-0.0 - x` and values near the 2^125 overflow cutoff).
+        let pos_zero = m.f32(0.0f32.to_bits());
+        let neg_zero = m.f32((-0.0f32).to_bits());
+        let neg_sat = m.bin(b0, Bin::Sub, neg_zero, sat);
+        let add_l = m.bin(b0, Bin::Add, pos_zero, sat);
+        let add_r = m.bin(b0, Bin::Add, sat, pos_zero);
+        let sub_r = m.bin(b0, Bin::Sub, sat, pos_zero);
+        assert_eq!(m.bounded(neg_sat, 12), Some(0.0));
+        assert_eq!(m.bounded(add_l, 12), Some(0.0));
+        assert_eq!(m.bounded(add_r, 12), Some(0.0));
+        assert_eq!(m.bounded(sub_r, 12), Some(0.0));
+
+        let big = m.f32(2.0f32.powi(125).to_bits());
+        let neg_big = m.bin(b0, Bin::Sub, neg_zero, big);
+        assert_eq!(m.bounded(neg_big, 12), Some(125.0));
+
+        let neg_unbounded = m.bin(b0, Bin::Sub, neg_zero, x);
+        let add_unbounded = m.bin(b0, Bin::Add, pos_zero, x);
+        assert_eq!(m.bounded(neg_unbounded, 12), None);
+        assert_eq!(m.bounded(add_unbounded, 12), None);
+
+        // Acyclic Phi takes the maximum bound across all incoming edges.
+        let four = m.f32(4.0f32.to_bits());
+        let one = m.f32(1.0f32.to_bits());
+        let phi_ok = m.phi(join, f32t);
+        m.set_phi(phi_ok, vec![(neg_sat, b1), (four, b2)]);
+        assert_eq!(m.bounded(phi_ok, 12), Some(2.0));
+
+        // Empty Phi and Phi with any unbounded edge must return None.
+        let phi_empty = m.phi(join, f32t);
+        m.set_phi(phi_empty, vec![]);
+        assert_eq!(m.bounded(phi_empty, 12), None);
+
+        let phi_bad = m.phi(join, f32t);
+        m.set_phi(phi_bad, vec![(sat, b1), (x, b2)]);
+        assert_eq!(m.bounded(phi_bad, 12), None);
+
+        // Cyclic loop Phis (incrementing or self-referential) must hit the depth limit.
+        let loop_phi = m.phi(loop_bb, f32t);
+        let inc = m.bin(loop_bb, Bin::Add, loop_phi, one);
+        m.set_phi(loop_phi, vec![(one, b0), (inc, loop_bb)]);
+        assert_eq!(m.bounded(loop_phi, 12), None);
+
+        let self_phi = m.phi(loop_bb, f32t);
+        m.set_phi(self_phi, vec![(one, b0), (self_phi, loop_bb)]);
+        assert_eq!(m.bounded(self_phi, 12), None);
+    }
+
+    #[test]
+    fn bounded_budget_caps_wide_phi_dag() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        m.ptr(unary_ty);
+        let unary_fn = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let load_ty = m.func_ty(f32t, vec![i32t]);
+        m.ptr(load_ty);
+        let load_fn = m.function("dx.op.loadInput.f32", load_ty, Some(Attr::ReadOnly), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+
+        let b0 = m.new_block();
+        let zero_i = m.i32(0);
+        let x = m.call(b0, load_fn, vec![zero_i]);
+        let sat_op = m.i32(7);
+        let mut cur = m.call(b0, unary_fn, vec![sat_op, x]);
+        let neg_zero = m.f32((-0.0f32).to_bits());
+
+        // Small 2-way acyclic Phi diamond stays within the 64-visit budget and proves Some(0.0).
+        let mut small = cur;
+        for _ in 0..2 {
+            let l = m.new_block();
+            let r = m.new_block();
+            let j = m.new_block();
+            let a = m.bin(l, Bin::Sub, neg_zero, small);
+            let b = m.bin(r, Bin::Add, neg_zero, small);
+            let p = m.phi(j, f32t);
+            m.set_phi(p, vec![(a, l), (b, r)]);
+            small = p;
+        }
+        assert_eq!(m.bounded(small, 12), Some(0.0));
+
+        // 5-level 4-way diamond DAG with distinct ops per edge: 2,729 visits
+        // without the budget, more than the 64 it allows, so the budget (not
+        // the depth limit, which 10 levels would hit first) caps it to None.
+        for _ in 0..5 {
+            let mut incoming = Vec::with_capacity(4);
+            let j = m.new_block();
+            for _ in 0..4 {
+                let arm = m.new_block();
+                let v = m.bin(arm, Bin::Sub, neg_zero, cur);
+                incoming.push((v, arm));
+            }
+            let p = m.phi(j, f32t);
+            m.set_phi(p, incoming);
+            cur = p;
+        }
+        assert_eq!(m.bounded(cur, 12), None);
+    }
+
+    #[test]
+    fn chains_emits_deterministic_instruction_ids_across_blocks() {
+        let build = || {
+            let Kit {
+                mut m,
+                b: entry,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+            let no = m.bool(false);
+            let cond = |m: &mut Module, k: V| {
+                let v = m.call(entry, reads, vec![k, k]);
+                m.cmp(entry, pred::NE, v, zero)
+            };
+            let (c0, c1, c2) = (cond(&mut m, zero), cond(&mut m, one), cond(&mut m, two));
+            let blocks: Vec<usize> = (0..6).map(|_| m.new_block()).collect();
+            m.terminate(entry, Term::Br(blocks[0]));
+            for (idx, &bk) in blocks.iter().enumerate() {
+                // Reverse-ordered 3-term conjunction forces `chains()` to emit canonical `and`s in every block.
+                let inner = m.bin(bk, Bin::And, c2, c1);
+                let all = m.select(bk, inner, c0, no);
+                let val = m.select(bk, all, one, zero);
+                m.call(bk, writes, vec![val, two]);
+                let next = blocks.get(idx + 1).copied().map_or(Term::Ret, Term::Br);
+                m.terminate(bk, next);
+            }
+            (m, blocks)
+        };
+
+        let run_once = || {
+            let (mut m, blocks) = build();
+            let before = m.insts.len() as u32;
+            assert!(m.chains(), "expected chains() to rewrite non-canonical blocks");
+            let new_ids: Vec<Vec<u32>> = blocks
+                .iter()
+                .map(|&bk| {
+                    m.blocks[bk]
+                        .body
+                        .iter()
+                        .copied()
+                        .filter(|&id| id >= before)
+                        .collect()
+                })
+                .collect();
+            for win in new_ids.windows(2) {
+                let max_prev = win[0].iter().copied().max().expect("emitted ids in block");
+                let min_next = win[1].iter().copied().min().expect("emitted ids in next block");
+                assert!(
+                    max_prev < min_next,
+                    "new instruction IDs must advance monotonically in tree order: {new_ids:?}"
+                );
+            }
+            let bodies: Vec<Vec<u32>> = blocks.iter().map(|&bk| m.blocks[bk].body.clone()).collect();
+            (bodies, m.write())
+        };
+
+        let first = run_once();
+        for run_idx in 1..16 {
+            assert_eq!(run_once(), first, "run {run_idx} diverged from run 0");
+        }
     }
 }

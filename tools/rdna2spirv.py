@@ -133,6 +133,14 @@ MESH_COMPUTE = False
 # runs its waves one after the other in 64 invocations, one pass per wave, so each pass is a single wave (the
 # inline_all structured form) instead of several waves side by side under mini-schedulers. See assemble().
 MESH_SERIAL_WAVES = False
+# --compute-serial-waves (with --wave64-emulate): the same for a compute shader of more than 64 threads with no LDS
+# access, s_barrier or atomic: its waves are not ordered against each other, so they run one after the other in 64
+# invocations, one pass per wave, turning 2-wave OpSwitch schedulers into single-wave inline_all structured SPIR-V.
+COMPUTE_SERIAL_WAVES = False
+# --mesh-native-wave32 (with --wave64-emulate): a partition-invariant mesh shader (no LDS, store, atomic,
+# cross-lane shuffle/ballot/reduction, and only constant -1 v_mbcnt for lane ID) skips --wave64-emulate and runs
+# all threads natively in 1 pass at LocalSize (e.g. 128) on 32-wide subgroups (zero %x_buf LDS/barriers).
+MESH_NATIVE_WAVE32 = False
 # --pc-tail-ubo: for devices with 128 bytes of push constants, Vulkan's minimum (AMD's Windows driver on RDNA2 iGPUs,
 # some Intel Arc drivers; D3D-14's push_constants_need_fallback). The push-constant block keeps s0..s31 (128 bytes).
 # The tail that follows them by default (dwords 32..35: heap base, code base; 36..37: the --mesh-compute output
@@ -501,6 +509,32 @@ class Unsupported(Exception):
     pass
 
 
+def _modifier_bits(mod):
+    """The bits of a bracketed modifier (``op_sel:[...]``, ``op_sel_hi:[...]``, ``neg_lo:[...]``): one per
+    source, then the destination bit. None when the modifier cannot be read (a listing the disassembler
+    printed differently, or a hand-written one with a typo in it)."""
+    try:
+        body = mod.split("[", 1)[1]
+        if not body.endswith("]"):
+            return None
+        return [int(x) for x in body.rstrip("]").split(",")]
+    except (IndexError, ValueError):
+        return None
+
+
+def modifier_bits(mod):
+    """The bits of a bracketed modifier, read in one place.
+
+    A value that is not a number is a modifier the translator cannot read: refuse the listing by name
+    instead of failing on it, the way the listing with no operands at all is refused. The analyses that
+    only look at a modifier (``_permlane_preserves_dst``, ``_is_float_consumer_of``) read it through
+    ``_modifier_bits`` and answer conservatively instead."""
+    bits = _modifier_bits(mod)
+    if bits is None:
+        raise Unsupported(f"modifier {mod}") from None
+    return bits
+
+
 class Gen:
     def __init__(self, stage, hoist_reg_ptrs=False, cache_active=False):
         self.stage = stage
@@ -557,6 +591,7 @@ class Gen:
         self.coherent_images = False    # a glc image_load/image_store: the storage views are decorated Coherent
         self.uses_vmm = False           # glc/dlc or intra-workgroup barrier coherency: VulkanMemoryModel + DeviceScope
         self.uses_barrier = False       # s_barrier or wave64-emulate ordering barrier executed in cs/ms
+        self.uses_s_barrier = False     # explicit RDNA2 s_barrier executed in cs/ms
         self.reads_glc_buffer = False   # glc/dlc buffer/global/scalar load: runtime pre-dispatch barrier hint
         self.writes_depth = False
         self.db_shader_control = None  # PS: DB_SHADER_CONTROL register from FSSM header (E + 0x138)
@@ -631,6 +666,7 @@ class Gen:
         self.scalar_spills = set() # (vgpr, lane) pure scalar spill slots lowered to self.parked (all waves/stages)
         self.spill_readlanes = set()  # id(ins) of mixed-VGPR v_readlane_b32 proven to reload a parked spill slot
         self.emulate = False       # --wave64-emulate: exact wave64 on any subgroup size (cs/ms; see x_round)
+        self.ms_native_wave32 = False  # --mesh-native-wave32: partition-invariant MS skipped wave64 emulation
         self.emulate_inline = False  # emulate: current block emits direct inline barriers (no x_split)
         self.emulate_plan = None   # emulate: structured plan from wave64_emulate_opt.plan_structured_emulation
         self.x_one_lane = False    # emulate: emitting a fold that at most one lane of the wave runs ("one_lane")
@@ -650,6 +686,7 @@ class Gen:
         self.cur_either = ()
         self.x_lanes = 64          # emulate: workgroup invocations rounded up to whole waves
         self.ms_serial = 0         # --mesh-serial-waves: number of passes (waves run one after the other), or 0
+        self.cs_serial = 0         # --compute-serial-waves: the same for a compute shader
         self.scc_live = None       # emulate: set of id(ins) whose SCC write is live-out (wave64_emulate_opt)
         self.cur_scc_live = True   # emulate: whether the current instruction's SCC result is live-out
         self.bar_rounds = False    # native wave32 cs with an s_barrier outside uniform control flow (bar_scheduler)
@@ -988,7 +1025,7 @@ class Gen:
         sel = next((m for m in mods if m.startswith("op_sel:")), None)
         if sel is None:
             return [0] * nsrc, 0
-        bits = [int(x) for x in sel.split("[")[1].rstrip("]").split(",")] + [0] * (nsrc + 1)
+        bits = modifier_bits(sel) + [0] * (nsrc + 1)
         return bits[:nsrc], bits[nsrc]
 
     def u16_half(self, u, hi=0):
@@ -1150,8 +1187,8 @@ class Gen:
         sel = next((m for m in mods if m.startswith("op_sel:")), "op_sel:[0,0,0]")
         selhi = next((m for m in mods if m.startswith("op_sel_hi:")), "op_sel_hi:[0,0,0]")
         # A hand-written list shorter than the three operands (op_sel_hi:[0,0]) is padded with 0, as llvm-mc prints it.
-        sb = ([int(x) for x in sel.split("[")[1].rstrip("]").split(",")] + [0, 0, 0])[:3]
-        hb = ([int(x) for x in selhi.split("[")[1].rstrip("]").split(",")] + [0, 0, 0])[:3]
+        sb = (modifier_bits(sel) + [0, 0, 0])[:3]
+        hb = (modifier_bits(selhi) + [0, 0, 0])[:3]
         # An f32 operand reads as a zero of its sign when it is denormal: the game's MODE flushes f32 denormals
         # (denorm_mode_32 = 0), measured on gfx1036 for 0x00000001, 0x807fffff and the integer inline constants 1 and
         # 64 used as f32 operands (@Sanonymous01, SHADER-298). The f16 operands widen to normal f32 values.
@@ -2583,29 +2620,40 @@ class Gen:
         """s_bitcmp0/1_b32/b64: test if bit (a[1]) of scalar a[0] is 0 or 1, result in SCC."""
         is_64 = op.endswith("b64")
         test_one = op.startswith("s_bitcmp1")
-        if self.holds_lane_mask(a[0]):
-            lo, hi = self.wave_mask(a[0])
-            if not is_64 and self.wave64:
-                half = self.mask_half(a[0])
-                if half == "hi":
-                    lo = hi
-        elif is_64 and a[0]["k"] == "sgpr" and a[0].get("n") == 2:
-            lo, hi = self.load_reg("sgpr", a[0]["r"]), self.load_reg("sgpr", a[0]["r"] + 1)
-        elif is_64 and a[0]["k"] == "imm":
-            v = a[0]["v"] & 0xFFFFFFFFFFFFFFFF
+        src0 = a[0]
+        if not is_64:
+            lo = self.lane_mask_word(src0) if self.holds_lane_mask(src0) else self.src_u(src0)
+        elif src0["k"] == "sgpr" and src0.get("n") == 2:
+            r = src0["r"]
+            if (self.wave64 and self.cur_masks.get(r) == lane_masks.MASK_LO
+                    and self.cur_masks.get(r + 1) == lane_masks.MASK_HI):
+                lo, hi = self.wave_mask(src0)
+            else:
+                words = []
+                for i in range(2):
+                    reg = {"k": "sgpr", "r": r + i, "n": 1}
+                    words.append(self.lane_mask_word(reg) if (r + i) in self.cur_masks else self.load_reg("sgpr", r + i))
+                lo, hi = words[0], words[1]
+        elif not self.wave64 and src0["k"] == "special" and src0.get("t") == "vcc":
+            vlo = {"k": "special", "t": "vcc_lo"}
+            vhi = {"k": "special", "t": "vcc_hi"}
+            lo = self.lane_mask_word(vlo) if self.holds_lane_mask(vlo) else self.src_u(vlo)
+            hi = self.lane_mask_word(vhi) if self.holds_lane_mask(vhi) else self.src_u(vhi)
+        elif self.holds_lane_mask(src0):
+            lo, hi = self.wave_mask(src0)
+        elif src0["k"] == "imm":
+            v = src0["v"] & 0xFFFFFFFFFFFFFFFF
             lo, hi = self.cu(v & 0xFFFFFFFF), self.cu(v >> 32)
-        elif is_64 and a[0]["k"] == "special" and a[0].get("t") == "null":
+        elif src0["k"] == "special" and src0.get("t") == "null":
             lo, hi = self.cu(0), self.cu(0)
-        elif is_64 and a[0]["k"] == "special" and a[0].get("t") == "vcc":
+        elif src0["k"] == "special" and src0.get("t") == "vcc":
             lo, hi = self.tmp(), self.tmp()
             self.emit(f"{lo} = OpLoad %uint %vcc")
             self.emit(f"{hi} = OpLoad %uint %vcc_hi")
-        elif is_64:
-            lo, hi = self.mask_src(a[0]), self.cu(0)
         else:
-            lo = self.src_u(a[0])
+            lo, hi = self.src_u(src0), self.cu(0)
 
-        sh = self.src_u(a[1])
+        sh = self.lane_mask_word(a[1]) if self.holds_lane_mask(a[1]) else self.src_u(a[1])
         mask_bits = 63 if is_64 else 31
         m = self.tmp()
         self.emit(f"{m} = OpBitwiseAnd %uint {sh} {self.cu(mask_bits)}")
@@ -3475,9 +3523,10 @@ class Gen:
         dwords, low first) as one 32-bit atomic per dword, with no Int64 atomics. That leaves the same memory for a
         bitwise op, whose bits are independent, but not always for an exchange: two lanes swapping into one element at
         once can leave one's low dword with the other's high dword (A.lo, B.lo, B.hi, A.hi). The returned pair is two
-        reads, so another lane's 64-bit op on the same element between them could be seen half done. The other _x2
-        forms (add/sub/min/max carry or compare across the dwords, cmpswap_x2 compares all 64 bits) and inc/dec stay
-        Unsupported. fcmpswap compares as binary32 (float_cmpswap_loop)."""
+        reads, so another lane's 64-bit op on the same element between them could be seen half done. inc/dec wrap
+        against DATA through a CAS loop (atomic_inc_dec_cas), fmin/fmax through global_atomic_float. The other _x2
+        forms (add/sub/min/max/inc/dec carry or compare across the dwords, cmpswap_x2 compares all 64 bits)
+        stay Unsupported. fcmpswap compares as binary32 (float_cmpswap_loop)."""
         kind = op[len("global_atomic_"):]
         if kind in ("and_x2", "or_x2", "xor_x2", "swap_x2"):
             return self.global_atomic_x2(op, kind[:-3], a, mods)
@@ -3746,15 +3795,20 @@ class Gen:
         return self.block_label
 
     def image_get_lod(self, a, mods):
-        """image_get_lod vD, vaddr, T#, S#: (clamped lod, unclamped lod) like OpImageQueryLod (2D, 2D array). For
-        arrays the query takes only the 2D coordinate; the layer doesn't affect the LOD."""
+        """image_get_lod vD, vaddr, T#, S#: (clamped lod, unclamped lod) like OpImageQueryLod (2D, 2D array,
+        cube). For arrays the query takes only the 2D coordinate; the layer doesn't affect the LOD. A cube is the
+        same 6-layer 2D-array view image_sample uses (cube_coords): the projected s and t are the texture
+        coordinates, and the 8 * slice + face word takes no part in the LOD."""
         dim = next((m for m in mods if m.startswith("dim:")), "dim:SQ_RSRC_IMG_2D")
-        if dim not in ("dim:SQ_RSRC_IMG_2D", "dim:SQ_RSRC_IMG_2D_ARRAY") or self.stage != "ps":
+        cube = dim == "dim:SQ_RSRC_IMG_CUBE"
+        if dim not in ("dim:SQ_RSRC_IMG_2D", "dim:SQ_RSRC_IMG_2D_ARRAY", "dim:SQ_RSRC_IMG_CUBE") or self.stage != "ps":
             raise Unsupported("image_get_lod form")
         a16 = "a16" in mods
         if a16 and ("tfe" in mods or "lwe" in mods):
             raise Unsupported("image_get_lod form")
-        arr = dim.endswith("_ARRAY")
+        if a16 and cube:
+            raise Unsupported("image_get_lod a16 cube")    # a16 packs the cube's three coordinates differently
+        arr = dim.endswith("_ARRAY") or cube
         if arr:
             self.uses_tex_array = True
         dm = next((m for m in mods if m.startswith("dmask:")), "dmask:0x3")
@@ -3779,6 +3833,17 @@ class Gen:
             packed = self.load_reg("vgpr", addr[0])
             uv = self.tmp()
             self.emit(f"{uv} = OpExtInst %v2float %glsl UnpackHalf2x16 {packed}")
+        elif cube:
+            if len(addr) < 3:
+                raise Unsupported("image_get_lod cube coords")
+            # The hardware cube s and t are sc, tc / |cubema| + 1.5, i.e. the 2D-array view's u and v plus
+            # one; the third word (8 * slice + face) takes no part in the LOD, so it is not read.
+            f = [self.tof(self.load_reg("vgpr", r)) for r in addr[:2]]
+            s, t = self.tmp(), self.tmp()
+            self.emit(f"{s} = OpFSub %float {f[0]} %f1")
+            self.emit(f"{t} = OpFSub %float {f[1]} %f1")
+            uv = self.tmp()
+            self.emit(f"{uv} = OpCompositeConstruct %v2float {s} {t}")
         else:
             f = [self.tof(self.load_reg("vgpr", r)) for r in addr[:2]]
             uv = self.tmp()
@@ -4786,8 +4851,13 @@ class Gen:
                 prod = self.tmp()
                 self.emit(f"{prod} = OpIMul %ulong {u64(idx)} {u64(stride)}")
                 wide = add64(wide, prod)
-            fits = self.tmp()
-            self.emit(f"{fits} = OpULessThanEqual %bool {wide} {self.cl(0xFFFFFFFF)}")
+            # Test the high 32 bits instead of `OpULessThanEqual %bool wide 0xFFFFFFFF` (or
+            # `OpULessThan wide 0x100000000`): NVIDIA 580.82.07 NVVM aborts pipeline creation
+            # (`NVVM compilation failed: 3`, VkResult -13) on that compare when a literal V# folds
+            # `wide` to `0 + idx * stride`.
+            hi_w, fits = self.tmp(), self.tmp()
+            self.emit(f"{hi_w} = OpShiftRightLogical %ulong {wide} %c64_32")
+            self.emit(f"{fits} = OpIEqual %bool {hi_w} {self.cl(0)}")
             self.uses_long = True
         # SQ_RSRC_BUF.TYPE is word3[31:30] and must be 0 (uint32(word3) < 0x40000000); non-zero types
         # (T# image descriptors, S# samplers, etc.) are not valid buffers and are treated as OOB.
@@ -6484,8 +6554,9 @@ class Gen:
 
         Outlines the ~20-30 instructions of ring-buffer slot clearing (`sn = (it + 1) % 3`), mask/data slot indexing,
         and pre-barrier %x_buf store/OpAtomicOr out of %main while keeping OpControlBarrier directly at the callsite
-        in %main. Returns the helper function's SPIR-V id (`%x_pre_vote_fn`, `%x_pre_mask_fn`, or `%x_pre_data_fn`).
+        in %main. Returns the helper function's SPIR-V id (`%x_pre_{kind}_fn`).
         """
+        fn_key = kind
         fn_name = f"%x_pre_{kind}_fn"
         if kind in self.x_round_fns:
             return fn_name
@@ -6497,7 +6568,7 @@ class Gen:
             p_names = ["it", "li", "lane", "wave"] + tail_params
         arity = len(p_names)
         fn_type = self.x_round_fn_types.setdefault(arity, f"%fn_x_pre{arity}")
-        params = {k: f"%xp_{kind}_{k}" for k in p_names}
+        params = {k: f"%xp_{fn_key}_{k}" for k in p_names}
         p_it, p_li = params["it"], params["li"]
         saved, self.body = self.body, []
         n1, sn = self.tmp(), self.tmp()
@@ -6572,7 +6643,7 @@ class Gen:
                 self.emit(f"{old1} = OpAtomicOr %uint {p1} {self.cu(2)} {self.cu(0)} {params['b1']}")
             ret_id = rm
         lines, self.body = self.body, saved
-        self.x_round_fns[kind] = (
+        self.x_round_fns[fn_key] = (
             [f"{fn_name} = OpFunction %uint None {fn_type}"] +
             [f"{params[k]} = OpFunctionParameter %uint" for k in p_names] +
             [f"{fn_name}_entry = OpLabel"] +
@@ -7281,11 +7352,10 @@ class Gen:
     def quad_any(self, v):
         """This lane's value after whole-quad mode: all ones if any of the 4 lanes of its quad (4n .. 4n+3 of the
         wave) has `v` non-zero, else 0. A quad never crosses the 32/32 half of a wave64, so a 32-wide subgroup is
-        exact. Without emulation the subgroup's quad ops do it (the invocations of a quad are 4 consecutive subgroup
-        invocations; in a fragment shader the 2x2 quad, which on hardware is also 4 consecutive lanes; vertex,
-        geometry and mesh shaders shuffle, as quad operations are only guaranteed in fragment and compute stages);
-        emulated, the four lanes' values are read through the exchange buffer. Not handled: an absent invocation in
-        a partial quad (a compute group whose size is not a multiple of 4) gives an undefined value natively."""
+        exact. Without emulation the subgroup's ops do it: in a fragment shader the 2x2 quad, which on hardware is
+        also 4 consecutive lanes; every other stage ballots, so a partial quad (fewer than 4 of the quad's lanes
+        running, e.g. 2 active lanes of a 32-lane subgroup) is exact too, as a lane's bit is set only when it is
+        running with `v` non-zero. Emulated, the four lanes' values are read through the exchange buffer."""
         b = self.tmp()
         self.emit(f"{b} = OpSelect %uint {self.tmp_bool_nz(v)} {self.cu(1)} {self.cu(0)}")
         if self.emulate:
@@ -7314,10 +7384,11 @@ class Gen:
                 self.emit(f"{o} = OpBitwiseOr %uint {acc} {sw}")
                 acc = o
         else:
-            # Non-fragment stages (CS/VS/GS/MS) can have partial quads (subgroup size or thread count not a multiple
-            # of 4), where QuadSwap or unguarded shuffles from absent lanes are undefined in SPIR-V. Ballot sets bit l
-            # iff lane l is running with `v != 0`, so extracting this lane's 4-bit quad nibble is exact on any partial
-            # subgroup up to 128 lanes without needing GroupNonUniformQuad or any shuffle.
+            # Non-fragment stages (CS/VS/GS/MS) can have partial quads (fewer than 4 of the quad's lanes running: a
+            # subgroup or workgroup size not a multiple of 4, or a partial wave, e.g. 2 active lanes of a 32-lane
+            # subgroup), where QuadSwap or unguarded shuffles from absent lanes are undefined in SPIR-V. Ballot sets
+            # bit l iff lane l is running with `v != 0`, so extracting this lane's 4-bit quad nibble is exact on any
+            # partial subgroup up to 128 lanes without needing GroupNonUniformQuad or any shuffle.
             self.uses_subgroup = self.uses_ballot = True
             nz = self.tmp_bool_nz(v)
             bal, widx, word, qoff, shifted, acc = (self.tmp() for _ in range(6))
@@ -8301,6 +8372,9 @@ class Gen:
         under sext()) before the op and its neg/abs, and a VGPR result is placed at dst_sel with dst_unused
         deciding the other bits (PAD = zero, SEXT = sign-extend, PRESERVE = keep the old bits). VOPC has no
         dst_sel; v_cmpx (GFX10) has no written destination operand."""
+        for a in ins["args"]:
+            if a is not None and a["k"] == "raw":
+                raise Unsupported(f"{ins['op']}: operand not understood: {a['t']}")
         self.cur_ins = ins
         self.cur_masks = self.lane_masks.get(id(ins), {})
         self.write_all_lanes = id(ins) in self.mask_writes
@@ -8310,6 +8384,13 @@ class Gen:
             self.x_memory_order(base_op(ins["op"]))
         self.cur_either = self.lane_either.get(id(ins), ())
         try:
+            if ins["op"] == lane_masks.TO_DATA:
+                # A lane mask that a merge further on takes as data (lane_masks.insert_data_merges): the
+                # register gets the wave's real bits, the same number in every lane.
+                src = ins["args"][1]
+                val = self.lane_mask_word(src) if self.holds_lane_mask(src) else self.src_u(src)
+                self.dst(ins["args"][0], val)
+                return None
             if ins["op"].endswith("_dpp"):
                 bop = base_op(ins["op"])
                 if bop in SOPC_CMP32_OPS or bop in SOPC_CMP64_OPS or bop in SOPC_BITCMP_OPS:
@@ -9024,7 +9105,7 @@ class Gen:
             # retain their full dword; u16_half/i16_half lowers this without OpBitField{S,U}Extract at offset 16.
             def bits(name, default):
                 m = next((m for m in mods if m.startswith(name + ":")), None)
-                return [int(v) for v in m.split("[")[1].rstrip("]").split(",")] if m else default
+                return modifier_bits(m) if m else default
             ns = 3 if "_mad_" in op else 2
             sel, selhi = bits("op_sel", [0] * ns), bits("op_sel_hi", [1] * ns)
             if (len(sel) != ns or len(selhi) != ns
@@ -9096,7 +9177,7 @@ class Gen:
             else:
                 def bits(name, default):
                     m = next((m for m in mods if m.startswith(name + ":")), None)
-                    return [int(v) for v in m.split("[")[1].rstrip("]").split(",")] if m else default
+                    return modifier_bits(m) if m else default
                 other = [m for m in mods if m != "clamp" and not m.startswith(("op_sel:", "op_sel_hi:"))]
                 if (other or ins["op"].endswith(("_dpp", "_sdwa")) or any(s.get("neg") or s.get("abs") for s in a) or
                         bits("op_sel", [0, 0, 0]) != [0, 0, 0] or bits("op_sel_hi", [1, 1, 1]) != [1, 1, 1]):
@@ -9172,7 +9253,7 @@ class Gen:
             if op == "v_dot2_f32_f16":
                 def bits(name, default):
                     m = next((m for m in mods if m.startswith(name + ":")), None)
-                    return [int(v) for v in m.split("[")[1].rstrip("]").split(",")] if m else default
+                    return modifier_bits(m) if m else default
                 other = [m for m in mods if m != "clamp" and not m.startswith(("op_sel:", "op_sel_hi:", "neg_lo:", "neg_hi:"))]
                 if other:
                     raise Unsupported(op + " modifiers")
@@ -9242,13 +9323,7 @@ class Gen:
                 m = next((m for m in mods if m.startswith(name + ":")), None)
                 if m is None:
                     return default
-                try:
-                    body = m.split("[", 1)[1]
-                    if not body.endswith("]"):
-                        raise Unsupported(op + " modifiers")
-                    return [int(v) for v in body[:-1].split(",")]
-                except (IndexError, ValueError):
-                    raise Unsupported(op + " modifiers") from None
+                return modifier_bits(m)
             if "clamp" in mods:
                 raise Unsupported(op + " clamp")
             if (any(not m.startswith(("op_sel:", "op_sel_hi:", "neg_lo:", "neg_hi:")) for m in mods)
@@ -9373,7 +9448,7 @@ class Gen:
             # bit 15, neg flips it, and -|v0| sets bit 15 across all edge floats and NaNs; under IEEE 0 sNaN payloads are
             # kept, under IEEE 1 they are quieted (SHADER-190). The translator moves the bits, which is exact under IEEE 0.
             sel = next((m for m in mods if m.startswith("op_sel:")), "op_sel:[0,0,0]")
-            sb = [int(x) for x in sel.split("[")[1].rstrip("]").split(",")]
+            sb = modifier_bits(sel)
             halves = []
             for i, src in enumerate(a[1:3]):
                 u = self.src_h(src)
@@ -9987,6 +10062,7 @@ class Gen:
             if self.stage not in ("cs", "ms"):
                 raise Unsupported("s_barrier outside compute")
             self.uses_barrier = True
+            self.uses_s_barrier = True
             bar_sem = 0x6948 if self.uses_vmm else 0x948
             if self.emulate_inline:
                 self.emit(f"OpControlBarrier {self.cu(2)} {self.cu(2)} {self.cu(bar_sem)}")
@@ -10210,15 +10286,37 @@ class Gen:
                     self.emit(f"{want} = OpNot %uint {mk}")
                     self.emit(f"{r} = OpBitwiseAnd %uint {old} {want}")
                 self.store_reg("sgpr", d["r"] + half, r)
-        elif op == "s_bitset1_b32":
-            # sD |= 1 << (src & 31)   (sD is both source and destination)
-            b = self.src_u(a[1])
-            m, sh, old, r = (self.tmp() for _ in range(4))
+        elif op in ("s_bitset0_b32", "s_bitset1_b32"):
+            # sD = sD & ~(1 << (src & 31)) / sD | (1 << (src & 31)); sD is both source and destination, SCC unchanged.
+            # When sD holds a lane mask (exec_lo/hi, vcc_lo/hi, or a mask SGPR), mutate only the addressed lane's bit.
+            b = self.lane_mask_word(a[1]) if self.holds_lane_mask(a[1]) else self.src_u(a[1])
+            m = self.tmp()
             self.emit(f"{m} = OpBitwiseAnd %uint {b} {self.cu(31)}")
-            self.emit(f"{sh} = OpShiftLeftLogical %uint {self.cu(1)} {m}")
-            self.emit(f"{old} = OpCopyObject %uint {self.src_u(a[0])}")
-            self.emit(f"{r} = OpBitwiseOr %uint {old} {sh}")
-            self.dst(a[0], r)
+            if self.holds_lane_mask(a[0]):
+                half = self.mask_half(a[0]) if self.wave64 else None
+                tgt = m
+                if half == "hi":
+                    tgt = self.tmp()
+                    self.emit(f"{tgt} = OpIAdd %uint {m} {self.cu(32)}")
+                hit, r = self.tmp(), self.tmp()
+                self.emit(f"{hit} = OpIEqual %bool {self.wave_lane()} {tgt}")
+                old = (self.exec_value() if (a[0]["k"] == "special" and a[0].get("t", "").startswith("exec"))
+                       else self.mask_src(a[0], wide=False))
+                self.emit(f"{r} = OpSelect %uint {hit} {self.cu(0xFFFFFFFF if op == 's_bitset1_b32' else 0)} {old}")
+                self.put_mask(a[0], r, half)
+                if self.wave64 and a[0]["k"] == "special" and a[0].get("t") == "vcc_hi":
+                    self.emit(f"OpStore %vcc_hi {r}")
+            else:
+                sh, old, r = self.tmp(), self.tmp(), self.tmp()
+                self.emit(f"{sh} = OpShiftLeftLogical %uint {self.cu(1)} {m}")
+                self.emit(f"{old} = OpCopyObject %uint {self.src_u(a[0])}")
+                if op == "s_bitset1_b32":
+                    self.emit(f"{r} = OpBitwiseOr %uint {old} {sh}")
+                else:
+                    n = self.tmp()
+                    self.emit(f"{n} = OpNot %uint {sh}")
+                    self.emit(f"{r} = OpBitwiseAnd %uint {old} {n}")
+                self.dst(a[0], r)
         elif op in ("v_mul_hi_u32_u24", "v_mul_hi_i32_i24"):
             # High 32 bits of the 48-bit product of the low 24 bits of each source: zero-extended for u24,
             # sign-extended from bit 23 for i24 (RDNA2 ISA). The low 32 bits are v_mul_u32_u24 / v_mul_i32_i24.
@@ -10486,7 +10584,7 @@ class Gen:
             enc = ins.get("enc")
             e64 = ins["op"].endswith("_e64") or (bool(enc) and len(enc) >= 16 and (int(enc[6:8], 16) >> 2) == 0x35)
             sel = next((m for m in mods if m.startswith("op_sel:")), "op_sel:[0,0,0]")
-            sb = [int(x) for x in sel.split("[")[1].rstrip("]").split(",")] + [0, 0, 0]
+            sb = modifier_bits(sel) + [0, 0, 0]
             if not e64 and sb[:3] != [0, 0, 0]:
                 raise Unsupported(op + " op_sel")
             r = self.tmp()
@@ -10639,14 +10737,6 @@ class Gen:
             self.emit(f"{c} = OpBitCount %uint {x}")
             self.emit(f"{r} = OpIAdd %uint {c} {acc}")
             self.dst(a[0], r)
-        elif op == "s_bitset0_b32":
-            b = self.src_u(a[1])
-            m, sh, n, r = (self.tmp() for _ in range(4))
-            self.emit(f"{m} = OpBitwiseAnd %uint {b} {self.cu(31)}")
-            self.emit(f"{sh} = OpShiftLeftLogical %uint {self.cu(1)} {m}")
-            self.emit(f"{n} = OpNot %uint {sh}")
-            self.emit(f"{r} = OpBitwiseAnd %uint {self.src_u(a[0])} {n}")
-            self.dst(a[0], r)
         elif op in ("s_min_i32", "s_max_i32"):
             x_val, y_val = self.imm_val(a[1]), self.imm_val(a[2])
             if x_val is not None and y_val is not None:
@@ -10714,7 +10804,7 @@ class Gen:
                 if not m:
                     return default
                 # a list shorter than the operands (neg_lo:[1,0] on v_pk_fma_f16) is padded with 0, as llvm-mc prints it
-                return ([int(v) for v in m.split("[")[1].rstrip("]").split(",")] + [0] * len(default))[:len(default)]
+                return (modifier_bits(m) + [0] * len(default))[:len(default)]
             ns = 3 if op == "v_pk_fma_f16" else 2
             sel, selhi = bits("op_sel", [0] * ns), bits("op_sel_hi", [1] * ns)
             nlo, nhi = bits("neg_lo", [0] * ns), bits("neg_hi", [0] * ns)
@@ -12946,10 +13036,7 @@ class Gen:
                 m_sel = opsel_mods[0]
                 if not (m_sel.startswith("op_sel:[") and m_sel.endswith("]")):
                     raise Unsupported(op + " op_sel")
-                try:
-                    raw_bits = [int(x) for x in m_sel[len("op_sel:["):-1].split(",")]
-                except ValueError:
-                    raise Unsupported(op + " op_sel") from None
+                raw_bits = modifier_bits(m_sel)
                 if not raw_bits or len(raw_bits) > 3 or any(b not in (0, 1) for b in raw_bits):
                     raise Unsupported(op + " op_sel")
             sel, dhi = self.opsel_bits(mods, 2)
@@ -13816,7 +13903,7 @@ class Gen:
             # A set bit is refused; an all-zero field is the plain instruction.
             def bits(name, default):
                 m = next((m for m in mods if m.startswith(name + ":")), None)
-                return [int(v) for v in m.split("[")[1].rstrip("]").split(",")] if m else default
+                return modifier_bits(m) if m else default
             is_vop3p = op == "v_dot4_i32_i8"
             has_opsel = any(m.startswith("op_sel") for m in mods)
             has_clamp = "clamp" in mods
@@ -17126,6 +17213,13 @@ class Gen:
         e(f"{nm} = OpBitwiseAnd %ulong {node} {self.cl(0xFFFFFFFFFFFFFFF8)}")
         e(f"{off} = OpShiftLeftLogical %ulong {nm} {self.cl(3)}")
         e(f"{addr} = OpIAdd %ulong {base} {off}")
+        act = self.active_b()
+        L = {k: T() + "_" + k for k in ("act", "tri", "nt", "box", "oth", "end1", "end2", "act_end")}
+        # Inactive lanes (EXEC == 0) in a divergent traversal loop can hold stale or null node pointers;
+        # guard all PhysicalStorageBuffer loads so masked-off lanes never fault and leave vdst untouched.
+        e(f"OpSelectionMerge {L['act_end']} None")
+        e(f"OpBranchConditional {act} {L['act']} {L['act_end']}")
+        e(f"{L['act']} = OpLabel")
         ptr = T()
 
         def node_delta():
@@ -17170,13 +17264,31 @@ class Gen:
             e(f"{r} = OpSelect {ty} {c} {x} {y}")
             return r
 
+        def usel_k(c, k, x, invert=False):
+            """c ? k : x (or c ? x : k with invert) for a constant k whose bits are a float NaN. Built as
+            (x & ~m) | (k & m) with m a select of two constants, not as an OpSelect between x and k: KosmicKrisp
+            (Mesa 26.3.1) types an OpSelect by the first concrete type that reaches it, which is float when x
+            came from a bitcast float or shares a register with one, and then prints k as the literal (NAN),
+            which Metal reads as 0x7FC00000 (#6623). Its bitwise ops never take a float type, so they keep k
+            an integer whatever x is."""
+            kc, zc = self.cu(k), self.cu(0)
+            km = sel(c, zc, kc, "%uint") if invert else sel(c, kc, zc, "%uint")      # k where k is chosen, else 0
+            r = T()
+            if k == 0xFFFFFFFF:                         # x | km alone gives k where km is set
+                e(f"{r} = OpBitwiseOr %uint {x} {km}")
+                return r
+            ones = self.cu(0xFFFFFFFF)
+            xkeep, xm = (sel(c, ones, zc, "%uint") if invert else sel(c, zc, ones, "%uint")), T()
+            e(f"{xm} = OpBitwiseAnd %uint {x} {xkeep}")
+            e(f"{r} = OpBitwiseOr %uint {xm} {km}")
+            return r
+
         is_tri, is_b16, is_box = T(), T(), T()
         e(f"{is_tri} = OpULessThan %bool {ntype} {self.cu(4)}")
         e(f"{is_b16} = OpIEqual %bool {ntype} {self.cu(4)}")
         bx16 = T()
         e(f"{bx16} = OpIEqual %bool {ntype} {self.cu(5)}")
         e(f"{is_box} = OpLogicalOr %bool {is_b16} {bx16}")
-        L = {k: T() + "_" + k for k in ("tri", "nt", "box", "oth", "end1", "end2")}
         e(f"OpSelectionMerge {L['end1']} None")
         e(f"OpBranchConditional {is_tri} {L['tri']} {L['nt']}")
 
@@ -17301,7 +17413,7 @@ class Gen:
         def canon(x):
             u, nan = self.tou(x), T()
             e(f"{nan} = OpIsNan %bool {x}")
-            return sel(nan, self.cu(0xFFC00000), sel(eq0(x), self.cu(0), u, "%uint"), "%uint")
+            return usel_k(nan, 0xFFC00000, sel(eq0(x), self.cu(0), u, "%uint"))
         w = [canon(x) for x in [tk] + [fop("OpFMul", adz, x) for x in (det, pick(0), pick(2))]]
         sgn, minf = T(), T()
         e(f"{sgn} = OpBitwiseAnd %uint {w[1]} {self.cu(0x80000000)}")
@@ -17361,7 +17473,7 @@ class Gen:
             h2 = bop("OpFOrdLessThan", tmin, tmax)
             hb = andd(nonan, andd(h1, h2))
             dist.append(sel(hb, tnear, INF))
-            idx.append(sel(hb, child, self.cu(0xFFFFFFFF), "%uint"))
+            idx.append(usel_k(hb, 0xFFFFFFFF, child, invert=True))
         for p_, q_ in ((0, 2), (1, 3), (0, 1), (2, 3), (1, 2)):
             sw = andd(sort, bop("OpFOrdLessThan", dist[q_], dist[p_]))
             dist[p_], dist[q_] = sel(sw, dist[q_], dist[p_]), sel(sw, dist[p_], dist[q_])
@@ -17376,6 +17488,8 @@ class Gen:
         e(f"{L['end2']} = OpLabel")
         e(f"OpBranch {L['end1']}")
         e(f"{L['end1']} = OpLabel")
+        e(f"OpBranch {L['act_end']}")
+        e(f"{L['act_end']} = OpLabel")
 
     def export_misc_pos1(self, srcs, act, layer_var, viewport_var):
         """GFX9+ misc vector at pos1: z[10:0] = Layer, z[19:16] = ViewportIndex. Stages the lanes on in `act` into the
@@ -17846,21 +17960,15 @@ def insert_late_constants(gen, out, written):
 
 
 def ms_serial_passes(gen, fn, lists):
-    """--mesh-serial-waves: the function's variables, then a loop over the passes around the prologue (and, appended
-    by the caller, the body). Returns the new `fn`, the lines that close the loop after the body, and the export
-    variables with their per-pass twins.
-
-    Pass w runs the invocations as lanes 64 * w .. 64 * w + 63 of the workgroup: `%local_index` is a Function variable
-    here, the built-in (now `%real_local_index`) plus 64 * w, so the launch state (v5, the wave id in s3), the lane
-    and everything else that reads it see wave w. Every initialised Function variable gets its initial value again at
-    the start of a pass. What a pass exported sits in Function variables (`%ms_pos`, `%ms_prim`, ...): they are copied
-    to the pass's twins before the next pass overwrites them, and the epilogue writes each pass's outputs from its
-    twins after the loop, once the counts are known."""
-    w_count = gen.ms_serial
+    """--mesh-serial-waves, --compute-serial-waves: the function's variables, then a loop over the passes around the
+    prologue (and, appended by the caller, the body). Returns the new `fn`, the lines that close the loop after the
+    body, and the export variables with their per-pass twins."""
+    w_count = gen.ms_serial or gen.cs_serial
+    builtin = "%local_index" if gen.ms_serial else "%local_id"
     for lines in lists:
         for i, l in enumerate(lines):
-            if "%local_index" in l:
-                lines[i] = re.sub(r"%local_index\b", "%real_local_index", l)
+            if builtin in l:
+                lines[i] = re.sub(builtin + r"\b", "%real_" + builtin[1:], l)
     last_var = max(i for i, l in enumerate(fn) if " = OpVariable " in l)
     head, rest = fn[:last_var + 1], fn[last_var + 1:]
     var = re.compile(r"^(%\w+) = OpVariable (\S+) Function(?: (\S+))?$")
@@ -17876,15 +17984,25 @@ def ms_serial_passes(gen, fn, lists):
             exports.append(name)
             twins += [f"{name}__w{w} = OpVariable {ptr} Function" + (f" {init}" if init else "") for w in range(w_count)]
     c = gen.cu
-    head = head + ["%local_index = OpVariable %_ptr_Function_uint Function " + c(0),
+    head = head + [("%local_index = OpVariable %_ptr_Function_uint Function " + c(0) if gen.ms_serial else
+                    "%local_id = OpVariable %_ptr_Function_v3u Function"),
                    "%msw_pass = OpVariable %_ptr_Function_uint Function " + c(0)] + twins
     open_loop = ["OpBranch %msw_head", "%msw_head = OpLabel", "OpLoopMerge %msw_exit %msw_cont None",
-                 "OpBranch %msw_body", "%msw_body = OpLabel"] + reinit + [
-                 "%msw_w = OpLoad %uint %msw_pass", "%msw_rl = OpLoad %uint %real_local_index",
-                 f"%msw_off = OpIMul %uint %msw_w {c(64)}", "%msw_li = OpIAdd %uint %msw_rl %msw_off",
-                 "OpStore %local_index %msw_li"]
+                 "OpBranch %msw_body", "%msw_body = OpLabel"] + reinit + ["%msw_w = OpLoad %uint %msw_pass"]
+    if gen.ms_serial:
+        open_loop += ["%msw_rl = OpLoad %uint %real_local_index"]
+    else:
+        open_loop += ["%msw_rid = OpLoad %v3uint %real_local_id", "%msw_rl = OpCompositeExtract %uint %msw_rid 0"]
+    open_loop += [f"%msw_off = OpIMul %uint %msw_w {c(64)}", "%msw_li = OpIAdd %uint %msw_rl %msw_off"]
+    if gen.ms_serial:
+        open_loop += ["OpStore %local_index %msw_li"]
+    else:
+        sx, sy, _ = gen.cs["size"]
+        open_loop += [f"%msw_x = OpUMod %uint %msw_li {c(sx)}", f"%msw_yz = OpUDiv %uint %msw_li {c(sx)}",
+                      f"%msw_y = OpUMod %uint %msw_yz {c(sy)}", f"%msw_z = OpUDiv %uint %msw_yz {c(sy)}",
+                      "%msw_id = OpCompositeConstruct %v3uint %msw_x %msw_y %msw_z", "OpStore %local_id %msw_id"]
     close = []
-    for w in range(w_count):
+    for w in range(w_count if exports else 0):
         close += [f"%msw_is{w} = OpIEqual %bool %msw_w {c(w)}",
                   f"OpSelectionMerge %msw_sv_end{w} None", f"OpBranchConditional %msw_is{w} %msw_sv{w} %msw_sv_end{w}",
                   f"%msw_sv{w} = OpLabel"]
@@ -18081,13 +18199,13 @@ def assemble(gen):
         if any("OpGroupNonUniform" in l or "%sg_lane" in l
                for b in gen.blocks + list(gen.x_segs.values()) if b is not None for l in b):
             raise Unsupported("wave64 emulation: a subgroup operation is left")
-        gen.uses_subgroup = gen.uses_vote = gen.uses_ballot = gen.uses_wave_bits = gen.uses_quad = False
-        gen.uses_bcast_first = False
+        gen.uses_subgroup = gen.uses_vote = gen.uses_ballot = gen.uses_quad = False
+        gen.uses_wave_bits = gen.uses_bcast_first = False
         x_waves, x_mask, x_sched, x_sink = gen.x_sizes()
         x_zero = x_sink - x_mask           # mask and schedule words: zeroed before the first round
         x_threads = (gen.cs or gen.ms)["size"]
         x_threads = x_threads[0] * x_threads[1] * x_threads[2]
-        if gen.ms_serial:
+        if gen.ms_serial or gen.cs_serial:
             x_threads = 64               # the invocations of one pass
         sx, sy, _ = (gen.cs or gen.ms)["size"]
         for v in (0, 1, 2, 3, 6, 31, 63, 0x948, x_mask, x_sched, x_sink, x_sink + 1, x_zero - 1, x_threads,
@@ -18261,7 +18379,7 @@ def assemble(gen):
            f"OpMemoryModel {'PhysicalStorageBuffer64' if psb else 'Logical'} {'Vulkan' if gen.uses_vmm else 'GLSL450'}",
            f"OpEntryPoint {model} %main \"main\" {' '.join(iface)}"]
     if cs:
-        hdr.append("OpExecutionMode %main LocalSize {} {} {}".format(*gen.cs["size"]))
+        hdr.append("OpExecutionMode %main LocalSize {} {} {}".format(*((64, 1, 1) if gen.cs_serial else gen.cs["size"])))
     if gsx:
         hdr += ["OpExecutionMode %main Triangles", "OpExecutionMode %main Invocations 1",
                 "OpExecutionMode %main OutputTriangleStrip", f"OpExecutionMode %main OutputVertices {gen.gs['maxv']}"]
@@ -18739,6 +18857,8 @@ def assemble(gen):
     if cs:
         types += ["%v3uint = OpTypeVector %uint 3", "%_ptr_Input_v3u = OpTypePointer Input %v3uint"]
         gvars += ["%wg_id = OpVariable %_ptr_Input_v3u Input", "%local_id = OpVariable %_ptr_Input_v3u Input"]
+        if gen.cs_serial:
+            types += ["%_ptr_Function_v3u = OpTypePointer Function %v3uint"]
         if gen.uses_lds:
             types += [f"%lds_arr = OpTypeArray %uint {gen.cu(max(gen.lds_dwords, 1))}",
                       "%_ptr_WG_lds = OpTypePointer Workgroup %lds_arr", "%_ptr_WG_uint = OpTypePointer Workgroup %uint"]
@@ -18977,8 +19097,12 @@ def assemble(gen):
                        f"%bcp{k} = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(r)}", f"OpStore %bcp{k} %bcu{k}"]
                 continue
             if c == "front":
-                fn += ["%ff = OpLoad %bool %front_facing", "%ffm1 = OpFNegate %float %f1",
-                       "%ffv = OpSelect %float %ff %f1 %ffm1", "%ffu = OpBitcast %uint %ffv",
+                # The mask form, 0xffffffff front / 0 back (SPI_BARYC_CNTL.FRONT_FACE_ALL_BITS = 1, #5123): every
+                # one of the corpus's 345 PS that reads FRONT_FACE tests it as an integer against 0 (344
+                # v_cmp_ne_u32, 1 v_cmp_eq_u32; SHADER-892), which the float form (+1.0 / -1.0, both non-zero)
+                # would call front for every face.
+                fn += ["%ff = OpLoad %bool %front_facing",
+                       f"%ffu = OpSelect %uint %ff {gen.cu(0xFFFFFFFF)} {gen.cu(0)}",
                        f"%ffp = OpAccessChain %_ptr_Function_uint %vgpr {gen.cu(r)}", "OpStore %ffp %ffu"]
                 continue
             fn += [f"%fc{c} = OpCompositeExtract %float %fc {c}", f"%fcu{c} = OpBitcast %uint %fc{c}",
@@ -19179,7 +19303,7 @@ def assemble(gen):
     if pops:
         fn.append("OpBeginInvocationInterlockEXT")   # end of the entry block: uniform, executed once
     serial_close, serial_exports = [], []
-    if ms and gen.ms_serial:
+    if (ms and gen.ms_serial) or gen.cs_serial:
         fn, serial_close, serial_exports = ms_serial_passes(gen, fn, (hdr, dec, gvars))
     out = hdr + dec + types + gvars + helpers + fn
     end_lock = "         OpEndInvocationInterlockEXT\n" if pops else ""
@@ -20054,9 +20178,8 @@ def _permlane_preserves_dst(bop, mods):
         return False
     sel = next((m for m in mods if m.startswith("op_sel:")), None)
     if sel is not None:
-        try:
-            bits = [int(x) for x in sel.split("[")[1].rstrip("]").split(",")]
-        except (IndexError, ValueError):
+        bits = _modifier_bits(sel)
+        if bits is None:
             return True
         if (len(bits) >= 1 and bits[0]) or (len(bits) >= 2 and bits[1]):
             return False
@@ -20152,10 +20275,10 @@ def _is_float_consumer_of(ins, regs, d16):
     mods = ins.get("mods", ())
     if bop in ("v_fma_mix_f32", "v_fma_mixlo_f16", "v_fma_mixhi_f16"):
         selhi = next((m for m in mods if m.startswith("op_sel_hi:")), "op_sel_hi:[0,0,0]")
-        try:
-            hb = ([int(x) for x in selhi.split("[")[1].rstrip("]").split(",")] + [0, 0, 0])[:3]
-        except (IndexError, ValueError):
+        hb = _modifier_bits(selhi)
+        if hb is None:
             return False
+        hb = (hb + [0, 0, 0])[:3]
         f16_srcs, f32_srcs = set(), set()
         for i in range(3):
             if 1 + i < len(a):
@@ -22473,8 +22596,8 @@ def _translate(path):
         # lowers nir_intrinsic_load_frag_coord_w_rcp straight to frag_pos[3]. That's the same value as Vulkan's
         # FragCoord.w, so all four components map directly.
         # Hardware order (Mesa src/amd/vulkan/radv_shader_args.c): barycentric pairs, ..., POS_X/Y/Z/W, FRONT_FACE,
-        # ANCILLARY, SAMPLE_COVERAGE, POS_FIXED_PT. Only enabled inputs are packed. Front face is a float whose
-        # sign gives facing (Mesa: load_front_face = front_face > 0; load_front_face_fsign = the raw value).
+        # ANCILLARY, SAMPLE_COVERAGE, POS_FIXED_PT. Only enabled inputs are packed. Front face holds 0xffffffff
+        # (front) / 0 (back), the form the game's shaders test (SHADER-892; Mesa's float form is +1.0 / -1.0).
         layout = {}
         nxt = 2
         for c in range(4):
@@ -22577,21 +22700,44 @@ def _translate(path):
     user_limit = g.cs["user"] if g.cs else USER_SGPRS
     sys_sgprs = (3,) if stage in ("ms", "gs") else ()
     if WAVE64_EMULATE and g.wave64 and stage in ("cs", "ms"):
-        g.emulate = True
-        size = (g.cs or g.ms)["size"]
-        g.x_lanes = -(-size[0] * size[1] * size[2] // 64) * 64
-        threads = size[0] * size[1] * size[2]
-        if (MESH_SERIAL_WAVES and stage == "ms" and threads > 64 and threads % 64 == 0
-                and not any(i["op"].startswith("ds_") or "store" in i["op"] or "atomic" in i["op"] for i in insns)):
-            # The waves of such a program cannot pass each other anything: no LDS, and no store or atomic to
-            # memory another wave could read (ms_wave_info_s3 counts lanes in LDS across an s_barrier and keeps
-            # the side-by-side form). What is left between them is the allocation request and the exports, which
-            # assemble() orders itself. The order of the waves is then not observable.
-            g.ms_serial = threads // 64      # passes; every pass is one whole wave
-            g.x_lanes = 64
-            for k in range(g.ms_serial + 1):
-                g.cu(k)
-                g.cu(64 * k)
+        # A first-active-lane read can see different values in the two physical subgroups: the lowering takes the
+        # first active lane of the executing subgroup. Every corpus mesh shader has one on a VGPR other than v5
+        # (9,282/9,282), so the flag selects none of them until a per-use rule proves the source wave-uniform.
+        if (MESH_NATIVE_WAVE32 and stage == "ms"
+                and not any(
+                    i["op"].startswith("ds_")
+                    or any(b in i["op"] for b in ("v_readlane", "v_readfirstlane", "v_writelane", "v_permlane", "s_bcnt1",
+                                                  "s_ff1", "s_flbit", "_dpp", "quad", "atomic", "store"))
+                    or (i["op"].startswith("v_mbcnt_")
+                        and not (len(i["args"]) >= 2 and i["args"][1]["k"] == "imm" and i["args"][1]["v"] == -1))
+                    for i in insns)):
+            g.ms_native_wave32 = True
+        else:
+            g.emulate = True
+            size = (g.cs or g.ms)["size"]
+            g.x_lanes = -(-size[0] * size[1] * size[2] // 64) * 64
+            threads = size[0] * size[1] * size[2]
+            if (MESH_SERIAL_WAVES and stage == "ms" and threads > 64 and threads % 64 == 0
+                    and not any(i["op"].startswith("ds_") or "store" in i["op"] or "atomic" in i["op"] for i in insns)):
+                # The waves of such a program cannot pass each other anything: no LDS, and no store or atomic to
+                # memory another wave could read (ms_wave_info_s3 counts lanes in LDS across an s_barrier and keeps
+                # the side-by-side form). What is left between them is the allocation request and the exports, which
+                # assemble() orders itself. The order of the waves is then not observable.
+                g.ms_serial = threads // 64      # passes; every pass is one whole wave
+                g.x_lanes = 64
+                for k in range(g.ms_serial + 1):
+                    g.cu(k)
+                    g.cu(64 * k)
+            elif (COMPUTE_SERIAL_WAVES and stage == "cs" and threads > 64 and threads % 64 == 0
+                    and not any(i["op"].startswith("ds_") or "atomic" in i["op"] or base_op(i["op"]) == "s_barrier"
+                                for i in insns)):
+                g.cs_serial = threads // 64
+                g.x_lanes = 64
+                for v in size[:2]:
+                    g.cu(v)
+                for k in range(g.cs_serial + 1):
+                    g.cu(k)
+                    g.cu(64 * k)
     insns = fold_far_branches(insns)
     if stage == "ps" and g.mrt_types:
         insns = unpatch_int_mrt_exports(insns, g.mrt_targets, g.mrt_types, g.mrt_masks)
@@ -22703,6 +22849,8 @@ def _translate(path):
     succ = [list(dict.fromkeys(e)) for e in raw_edges]
     g.out_pcs = _block_out_pcs(blocks, raw_edges, succ)
     g.vm_latch = stage == "ps" and exec_changes_after_vm(blocks, succ)
+    # A lane mask that meets data at a merge is turned into the wave's bits on the way there (lane_masks.py).
+    lane_masks.insert_data_merges(blocks, succ, BRANCHES | {"s_endpgm"}, wave64=g.wave64)
     g.park_masks((blocks, succ))
     halves_analysis(g, blocks, succ)
     meta_extra = {}
@@ -23176,7 +23324,7 @@ def x_prologue(gen, threads):
         # (0-63), not from the workgroup index of the lane it runs in this pass (ms_serial_passes).
         L += ["%x_li = OpLoad %uint " + ("%real_local_index" if gen.ms_serial else "%local_index")]
     else:
-        L += ["%x_lid = OpLoad %v3uint %local_id", "%x_lx = OpCompositeExtract %uint %x_lid 0",
+        L += ["%x_lid = OpLoad %v3uint " + ("%real_local_id" if gen.cs_serial else "%local_id"), "%x_lx = OpCompositeExtract %uint %x_lid 0",
               "%x_ly = OpCompositeExtract %uint %x_lid 1", "%x_lz = OpCompositeExtract %uint %x_lid 2",
               f"%x_ly2 = OpIMul %uint %x_ly {c(sx)}", f"%x_lz2 = OpIMul %uint %x_lz {c(sx * sy)}",
               "%x_lxy = OpIAdd %uint %x_lx %x_ly2", "%x_li = OpIAdd %uint %x_lxy %x_lz2"]
@@ -23572,6 +23720,10 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
         # Exact on any subgroup size: no subgroup operation, cross-lane data in %x_buf (workgroup memory).
         m["wave64_exchange"] = "workgroup"
         m["subgroup_size"] = None
+    elif g.ms_native_wave32:
+        m["mesh_native_wave32"] = True
+        m["wave64_emulated"] = True
+        m["subgroup_size"] = None
     if "Offset " in asm and re.search(r"OpImageSample\w+ [^\n]*Offset", asm):
         m["needs_maintenance8"] = True
     if "SignedZeroInfNanPreserve" in caps:
@@ -23588,6 +23740,8 @@ def shader_meta(g, asm, src_path=None, fssm_path=None):
         m["uses_code_base"] = True
     if g.cs:
         m["local_size"] = list(g.cs["size"])
+        if g.cs_serial:
+            m["compute_serial_waves"] = g.cs_serial
         m["user_sgprs"] = g.cs["user"]
     if getattr(g, "msc_layout", None):
         # --mesh-compute: dispatch it as compute (same grid), then draw the slots with tools/mesh_compute_vs.py.
@@ -23843,14 +23997,38 @@ def merge_shard_parts(out):
     return merged
 
 
+# The longest run of refusals measured was 3.8 s, with every hardware thread busy at the workers' priority.
+SPAWN_RETRY_SECONDS = 10.0
+_NOT_ENOUGH_QUOTA = 1816  # ERROR_NOT_ENOUGH_QUOTA
+
+
 def _run_spirv_tool(cmd, **kwargs):
-    try:
-        return subprocess.run(cmd, **kwargs)
-    except FileNotFoundError as exc:
-        # Windows CreateProcess omits the executable name from WinError 2.
-        if getattr(exc, "winerror", None) == 2 and exc.filename is None:
-            exc.filename = cmd[0]
-        raise
+    # A Windows job's active-process limit can still count a tool that has just exited, and CreateProcess then
+    # refuses the next one with ERROR_NOT_ENOUGH_QUOTA: the compute worker's job allows itself and one tool
+    # (scripts/compute_workers_win.py). The refused tool never started, so it is started again for a bounded time.
+    # Same backoff as tools/replace_retry.py, kept apart because that one retries a rename, not a process start.
+    start = time.monotonic()
+    deadline = start + SPAWN_RETRY_SECONDS
+    delay = 0.005
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            return subprocess.run(cmd, **kwargs)
+        except FileNotFoundError as exc:
+            # Windows CreateProcess omits the executable name from WinError 2.
+            if getattr(exc, "winerror", None) == 2 and exc.filename is None:
+                exc.filename = cmd[0]
+            raise
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != _NOT_ENOUGH_QUOTA:
+                raise
+            if time.monotonic() >= deadline:
+                exc.add_note(f"{cmd[0]}: refused {attempts} times in {time.monotonic() - start:.1f} s "
+                             f"(SPAWN_RETRY_SECONDS = {SPAWN_RETRY_SECONDS})")
+                raise
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        delay = min(delay * 2, 0.1)
 
 
 def _clean_stale_spirv_temps(out):
@@ -23875,7 +24053,15 @@ COMPACT_PASSES = ("--preserve-interface", "--preserve-bindings", "--preserve-spe
                   "--eliminate-local-single-block", "--redundancy-elimination", "--eliminate-dead-code-aggressive")
 
 
-def assemble_spirv(sa, sv, asm_text=None, assembler="spirv-as", validate=True, compact=False):
+SPIRV_OPT_SSA_PASSES = (
+    "--convert-local-access-chains", "--ssa-rewrite", "--eliminate-dead-code-aggressive",
+    "--ccp", "--simplify-instructions", "--redundancy-elimination",
+    "--eliminate-dead-const", "--merge-blocks",
+)
+SPIRV_OPT_LARGE_BYTES = 512 * 1024  # >= 512 KiB uses SSA passes to avoid NVIDIA 590 --scalar-replacement=0 crash
+
+
+def assemble_spirv(sa, sv, asm_text=None, assembler="spirv-as", validate=True, compact=False, spirv_opt=False):
     """Keep the assembled module out of the final path until validation succeeds.
 
     `assembler="spirv-as"` invokes the external spirv-as binary on `sa` (default);
@@ -23912,7 +24098,26 @@ def assemble_spirv(sa, sv, asm_text=None, assembler="spirv-as", validate=True, c
                     result.stdout = result.stdout.decode("utf-8", "replace")
                 if isinstance(result.stderr, bytes):
                     result.stderr = result.stderr.decode("utf-8", "replace")
-        if result.returncode == 0 and compact:
+        if result.returncode == 0 and spirv_opt:
+            opt_tmp = Path(str(tmp) + ".opt.spv")
+            try:
+                sz = tmp.stat().st_size
+                opt_flags = SPIRV_OPT_SSA_PASSES if sz >= SPIRV_OPT_LARGE_BYTES else ("-O",)
+                opt_res = _run_spirv_tool(["spirv-opt", "--target-env=vulkan1.3", "--skip-validation",
+                                           *opt_flags, tmp.name, "-o", opt_tmp.name],
+                                          capture_output=True, text=True, cwd=folder)
+                if opt_res.returncode == 0:
+                    if validate:
+                        val_opt = _run_spirv_tool(["spirv-val", "--target-env", "vulkan1.2",
+                                                   "--allow-offset-texture-operand", opt_tmp.name],
+                                                  capture_output=True, text=True, cwd=folder)
+                        if val_opt.returncode == 0:
+                            opt_tmp.replace(tmp)
+                    else:
+                        opt_tmp.replace(tmp)
+            finally:
+                opt_tmp.unlink(missing_ok=True)
+        elif result.returncode == 0 and compact:
             # spirv-opt lacks spirv-val's maintenance8 offset switch. Use the same project validator
             # below on the optimized binary, before publishing it. Both paths stay ASCII for Windows.
             result = _run_spirv_tool(["spirv-opt", "--target-env=vulkan1.2", "--skip-validation",
@@ -23940,6 +24145,35 @@ def _limit_arg(text):
     if value < 1:
         raise argparse.ArgumentTypeError("must be at least 1")
     return value
+
+
+def shard_bucket(files, index, count):
+    """The `index`-th of `count` buckets of a size-balanced partition: largest first, each file to the lightest bucket.
+
+    `files[index::count]` balanced nothing. Shaders differ in size by two orders of magnitude, so a round-robin split
+    can hand one shard most of the work while every other process waits for it; on a synthetic corpus whose largest
+    shader is 11% of the total that cost 1.18x at 4 shards and 1.30x at 8. Every shard derives this partition from the
+    file sizes, so the buckets agree without the processes talking to each other, and each bucket is still handed out
+    in name order.
+    """
+    weight = {}
+    for path in files:
+        try:
+            weight[path] = os.path.getsize(path)
+        except OSError as error:
+            # Not a weight of 0: a shard that cannot size one file would place it by a number no other shard has, so
+            # the buckets would overlap and leave another shader out of the set, and the merge would publish a corpus
+            # with a hole in it (reported by @Zhenyettta on #7479). Every shard derives this partition on its own, so
+            # a size it cannot read has to stop the run and be retried, not be guessed at.
+            raise OSError(f"cannot read the size of {path} for the shard partition: {error}; "
+                          "fix or restore the file and run the shard again") from error
+    buckets = [[] for _ in range(count)]
+    loads = [0] * count
+    for path in sorted(files, key=lambda p: (-weight[p], p)):
+        target = min(range(count), key=lambda b: (loads[b], b))
+        buckets[target].append(path)
+        loads[target] += weight[path]
+    return sorted(buckets[index])
 
 
 def _shard_arg(text):
@@ -23985,8 +24219,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=_limit_arg)
     ap.add_argument("--shard", type=_shard_arg,
-                    help="i/n: translate every n-th shader starting at i (run n processes in parallel, "
-                         "then merge the index.part*.json files with --merge)")
+                    help="i/n: translate the i-th of n size-balanced buckets of shaders (run n processes in "
+                         "parallel, then merge the index.part*.json files with --merge)")
     ap.add_argument("--no-asm", action="store_true",
                     help="delete each .spvasm once its .spv is written (the text is ~2.7x the binary: 35 GB for the corpus)")
     ap.add_argument("--assembler", choices=("spirv-as", "python"), default="spirv-as",
@@ -24042,6 +24276,12 @@ def main():
                     help="with --wave64-emulate: a mesh shader of more than 64 threads whose waves cannot pass each "
                          "other anything (no LDS, no store or atomic) runs its waves one after the other in 64 "
                          "invocations, one single-wave pass per wave, instead of side by side (docs/design.md)")
+    ap.add_argument("--compute-serial-waves", action="store_true",
+                    help="with --wave64-emulate: a compute shader of more than 64 threads with no LDS, s_barrier or "
+                         "atomic runs its waves one after the other in 64 invocations (metadata: compute_serial_waves)")
+    ap.add_argument("--mesh-native-wave32", action="store_true",
+                    help="with --wave64-emulate: partition-invariant mesh shaders skip wave64 emulation and run "
+                         "natively in 1 pass at full LocalSize on 32-wide subgroups (metadata: mesh_native_wave32)")
     ap.add_argument("--shader-clock", choices=("off", "khr"), default="off",
                     help="s_memtime / s_memrealtime: off = Unsupported (default), khr = OpReadClockKHR (needs "
                          "VK_KHR_shader_clock; feature shaderSubgroupClock / shaderDeviceClock in the metadata)")
@@ -24083,6 +24323,9 @@ def main():
                          "but compiles 1.7-2x slower on NVIDIA (SHADER-427, docs/design.md \"Control flow\")")
     ap.add_argument("--compact-spirv", action="store_true",
                     help="remove redundant local loads, repeated values and dead instructions with spirv-opt")
+    ap.add_argument("--spirv-opt", action="store_true",
+                    help="run spirv-opt (-O below 512 KiB, safe SSA pass set at >= 512 KiB) with automatic fallback "
+                         "to unoptimized SPIR-V if spirv-opt or spirv-val rejects the optimized module")
     ap.add_argument("--opt", action="store_true",
                     help="run basic-block SPIR-V peephole optimization (tools/spirv_opt.py: register store-to-load "
                          "forwarding, OpAccessChain CSE, dead-store elimination, OpSelect/CopyObject folding, DCE)")
@@ -24116,7 +24359,7 @@ def main():
     MAX_STRUCTURED_DEPTH = a.max_structured_depth
     global INTEGER_DOT_FALLBACK
     global STRUCTURED, WAVE64_EMULATE, WAVE64_GRAPHICS, BARY_FALLBACK, TEXEL_OFFSET_FALLBACK, EXPLICIT_LOD_BIAS, MESH_COMPUTE, FMA_KHR, SHADER_CLOCK, F16_HALVES, OPT_SPIRV
-    global MESH_SERIAL_WAVES
+    global MESH_SERIAL_WAVES, COMPUTE_SERIAL_WAVES, MESH_NATIVE_WAVE32
     global PC_TAIL_UBO, ADDR_PAIR, ADDRESS_GUARD
     PC_TAIL_UBO = a.pc_tail_ubo
     ADDRESS_GUARD = a.address_guard
@@ -24139,6 +24382,8 @@ def main():
     EXPLICIT_LOD_BIAS = a.explicit_lod_bias
     MESH_COMPUTE = a.mesh_compute
     MESH_SERIAL_WAVES = a.mesh_serial_waves
+    COMPUTE_SERIAL_WAVES = a.compute_serial_waves
+    MESH_NATIVE_WAVE32 = a.mesh_native_wave32
     F16_HALVES = a.f16_interp_fallback
     OPT_SPIRV = a.opt
     if a.merge:
@@ -24196,7 +24441,7 @@ def main():
     if a.limit is not None:
         files = files[:a.limit]
     if shard is not None:
-        files = files[shard::sn]
+        files = shard_bucket(files, shard, sn)
     why, ok, valid = Counter(), 0, 0
     meta = {}
     invalid = set()
@@ -24244,7 +24489,7 @@ def main():
                 f.write(asm)
         try:
             r = assemble_spirv(sa, sv, asm_text=asm, assembler=a.assembler, validate=not a.no_validate,
-                               compact=a.compact_spirv)
+                               compact=a.compact_spirv, spirv_opt=a.spirv_opt)
         except OSError as e:
             # A missing spirv-as/spirv-val fails every shader the same way; report it once as a setup
             # error (exit 2) instead of a FileNotFoundError traceback from the first one.

@@ -3,6 +3,8 @@
     python -I tools/d3d12_ab_compare.py abba A:<run> B:<run> B:<run> A:<run> ... [--json]
     python -I tools/d3d12_ab_compare.py phases <log> [--keep-draw-jumps] [--json]
     python -I tools/d3d12_ab_compare.py plan --pairs 4 [--switch] [--json]
+    python -I tools/d3d12_ab_compare.py check <run> [--exe=<sha16>] [--more=<arm's settings>]
+    python -I tools/d3d12_ab_compare.py settings --more=<arm's settings>
 
 `abba` compares separate runs given in the order they were run (docs/measuring_fps.md, section 3). A run is a
 folder of the game gate (its summary.json: the median of the presents' frame times in the world, and a run
@@ -25,7 +27,22 @@ pair whose draws a frame differ by more than a tenth is a change of scene, not o
 
 `plan` prints a balanced order: warm-up runs, a discarded run of the first measured side, then ABBA pairs.
 
-Standard library only; reads files, never runs them; prints no log line, path or argument text.
+`check` tells scripts/game-abba.ps1 whether a gate run counts, as JSON: it counts for `abba` (its gate passed, its
+summary.json reads, it has a frame rate), the pipeline cache was warm before the measured window (tools/game_gate.py
+AFTER_WORLD_S in the world), the exe is its arm's (--exe), and each of the arm's settings (--more, the text the arm
+gave scripts/game-gate.ps1's -More) shows in the runtime's settings line when the run has one (a value it hid counts
+as shown). A run folder with an ab-excluded.txt (written by the runner) is left out of `abba`, its first line being
+why.
+
+`settings` reads an arm's settings the way `check` does, which is the way scripts/game-gate.ps1 reads -More (split
+at ";", name and value trimmed, the last value of a name kept), and says which of them the settings line could never
+show: an item without "=" (the gate drops it), a name that is not LEONIDA_ in capitals, digits and "_", an empty
+value, or a value the line shows (one of plain characters, see SOURCES) with a space in it or longer than it shows.
+A value the line hides (a folder, a file) shows as hidden, which counts as shown. The runner refuses those before
+its first run.
+
+Standard library only; reads files, never runs them; prints no log line and no path (`check` names the LEONIDA_
+settings it was given, `settings` the position of an item and its LEONIDA_ name, never a value or other text).
 """
 
 from __future__ import annotations
@@ -40,11 +57,28 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import d3d12_run_fps  # noqa: E402  (the frame line reader)
+from game_gate import AFTER_WORLD_S  # noqa: E402  (where the gate's measured window starts in the world)
 
 # Two-sided 95 % Student t, by degrees of freedom.
 T95 = [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145, 2.131,
        2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042]
 WORLD_DRAWS = 1000
+# Written by scripts/game-abba.ps1 in a run folder it leaves out.
+EXCLUDED = "ab-excluded.txt"
+# The runtime's settings line (d3d12/apps/leonida/src/leonida.rs, settings_line) lists LEONIDA_ names only. A value
+# of plain characters (leonida.rs line 65: ASCII letters and digits and PLAIN) shows as it is, cut when longer than
+# SHOWN; any other shows as "<hidden, N chars>". tools/game_gate.py reads a shown value up to the first space.
+SETTING_NAME = re.compile(r"LEONIDA_[A-Z0-9_]+")
+PLAIN = " ._,:+=*-"
+SHOWN = 120
+# The runtime's own words these rules mirror, and where they are written: tests/test_d3d12_ab_compare.py checks that
+# each is still there, so a changed rule fails the test, not an hour of runs.
+SOURCES = {
+    'k.starts_with("LEONIDA_")': "d3d12/apps/leonida/src/leonida.rs",
+    'v.chars().all(|c| c.is_ascii_alphanumeric() || " ._,:+=*-".contains(c))': "d3d12/apps/leonida/src/leonida.rs",
+    "const SHOWN: usize = 120;": "d3d12/apps/leonida/src/leonida.rs",
+    'format!("<hidden, {n} chars>")': "d3d12/apps/leonida/src/leonida.rs",
+}
 PHASE = re.compile(r"A/B phase (\d+) bits (\d+) on \[[^\]]*\]: (\d+) frames, mean ([\d.]+) ms, median ([\d.]+), "
                    r"p90 ([\d.]+), ([\d.]+) draws a frame")
 COUNTERS = re.compile(r"A/B counters phase (\d+) bits (\d+): (.*)$")
@@ -110,14 +144,28 @@ def trend_fit(runs):
             "agree": len(runs), "trend_per_run": beta[2], "df": df}
 
 
+def read_summary(path):
+    """A gate run's summary.json, or None when it cannot be read: cut short, not JSON, or not an object."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return s if isinstance(s, dict) else None
+
+
 def run_value(path):
     """(frame ms, draws a frame, why left out or None) of one run."""
     summary = os.path.join(path, "summary.json") if os.path.isdir(path) else None
+    if summary and os.path.exists(os.path.join(path, EXCLUDED)):
+        with open(os.path.join(path, EXCLUDED), encoding="utf-8") as f:
+            return None, None, "excluded: " + (f.readline().strip() or "no reason given")
     if summary:
         if not os.path.exists(summary):
             return None, None, "no summary"
-        with open(summary, encoding="utf-8") as f:
-            s = json.load(f)
+        s = read_summary(summary)
+        if s is None:
+            return None, None, "unreadable summary"
         fps = (s.get("fps") or {}).get("median")
         result = (s.get("verdict") or {}).get("result")
         if result != "PASS":
@@ -222,6 +270,67 @@ def phase_effects(phases, keep_jumps=False):
     return {"switches": out}
 
 
+def arm_settings(more):
+    """([(name, value)], [why an item could never show in the settings line]) of an arm's -More text. A name's last
+    value counts, as the gate keeps it. An item is named by its position and its LEONIDA_ name, never by its text."""
+    last, unshowable = {}, []
+    for position, item in enumerate((more or "").split(";"), 1):
+        if not item.strip():
+            continue
+        if "=" not in item:
+            unshowable.append((position, f"item {position} is not NAME=value"))
+            continue
+        name, value = (part.strip() for part in item.split("=", 1))
+        if not SETTING_NAME.fullmatch(name):
+            unshowable.append((position, f"item {position}'s name is not LEONIDA_ in capitals, digits and _"))
+            continue
+        last.pop(name, None)
+        last[name] = (position, value)
+    items = []
+    for name, (position, value) in last.items():
+        where = f"item {position} ({name})"
+        if not value:
+            unshowable.append((position, f"{where} has no value"))
+        elif shows_as_it_is(value) and " " in value:
+            unshowable.append((position, f"{where} has a space in a value the line shows"))
+        elif shows_as_it_is(value) and len(value) > SHOWN:
+            unshowable.append((position, f"{where} is longer than the {SHOWN} characters the line shows"))
+        else:
+            items.append((name, value))
+    return items, [why for _position, why in sorted(unshowable)]
+
+
+def shows_as_it_is(value):
+    """Whether the settings line shows `value` itself (cut past SHOWN), not "<hidden, N chars>": leonida.rs line 65."""
+    return all((c.isascii() and c.isalnum()) or c in PLAIN for c in value)
+
+
+def check_run(path, exe=None, more=""):
+    """(why a gate run is left out or None, its exe hash), for scripts/game-abba.ps1: what leaves a run out of
+    `abba` (run_value), then what makes it measure something else than its arm."""
+    s = read_summary(os.path.join(path, "summary.json")) or {}
+    run_exe = (s.get("run") or {}).get("exe_sha16")
+    why = run_value(path)[2]
+    if why:
+        return why, run_exe
+    times = s.get("times") or {}
+    world, warm = times.get("world_at_s"), times.get("warm_at_s")
+    if warm is None:
+        return "the pipeline cache was never warm", run_exe
+    if world is not None and warm > world + AFTER_WORLD_S:
+        return "pipelines were made in the measured window", run_exe
+    if exe and run_exe != exe:
+        return "another exe than its arm's first run", run_exe
+    shown = s.get("settings") or {}
+    for name, value in arm_settings(more)[0] if shown else ():
+        got = shown.get(name)
+        if got is None:
+            return f"{name} is not in the settings line", run_exe
+        if not got.startswith("<hidden") and got != value:
+            return f"{name} shows another value", run_exe
+    return None, run_exe
+
+
 def plan(pairs, switch):
     warm = ["warm-up A", "warm-up B"]
     discard = ["discarded A"] if switch else ["discarded B", "discarded A"]
@@ -277,7 +386,24 @@ def main(argv=None):
     p.add_argument("--pairs", type=int, default=4)
     p.add_argument("--switch", action="store_true")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("check")
+    p.add_argument("run")
+    p.add_argument("--exe")
+    p.add_argument("--more", default="")
+    p = sub.add_parser("settings")
+    p.add_argument("--more", default="")
     args = parser.parse_args(argv)
+    if args.command == "settings":
+        items, unshowable = arm_settings(args.more)
+        print(json.dumps({"settings": [list(item) for item in items], "unshowable": unshowable}))
+        return 0
+    if args.command == "check":
+        if not os.path.isdir(args.run):
+            print("the run given is not a folder", file=sys.stderr)
+            return 2
+        why, run_exe = check_run(args.run, args.exe, args.more)
+        print(json.dumps({"excluded": why, "exe": run_exe}))
+        return 0
     if args.command == "abba":
         items = []
         for item in args.runs:
