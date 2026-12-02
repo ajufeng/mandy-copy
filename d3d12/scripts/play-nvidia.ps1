@@ -173,6 +173,12 @@ $settings = @{
     LEONIDA_JOIN_COPIES = '1'; LEONIDA_INDIRECT_WINDOW = '1'; LEONIDA_RELAY_COPY = '1'
     # Copy-backs caught half-written are fetched again (torn.rs).
     LEONIDA_FETCH_CHECK = '1'
+    # Leonida: the lists of a prepared submission are sent by a thread of their own (host.rs, send_late, sender), so
+    # the submitting thread prepares the next one meanwhile. Walking after the lift, Series S, RTX 4070 Laptop,
+    # Core Ultra 7 155H (2026-12-02, main 229d352ee), in turns of 8 s, two runs of 37 and 38 pairs: the frame's
+    # median -0.79 +-1.81 and -1.96 +-1.27 ms (of 34 to 36), the submitting thread -1.27 +-1.29 and -2.47 +-0.89,
+    # the card idle -1.28 +-0.77 and -1.85 +-1.84. No panic, no device lost.
+    LEONIDA_SUBMIT_SENDER = '1'
     # Leonida: an indirect batch stays open past a program only if all it can store goes through views its bind
     # declares, and a record one was bound to since the batch's pass is clamped again behind it (INDIRECT_BATCH=4;
     # 1 ended a batch at every storing program; 2, ending only at waits and draws, clamped the culling passes'
@@ -185,6 +191,12 @@ $settings = @{
     # thread and the heap sync holding it (run d43, timeline d46). In turns of 4 s standing (runs d50, 147 phases):
     # the frame's median -0.47 +-0.18 ms, the submitting thread -0.58 +-0.11; the card 0.52 busier, as it is fed sooner.
     LEONIDA_PORT_GUARD = '1'
+    # Leonida: renderer port #7, the write watch's journal noted in parts with locks of their own (watch.rs,
+    # port_journal). Walking after the lift, Series S, RTX 4070 Laptop, Core Ultra 7 155H (2026-12-02, main 229d352ee),
+    # in turns of 8 s, two runs of 38 pairs each: the frame's median -1.43 +-1.96 and -1.38 +-1.29 ms (of 37 to 38),
+    # the submitting thread -1.29 +-1.65 and -0.79 +-1.03. (On 2026-11-27, a six-core PC standing in Series X, 22
+    # phases, it was 91.4 ms against 83.7: measured before ports 1 to 6 and many changes since.)
+    LEONIDA_PORT_JOURNAL = '1'
     # Leonida: the card is not kept awake between submissions (it was '1': a small compute loop that keeps the
     # card's clocks up while it stands idle between submissions, host\awake.rs). Switched in turns of 4 s (LEONIDA_AB)
     # from one save, Series X, RTX 4060 Ti, Ryzen 5 7600X (2026-11-28), the frame with the loop against without:
@@ -439,7 +451,12 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
         # median with 28 and 4.8 to 10.6 with the others. Frame generation itself costs the card some 8 to 10 ms of
         # a rendered frame here (57 to 60 ms without it at like draws), so 30 shown is not there yet to hold.
         # -More @{LEONIDA_FG_LIMIT_FPS='0'}: no limit.
-        $settings.LEONIDA_FG_LIMIT_FPS = '28'
+        # Leonida: 'auto' since 2026-12-02 (fg.rs, Follow): the limit follows the rate this machine renders at
+        # (also the runtime's default when the variable is unset, so -FrameGen and the F1 menu follow it too).
+        # The fixed 28 held the rendered frames to 14 wherever the title made more: Series S on an RTX 4070
+        # Laptop renders about 25 a second, and the 28 cap showed 28 where some 50 could be shown.
+        # -More @{LEONIDA_FG_LIMIT_FPS='28'}: the fixed limit, as before.
+        $settings.LEONIDA_FG_LIMIT_FPS = 'auto'
     }
 }
 if ($Fullscreen) { $settings.LEONIDA_FULLSCREEN = '1' }

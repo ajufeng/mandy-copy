@@ -29,6 +29,12 @@ import threading
 import time
 
 EXPECTED_EXE = "game_scarlett_master.exe"
+# Shown beside "Precompile every pipeline" and when it is ticked: players kept compiling in the game after the full
+# precompile because NVIDIA's shader cache was at its default size, which throws part of it away.
+NVIDIA_CACHE_NOTE = ("Set NVIDIA's shader cache to Unlimited first: NVIDIA Control Panel > Manage 3D settings > "
+                     "Global Settings > Shader Cache Size > Unlimited > Apply (a global setting, not per program). "
+                     "With the default size the driver throws part of the precompiled pipelines away and the game "
+                     "compiles them again while it runs.")
 WINDOWS = os.name == "nt"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -60,7 +66,9 @@ DEFAULTS: dict = {
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
+    "last_switches": "",     # switch_args at the last PLAY, as JSON: only the ones changed since are -Chosen
     "background": "",        # the picture behind PLAY in launcher/; "" = background.* in config_dir()
+    "check_updates": True,   # at start: is the clone behind its upstream (git fetch)
 }
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
@@ -168,8 +176,33 @@ def switch_args(settings: dict) -> list[str]:
     return args
 
 
-def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS) -> list[str]:
-    """The command PLAY runs. Raises ValueError when the game folder is not set."""
+def switch_values(args: list[str]) -> dict:
+    """The switches of `args` (switch_args) by name, each with its value or True."""
+    values: dict = {}
+    for i, arg in enumerate(args):
+        if arg.startswith("-") and arg[1:].isalpha():
+            nxt = args[i + 1] if i + 1 < len(args) else None
+            values[arg[1:]] = nxt if nxt is not None and not (nxt.startswith("-") and nxt[1:].isalpha()) else True
+    return values
+
+
+def chosen_switches(args: list[str], last: str) -> list[str]:
+    """The switches whose value changed since the last PLAY (`last`: its switch_args as JSON), sorted: those were
+    chosen now and win over the F1 menu's saved values (scripts/play-d3d12.ps1 -Chosen); the others the launcher
+    passes at every start leave the menu's standing. None at the first PLAY, which has nothing to compare with."""
+    try:
+        before = json.loads(last) if last else None
+    except json.JSONDecodeError:
+        before = None
+    if not isinstance(before, list):
+        return []
+    now, then = switch_values(args), switch_values([a for a in before if isinstance(a, str)])
+    return sorted(k for k in now.keys() | then.keys() if now.get(k) != then.get(k))
+
+
+def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chosen: list[str] | None = None) -> list[str]:
+    """The command PLAY runs. Raises ValueError when the game folder is not set. With `chosen`, only those switches
+    count as typed for the F1 menu (-Chosen; `none` for none)."""
     game = settings["game_dir"].strip()
     if not game:
         raise ValueError("Choose the game folder in Settings first.")
@@ -178,6 +211,8 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS) -> l
                    os.path.join(repo, "scripts", "play-d3d12.ps1"), "-Game", game]
         if settings["data_dir"].strip():
             command += ["-Data", settings["data_dir"].strip()]
+        if chosen is not None:
+            command += ["-Chosen", ",".join(chosen) or "none"]
         return command + switch_args(settings)
     # scripts/play-linux.sh takes the executable and --series-x; the other options are Windows launcher switches.
     command = ["sh", os.path.join(repo, "scripts", "play-linux.sh"), os.path.join(game, EXPECTED_EXE)]
@@ -211,6 +246,95 @@ def state_for_line(state: str, line: str) -> str:
     if text.startswith("Series ") and "F1 in the game" in text:
         return "Running" if state != "Starting" else state
     return state
+
+
+# ---------------------------------------------------------------- updates
+
+def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProcess:
+    kwargs: dict = {}
+    if WINDOWS:
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL, check=False, **kwargs)
+
+
+def update_status(repo: str = REPO, git=_git, fetch: bool = True) -> dict:
+    """Whether this copy can be updated and how far behind it is.
+
+    `kind` is "zip" (no .git: downloaded as an archive), "nogit" (git is not installed), "noupstream" (the branch
+    follows nothing), "error" (the fetch failed, `detail` says why), "behind" (`behind` new commits upstream) or
+    "current". `git` runs `git -C repo <args>` and returns a CompletedProcess (replaced in the tests).
+    """
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return {"kind": "zip", "behind": 0}
+    try:
+        if git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").returncode != 0:
+            return {"kind": "noupstream", "behind": 0}
+        if fetch:
+            done = git(repo, "fetch", "--quiet")
+            if done.returncode != 0:
+                return {"kind": "error", "behind": 0, "detail": (done.stderr or done.stdout).strip()[:300]}
+        count = git(repo, "rev-list", "--count", "HEAD..@{u}")
+    except FileNotFoundError:
+        return {"kind": "nogit", "behind": 0}
+    except subprocess.TimeoutExpired:
+        return {"kind": "error", "behind": 0, "detail": "git took too long"}
+    if count.returncode != 0 or not count.stdout.strip().isdigit():
+        return {"kind": "error", "behind": 0, "detail": (count.stderr or count.stdout).strip()[:300]}
+    behind = int(count.stdout.strip())
+    return {"kind": "behind" if behind else "current", "behind": behind}
+
+
+def update_note(status: dict) -> str:
+    """The line the launcher shows for an update status ("" when there is nothing to say)."""
+    kind = status.get("kind")
+    if kind == "behind":
+        n = status["behind"]
+        return f"Update available: {n} new commit{'s' if n != 1 else ''}: the Update button, or Tools > Update Leonida."
+    if kind == "zip":
+        return "This copy was downloaded as a zip: to update from the launcher, use a git clone (docs/launcher.md)."
+    if kind == "nogit":
+        return "Git is not installed: the launcher cannot check for updates."
+    if kind == "error":
+        return "Could not check for updates: " + (status.get("detail") or "git failed")
+    return ""
+
+
+def update_command(repo: str = REPO) -> list[str]:
+    """The Update button's command: this file's own --update (git pull --ff-only, then a rebuild if d3d12/ moved),
+    so its output streams into the launcher like the other tools."""
+    return [sys.executable, "-I", os.path.abspath(__file__), "--update", repo]
+
+
+def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS) -> int:
+    """`--update`: fast-forward the clone to its upstream, then rebuild the runtime when d3d12/ changed. Prints what
+    it does; returns the exit code. `build` runs the build (the tests replace it)."""
+    status = update_status(repo, git)
+    if status["kind"] not in ("behind", "current"):
+        print(update_note(status) or f"Cannot update ({status['kind']}).", flush=True)
+        return 1
+    before = git(repo, "rev-parse", "HEAD").stdout.strip()
+    if status["kind"] == "current":
+        print("Already up to date.", flush=True)
+        return 0
+    print(f"Updating: {status['behind']} new commit(s) ...", flush=True)
+    pulled = git(repo, "pull", "--ff-only", timeout=600)
+    print((pulled.stdout + pulled.stderr).strip(), flush=True)
+    if pulled.returncode != 0:
+        print("The update stopped: git could not fast-forward (local changes or another branch?). "
+              "Nothing was changed.", flush=True)
+        return pulled.returncode
+    after = git(repo, "rev-parse", "HEAD").stdout.strip()
+    if git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode == 0:
+        print("Updated. The runtime did not change: no rebuild needed.", flush=True)
+        return 0
+    if not windows:
+        print("Updated. d3d12/ changed: rebuild the runtime (docs/linux.md).", flush=True)
+        return 0
+    print("Updated. d3d12/ changed: rebuilding the runtime (a few minutes) ...", flush=True)
+    if build is None:
+        build = lambda: subprocess.call(tool_command("build", repo))
+    return build()
 
 
 # ---------------------------------------------------------------- folders
@@ -420,6 +544,8 @@ def run_gui() -> int:
             self.build_about()
             self.show("Play")
             self.pump()
+            if self.settings["check_updates"]:
+                self.check_updates()
 
         # ---- look
         def style(self):
@@ -498,6 +624,14 @@ def run_gui() -> int:
             self.play_button = ttk.Button(page, text="PLAY", style="Play.TButton", command=self.play)
             self.stop_button = ttk.Button(page, text="Stop", style="Stop.TButton", command=self.stop)
             self.hero_window = self.hero.create_window(40, 250, window=self.play_button, anchor="sw")
+            # Beside PLAY, only when the clone is behind its upstream: how many new commits, and the Update button.
+            self.update_box = tk.Frame(self.hero, bg=NAV, highlightthickness=1, highlightbackground=ACCENT)
+            self.update_title = tk.StringVar()
+            tk.Label(self.update_box, textvariable=self.update_title, bg=NAV, fg=ACCENT,
+                     font=("Segoe UI", 12, "bold"), anchor="w").pack(side="left", padx=(14, 10), pady=10)
+            ttk.Button(self.update_box, text="Update", command=self.update).pack(side="left", padx=(0, 10), pady=8)
+            self.update_item = self.hero.create_window(330, 236, window=self.update_box, anchor="sw",
+                                                       state="hidden")
             self.status_var = tk.StringVar(value="Ready")
             bar = tk.Frame(page, bg=PANEL)
             bar.grid(row=2, column=0, sticky="ew")
@@ -505,6 +639,11 @@ def run_gui() -> int:
                      anchor="w").pack(side="left", padx=18, pady=9)
             self.hint_var = tk.StringVar()
             tk.Label(bar, textvariable=self.hint_var, bg=PANEL, fg=MUTED, anchor="e").pack(side="right", padx=18)
+            # What the update check found when there is no update to offer (update_note: a zip copy, no git, a
+            # failed check), in the bar; an update itself is shown beside PLAY.
+            self.update_var = tk.StringVar()
+            tk.Label(bar, textvariable=self.update_var, bg=PANEL, fg=MUTED, anchor="w",
+                     wraplength=520, justify="left").pack(side="left", padx=(0, 8))
             box = tk.Frame(page, bg=BG)
             box.grid(row=1, column=0, sticky="nsew", padx=24, pady=(16, 12))
             box.columnconfigure(0, weight=1)
@@ -578,12 +717,21 @@ def run_gui() -> int:
                                        "Choose the folder of your own copy in Settings.")
                 self.show("Settings")
                 return
+            args = switch_args(self.settings)
             try:
-                command = play_command(self.settings)
+                command = play_command(self.settings, chosen=chosen_switches(args, self.settings["last_switches"]))
             except ValueError as exc:
                 messagebox.showwarning("Play", str(exc))
                 return
             self.run(command, "the game", "Starting")
+            # The options this start passed, for the next one to tell a changed option from one passed again; only
+            # once it started, so a start that failed leaves a change to count as one the next time.
+            if self.process is not None:
+                self.settings["last_switches"] = json.dumps(args)
+                try:
+                    save_settings(self.settings)
+                except OSError:
+                    pass
 
         def run(self, command, what, state):
             if self.process is not None:
@@ -617,6 +765,9 @@ def run_gui() -> int:
             try:
                 while True:
                     kind, process, value = self.lines.get_nowait()
+                    if kind == "update":
+                        self.show_update(value)
+                        continue
                     if process is not self.process:
                         continue
                     if kind == "line":
@@ -626,6 +777,8 @@ def run_gui() -> int:
                     else:
                         self.append(f"\nExited with code {value}.\n")
                         self.set_state(f"Exited with code {value}")
+                        if self.what == "the update":
+                            self.check_updates(fetch=False)
                         self.process = None
                         self.play_button.state(["!disabled"])
                         self.hero.itemconfigure(self.hero_window, window=self.play_button)
@@ -634,6 +787,31 @@ def run_gui() -> int:
             except queue.Empty:
                 pass
             self.root.after(100, self.pump)
+
+        # ---- updates
+        def check_updates(self, fetch=True):
+            def work():
+                try:
+                    status = update_status(REPO, fetch=fetch)
+                except Exception as exc:   # a broken git must not take the launcher down
+                    status = {"kind": "error", "behind": 0, "detail": str(exc)[:300]}
+                self.lines.put(("update", None, status))
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_update(self, status):
+            behind = status.get("kind") == "behind"
+            if behind:
+                n = status["behind"]
+                self.update_title.set(f"Update available: {n} new commit{'s' if n != 1 else ''}")
+            self.hero.itemconfigure(self.update_item, state="normal" if behind else "hidden")
+            self.update_var.set("" if behind else update_note(status))
+
+        def update(self):
+            if not messagebox.askokcancel("Update Leonida", "This runs git pull in the launcher's folder, then "
+                                          "rebuilds the runtime if it changed (a few minutes).\n\nContinue?"):
+                return
+            self.show("Play")
+            self.run(update_command(), "the update", "Updating")
 
         def stop(self):
             if self.process is None:
@@ -691,7 +869,8 @@ def run_gui() -> int:
                       ("quality", "Quality (-Quality, slower)"),
                       ("capture", "Capture: F9 saves a frame (-Capture)"),
                       ("log", "Log to a file (-Log)"),
-                      ("precompile_all", "Precompile every pipeline (-PrecompileAll, with Prepare shaders; very long the first time)"))
+                      ("precompile_all", "Precompile every pipeline (-PrecompileAll, with Prepare shaders; very long the first time)"),
+                      ("check_updates", "Check for updates at start (git fetch)"))
             for index, (key, text) in enumerate(checks):
                 var = tk.BooleanVar(value=self.settings[key])
                 self.vars[key] = var
@@ -699,19 +878,24 @@ def run_gui() -> int:
                                                                        sticky="w", pady=3)
             # -PrecompileAll is only passed with the shader preparation on (switch_args): ticking it ticks that
             # too, and turning the preparation off turns it off, so the two boxes never say what does not run.
-            self.vars["precompile_all"].trace_add(
-                "write", lambda *_: self.vars["precompile_all"].get() and self.vars["precompile"].set(True))
+            def precompile_all_ticked(*_):
+                if self.vars["precompile_all"].get():
+                    self.vars["precompile"].set(True)
+                    messagebox.showinfo("Precompile every pipeline", NVIDIA_CACHE_NOTE)
+            self.vars["precompile_all"].trace_add("write", precompile_all_ticked)
             self.vars["precompile"].trace_add(
                 "write", lambda *_: self.vars["precompile"].get() or self.vars["precompile_all"].set(False))
-            ttk.Label(options, text="Resolution (-Resolution)").grid(row=5, column=0, sticky="w", pady=(10, 0))
+            ttk.Label(options, text="Resolution (-Resolution)").grid(row=len(checks) // 2 + 1, column=0, sticky="w", pady=(10, 0))
             res = tk.StringVar(value=self.settings["resolution"] or "default")
             self.vars["resolution"] = res
             ttk.Combobox(options, textvariable=res, state="readonly", width=12,
-                         values=["default"] + [r for r in RESOLUTIONS if r]).grid(row=5, column=1, sticky="w",
+                         values=["default"] + [r for r in RESOLUTIONS if r]).grid(row=len(checks) // 2 + 1, column=1, sticky="w",
                                                                                   pady=(10, 0))
             ttk.Label(options, text="Precompile every pipeline needs Prepare shaders before starting ticked too: "
                       "without it nothing is precompiled.", style="Muted.TLabel",
-                      wraplength=720).grid(row=6, column=0, columnspan=2, sticky="w", pady=(10, 0))
+                      wraplength=720).grid(row=len(checks) // 2 + 2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            tk.Label(options, text=NVIDIA_CACHE_NOTE, bg=BG, fg=ACCENT, font=("Segoe UI", 10, "bold"), anchor="w",
+                     justify="left", wraplength=720).grid(row=len(checks) // 2 + 3, column=0, columnspan=2, sticky="w", pady=(6, 0))
             if not WINDOWS:
                 ttk.Label(inner, text="On Linux the launcher starts scripts/play-linux.sh, which takes the "
                           "game folder and the Series X profile; the other options are for Windows.",
@@ -1034,7 +1218,8 @@ def run_gui() -> int:
             inner.grid(row=0, column=0, sticky="nsew")
             ttk.Label(inner, text="Tools", font=("Segoe UI", 20, "bold")).grid(row=0, column=0, columnspan=2,
                                                                                 sticky="w", pady=(0, 10))
-            items = (("Fetch NVIDIA DLSS files", "Downloads about 70 MB from NVIDIA's GitHub, once.",
+            items = (("Update Leonida", "git pull, then a rebuild if the runtime changed.", self.update),
+                     ("Fetch NVIDIA DLSS files", "Downloads about 70 MB from NVIDIA's GitHub, once.",
                       self.fetch_dlss),
                      ("Rebuild the runtime", "d3d12\\scripts\\build-nvidia.ps1 (a few minutes).", self.rebuild),
                      ("Open the logs folder", logs_dir(), lambda: self.open(logs_dir())),
@@ -1089,6 +1274,8 @@ def run_gui() -> int:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--update":
+        return run_update(sys.argv[2] if len(sys.argv) > 2 else REPO)
     return run_gui()
 
 
