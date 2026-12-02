@@ -621,8 +621,9 @@ pub struct FormsFor {
     /// this program, and not the paired form in its place.
     pub wide: bool,
     /// Its LDS accesses taken as in bounds, as with `LEONIDA_LDS_BOUNDS=0` for this program
-    /// alone: the programs that use group-shared memory past the size their header gives
-    /// (`leonida-gpu`'s `shader_cache`, `LEONIDA_LDS_BOUNDS_EXEMPT`: the face programs).
+    /// alone (in the paired form, which checks every access, the group's whole 32 KiB): the
+    /// programs that use group-shared memory past the size their header gives (`leonida-gpu`'s
+    /// `shader_cache`, `LEONIDA_LDS_BOUNDS_EXEMPT`: the face programs).
     pub lds_unbounded: bool,
 }
 
@@ -1333,16 +1334,19 @@ fn widen(
 /// thread lowering two console lanes, with every per-lane branch taken by the whole wave
 /// ([`structure::structure_wide`]), so that both lanes of a thread always go the same way and
 /// every lane of the host wave is at every place. Refused for what the form does not take: a
-/// program of the structure builder (spilled; its dispatches are counted in threads), a group
-/// that does not fill its console waves, LDS operations other than dword reads, writes and
-/// order-free atomics, and a group of several console waves whose host waves would have to meet
-/// at a barrier after they went their own ways (a barrier needs every wave of the group). From
-/// TaynanGT/Vice-Tay 5e588e8 (GPL-3.0; Geckomacabre and fxceless, after ByFxbian's
+/// group that does not fill its console waves, LDS operations it does not lower
+/// (`lower::supports_paired_lds`), and a group of several console waves whose host waves would
+/// have to meet at a barrier after they went their own ways (a barrier needs every wave of the
+/// group). From TaynanGT/Vice-Tay 5e588e8 (GPL-3.0; Geckomacabre and fxceless, after ByFxbian's
 /// fxceless/victory-fork #1397, PiloteCode #854 and darkworldhm 840243e2).
 ///
 /// A group of several console waves takes it too where they meet only at barriers each wave
 /// passes once whichever way it goes ([`barriers_on_every_way`]): the decal heap's relocations
 /// (`CS_DefragHeap_ComputeRelocations`, `02384a60fda6f2d0`), dropped every frame before.
+///
+/// The group's LDS is the program's own, of its header's size, and every access is held to it;
+/// a program named as using memory past that size ([`FormsFor::lds_unbounded`]) has all of the
+/// group's 32 KiB.
 fn paired(
     c: &Container,
     native: &NativeProgram,
@@ -1368,12 +1372,26 @@ fn paired(
     if p.blocks.first().is_some_and(|b| !b.preds.is_empty()) {
         return no("the paired form with a loop back to the entry");
     }
-    let lds = cs.lds_bytes();
-    if lds + 4 * u32::from(threads > 64) > 32 * 1024 {
-        return no("the paired form past the group's 32 KiB of shared memory");
-    }
     let insts = || p.blocks.iter().flat_map(|b| &b.insts);
     let accesses_lds = insts().any(lower::accesses_lds);
+    // The paired host group is flat: its wave bases need no LDS ticket, even with several waves.
+    if cs.lds_bytes() > 32 * 1024 {
+        return no("the paired form past the group's 32 KiB of shared memory");
+    }
+    // A program named as using group memory past the size its header gives
+    // ([`FormsFor::lds_unbounded`], the face programs) is not held to that size here either. The
+    // other forms leave its accesses unchecked; the paired form checks every one against the
+    // group's own array (past it a read gives 0 and a write is dropped), so the group is given
+    // all the memory D3D12 has, 32 KiB (64 granules of 512 bytes in the header's LDS field).
+    let whole;
+    let (native, cs) = if accesses_lds && lds_unbounded() {
+        let cs = crate::native::ComputeIo { rsrc2: cs.rsrc2 & !(0x1FF << 15) | 64 << 15, ..cs };
+        whole = NativeProgram { io: crate::native::StageIo::Cs(cs), ..native.clone() };
+        (&whole, cs)
+    } else {
+        (native, cs)
+    };
+    let lds = cs.lds_bytes();
     let unsupported = |i: &&ir::Inst| lower::accesses_lds(i) && !lower::supports_paired_lds(i.name());
     if accesses_lds && (lds == 0 || insts().any(|i| unsupported(&i))) {
         return no("an LDS operation the paired form does not take");

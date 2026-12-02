@@ -4,13 +4,30 @@
 //! of 32 (NVIDIA). The expected values are what the console computes. Most fixtures are from
 //! TaynanGT/Vice-Tay 5e588e8 `wave64_after_loop.rs` (GPL-3.0; the loop after darkworldhm 08fdf0b,
 //! the encoders after fxceless/victory-fork #993), the others this tree's own wave64 and water
-//! fixtures, which the other forms could not run on a 32-lane host.
+//! fixtures, which the other forms could not run on a 32-lane host. The modules of `paired/`
+//! also run their programs in the split form where that form keeps them (`differential`), each
+//! against what the console's 64 lanes store.
 
 use super::host::{Dispatch, Host, Root, View};
 use super::wave64_tests::native_of;
 use super::{HostShader, PairedLanes, lower, validator};
 use crate::native::{NativeProgram, RootType, StageIo};
 use crate::{dxbc, io, resource, structure};
+
+// (each under its own `cfg`, which `source_hash_tests` asks of every test module's declaration)
+#[path = "paired/barrier_tests.rs"]
+#[cfg(test)]
+mod barrier_tests;
+#[path = "paired/differential_tests.rs"]
+#[cfg(test)]
+mod differential_tests;
+#[path = "paired/fuzz_tests.rs"]
+#[cfg(test)]
+mod fuzz_tests;
+#[path = "paired/lane_tests.rs"]
+#[cfg(test)]
+mod lane_tests;
+use differential_tests::{differential, host_threads};
 
 const EXEC: u32 = 126;
 const LIT: u32 = 255;
@@ -788,19 +805,14 @@ fn a_program_named_takes_the_paired_form_first() {
     lower::TEST_HOST_WAVE.set(was);
 }
 
-/// Runs `shader` on the 32-lane hardware card and, when WARP also supports 32-lane waves, on
-/// Microsoft WARP as well.
-fn on_hosts(
-    shader: &HostShader,
-    constants: [u32; 2],
-    dwords: u32,
-    groups: [u32; 3],
-) -> Vec<(&'static str, Vec<u32>)> {
+/// The devices a 32-lane program runs on: the hardware card and, when it also takes waves of
+/// 32 lanes, Microsoft WARP.
+fn wave32_hosts() -> Vec<(&'static str, Host)> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
     };
 
-    let mut results = Vec::new();
+    let mut hosts = Vec::new();
     for (warp, label) in [(false, "hardware"), (true, "warp")] {
         let Ok(host) = Host::new(warp) else {
             continue;
@@ -815,18 +827,29 @@ fn on_hosts(
             )
         }
         .is_ok();
-        if !ok
-            || !waves.WaveOps.as_bool()
-            || !(waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32)
+        if ok
+            && waves.WaveOps.as_bool()
+            && (waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32)
         {
-            continue;
+            hosts.push((label, host));
         }
-        let Ok((root, pso)) = host.compute_pipeline(shader) else {
-            if !warp {
-                panic!("hardware device rejected 32-lane compute pipeline");
-            }
-            continue;
-        };
+    }
+    hosts
+}
+
+/// Runs `shader` on `host` (named `device`) with each case's root constants `s0`, `s1`, through
+/// one pipeline, and gives each case's first `dwords` dwords of the UAV; the device's reason
+/// where it does not take the pipeline.
+fn on_host_each(
+    device: &str,
+    host: &Host,
+    shader: &HostShader,
+    cases: &[[u32; 2]],
+    dwords: u32,
+    groups: [u32; 3],
+) -> Result<Vec<Vec<u32>>, String> {
+    let (root, pso) = host.compute_pipeline(shader)?;
+    let run = |constants: &[u32; 2]| {
         let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
         for u in &shader.user_data {
             if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
@@ -844,8 +867,29 @@ fn on_hosts(
                     groups,
                 },
             )
-            .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
-        results.push((label, out[0][..dwords as usize].to_vec()));
+            .unwrap_or_else(|e| panic!("{device} dispatch failed: {e}"));
+        out[0][..dwords as usize].to_vec()
+    };
+    Ok(cases.iter().map(run).collect())
+}
+
+/// Runs `shader` on the 32-lane hardware card and, when WARP also supports 32-lane waves, on
+/// Microsoft WARP as well.
+fn on_hosts(
+    shader: &HostShader,
+    constants: [u32; 2],
+    dwords: u32,
+    groups: [u32; 3],
+) -> Vec<(&'static str, Vec<u32>)> {
+    let mut results = Vec::new();
+    for (label, host) in wave32_hosts() {
+        match on_host_each(label, &host, shader, &[constants], dwords, groups) {
+            Ok(mut out) => results.push((label, out.swap_remove(0))),
+            Err(e) if label == "hardware" => {
+                panic!("hardware device rejected 32-lane compute pipeline: {e}")
+            }
+            Err(_) => {}
+        }
     }
     results
 }

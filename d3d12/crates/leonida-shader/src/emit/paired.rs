@@ -387,11 +387,12 @@ impl<'a> Lower<'a> {
     /// Instruction `i` of IR block `b` in the paired form ([`with_paired_lanes`]), for both
     /// console lanes of the thread: what a lane does is lowered for the lower lane, then for
     /// the upper one, which keeps the console's order of the wave's instructions; program
-    /// control (the title's barrier, waits) once, and reads of other lanes once with what both
-    /// lanes hold ([`Self::paired_cross`]). An LDS access gets a group barrier first unless it
-    /// reads after a read in the same block: what one lane wrote (or still read) must not move
-    /// past another lane's access the console made after it (the host's lanes of a wave are
-    /// not in step without one).
+    /// control (the title's barrier, waits) once, reads of a lane the instruction names once
+    /// with what both lanes hold, and a write to a lane it names in each lane without EXEC's
+    /// guard ([`Self::paired_cross`]). An LDS access gets a group barrier first unless it reads
+    /// after a read in the same block: what one lane wrote (or still read) must not move past
+    /// another lane's access the console made after it (the host's lanes of a wave are not in
+    /// step without one).
     pub(super) fn paired_inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         if matches!(inst.fields, Fields::Ds { gds: true, .. }) {
@@ -412,7 +413,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let cross = match name {
-            "v_readlane_b32" | "ds_bpermute_b32" => true,
+            "v_readlane_b32" | "v_writelane_b32" | "ds_bpermute_b32" => true,
             // (not a waterfall loop's read, the lane's own dword: `Self::valu`)
             "v_readfirstlane_b32" => !inst
                 .writes
@@ -466,11 +467,22 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The paired form: an instruction that reads other lanes of the console wave, any of its
+    /// The paired form: an instruction that names other lanes of the console wave, any of its
     /// 64: `v_readlane_b32` and `v_readfirstlane_b32` (scalar results, the same in both lanes of
-    /// the thread), and `ds_bpermute_b32`, which stays within its own 32-lane half on GFX10.
+    /// the thread), `v_writelane_b32` (the lane it names, in EXEC or not), and `ds_bpermute_b32`,
+    /// which stays within its own 32-lane half on GFX10.
     /// Lane n and lane n + 32 are the lower and the upper lane of host lane n.
     fn paired_cross(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        // (as `Lower::inst` sets it for the instructions that pass it: these do not)
+        self.mask_ok = self.mask_data == MaskData::Console;
+        if inst.name() == "v_writelane_b32" {
+            // The lane the selector names is written whether EXEC has it or not, as
+            // `v_readlane_b32` reads any lane (both ignore EXEC: `docs/design.md`, "Lane
+            // select"). So no guard: each lane of the thread takes the scalar when it is the
+            // one named and keeps its own old value otherwise.
+            self.both(|l| l.valu_op(inst, None))?;
+            return Ok(());
+        }
         if inst.name() == "v_readlane_b32" {
             if let Some(&source) = self.x.res.restored_lanes.get(&(b, i)) {
                 self.both(|l| {
