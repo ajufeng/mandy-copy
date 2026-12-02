@@ -1482,6 +1482,7 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
+        let mut on_the_default_card = false;
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
         // address and instruction) instead of a GPU fault and driver reset.
@@ -1494,10 +1495,37 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         } else {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            on_the_default_card = true;
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Windows' default card is not always the one with memory of its own: on a PC whose
+        // monitor hangs off the motherboard it is the integrated chip, DLSS cannot start
+        // there, and every frame is drawn by the chip - with nothing said (#3034).
+        // Which card answered, always: a bug report's first question, and the one thing a log
+        // that only names the card when it is the wrong one cannot answer.
+        if let Some(card) = card_of(&device) {
+            tracing::info!(
+                card = %card.name,
+                vendor = format!("{:#06x}", card.vendor),
+                device = format!("{:#06x}", card.device),
+                dedicated_mb = card.dedicated_mb,
+                shared_mb = card.shared_mb,
+                "host device card"
+            );
+        }
+        let small = if on_the_default_card { bigger_card_than(&device) } else { None };
+        if let Some((mine, mine_mb, bigger, bigger_mb)) = small {
+            tracing::warn!(
+                card = %mine,
+                card_mb = mine_mb,
+                bigger = %bigger,
+                bigger_mb,
+                "host device on the default card, which is not the one with the most memory \
+                 of its own: name the card with LEONIDA_ADAPTER, or the launcher's -Adapter"
+            );
+        }
         // Before anything is made with it (`LEONIDA_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -1594,6 +1622,149 @@ impl Host {
         let adapter = self.adapter.as_ref();
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+}
+
+/// The card the device is on: its name, its vendor and device ids, and its memory in megabytes -
+/// the dedicated part and the shared one, which is all a chip without memory of its own
+/// reports, and the reason an integrated card can print a 15 GB "budget" (#3034).
+struct Card {
+    name: String,
+    vendor: u32,
+    device: u32,
+    dedicated_mb: u64,
+    shared_mb: u64,
+}
+
+/// The card the device was made on, for the log: which one answered is a bug report's first
+/// question, and `LEONIDA_ADAPTER` is the only other place that names one (#3034).
+fn card_of(device: &ID3D12Device) -> Option<Card> {
+    // SAFETY: plain DXGI adapter queries on the device that was just made.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let desc = factory
+            .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+            .ok()?
+            .GetDesc1()
+            .ok()?;
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(Card {
+            name: String::from_utf16_lossy(&desc.Description[..len]),
+            vendor: desc.VendorId,
+            device: desc.DeviceId,
+            dedicated_mb: desc.DedicatedVideoMemory as u64 / (1024 * 1024),
+            shared_mb: desc.SharedSystemMemory as u64 / (1024 * 1024),
+        })
+    }
+}
+
+/// The card the device is on when it is **not** the one with the most memory of its own, and
+/// that other card: `(this one's name, its megabytes, the bigger one, its megabytes)`. `None`
+/// when the device already holds the biggest, or when the PC has one card.
+///
+/// `D3D12CreateDevice(None, ..)` - the default path - makes its device on Windows' default
+/// adapter, and on a PC whose monitor hangs off the motherboard that is the integrated chip,
+/// where DLSS cannot start and every frame is drawn by the chip (#3034, #2762).
+fn bigger_card_than(device: &ID3D12Device) -> Option<(String, u64, String, u64)> {
+    // SAFETY: plain DXGI adapter queries on the device that was just made.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let mine = factory
+            .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+            .ok()?
+            .GetDesc1()
+            .ok()?;
+        let name = |desc: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1| {
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            String::from_utf16_lossy(&desc.Description[..len])
+        };
+        let mut best: Option<(String, u64)> = None;
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let mb = desc.DedicatedVideoMemory as u64 / (1024 * 1024);
+            if best.as_ref().is_none_or(|(_, most)| mb > *most) {
+                best = Some((name(&desc), mb));
+            }
+        }
+        let (bigger, bigger_mb) = best?;
+        let mine_mb = mine.DedicatedVideoMemory as u64 / (1024 * 1024);
+        (bigger_mb > mine_mb).then(|| (name(&mine), mine_mb, bigger, bigger_mb))
+    }
+}
+
+#[cfg(test)]
+mod bigger_card_tests {
+    use super::*;
+
+    /// The biggest card DXGI lists, made into a device.
+    fn device_on_the_biggest() -> Option<ID3D12Device> {
+        // SAFETY: plain DXGI adapter queries and one device creation.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+            let mut best: Option<(u64, IDXGIAdapter1)> = None;
+            for i in 0.. {
+                let adapter = factory.EnumAdapters1(i).ok()?;
+                let desc = adapter.GetDesc1().ok()?;
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                let mb = desc.DedicatedVideoMemory as u64;
+                if best.as_ref().is_none_or(|(most, _)| mb > *most) {
+                    best = Some((mb, adapter));
+                }
+            }
+            let (_, adapter) = best?;
+            let mut device = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+            device
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a D3D12 device; run it on a machine with a card"]
+    fn the_default_card_is_named_beside_a_bigger_one_and_the_biggest_never_is() {
+        let mut device = None;
+        // SAFETY: one device creation, released when the test ends.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            return;
+        }
+        let Some(default) = device else { return };
+        // Windows' default card: either it is the biggest - nothing to say - or it comes with
+        // the bigger one named, and the bigger one really holds more.
+        if let Some((mine, mine_mb, bigger, bigger_mb)) = bigger_card_than(&default) {
+            assert_ne!(mine, bigger);
+            assert!(bigger_mb > mine_mb, "{bigger} says {bigger_mb} MB, {mine} says {mine_mb}");
+        }
+        // And the card with the most memory of its own is never told it is the small one.
+        let Some(biggest) = device_on_the_biggest() else { return };
+        assert!(
+            bigger_card_than(&biggest).is_none(),
+            "the biggest card was named beside another: {:?}",
+            bigger_card_than(&biggest)
+        );
+        // And the card the device is on can always be named, with a vendor id that is not zero
+        // and the memory DXGI reports for it.
+        let card = card_of(&biggest).expect("a card for a device that was just made");
+        assert!(!card.name.is_empty(), "a card with no name");
+        assert_ne!(card.vendor, 0, "a card with no vendor id");
+        assert!(card.dedicated_mb + card.shared_mb > 0, "a card with no memory at all");
+    }
+
+    #[test]
+    fn the_local_budget_says_how_much_of_it_is_the_card_s_own() {
+        // A card with memory of its own: its budget is that memory, nothing to add.
+        assert_eq!(Host::own_memory_note(24576, 24576), "");
+        assert_eq!(Host::own_memory_note(8192, 8000), "");
+        // A chip without one: the budget is the PC's memory, and the note gives its own share.
+        let note = Host::own_memory_note(15683, 512);
+        assert!(note.contains("512 MB"), "{note}");
+        assert!(note.contains("shared with the card"), "{note}");
+        // The system does not say what the card owns: say nothing rather than guess.
+        assert_eq!(Host::own_memory_note(15683, 0), "");
     }
 }
 
@@ -14355,6 +14526,20 @@ impl Host {
         unsafe { self.adapter.as_ref()?.GetDesc1() }.ok().map(|desc| desc.VendorId)
     }
 
+    /// What to add to the system's "local" budget so that it does not read as memory the card
+    /// owns: nothing when the budget is what the card says is its own, and the card's own share
+    /// when the rest is the PC's memory - which is what an integrated chip's budget is entirely
+    /// (#3034).
+    fn own_memory_note(budget_mb: u64, of_its_own_mb: u64) -> String {
+        if of_its_own_mb == 0 || budget_mb <= of_its_own_mb + 1024 {
+            return String::new();
+        }
+        format!(
+            ", of which {} MB is memory of its own (the rest is the PC's memory, shared with the card)",
+            of_its_own_mb
+        )
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
@@ -14423,18 +14608,31 @@ impl Host {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
+        // How much of the system's "local" budget is memory of the card's own: on an
+        // integrated chip the group is the PC's memory, and calling all of it "the card's own"
+        // is how a 512 MB chip printed a 15 GB budget (#3034).
+        let its_own = self.memory_of_its_own_mb();
         tracing::info!(
-            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
+            "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved{}; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
             when,
             own[0] >> 20,
             own[1] >> 20,
             own[2] >> 20,
             own[3] >> 20,
+            Self::own_memory_note(own[0] >> 20, its_own),
             shared[0] >> 20,
             shared[1] >> 20,
             shared[2] >> 20,
             shared[3] >> 20
         );
+    }
+
+    /// The memory the card says is its own, in megabytes: 0 when the system does not say.
+    fn memory_of_its_own_mb(&self) -> u64 {
+        let adapter = self.adapter.as_ref();
+        // SAFETY: a plain query.
+        let desc = adapter.and_then(|a| unsafe { a.GetDesc1() }.ok());
+        desc.map_or(0, |d| d.DedicatedVideoMemory as u64 >> 20)
     }
 
     /// A buffer in system memory that the CPU maps (write-back, so reading
@@ -15912,4 +16110,3 @@ mod gate_tests {
         }
     }
 }
-
