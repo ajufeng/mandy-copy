@@ -2190,6 +2190,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     for block in PLACEHOLDERS.set_in(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK)) {
         PLACEHOLDERS.clear(block);
     }
+
 }
 
 /// Once a frame: a hundredth of the known holes are looked at, in case one
@@ -4447,12 +4448,19 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let mut g = guards();
     let first = at / BLOCK;
     // (Gone back to the kernel's: our reservations' names go with it, even
-    // where nothing was noted to forget; a reservation made again is named
-    // again.)
-    if len != 0 {
-        for block in PLACEHOLDERS.set_in(first, at.saturating_add(len).div_ceil(BLOCK)) {
-            PLACEHOLDERS.clear(block);
-        }
+    // where nothing was noted to forget; with no length it is the whole
+    // allocation, which is how both of `crate::modules::xmem`'s releases say
+    // it (xmem's MEM_RELEASE frees pass zero); a reservation made again is
+    // named again.)
+    let named_end = if len != 0 {
+        at.saturating_add(len).div_ceil(BLOCK)
+    } else if at != 0 {
+        resolve_end(&mut alloc_end).div_ceil(BLOCK).max(first + 1)
+    } else {
+        first
+    };
+    for block in PLACEHOLDERS.set_in(first, named_end) {
+        PLACEHOLDERS.clear(block);
     }
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
@@ -5382,6 +5390,34 @@ mod tests {
                 "refresh {pass}: the re-ask of the unnamed hole came from the guards' walk, never the fallback"
             );
         }
+        // And where the runtime says memory goes with NO length — the whole
+        // allocation, the way both of `crate::modules::xmem`'s releases say
+        // it (its MEM_RELEASE frees pass zero): the name goes too, and the
+        // asking comes back from the kernel's side, with the block seated
+        // absent but never held (the hook's word no longer vouches for it).
+        title_memory_freed(p + 6 * BLOCK, 0);
+        assert!(!hook_named(b6), "a free of the runtime's word with no length left the hook's name");
+        {
+            let g = guards();
+            assert!(
+                !g.absent.contains(b6) && !g.held.contains(b6),
+                "the runtime's word of a free left the guards noting block 6"
+            );
+        }
+        let (hole0, end0) = (asked(9), asked(14));
+        let (walk0, fall0, named0) = (asked(26), asked(27), asked(30));
+        guard(p, p + BLOCKS * BLOCK);
+        assert_eq!(
+            (asked(9) - hole0, asked(14) - end0),
+            (2, 2),
+            "the freed block joins the still-unnamed block 2 in the asking: both went back to the kernel's own"
+        );
+        assert_eq!(
+            (asked(26) - walk0, asked(27) - fall0),
+            (1, 1),
+            "block 2 is re-asked by the walk as ever; the freed block by the fallback, as a range the guards no longer know"
+        );
+        assert_eq!(asked(30) - named0, 0, "the freed block was seated held by the hook's word no longer");
         // The runtime's word before memory goes (the guards forget it). The
         // views and the placeholder stay, as they do in the tests above: this
         // process is leaving anyway.
@@ -5396,6 +5432,216 @@ mod tests {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: (p + from * BLOCK) as *mut _ });
             }
         }
+    }
+
+    /// Note 0016 CA103's killer fixture for the correctness axis the payoff
+    /// depends on (the falsifier's R-N4b, assumptions A1+A2): a hole the
+    /// hook's own word names is SILENT to the guards' walk — so between a
+    /// fill nobody mentions and a stale copy of it stands only the rotation
+    /// [`look_at_holes`]. Seeds [`a_hole_that_ordinary_memory_fills_without_a_word_is_caught_and_asked_about`]'s
+    /// shape (one run of two holes between two views) with
+    /// [`title_memory_placeholder`], commits the run privately and writes
+    /// into it with NO word of the runtime's anywhere near it, and pins the
+    /// whole recovery: the refresh inside the staleness window asks nothing
+    /// (the axis, now pinned honest instead of wished away); the rotation
+    /// sees through both blocks in exactly two of its own calls with
+    /// [`uncommitted_end`] asked twice; and the next refresh SEES the fill —
+    /// both blocks reported written and held foreign, never guarded, never
+    /// published — where before the fill every quiet pass reported nothing.
+    /// The child runs alone; the numbers are its own.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_hole_the_hook_named_that_fills_with_nobody_telling_is_caught_by_the_rotation() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::tests::the_hook_named_fill_never_mentioned_by_the_runtime",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("the hook-named fill's child starts");
+        let (log, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(log.contains("hook-named fill"), "the child filled nothing:\n{log}\n{err}");
+        for line in log.lines().filter(|l| l.contains("hook-named fill")) {
+            println!("{line}");
+        }
+        assert!(out.status.success(), "the hook-named fill moved:\n{log}\n{err}");
+    }
+
+    /// The child of [`a_hole_the_hook_named_that_fills_with_nobody_telling_is_caught_by_the_rotation`],
+    /// alone in its process. The rotation is [``look_at_holes``]'s own math:
+    /// a hundredth of `held` a call, so two held blocks take two calls here;
+    /// at population the same math bounds a wrongly-named block's life to a
+    /// hundred frames, which is why the warn that call fires is watched in
+    /// every window (note 0016 CA103).
+    #[cfg(feature = "diagnostics")]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: bash fork/dev/rusttest.sh leonida-gpu the_hook_named_fill_never_mentioned_by_the_runtime"]
+    #[test]
+    fn the_hook_named_fill_never_mentioned_by_the_runtime() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+            PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // Four blocks: a view, two blocks of placeholder as ONE run, a view.
+        const BLOCKS: usize = 4;
+        const VIEWS: [(usize, usize); 2] = [(0, 1), (3, BLOCKS)];
+        let asked = |what: usize| ASKS[what].load(Relaxed);
+        // SAFETY (all of it): the fill child's address space exactly — one
+        // run of two placeholders between two views of our own.
+        let p = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            assert_ne!(
+                VirtualFree(
+                    (p + BLOCK) as *mut _,
+                    2 * BLOCK,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+                ),
+                0
+            );
+            for (from, to) in VIEWS {
+                let section = CreateFileMappingW(
+                    -1isize as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    ((to - from) * BLOCK) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let got = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (p + from * BLOCK) as *const _,
+                    0,
+                    (to - from) * BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0
+                );
+                assert_eq!(got.Value as usize, p + from * BLOCK);
+            }
+            p
+        };
+        let (first, last) = (p / BLOCK, p / BLOCK + BLOCKS);
+        let (b1, b2) = (first + 1, first + 2);
+        // The hook's word, as at the reservation. The kernel's own word is
+        // not asked: whatever it says, the hook's alone seats the run held.
+        title_memory_placeholder(p, BLOCKS * BLOCK);
+        assert!(hook_named(b1) && hook_named(b2), "the hook did not name its own run of two");
+        // The first refresh: one question about the run, seated held twice.
+        let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+        let (walk0, fall0, named0) = (asked(26), asked(27), asked(30));
+        let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
+        assert_eq!(written, (first..last).collect::<Vec<_>>(), "the first refresh reports the whole range");
+        assert_eq!(
+            (asked(13) - range0, asked(9) - hole0, asked(14) - end0),
+            (1, 1, 1),
+            "the two blocks of hole are one region: one question"
+        );
+        assert_eq!((asked(26) - walk0, asked(27) - fall0), (0, 1), "R-N4b: an unknown range is the fallback's");
+        assert_eq!(asked(30) - named0, 2, "both blocks of the hook's run were seated held by the hook's word");
+        {
+            let g = guards();
+            assert!(
+                [b1, b2].iter().all(|b| g.absent.contains(*b) && g.held.contains(*b)),
+                "a run the hook named was not held"
+            );
+        }
+        assert!(!PUBLISHED.any(b1, b2 + 1), "a hole held by the hook's word was published");
+        // The fill, with NO word of the runtime's anywhere near it: the run
+        // reserved and committed privately and bytes put in — the way the
+        // title's heap grows, and the shape the falsifier convicted (A1):
+        // if nothing ever looked again, the copy would keep the old bytes.
+        // SAFETY: our own address space.
+        unsafe {
+            let got = VirtualAlloc2(
+                GetCurrentProcess(),
+                (p + BLOCK) as *const _,
+                2 * BLOCK,
+                MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(got as usize, p + BLOCK, "the commit took the run's address back");
+            std::ptr::write_bytes((p + BLOCK) as *mut u8, 0xA7, 2 * BLOCK);
+        }
+        // The staleness window, pinned HONEST instead of wished away: the
+        // walk leaves the hook's held blocks alone, so this refresh — the
+        // frame right after the fill — sees nothing. That is the axis the
+        // backoff died on; what saves it is the rotation's bound, next.
+        let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+        assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(Vec::new()), "the staleness window reported the fill it is not built to see");
+        assert_eq!(
+            (asked(13) - range0, asked(9) - hole0, asked(14) - end0),
+            (0, 0, 0),
+            "the walk asked about the hook's held blocks in the staleness window"
+        );
+        // The rotation, the only detector: a hundredth of `held` a call, so
+        // these two blocks take exactly two calls, and its asking is bounded
+        // by what it looks at. (At population the same math bounds any
+        // wrongly-named block's life to a hundred frames.)
+        let (end0, held) = (asked(14), guards().held.len());
+        let mut calls = 0;
+        while guards().held.range(first..last).count() != 0 && calls < 3 {
+            look_at_holes();
+            calls += 1;
+        }
+        assert_eq!(calls, 2, "the rotation took {calls} calls to see through {held} held blocks");
+        assert_eq!(asked(14) - end0, 2, "the rotation asked {} about {held} held blocks", asked(14) - end0);
+        // The next refresh SEES the fill: both blocks reported written so a
+        // copy takes them afresh, foreign so no refresh guards or hides them
+        // again, never published. Every cache shape that hides THIS answer
+        // is #2391's boot hang.
+        let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+        let (walk0, fall0) = (asked(26), asked(27));
+        let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
+        assert_eq!(written, [b1, b2], "the hook-named fill was not reported written");
+        assert_eq!(
+            (asked(13) - range0, asked(9) - hole0, asked(14) - end0),
+            (2, 2, 2),
+            "the filled run was not asked about again after the rotation"
+        );
+        assert_eq!((asked(26) - walk0, asked(27) - fall0), (2, 0), "R-N4b: the fill is SEEN by the walk, not the fallback");
+        {
+            let g = guards();
+            assert!(!g.absent.contains(b1) && !g.absent.contains(b2), "a filled hole still known absent");
+            assert!(!g.held.contains(b1) && !g.held.contains(b2), "a filled hole still known held");
+            assert!(g.foreign.contains(&b1) && g.foreign.contains(&b2), "the hook-named fill not foreign");
+        }
+        assert_eq!(protection(p + BLOCK), PAGE_READWRITE, "the hook-named fill was guarded");
+        assert!(!published(p + BLOCK, p + 3 * BLOCK), "the hook-named fill was published without seeing it");
+        // Foreign and quiet from here: the storm the hook's word stops does
+        // not restart at the fill — every later pass reports and asks nothing.
+        for pass in 1..=2 {
+            let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
+            assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(vec![b1, b2]), "foreign pass {pass}");
+            assert_eq!((asked(13) - range0, asked(9) - hole0, asked(14) - end0), (0, 0, 0), "foreign asked about again");
+        }
+        println!(
+            "hook-named fill: the hook's word held the run of two silent; the rotation caught the no-word fill in {calls} calls; \
+             the fill reported 2, foreign, published never"
+        );
+        // The views and the fill stay: this process is leaving anyway, as in
+        // the fill child above.
     }
 
     /// Note 0016's killer fixture for any cache of `uncommitted_end`'s answers
