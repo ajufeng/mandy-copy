@@ -178,6 +178,10 @@ pub(super) fn action_index(id: &str) -> Option<usize> {
 pub(super) fn available(game: &Game, id: &str) -> Option<Result<(), String>> {
     let natives = toggle(id).map(|(_, t)| t.natives).or_else(|| ACTIONS.iter().find(|a| a.id == id).map(|a| a.natives))?;
     let needs_player = natives.contains(&PLAYER_PED_ID);
+    // These read or write the title's memory at 1.0.2.1's places: not offered on another build.
+    if matches!(id, "player.cash" | "vehicle.parts") && !known_build(game) {
+        return Some(Err("Not in this executable: the places it uses are 1.0.2.1's.".to_owned()));
+    }
     Some(game.ready(&[], needs_player).and_then(|()| {
         natives
             .iter()
@@ -196,7 +200,8 @@ pub(super) fn value(id: &str) -> Option<bool> {
 pub(super) fn set(id: &str, on: bool) -> Option<String> {
     let (i, t) = toggle(id)?;
     ON[i].store(on, Ordering::Relaxed);
-    CHANGED[i].store(true, Ordering::Relaxed);
+    // Release: the title's thread that sees CHANGED (Acquire) sees this ON too.
+    CHANGED[i].store(true, Ordering::Release);
     Some(format!("{}: {}.", t.id, if on { "on" } else { "off" }))
 }
 
@@ -230,7 +235,7 @@ pub(super) unsafe fn run(game: &Game, index: usize) -> Result<String, String> {
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn keep_up(game: &Game, frame: u64) {
     for (i, t) in toggles() {
-        let changed = CHANGED[i].swap(false, Ordering::Relaxed);
+        let changed = CHANGED[i].swap(false, Ordering::Acquire);
         if !changed && !due(i, t, frame) {
             continue;
         }
