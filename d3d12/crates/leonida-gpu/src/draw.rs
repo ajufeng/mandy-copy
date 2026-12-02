@@ -3315,6 +3315,39 @@ impl State {
                         }
                         continue;
                     }
+                    #[cfg(windows)]
+                    if srv
+                        && (leonida_shader::emit::SLOT_TLAS_BASE..=leonida_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // Ours (`LEONIDA_HW_RT=1`): the host structure of the
+                        // console structure whose address is in the buffer
+                        // descriptor the title's table holds there (an empty
+                        // structure until it is built: every ray misses).
+                        // (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0.)
+                        let console_va = t
+                            .host
+                            .ray_queries
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu == 0 {
+                            once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
+                            return false;
+                        }
+                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
+                        // structure on it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
+                            }
+                        }
+                        continue;
+                    }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
                     let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
@@ -4902,6 +4935,11 @@ impl State {
             if p.stages.iter().any(|stage| stage.translated().stores) {
                 DISPATCH_SIZES[6].fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if crate::hwrt::active()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };

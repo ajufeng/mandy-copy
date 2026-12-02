@@ -95,6 +95,7 @@ fn accesses_through_twins_begin_where_the_view_does() {
         v.validate(&mut dxil).unwrap();
     }
     let cs = HostShader {
+        ray_queries: Default::default(),
         stage: super::HwStage::Cs,
         dxil,
         user_data: l.user_data.clone(),
@@ -285,6 +286,7 @@ fn sentinel_and_wrapped_offsets_stay_out_of_bounds_on_biased_twins() {
         v.validate(&mut dxil).unwrap();
     }
     let cs = HostShader {
+        ray_queries: Default::default(),
         stage: super::HwStage::Cs,
         dxil,
         user_data: l.user_data.clone(),
@@ -411,6 +413,7 @@ fn resource_heap_structured_twins_validate_and_guard_wrapped_elements() {
         v.validate(&mut dxil).unwrap();
     }
     let cs = HostShader {
+        ray_queries: Default::default(),
         stage: super::HwStage::Cs,
         dxil,
         user_data: l.user_data.clone(),

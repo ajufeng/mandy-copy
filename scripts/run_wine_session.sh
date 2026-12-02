@@ -5,6 +5,13 @@
 # run_wine_tests.py does, so Proton's or UMU-Proton's files/bin/wine also works on a host without a
 # system Wine. The wineserver is $WINESERVER, else the one next to $WINE, else wineserver on PATH.
 set -e
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+  echo "usage: run_wine_session.sh COMMAND [ARG...]"
+  echo
+  echo "Runs COMMAND on the display that initialized the dedicated Wine prefix in WINEPREFIX, then stops that"
+  echo "prefix's Wine processes. WINE (default wine) and WINESERVER (default: the one next to WINE) choose the Wine."
+  exit 0
+fi
 : "${WINEPREFIX:?Set WINEPREFIX to a dedicated test prefix}"
 
 wine=${WINE:-wine}

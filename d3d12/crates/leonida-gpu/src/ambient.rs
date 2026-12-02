@@ -148,7 +148,7 @@ fn set() -> Set {
 pub(crate) fn on() -> bool {
     // Leonida: `LEONIDA_AB=<s>,LEONIDA_AMBIENT_ON` measures what the passes cost on the card in one run
     // (off: the title's shading as it is with the rays off); unset, as `LEONIDA_AMBIENT` says.
-    set() != Set::Off && !crate::pipeline::builder_runs() && crate::toggled!("LEONIDA_AMBIENT_ON")
+    set() != Set::Off && !crate::pipeline::rays_found() && crate::toggled!("LEONIDA_AMBIENT_ON")
 }
 
 /// The most the air scatters, as a multiple of the light around

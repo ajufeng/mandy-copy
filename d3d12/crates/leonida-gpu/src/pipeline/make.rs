@@ -69,7 +69,8 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1");
+        // (hardware ray tracing, `LEONIDA_HW_RT`, has real structures too)
+        let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1") || crate::hwrt::active();
         if builder {
             return false;
         }
@@ -82,7 +83,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
-        let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1");
+        let builder = std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1") || crate::hwrt::active();
         if builder {
             return std::env::var_os("LEONIDA_ACTIVATE_RAYS").is_some_and(|v| v == "0");
         }
@@ -128,6 +129,7 @@ fn skip_rt_shadow() -> bool {
     *SKIP.get_or_init(|| {
         std::env::var_os("LEONIDA_SKIP_RT_SHADOW").is_some_and(|v| v == "1")
             && std::env::var_os("LEONIDA_BVH_BUILDER").is_none_or(|v| v != "1")
+            && !crate::hwrt::active()
     })
 }
 
@@ -524,13 +526,19 @@ fn sharing_from(shared: bool, deadline: bool) -> Sharing {
 }
 
 /// The time waited by threads that may wait at the same time, counted once:
-/// what passed while at least one of them waited.
+/// what passed while at least one of them waited. The count takes the begins
+/// and ends in the order it is told them, so their times must be read in that
+/// order: under its lock ([`wait_with`]). A time older than the latest it
+/// has seen is taken as that latest: an end gives back nothing counted, and a
+/// begin counts nothing twice.
 struct Waited {
     /// Over the waits that have ended.
     spent: Duration,
     /// Waits under way, and since when one has been.
     waiting: u32,
     since: Option<Instant>,
+    /// The latest time a wait began or ended at.
+    last: Option<Instant>,
 }
 
 impl Waited {
@@ -539,6 +547,7 @@ impl Waited {
             spent: Duration::ZERO,
             waiting: 0,
             since: None,
+            last: None,
         }
     }
 
@@ -547,8 +556,17 @@ impl Waited {
         self.spent + self.since.map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
     }
 
+    /// `now`, or the latest time seen if that is later; the latest time seen
+    /// from then on.
+    fn seen(&mut self, now: Instant) -> Instant {
+        let now = self.last.map_or(now, |last| last.max(now));
+        self.last = Some(now);
+        now
+    }
+
     /// A wait begins at `now`.
     fn begin(&mut self, now: Instant) {
+        let now = self.seen(now);
         if self.waiting == 0 {
             self.since = Some(now);
         }
@@ -558,6 +576,7 @@ impl Waited {
     /// A wait ends at `now`.
     fn end(&mut self, now: Instant) {
         debug_assert!(self.waiting > 0, "a wait ended that had not begun");
+        let now = self.seen(now);
         self.waiting = self.waiting.saturating_sub(1);
         if self.waiting == 0
             && let Some(since) = self.since.take()
@@ -693,47 +712,93 @@ fn wait_in(
     sharing: Sharing,
     screen: bool,
 ) {
+    wait_with(p, frame, waits, budget, sharing, screen, &Real { p, queue });
+}
+
+/// What [`wait_with`] reads the time from and waits with: in the title, the
+/// clock and [`until_made`] ([`Real`]).
+trait Waiting {
+    /// The time now.
+    fn now(&self) -> Instant;
+    /// Waits up to `left` for the pipeline to be made; how long it took.
+    fn until_made(&self, left: Duration) -> Duration;
+}
+
+/// The title's [`Waiting`]: the clock, and the wait for `p`, moved forward
+/// in `queue`.
+struct Real<'a> {
+    p: &'a Pending,
+    queue: &'a Mutex<Queue>,
+}
+
+impl Waiting for Real<'_> {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn until_made(&self, left: Duration) -> Duration {
+        until_made(self.p, left, self.queue)
+    }
+}
+
+/// [`wait_in`], with the time and the wait of `how`.
+fn wait_with(
+    p: &Pending,
+    frame: u64,
+    waits: &Mutex<FrameWait>,
+    budget: Duration,
+    sharing: Sharing,
+    screen: bool,
+    how: &impl Waiting,
+) {
     if budget.is_zero() {
         return;
     }
     let once = wait_once();
     // LOCAL: what is left of this pipeline's own budget ([`wait_once`]).
     let own = if once {
-        budget.saturating_sub(billed(p, Instant::now()))
+        budget.saturating_sub(billed(p, how.now()))
     } else {
         Duration::MAX
     };
     if own.is_zero() {
         return;
     }
-    let (left, joined) = waits
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take(frame, Instant::now(), budget, own, sharing);
+    // Each begin and end is timed under the lock of the count it goes into
+    // ([`Waited`]), so that the count is told them in the order of their
+    // times. Read before the lock, a time could be told after a later one (the
+    // thread stopped in between), and an end then gave back time others had
+    // waited. A wait counts until its end is timed.
+    let (left, joined) = {
+        let mut frame_waits = waits.lock().unwrap_or_else(|e| e.into_inner());
+        frame_waits.take(frame, how.now(), budget, own, sharing)
+    };
     if left.is_zero() {
         return;
     }
     if once {
-        p.waits.lock().unwrap_or_else(|e| e.into_inner()).begin(Instant::now());
+        let mut charged = p.waits.lock().unwrap_or_else(|e| e.into_inner());
+        charged.begin(how.now());
     }
-    let took = until_made(p, left, queue);
+    let took = how.until_made(left);
     let waited = took.min(left);
-    let now = Instant::now();
-    if once {
-        // Told by the wait that ends the last one under way, once past the budget.
-        let past = {
-            let mut charged = p.waits.lock().unwrap_or_else(|e| e.into_inner());
-            let before = charged.spent;
-            charged.end(now);
-            before < budget && charged.spent >= budget
-        };
-        if past && p.made.get().is_none() {
-            tracing::info!(
-                shaders = ?p.shaders,
-                ms = budget.as_millis() as u64,
-                "a pipeline not made within its wait: its draws are dropped until it is (LEONIDA_PIPELINE_WAIT_ONCE=0: waited for every frame)"
-            );
-        }
+    // Told by the wait that ends the last one under way, once past the budget.
+    let past = once && {
+        let mut charged = p.waits.lock().unwrap_or_else(|e| e.into_inner());
+        let before = charged.spent;
+        charged.end(how.now());
+        before < budget && charged.spent >= budget
+    };
+    {
+        let mut frame_waits = waits.lock().unwrap_or_else(|e| e.into_inner());
+        frame_waits.give_back(joined, how.now(), left, waited, sharing);
+    }
+    if past && p.made.get().is_none() {
+        tracing::info!(
+            shaders = ?p.shaders,
+            ms = budget.as_millis() as u64,
+            "a pipeline not made within its wait: its draws are dropped until it is (LEONIDA_PIPELINE_WAIT_ONCE=0: waited for every frame)"
+        );
     }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -743,10 +808,6 @@ fn wait_in(
             "a pass over the screen was waited for (LEONIDA_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
     }
-    waits
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .give_back(joined, now, left, waited, sharing);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::PipelineWaitUs, took.as_micros() as u64);
 }
@@ -1054,6 +1115,8 @@ fn drained() {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     fn ms(n: u64) -> Duration {
@@ -1139,6 +1202,84 @@ mod tests {
         assert_eq!(w.take(42, at(1100), budget, budget, Sharing::Deadline), (ms(400), 42));
         w.give_back(42, at(1500), ms(400), ms(400), Sharing::Deadline);
         assert_eq!(w.take(42, at(1600), budget, budget, Sharing::Deadline), (Duration::ZERO, 42));
+    }
+
+    /// andrew-ai's case (review of pull request 3000) on the count itself: A
+    /// waits 0-20 ms, B 10-85 ms, and A's end is told after B's. What has been
+    /// waited is what passed while one at least waited, 85 ms, whatever the
+    /// order the ends are told in: an end older than the latest time the count
+    /// has seen gives back nothing.
+    #[test]
+    fn an_older_end_gives_back_nothing() {
+        let t0 = Instant::now();
+        let at = |n| t0 + ms(n);
+        let mut w = Waited::new();
+        w.begin(at(0));
+        w.begin(at(10));
+        w.end(at(85));
+        w.end(at(20));
+        assert_eq!((w.at(at(86)), w.waiting), (ms(85), 0), "85 ms were waited");
+    }
+
+    /// Nor is a time counted twice: a wait told to begin at a time older than
+    /// the latest the count has seen begins at that latest. (With the times
+    /// read under the count's lock, a begin is never older: a guard only.)
+    #[test]
+    fn an_older_begin_counts_no_time_twice() {
+        let t0 = Instant::now();
+        let at = |n| t0 + ms(n);
+        let mut w = Waited::new();
+        w.begin(at(0));
+        w.end(at(85));
+        w.begin(at(50));
+        w.end(at(95));
+        assert_eq!(w.at(at(100)), ms(95), "waited 0-85 and 50-95: 95 ms");
+    }
+
+    /// An end older than a begin told before it is taken at that begin: A
+    /// begins at 0 and B at 50, and their ends come with older times, 30 and
+    /// 40. Waited: 0-50.
+    #[test]
+    fn an_end_older_than_a_begin_gives_back_nothing() {
+        let t0 = Instant::now();
+        let at = |n| t0 + ms(n);
+        let mut w = Waited::new();
+        w.begin(at(0));
+        w.begin(at(50));
+        w.end(at(30));
+        w.end(at(40));
+        assert_eq!((w.at(at(60)), w.waiting), (ms(50), 0));
+    }
+
+    /// andrew-ai's case through the frame's count: B's end at 85 ms told before
+    /// A's at 20, a wait that begins at 86 ms is left 15 ms of 100, not 80.
+    #[test]
+    fn an_older_end_gives_back_nothing_to_the_frame() {
+        let (budget, t0) = (ms(100), Instant::now());
+        let at = |n| t0 + ms(n);
+        let mut w = FrameWait::new(0);
+        let take = |w: &mut FrameWait, n| w.take(9, at(n), budget, budget, Sharing::Deadline);
+        assert_eq!(take(&mut w, 0), (budget, 9));
+        assert_eq!(take(&mut w, 10), (ms(90), 9));
+        w.give_back(9, at(85), ms(90), ms(75), Sharing::Deadline);
+        w.give_back(9, at(20), budget, ms(20), Sharing::Deadline);
+        assert_eq!(take(&mut w, 86), (ms(15), 9));
+    }
+
+    /// The same through a pipeline's own count ([`wait_once`]): charged 85 ms,
+    /// not 20.
+    #[test]
+    fn an_older_end_gives_back_nothing_to_the_pipeline() {
+        let (p, t0) = (never_made(), Instant::now());
+        let at = |n| t0 + ms(n);
+        {
+            let mut w = p.waits.lock().unwrap();
+            w.begin(at(0));
+            w.begin(at(10));
+            w.end(at(85));
+            w.end(at(20));
+        }
+        assert_eq!(billed(&p, at(86)), ms(85));
     }
 
     /// A thread that sampled an older frame before taking the lock does not
@@ -1232,6 +1373,298 @@ mod tests {
         let charged = billed(&p, Instant::now());
         let once = budget..budget + ms(150);
         assert!(once.contains(&charged), "charged {charged:?} for {budget:?}");
+    }
+
+    /// The time two threads, [`A`] and [`B`], read in [`wait_with`], and when
+    /// their waits end: as the test says. A is stopped once, as the system may
+    /// stop a thread anywhere, where the test says ([`Stop`]), until the test
+    /// lets it go.
+    struct Script {
+        t0: Instant,
+        scene: Mutex<Scene>,
+        moved: Condvar,
+    }
+
+    #[derive(Default)]
+    struct Scene {
+        /// The time, in ms from `t0`.
+        now: u64,
+        /// What each thread's wait was left, once it waits; whether it may end.
+        left: [Option<Duration>; 2],
+        ends: [bool; 2],
+        /// A is stopped; it may go on.
+        stopped: bool,
+        go: bool,
+    }
+
+    const A: usize = 0;
+    const B: usize = 1;
+
+    impl Script {
+        fn new() -> Self {
+            Self {
+                t0: Instant::now(),
+                scene: Mutex::new(Scene::default()),
+                moved: Condvar::new(),
+            }
+        }
+
+        fn at(&self, n: u64) -> Instant {
+            self.t0 + ms(n)
+        }
+
+        fn change(&self, f: impl FnOnce(&mut Scene)) {
+            f(&mut self.scene.lock().unwrap());
+            self.moved.notify_all();
+        }
+
+        fn set(&self, n: u64) {
+            self.change(|s| s.now = n);
+        }
+
+        /// Waits until `holds` of the scene, for at most `limit`; whether it did.
+        fn within(&self, limit: Duration, holds: impl Fn(&Scene) -> bool) -> bool {
+            let began = Instant::now();
+            let mut scene = self.scene.lock().unwrap();
+            while !holds(&scene) {
+                let rest = limit.saturating_sub(began.elapsed());
+                if rest.is_zero() {
+                    return false;
+                }
+                scene = self.moved.wait_timeout(scene, rest).unwrap().0;
+            }
+            true
+        }
+
+        /// As [`Script::within`], failing past ten seconds.
+        fn until(&self, what: &str, holds: impl Fn(&Scene) -> bool) {
+            assert!(self.within(Duration::from_secs(10), holds), "{what}");
+        }
+
+        /// A is stopped until the test lets it go, for at most `limit`.
+        fn stop(&self, limit: Duration) {
+            self.change(|s| s.stopped = true);
+            self.within(limit, |s| s.go);
+        }
+    }
+
+    /// Where A is stopped after its wait: just after it reads the time for the
+    /// end of the frame's count, or of the pipeline's own, or as soon as its
+    /// wait ends, before it reads the time at all.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Stop {
+        Frame,
+        Pipeline,
+        Wait,
+    }
+
+    /// A thread of the [`Script`] waiting for `p` in the frame's waits `waits`.
+    struct Actor<'a> {
+        script: &'a Script,
+        who: usize,
+        stop: Stop,
+        p: &'a Pending,
+        waits: &'a Mutex<FrameWait>,
+        /// Its wait has ended; A has been stopped.
+        ended: Cell<bool>,
+        stopped: Cell<bool>,
+    }
+
+    impl Waiting for Actor<'_> {
+        fn now(&self) -> Instant {
+            let script = self.script;
+            let now = script.at(script.scene.lock().unwrap().now);
+            // The reading that times the end A is stopped at: its first after
+            // its wait that is either under that count's lock or under no lock
+            // of either count. (B holds neither when A reads, in every script:
+            // `try_lock` cannot tell A's lock from B's.)
+            if self.who == A && self.ended.get() && !self.stopped.get() && self.stop != Stop::Wait {
+                let frame = self.waits.try_lock().is_err();
+                let pipeline = self.p.waits.try_lock().is_err();
+                let about = match self.stop {
+                    Stop::Frame => frame,
+                    _ => pipeline,
+                };
+                if about || !(frame || pipeline) {
+                    self.stopped.set(true);
+                    // Holding the lock, A goes on alone after a while: B
+                    // cannot go on behind it. Holding none, it waits for the
+                    // test.
+                    let limit = if about {
+                        ms(500)
+                    } else {
+                        Duration::from_secs(10)
+                    };
+                    script.stop(limit);
+                }
+            }
+            now
+        }
+
+        fn until_made(&self, left: Duration) -> Duration {
+            let script = self.script;
+            let began = script.scene.lock().unwrap().now;
+            script.change(|s| s.left[self.who] = Some(left));
+            script.until("the test ends the wait", |s| s.ends[self.who]);
+            self.ended.set(true);
+            if self.who == A && self.stop == Stop::Wait {
+                self.stopped.set(true);
+                script.stop(Duration::from_secs(10));
+            }
+            ms(script.scene.lock().unwrap().now - began)
+        }
+    }
+
+    /// Thread `who` of `script` waits for `p` in `waits`, frame 9, budget
+    /// 100 ms, the frame's waits counted once (and a pipeline's own budget
+    /// counted, as by default: `LEONIDA_PIPELINE_WAIT_ONCE` unset).
+    fn act(script: &Script, who: usize, stop: Stop, p: &Pending, waits: &Mutex<FrameWait>) {
+        let actor = Actor {
+            script,
+            who,
+            stop,
+            p,
+            waits,
+            ended: Cell::new(false),
+            stopped: Cell::new(false),
+        };
+        wait_with(p, 9, waits, ms(100), Sharing::Deadline, false, &actor);
+    }
+
+    /// andrew-ai's case through [`wait_with`]: A waits 0-20 ms and B 10-85 ms,
+    /// and A, stopped where `stop` says, goes on after B has ended (or, holding
+    /// the lock B waits for, before). Read before the lock, A's time of 20 ms
+    /// was told after B's 85 and gave back B's time.
+    fn a_wait_told_after_a_later_one(
+        stop: Stop,
+        a: (&Pending, &Mutex<FrameWait>),
+        b: (&Pending, &Mutex<FrameWait>),
+    ) -> Script {
+        let script = Script::new();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| act(&script, A, stop, a.0, a.1));
+            script.until("A waits", |s| s.left[A].is_some());
+            script.set(10);
+            let second = s.spawn(|| act(&script, B, stop, b.0, b.1));
+            script.until("B waits", |s| s.left[B].is_some());
+            script.set(20);
+            script.change(|s| s.ends[A] = true);
+            script.until("A is stopped", |s| s.stopped);
+            script.set(85);
+            script.change(|s| s.ends[B] = true);
+            second.join().unwrap();
+            script.change(|s| s.go = true);
+            first.join().unwrap();
+        });
+        script
+    }
+
+    #[test]
+    fn an_end_told_late_gives_back_nothing_to_the_frame() {
+        let waits = Mutex::new(FrameWait::new(0));
+        let (pa, pb) = (never_made(), never_made());
+        let script = a_wait_told_after_a_later_one(Stop::Frame, (&pa, &waits), (&pb, &waits));
+        let left = waits
+            .lock()
+            .unwrap()
+            .take(9, script.at(86), ms(100), ms(100), Sharing::Deadline)
+            .0;
+        assert_eq!(left, ms(15), "the frame's waits lasted 85 ms of its 100");
+    }
+
+    #[test]
+    fn an_end_told_late_gives_back_nothing_to_the_pipeline() {
+        let (wa, wb) = (Mutex::new(FrameWait::new(0)), Mutex::new(FrameWait::new(0)));
+        let p = never_made();
+        let script = a_wait_told_after_a_later_one(Stop::Pipeline, (&p, &wa), (&p, &wb));
+        assert_eq!(
+            billed(&p, script.at(86)),
+            ms(85),
+            "the pipeline was waited for 85 ms"
+        );
+    }
+
+    /// merzleckeier's case through [`wait_with`]: A waits 0-10 ms and is
+    /// stopped where `stop` says; B begins to wait at 40 ms, A goes on (or,
+    /// holding the lock B waits for, has gone on before), B ends at 50.
+    fn a_wait_told_after_the_next_began(
+        stop: Stop,
+        a: (&Pending, &Mutex<FrameWait>),
+        b: (&Pending, &Mutex<FrameWait>),
+    ) -> Script {
+        let script = Script::new();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| act(&script, A, stop, a.0, a.1));
+            script.until("A waits", |s| s.left[A].is_some());
+            script.set(10);
+            script.change(|s| s.ends[A] = true);
+            script.until("A is stopped", |s| s.stopped);
+            script.set(40);
+            let second = s.spawn(|| act(&script, B, stop, b.0, b.1));
+            script.until("B waits", |s| s.left[B].is_some());
+            script.change(|s| s.go = true);
+            first.join().unwrap();
+            script.set(50);
+            script.change(|s| s.ends[B] = true);
+            second.join().unwrap();
+        });
+        script
+    }
+
+    /// An end, once timed, is counted before a begin timed later: read under
+    /// the frame's lock, A's 10 ms is counted before B begins at 40, which is
+    /// left 90 ms, and 80 are left after both. Read before the lock, A's time
+    /// was told after B's begin: A was taken to wait still, B was left 60 ms,
+    /// and the 30 ms between the waits were counted (50 left).
+    #[test]
+    fn an_end_timed_before_a_begin_is_counted_before_it_in_the_frame() {
+        let waits = Mutex::new(FrameWait::new(0));
+        let (pa, pb) = (never_made(), never_made());
+        let script = a_wait_told_after_the_next_began(Stop::Frame, (&pa, &waits), (&pb, &waits));
+        let given = script.scene.lock().unwrap().left[B];
+        let left = waits
+            .lock()
+            .unwrap()
+            .take(9, script.at(51), ms(100), ms(100), Sharing::Deadline)
+            .0;
+        assert_eq!(
+            (given, left),
+            (Some(ms(90)), ms(80)),
+            "B left 90 ms at 40; 80 left after both"
+        );
+    }
+
+    /// The same for a pipeline both wait for: B is left 90 ms of its budget,
+    /// and the pipeline is charged 20, not 60 and 50.
+    #[test]
+    fn an_end_timed_before_a_begin_is_counted_before_it_in_the_pipeline() {
+        let (wa, wb) = (Mutex::new(FrameWait::new(0)), Mutex::new(FrameWait::new(0)));
+        let p = never_made();
+        let script = a_wait_told_after_the_next_began(Stop::Pipeline, (&p, &wa), (&p, &wb));
+        let given = script.scene.lock().unwrap().left[B];
+        assert_eq!(
+            (given, billed(&p, script.at(51))),
+            (Some(ms(90)), ms(20)),
+            "B left 90 ms at 40; 20 charged"
+        );
+    }
+
+    /// What is left by design: a wait counts until its end is timed. A stopped
+    /// as its wait ends, before it reads the time, counts as waiting when B
+    /// begins (left 60 ms) and until it goes on, at 40: the frame is charged
+    /// 50 ms. The count cannot know A's end sooner.
+    #[test]
+    fn a_wait_counts_until_its_end_is_timed() {
+        let waits = Mutex::new(FrameWait::new(0));
+        let (pa, pb) = (never_made(), never_made());
+        let script = a_wait_told_after_the_next_began(Stop::Wait, (&pa, &waits), (&pb, &waits));
+        let given = script.scene.lock().unwrap().left[B];
+        let left = waits
+            .lock()
+            .unwrap()
+            .take(9, script.at(51), ms(100), ms(100), Sharing::Deadline)
+            .0;
+        assert_eq!((given, left), (Some(ms(60)), ms(50)));
     }
 
     /// A frame that begins to wait for a pipeline moves it before those
