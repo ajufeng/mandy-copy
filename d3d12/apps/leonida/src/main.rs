@@ -97,7 +97,7 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads (default: every logical core).
+        /// Worker threads (default: capped by CPU count and host RAM).
         #[arg(long)]
         jobs: Option<usize>,
         /// Warm the run's shader cache: a file of shader hashes (the 16
@@ -113,7 +113,7 @@ enum Command {
     /// of the translator.
     Shaders {
         paths: Vec<PathBuf>,
-        /// Worker threads (default: every logical core).
+        /// Worker threads (default: capped by CPU count and host RAM).
         #[arg(long)]
         jobs: Option<usize>,
     },
@@ -123,7 +123,7 @@ enum Command {
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Processes at once (default: capped by CPU count and host RAM).
         #[arg(long)]
         jobs: Option<usize>,
         /// At most this many pipelines.

@@ -140,6 +140,19 @@ mod watch;
 #[cfg(windows)]
 mod texback;
 
+/// Whether the host has 32 GiB or less of physical RAM, matching the runtime
+/// pipeline workers' threshold (`pipeline::make::worker_count_for`).
+pub fn limited_host_ram() -> bool {
+    #[cfg(windows)]
+    {
+        residency::limited_host_ram()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[cfg(windows)]
 pub use host::on_failure;
 

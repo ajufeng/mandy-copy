@@ -69,7 +69,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = default_jobs(jobs, cores, leonida_gpu::limited_host_ram());
     println!(
         "{} pipelines known, {} made before ({mark}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -302,7 +302,8 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
     // As many threads as the precompile has processes: what the driver's cache lost is compiled again here.
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3;
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = default_jobs(None, cores, leonida_gpu::limited_host_ram());
     known::store(dir, &these, threads, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
@@ -425,9 +426,41 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     std::process::exit(0)
 }
 
+/// Default worker count for `leonida warm` (child processes) and `--store`
+/// (in-process pipeline compilation threads): two thirds of logical cores,
+/// capped at 8 when host physical RAM is 32 GiB or less and 16 otherwise
+/// (matching the 8/16 caps in `leonida_gpu::pipeline::make`). An explicit
+/// `--jobs N` overrides the default (clamped to at least 1).
+fn default_jobs(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
+    match asked {
+        Some(n) => n.max(1),
+        None if limited_ram => (processors.saturating_mul(2) / 3).clamp(1, 8),
+        None => (processors.saturating_mul(2) / 3).clamp(1, 16),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::into_library;
+    use super::{default_jobs, into_library};
+
+    #[test]
+    fn default_jobs_caps_by_cpu_and_host_ram() {
+        // High-core-count machines do not spawn 21-42 driver-compiler processes by default.
+        assert_eq!(default_jobs(None, 32, true), 8);
+        assert_eq!(default_jobs(None, 32, false), 16);
+        assert_eq!(default_jobs(None, 64, true), 8);
+        assert_eq!(default_jobs(None, 64, false), 16);
+        assert_eq!(default_jobs(None, usize::MAX, true), 8);
+        assert_eq!(default_jobs(None, usize::MAX, false), 16);
+        // Smaller CPUs scale down cleanly and never return 0.
+        assert_eq!(default_jobs(None, 8, true), 5);
+        assert_eq!(default_jobs(None, 8, false), 5);
+        assert_eq!(default_jobs(None, 1, true), 1);
+        assert_eq!(default_jobs(None, 0, false), 1);
+        // Explicit --jobs overrides the default, clamped to >= 1.
+        assert_eq!(default_jobs(Some(24), 32, true), 24);
+        assert_eq!(default_jobs(Some(0), 32, false), 1);
+    }
 
     #[test]
     fn only_pipelines_drawn_with_go_into_the_library() {

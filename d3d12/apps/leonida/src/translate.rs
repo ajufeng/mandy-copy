@@ -271,8 +271,8 @@ pub fn run(
         .map(|(v, p)| (v.trim().to_owned(), p.trim().to_owned()))
         .collect();
     let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = default_jobs(jobs, cores, leonida_gpu::limited_host_ram(), pipelines);
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -398,8 +398,8 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = leonida_core::Config::load()?;
     leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = default_jobs(jobs, cores, leonida_gpu::limited_host_ram(), false);
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
@@ -941,8 +941,54 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Default worker count for `leonida translate` and `leonida shaders`:
+/// uses all logical cores up to a RAM-aware cap (8 when host physical RAM is
+/// <= 32 GiB, 16 otherwise) so smaller CPUs keep full throughput while
+/// many-core hosts do not saturate RAM with concurrent DXIL/driver compilers.
+/// With `--pipelines`, each worker holds its own D3D12 device and driver
+/// compiler, so the cap is halved (4 on <= 32 GiB RAM, 8 otherwise). An
+/// explicit `--jobs N` overrides the default (clamped to at least 1).
+fn default_jobs(asked: Option<usize>, processors: usize, limited_ram: bool, pipelines: bool) -> usize {
+    match asked {
+        Some(n) => n.max(1),
+        None if pipelines && limited_ram => (processors / 2).clamp(1, 4),
+        None if pipelines => (processors.saturating_mul(2) / 3).clamp(1, 8),
+        None if limited_ram => processors.clamp(1, 8),
+        None => processors.clamp(1, 16),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_jobs_caps_by_cpu_and_host_ram() {
+        use super::default_jobs;
+        // CPU shader translation / validation: capped at 8 (<= 32 GiB) and 16 (> 32 GiB).
+        assert_eq!(default_jobs(None, 32, true, false), 8);
+        assert_eq!(default_jobs(None, 32, false, false), 16);
+        assert_eq!(default_jobs(None, 64, true, false), 8);
+        assert_eq!(default_jobs(None, 64, false, false), 16);
+        assert_eq!(default_jobs(None, usize::MAX, true, false), 8);
+        assert_eq!(default_jobs(None, usize::MAX, false, false), 16);
+        // With --pipelines (one D3D12 device per worker): capped at 4 / 8.
+        assert_eq!(default_jobs(None, 32, true, true), 4);
+        assert_eq!(default_jobs(None, 32, false, true), 8);
+        assert_eq!(default_jobs(None, 64, true, true), 4);
+        assert_eq!(default_jobs(None, 64, false, true), 8);
+        assert_eq!(default_jobs(None, usize::MAX, true, true), 4);
+        assert_eq!(default_jobs(None, usize::MAX, false, true), 8);
+        // Smaller CPUs keep full core usage without --pipelines and never return 0.
+        assert_eq!(default_jobs(None, 4, true, false), 4);
+        assert_eq!(default_jobs(None, 8, true, false), 8);
+        assert_eq!(default_jobs(None, 12, false, false), 12);
+        assert_eq!(default_jobs(None, 4, true, true), 2);
+        assert_eq!(default_jobs(None, 1, true, true), 1);
+        assert_eq!(default_jobs(None, 0, false, false), 1);
+        // Explicit --jobs overrides the default, clamped to >= 1.
+        assert_eq!(default_jobs(Some(24), 32, true, true), 24);
+        assert_eq!(default_jobs(Some(0), 32, false, false), 1);
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {
