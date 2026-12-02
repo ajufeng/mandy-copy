@@ -300,3 +300,147 @@ fn paired_writelane_updates_an_exec_disabled_destination() {
         eprintln!("no compatible wave32 device ran the disabled-destination writelane fixture");
     }
 }
+
+/// EXEC itself as a number, from the two root constants: `s_bcnt1_i32_b64` and
+/// `s_ff1_i32_b64` of it (-1 for none), SCC of the count stored through `s_cselect_b32` and
+/// steering `s_cbranch_scc0` around an add the lanes of EXEC make.
+#[test]
+fn exec_counts_its_lanes_and_steers_a_scalar_branch() {
+    let mut w = vec![
+        vop1(0x01, 3, v(0)),        // v_mov_b32 v3, v0
+        sop1(0x04, 12, EXEC),       // s_mov_b64 s[12:13], exec
+        sop1(0x04, EXEC, 0),        // s_mov_b64 exec, s[0:1]
+        sop1(0x10, 16, EXEC),       // s_bcnt1_i32_b64 s16, exec
+        sop2(0x0A, 17, k(1), k(2)), // s_cselect_b32 s17, 1, 2
+        sop1(0x14, 18, EXEC),       // s_ff1_i32_b64 s18, exec
+        sop1(0x10, 19, EXEC),       // s_bcnt1_i32_b64 s19, exec: SCC again
+        sopp(0x04, 2),              // s_cbranch_scc0 past the add
+        vop2(0x25, 3, LIT, 3),      // v_add_nc_u32 v3, 0x100, v3
+        0x100,
+        sop1(0x04, EXEC, 12), // s_mov_b64 exec, s[12:13]
+        vop1(0x01, 4, 16),
+        vop1(0x01, 5, 17),
+        vop1(0x01, 6, 18),
+    ];
+    w.extend(stores([3, 4, 5, 6]));
+    // No lane, lane 31, lanes 32 and 63, lanes 0 and 32, a mix, all.
+    let cases = [
+        [0, 0],
+        [0x8000_0000, 0],
+        [0, 0x8000_0001],
+        [1, 1],
+        [0xCA37_513D, 0x346E_82F2],
+        [u32::MAX, u32::MAX],
+    ];
+    differential(&program(&w, 64, false), &cases, |[lo, hi]| {
+        let exec = u64::from(lo) | u64::from(hi) << 32;
+        let n = exec.count_ones();
+        let first = if exec == 0 {
+            u32::MAX
+        } else {
+            exec.trailing_zeros()
+        };
+        (0..64u32)
+            .flat_map(|t| {
+                let v3 = if exec >> t & 1 != 0 { t + 0x100 } else { t };
+                [v3, n, if n != 0 { 1 } else { 2 }, first]
+            })
+            .collect()
+    });
+}
+
+/// `v_permlane16_b32` and `v_permlanex16_b32` (a row read backwards, from the lane's own row
+/// and from the other row of its 32) under an EXEC of the two root constants. They write only
+/// the lanes of EXEC; a source lane outside it keeps the lane's old value with FI 0 and is
+/// read as it is with FI 1 (`tools/crosslane_fuzz.py`, measured on RDNA 2).
+#[test]
+fn permlanes_keep_or_fetch_a_source_outside_exec_as_fi_says() {
+    // v_permlane(x)16_b32 vD, v7, s20, s21, FI in op_sel bit 0
+    let perm = |op: u32, d: u32, fi: u32| {
+        [
+            0xD400_0000 | op << 16 | fi << 11 | d,
+            v(7) | 20 << 9 | 21 << 18,
+        ]
+    };
+    let mut w = vec![
+        vop2(0x25, 7, LIT, 0), // v_add_nc_u32 v7, 0x1000, v0
+        0x1000,
+        vop2(0x1C, 3, LIT, 0), // v_or_b32 v3, 0xa0000, v0: the old values
+        0xA_0000,
+        vop2(0x1C, 4, LIT, 0),
+        0xB_0000,
+        vop2(0x1C, 5, LIT, 0),
+        0xC_0000,
+        sop1(0x03, 20, LIT), // s_mov_b32 s20: lane i of a row reads lane 15 - i
+        0x89AB_CDEF,
+        sop1(0x03, 21, LIT),
+        0x0123_4567,
+        sop1(0x04, 12, EXEC), // s_mov_b64 s[12:13], exec
+        sop1(0x04, EXEC, 0),  // s_mov_b64 exec, s[0:1]
+    ];
+    w.extend(perm(0x377, 3, 0)); // v_permlane16_b32, FI 0
+    w.extend(perm(0x377, 4, 1)); // v_permlane16_b32, FI 1
+    w.extend(perm(0x378, 5, 0)); // v_permlanex16_b32, FI 0
+    w.push(sop1(0x04, EXEC, 12));
+    w.extend(stores([3, 4, 5, 7]));
+    // Every other lane, the first lane of each bank and the second row, the two middle rows,
+    // all, a mix.
+    let cases = [
+        [0x5555_5555, 0x5555_5555],
+        [0xEEEE_EEEE, 0x0000_EEEE],
+        [0xFFFF_0000, 0x0000_FFFF],
+        [u32::MAX, u32::MAX],
+        [0x1234_5678, 0x9ABC_DEF0],
+    ];
+    differential(&program(&w, 64, false), &cases, |[lo, hi]| {
+        let exec = u64::from(lo) | u64::from(hi) << 32;
+        let on = |l: u32| exec >> l & 1 != 0;
+        (0..64u32)
+            .flat_map(|t| {
+                let sel = 15 - (t & 15);
+                let row = (t & !15) | sel;
+                let other = (t & !31) | ((t & 16) ^ 16) | sel;
+                let mut out = [0xA_0000 | t, 0xB_0000 | t, 0xC_0000 | t, 0x1000 + t];
+                if on(t) {
+                    if on(row) {
+                        out[0] = 0x1000 + row;
+                    }
+                    out[1] = 0x1000 + row;
+                    if on(other) {
+                        out[2] = 0x1000 + other;
+                    }
+                }
+                out
+            })
+            .collect()
+    });
+}
+
+/// A DPP `row_shr:1` whose row mask writes rows 0 and 2 only: in the paired form row 2 is the
+/// lower row of the upper lanes, and the lanes of rows 1 and 3 keep their old values, as do the
+/// first lanes of rows 0 and 2, whose source is out of the row (`bound_ctrl` 0).
+#[test]
+fn a_dpp_row_mask_writes_its_rows_in_both_halves() {
+    let mut w = vec![
+        vop2(0x25, 7, LIT, 0), // v_add_nc_u32 v7, 0x1000, v0
+        0x1000,
+        vop2(0x1C, 3, LIT, 0), // v_or_b32 v3, 0xa0000, v0: the old values
+        0xA_0000,
+        vop1(0x01, 3, 0xFA), // v_mov_b32 v3, v7 row_shr:1 row_mask:0x5 bank_mask:0xf
+        0x5F00_0000 | 0x111 << 8 | 7,
+    ];
+    w.extend(stores([3, 0, 7, 0]));
+    differential(&program(&w, 64, false), &[[0, 0]], |_| {
+        (0..64u32)
+            .flat_map(|t| {
+                let written = t >> 4 & 1 == 0 && t & 15 != 0;
+                let x = if written {
+                    0x1000 + t - 1
+                } else {
+                    0xA_0000 | t
+                };
+                [x, t, 0x1000 + t, t]
+            })
+            .collect()
+    });
+}

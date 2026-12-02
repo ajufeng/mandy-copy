@@ -11,9 +11,11 @@ pub(super) type Form = (
     u32,
 );
 
-/// `native` in the split form (a console wave in two host waves of 32 lanes, which exchange
-/// what the wave shares) when `split`, and in the paired form, each asked for by name: `emit`'s
-/// ladder of forms picks one of them itself, which is no control.
+/// `native` in the paired form and, when `split`, in the split form (a console wave in two host
+/// waves of 32 lanes, which exchange what the wave shares), each asked for by name: `emit`'s
+/// ladder of forms picks one of them itself, which is no control. The paired form comes first,
+/// so that a caller stopping at the first form that goes wrong never leaves it unjudged for a
+/// fault of the split form.
 pub(super) fn forms(native: &NativeProgram, split: bool) -> Vec<Form> {
     let StageIo::Cs(cs) = native.io else {
         unreachable!()
@@ -23,7 +25,11 @@ pub(super) fn forms(native: &NativeProgram, split: bool) -> Vec<Form> {
     let bytes = dxbc::build(&[]);
     let c = dxbc::Container::parse(&bytes).expect("container");
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
-    let mut forms = Vec::with_capacity(2);
+    let mut forms = vec![(
+        "paired",
+        crate::emit::paired(&c, native, &p, false),
+        threads / 2,
+    )];
     if split {
         let shader = if threads == 64 {
             // (one console wave: the branches around what its halves exchange go wave-wide)
@@ -38,11 +44,6 @@ pub(super) fn forms(native: &NativeProgram, split: bool) -> Vec<Form> {
         };
         forms.push(("split", shader, threads));
     }
-    forms.push((
-        "paired",
-        crate::emit::paired(&c, native, &p, false),
-        threads / 2,
-    ));
     lower::TEST_HOST_WAVE.set(was);
     forms
 }

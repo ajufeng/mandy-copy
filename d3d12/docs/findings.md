@@ -293,19 +293,29 @@ passing now:
 
 With these, 300 random programs store the model's dwords in the paired form, half of them without
 the split form's restrictions and half held to what the split form keeps too (141 of those 150
-match in the split form, which refuses the other 9). What the runs showed that is not the
-paired form's, left as it is:
+match in the split form, which refuses the other 9). Hand-written programs show both forms exact
+for `s_bcnt1_i32_b64` and `s_ff1_i32_b64` of EXEC with its SCC, for `v_permlane16_b32` and
+`v_permlanex16_b32` with sources outside EXEC (`fi` 0 and 1) and for a DPP row mask; forward
+`ds_permute_b32` is refused by both. What the runs showed that is left as it is (none of it in
+`paired.rs`):
 
+- In the paired form a lane mask made of a 64-bit number whose dwords two instructions wrote (two
+  `s_mov_b32`, which is how a 64-bit constant is loaded) gives lanes 32 to 63 the low dword's bits:
+  the mask is named by its low dword and the high one is looked for beside it (`structure.rs`,
+  the shortcut in `mask`). With 5 and 0 in `s[18:19]`, `s_xor_b64 vcc, vcc, s[18:19]` turned lanes
+  32 and 34 as well as 0 and 2; the split form refused the same program ("an opaque lane mask").
+  Read back as a number (`s_mov_b32 s19, vcc_hi`), the high dword was 5 in both forms. Written by
+  one 64-bit instruction the number is taken whole.
+- In both forms `s_wqm_b64` gives every lane: an empty ballot became a full EXEC. And a source
+  lane outside EXEC is read as it is by a DPP16 operand with `fi` 0, where the console leaves the
+  lane unwritten (`bound_ctrl` 0) or reads 0 (`bound_ctrl` 1), and by `ds_swizzle_b32`, where the
+  console reads 0 (the rules `tools/crosslane_fuzz.py` and `docs/design.md`'s `ds_swizzle_b32` row
+  give, measured on RDNA 2).
 - The split form guards `v_writelane_b32` by EXEC, takes a lane select past 63 as it is (the
   console its low six bits), and gives a lane that went its own way in a branch or a loop its own
   value of a scalar or of SCC written there, where the console's wave has one. The compiler's
   prefix sums (`row_shr` by 1, 2, 4 and 8, the rows joined by `v_readlane_b32`) come out wrong in
   it inside a loop the lanes leave apart and, in a group of two waves, inside a branch in a branch.
-- In both forms a lane mask made of a 64-bit number whose dwords two instructions wrote (two
-  `s_mov_b32`, which is how a 64-bit constant is loaded) gives lanes 32 to 63 the low dword's bits:
-  the mask is named by its low dword and the high one is looked for beside it (`structure.rs`,
-  the shortcut in `mask`). With 5 and 0 in `s[18:19]`, `s_xor_b64 vcc, vcc, s[18:19]` turned lanes
-  32 and 34 as well as 0 and 2. Written by one 64-bit instruction the number is taken whole.
 - In both forms a wave's sum of f32 values is joined in the host's order: the same bits in the two
   forms, one unit in the last place off the console's tree in 5 of 8 cases tried.
 
