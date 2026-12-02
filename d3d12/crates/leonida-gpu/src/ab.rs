@@ -83,16 +83,16 @@ pub(crate) fn load<const N: usize>(total: &[AtomicU64; N]) -> [u64; N] {
     std::array::from_fn(|i| total[i].load(Relaxed))
 }
 
-/// The frame lines' counters a phase reports, in the order of [`names`]: asking about title memory
-/// (`crate::watch::ask_totals`), the title's faults (`crate::watch::fault_totals`) and the
-/// submitting thread's preparing (`crate::host::split_totals`), and the title lists' scissor sets
-/// (`crate::draw::SCISSOR_TOTALS`).
+/// The counters a phase reports, in the order of [`names`]: asking about title memory
+/// (`crate::watch::ask_totals`), the title's faults (`crate::watch::fault_totals`), the
+/// submitting thread's preparing (`crate::host::split_totals`), and the graphics draws and those
+/// `LEONIDA_EXP_NO_PIXELS` left without pixels (`crate::draw::NO_PIXEL_TOTALS`).
 fn snapshot() -> Vec<u64> {
     let mut all = Vec::new();
     all.extend(crate::watch::ask_totals());
     all.extend(crate::watch::fault_totals());
     all.extend(crate::host::split_totals());
-    all.extend(load(&crate::draw::SCISSOR_TOTALS));
+    all.extend(load(&crate::draw::NO_PIXEL_TOTALS));
     all
 }
 
@@ -102,7 +102,7 @@ fn names() -> Vec<&'static str> {
         .iter()
         .chain(&crate::watch::FAULT_NAMES)
         .chain(&crate::host::SPLIT_NAMES)
-        .chain(&crate::draw::SCISSOR_NAMES)
+        .chain(&crate::draw::NO_PIXEL_NAMES)
         .copied()
         .collect()
 }

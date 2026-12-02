@@ -2740,6 +2740,12 @@ impl State {
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
+        self.apply_scissors(list);
+    }
+
+    /// Sets the title's last scissors ([`Self::set_scissors`]) on the host list again.
+    fn apply_scissors(&self, list: &HostList) {
+        let rects = &self.scissors[..];
         if scissor_test() {
             // The experiment: every rectangle the title sets is widened to
             // the largest target there is, so nothing is cut by one. What
@@ -5332,7 +5338,35 @@ impl State {
             let one = RECT { left: 0, top: 0, right: 1, bottom: 1 };
             crate::draw::scissors(list, &vec![one; self.scissors.len().max(1)]);
         } else if !self.scissors.is_empty() {
-            crate::draw::scissors(list, &self.scissors);
+            self.apply_scissors(list);
+        }
+    }
+
+    /// Timing experiment (`LEONIDA_AB=<s>,LEONIDA_EXP_NO_PIXELS`): while it is on, a graphics draw
+    /// runs with every scissor empty, so its vertex and mesh programs run and no pixel is shaded:
+    /// a phase's frame time against the next one's is what the pixels cost the card. For timing
+    /// only. Set right before the draw and taken back by [`Self::pixels_back`] right after it, so
+    /// no scissor the title sets in between (or a host list cut and replayed) keeps its pixels.
+    /// Whether the scissors were emptied.
+    fn no_pixels(&self, list: &HostList) -> bool {
+        #[cfg(feature = "diagnostics")]
+        {
+            NO_PIXEL_TOTALS[0].fetch_add(1, Ordering::Relaxed);
+            if crate::ab::pick("LEONIDA_EXP_NO_PIXELS") == Some(true) {
+                NO_PIXEL_TOTALS[1].fetch_add(1, Ordering::Relaxed);
+                const EMPTY: [RECT; 16] = [RECT { left: 0, top: 0, right: 0, bottom: 0 }; 16];
+                crate::draw::scissors(list, &EMPTY[..self.scissors.len().clamp(1, EMPTY.len())]);
+                return true;
+            }
+        }
+        let _ = list;
+        false
+    }
+
+    /// The title's scissors back after a draw [`Self::no_pixels`] emptied (`emptied`).
+    fn pixels_back(&self, list: &HostList, emptied: bool) {
+        if emptied {
+            self.apply_scissors(list);
         }
     }
 
@@ -5356,6 +5390,7 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true, mode);
+                    let emptied = self.no_pixels(list);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
@@ -5367,6 +5402,7 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    self.pixels_back(list, emptied);
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false, mode);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -6122,11 +6158,13 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            let emptied = self.no_pixels(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            self.pixels_back(list, emptied);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -6257,11 +6295,13 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let emptied = self.no_pixels(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            self.pixels_back(list, emptied);
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -6540,12 +6580,14 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, 1, &self.user);
         self.mesh_scissor(list, true, mode);
+        let emptied = self.no_pixels(list);
         // SAFETY: an open list with everything set; the record's host copy is kept alive by the
         // list as for a clamp ([`HostList::bind_pipeline`] keeps the pipeline).
         unsafe {
             list.list.SetGraphicsRootShaderResourceView(root_at, buffer.GetGPUVirtualAddress() + at);
             l6.DispatchMesh(1, 1, 1);
         }
+        self.pixels_back(list, emptied);
         self.mesh_scissor(list, false, mode);
         crate::indirect::amplify::RUNS.fetch_add(1, Ordering::Relaxed);
         self.drew(Some(p));
@@ -6862,6 +6904,7 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, true, mode);
         }
+        let emptied = kind != DISPATCH && self.no_pixels(list);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -6886,6 +6929,7 @@ impl State {
             // for good, read through implicit promotion from the common state.
             unsafe { list.list.ExecuteIndirect(&signature, 1, &zero.0, 0, None::<&ID3D12Resource>, 0) };
         }
+        self.pixels_back(list, emptied);
         if kind == MESH {
             self.mesh_scissor(list, false, mode);
         }
@@ -8080,31 +8124,19 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
-/// Diagnostics: the scissor sets of title lists ([`scissors`]) since the start, and of them those
-/// `LEONIDA_EXP_NO_PIXELS` made empty, for the A/B counters line (`crate::ab`): whether the experiment
-/// reaches the title's draws at all.
+/// Diagnostics: the title's graphics draws on the host since the start (direct, mesh and indirect
+/// ones that are not dispatches), and of them those `LEONIDA_EXP_NO_PIXELS` ran with empty scissors
+/// ([`State::no_pixels`]), for the A/B counters line (`crate::ab`): whether the experiment reaches
+/// every draw of its phases.
 #[cfg(feature = "diagnostics")]
-pub(crate) static SCISSOR_TOTALS: [std::sync::atomic::AtomicU64; 2] =
+pub(crate) static NO_PIXEL_TOTALS: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// Their names in the A/B counters line.
 #[cfg(feature = "diagnostics")]
-pub(crate) const SCISSOR_NAMES: [&str; 2] = ["scissor_sets", "scissor_sets_empty"];
+pub(crate) const NO_PIXEL_NAMES: [&str; 2] = ["graphics_draws", "draws_without_pixels"];
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
-    #[cfg(feature = "diagnostics")]
-    SCISSOR_TOTALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Timing experiment (`LEONIDA_AB=<s>,LEONIDA_EXP_NO_PIXELS`): every scissor is empty while it is on,
-    // so the title's draws run their vertex and mesh programs and shade no pixel: a phase's frame time
-    // against the next one's is what the pixels cost the card. For timing only.
-    #[cfg(feature = "diagnostics")]
-    if crate::ab::pick("LEONIDA_EXP_NO_PIXELS").unwrap_or(false) {
-        SCISSOR_TOTALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let empty = vec![RECT::default(); rects.len().max(1)];
-        // SAFETY: an open list.
-        unsafe { list.list.RSSetScissorRects(&empty) };
-        return;
-    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }
