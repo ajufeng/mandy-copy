@@ -16,8 +16,9 @@ Standard library only (`tools/leonida_launcher.py`).
 ## Pages
 
 - **Play**: PLAY runs `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\play-d3d12.ps1 -Game <folder>
-  -Data <folder>` plus the switches chosen in Settings (on Linux `scripts/play-linux.sh <folder>/game_scarlett_master.exe`,
-  with `--series-x` if chosen). The script's output goes into the log box. The state line reads a few of the script's
+  -Data <folder>` plus the switches and custom launch parameters chosen in Settings (on Linux
+  `scripts/play-linux.sh <folder>/game_scarlett_master.exe`, with `--series-x` if chosen).
+  The script's output goes into the log box. The state line reads a few of the script's
   own messages: Starting, Building the runtime, Preparing shaders, Running, Exited with code N (a guess from the text;
   the log is the truth). Only one thing runs at a time: while it runs PLAY is replaced by Stop, which, after a
   confirmation, ends the process and everything it started (`taskkill /T /F`; on Linux the process group).
@@ -48,8 +49,24 @@ Standard library only (`tools/leonida_launcher.py`).
 
 ## Settings file
 
-`%APPDATA%\Leonida\launcher.json` (Linux: `~/.config/leonida/launcher.json`), written when you press Save or close the
-window. Unknown or mistyped keys are ignored.
+`%APPDATA%\Leonida\launcher.json` (Linux: `~/.config/leonida/launcher.json`), written when you press Save or when PLAY
+starts the launch script. Unknown or mistyped keys are ignored.
+
+### Custom launch parameters
+
+In the Windows desktop launcher, open **Settings → Custom launch parameters**, enter script switches such as
+`-Fullscreen -Lowest 1080`, and click **Save**. PLAY uses the current text. Put spaces between switches and values,
+and use single or double quotes around values with spaces, for example `-PcGlyphs "C:\My Pictures\Glyphs"`.
+Backslashes are literal. Use the full switch names from [`scripts/play-d3d12.ps1`](../scripts/play-d3d12.ps1).
+
+Use the folder pickers for `-Game` and `-Data`. The launcher manages `-Chosen` and accepts switches and single values
+in the custom field. PowerShell's `-More` hashtable requires starting the script directly.
+Each switch can be set once across the field and the other Settings controls. For example, select the default
+Resolution before using `-Lowest`. Clear the field and click **Save** to remove the custom parameters.
+
+On the first PLAY, explicitly typed custom switches take precedence over their saved F1 settings. On later starts,
+adding, changing, or removing a switch takes precedence for that setting. An unchanged switch leaves the latest
+F1 choice in effect. A `-DryRun` previews those choices and leaves the previous launch's switch history in place.
 
 ## Tests
 

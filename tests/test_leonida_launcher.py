@@ -5,6 +5,9 @@
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -24,7 +27,9 @@ class SettingsTests(unittest.TestCase):
     def test_round_trip_and_line_endings(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "sub", "launcher.json")
-            launcher.save_settings(settings(dlss=False, resolution="1080", data_dir="E:/d"), path)
+            custom = r'-Fullscreen -PcGlyphs "C:\My Pictures\Glyphs"'
+            launcher.save_settings(settings(dlss=False, resolution="1080", data_dir="E:/d",
+                                            custom_launch_parameters=custom), path)
             with open(path, "rb") as f:
                 raw = f.read()
             self.assertNotIn(b"\r", raw)
@@ -32,6 +37,11 @@ class SettingsTests(unittest.TestCase):
             loaded = launcher.load_settings(path)
             self.assertFalse(loaded["dlss"])
             self.assertEqual((loaded["resolution"], loaded["data_dir"]), ("1080", "E:/d"))
+            self.assertEqual(loaded["custom_launch_parameters"], custom)
+
+    def test_old_or_mistyped_custom_parameters_default_to_empty(self):
+        for data in ({}, {"custom_launch_parameters": ["-Fullscreen"]}):
+            self.assertEqual(launcher.normalise(data)["custom_launch_parameters"], "")
 
     def test_missing_or_broken_file_gives_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -129,6 +139,12 @@ class CommandTests(unittest.TestCase):
         self.assertIn("$Game", text)
         self.assertIn("$Data", text)
 
+    def test_custom_switch_catalog_matches_the_scripts_scalar_parameters(self):
+        text = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
+        declaration = text.split("\nparam(\n", 1)[1].split("\n)", 1)[0]
+        scalars = set(re.findall(r"\[(?:switch|string|int)\]\$(\w+)", declaration))
+        self.assertEqual(set(launcher.CUSTOM_NAMES.values()), scalars - {"Game", "Data", "Chosen"})
+
     def test_precompile_all_only_with_the_precompile(self):
         defaults = launcher.normalise({})
         self.assertTrue(defaults["precompile_all"])
@@ -144,6 +160,91 @@ class CommandTests(unittest.TestCase):
                                         windows=False)
         self.assertEqual(command, ["sh", os.path.join("/r", "scripts", "play-linux.sh"),
                                    os.path.join("/g", launcher.EXPECTED_EXE), "--series-x"])
+
+    def test_desktop_windows_custom_parameters_preserve_argument_boundaries(self):
+        custom = r"""-fullscreen -PcGlyphs "C:\My Pictures\O'Brien & $(name)\" -Adapter '#1'"""
+        configured = settings(data_dir="E:/my data", log=True, custom_launch_parameters=custom)
+        command, args = launcher.desktop_play_command(configured, repo="R", windows=True)
+        self.assertEqual(args, ["-Log", "-Fullscreen", "-PcGlyphs",
+                                "C:\\My Pictures\\O'Brien & $(name)\\", "-Adapter", "#1"])
+        self.assertEqual(command[6:], ["-Game", configured["game_dir"], "-Data", "E:/my data",
+                                       "-Chosen", "Adapter,Fullscreen,PcGlyphs", *args])
+        self.assertEqual(launcher.play_command(configured, repo="R", windows=True)[6:],
+                         ["-Game", configured["game_dir"], "-Data", "E:/my data", "-Log"])
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
+    def test_desktop_custom_parameters_bind_in_the_windows_script(self):
+        with tempfile.TemporaryDirectory(prefix="leonida launcher ") as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            runtime_scripts = root / "d3d12" / "scripts"
+            game = root / "synthetic title"
+            glyphs = root / "O'Brien & $(literal)"
+            for folder in (scripts, runtime_scripts, game, glyphs):
+                folder.mkdir(parents=True)
+            shutil.copyfile(ROOT / "scripts" / "play-d3d12.ps1", scripts / "play-d3d12.ps1")
+            (game / launcher.EXPECTED_EXE).touch()
+            (runtime_scripts / "play-nvidia.ps1").write_text(
+                "param([string]$PcGlyphs, [string]$Adapter, [string[]]$Typed)\n"
+                "@{ glyphs = $PcGlyphs; adapter = $Adapter; typed = $Typed } | ConvertTo-Json -Compress\n",
+                encoding="utf-8", newline="\n",
+            )
+            configured = settings(game_dir=str(game), data_dir=str(root / "my data"),
+                                  custom_launch_parameters=f'-DryRun -PcGlyphs "{glyphs}\\\\" -Adapter #1')
+            command, history = launcher.desktop_play_command(configured, repo=tmp, windows=True)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True)
+            received = json.loads(result.stdout)
+            self.assertEqual(Path(received["glyphs"]), glyphs)
+            self.assertEqual(received["adapter"], "#1")
+            self.assertEqual(received["typed"], ["Adapter", "DryRun", "PcGlyphs"])
+            self.assertIsNone(history)
+
+    def test_desktop_custom_parameters_participate_in_preset_precedence(self):
+        configured = settings(custom_launch_parameters="-Fullscreen -Lowest 720 -MotionBlur",
+                              last_switches=json.dumps(["-Capture", "-Fullscreen", "-Lowest", "1080"]))
+        command, args = launcher.desktop_play_command(configured, windows=True)
+        self.assertEqual(command[command.index("-Chosen") + 1], "Capture,Lowest,MotionBlur")
+        configured["last_switches"] = json.dumps(args)
+        command, _ = launcher.desktop_play_command(configured, windows=True)
+        self.assertEqual(command[command.index("-Chosen") + 1], "none")
+        configured["custom_launch_parameters"] = "-MotionBlur"
+        command, _ = launcher.desktop_play_command(configured, windows=True)
+        self.assertEqual(command[command.index("-Chosen") + 1], "Fullscreen,Lowest")
+
+    def test_desktop_refuses_invalid_custom_parameters(self):
+        for custom, error in (
+            ('-PcGlyphs "C:\\My Pictures', "No closing quotation"),
+            ("-Lowest", "-Lowest needs a value"),
+            ("-Lowest -Fullscreen", "-Lowest needs a value"),
+            ("-Lowest 2160", "-Lowest"),
+            ("-FrameGen 7", "-FrameGen"),
+            ("-Aspect 16:9;", "-Aspect"),
+            ("-Fullscreen $false", "Expected a switch"),
+            ("-Fullscreen ; exit", "Expected a switch"),
+            ("-Fullscreen\n-DryRun", "single line"),
+            ("-Game C:\\other", "-Game"),
+            ("-Data C:\\other", "-Data"),
+            ("-Chosen none", "-Chosen"),
+            ("-More arbitrary", "-More"),
+            ("-Command exit", "-Command"),
+            ("-Full", "-Full"),
+            ("-FullScreen -fullscreen", "already"),
+            ("-Capture", "already"),
+            ("-Lowest 1080 -Dlss balanced", "cannot be combined"),
+            ("-SeriesS -SeriesX", "cannot be combined"),
+        ):
+            with self.subTest(custom=custom), self.assertRaisesRegex(ValueError, error):
+                launcher.desktop_play_command(settings(custom_launch_parameters=custom, capture=True), windows=True)
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            launcher.desktop_play_command(settings(resolution="1080", custom_launch_parameters="-Lowest 720"),
+                                          windows=True)
+
+    def test_desktop_linux_uses_the_script_own_options(self):
+        configured = settings(game_dir="/g", series_x=True, custom_launch_parameters="-Fullscreen")
+        command, history = launcher.desktop_play_command(configured, repo="/r", windows=False)
+        self.assertEqual(command, ["sh", os.path.join("/r", "scripts", "play-linux.sh"),
+                                   os.path.join("/g", launcher.EXPECTED_EXE), "--series-x"])
+        self.assertIsNone(history)
 
     def test_no_game_folder_is_refused(self):
         with self.assertRaises(ValueError):

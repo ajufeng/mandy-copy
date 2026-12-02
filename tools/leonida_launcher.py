@@ -22,6 +22,7 @@ import json
 import os
 import queue
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -66,7 +67,8 @@ DEFAULTS: dict = {
     "aspect": "",            # -Aspect <shape>, empty = 16:9
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
-    "last_switches": "",     # switch_args at the last PLAY, as JSON: only the ones changed since are -Chosen
+    "custom_launch_parameters": "",
+    "last_switches": "",     # switches at the last PLAY, as JSON: only the ones changed since are -Chosen
     "background": "",        # the picture behind PLAY in launcher/; "" = background.* in config_dir()
     "check_updates": True,   # at start: is the clone behind its upstream (git fetch)
 }
@@ -138,6 +140,26 @@ def mods_dir_of(settings: dict) -> str:
 
 # ---------------------------------------------------------------- the command line
 
+# The named switches and scalar values accepted by Windows PowerShell's -File invocation of play-d3d12.ps1.
+# The launcher owns Game, Data and Chosen, and -File cannot bind the More hashtable from a string.
+CUSTOM_FLAGS = (
+    "SeriesX", "SeriesS", "Quality", "NoFrameGen", "MotionBlur", "FsrFrameGen", "Fullscreen", "Rebuild",
+    "SmoothMotion", "NoSmoothMotion", "NoDlss", "RayTracing", "HardwareRT", "Capture", "NoPrecompile",
+    "PrecompileAll", "Log", "DryRun", "PrecompileUsed",
+)
+CUSTOM_CHOICES = {
+    "Resolution": RESOLUTIONS[1:], "Lowest": ("1440", "1080", "720", "540", "480"),
+    "Dlss": DLSS_MODES[1:], "FrameGen": tuple(map(str, FRAME_GEN)), "PresentScale": PRESENT_SCALES[1:],
+}
+CUSTOM_PATTERNS = {"Aspect": ASPECT, "Adapter": ADAPTER}
+CUSTOM_NAMES = {f"-{name.lower()}": name for name in (*CUSTOM_FLAGS, *CUSTOM_CHOICES, *CUSTOM_PATTERNS, "PcGlyphs")}
+EXCLUSIVE_SWITCHES = (
+    ("SeriesX", "SeriesS"), ("Resolution", "Lowest", "Dlss"), ("Dlss", "NoDlss"),
+    ("RayTracing", "HardwareRT"), ("SmoothMotion", "NoSmoothMotion"), ("FrameGen", "NoFrameGen"),
+    ("FrameGen", "FsrFrameGen"), ("NoPrecompile", "PrecompileAll", "PrecompileUsed"),
+)
+
+
 def switch_args(settings: dict) -> list[str]:
     """The PowerShell switches the options stand for (scripts/play-d3d12.ps1)."""
     args: list[str] = []
@@ -188,16 +210,16 @@ def switch_values(args: list[str]) -> dict:
     return values
 
 
-def chosen_switches(args: list[str], last: str) -> list[str]:
+def chosen_switches(args: list[str], last: str, *, first_play: list[str] | None = None) -> list[str]:
     """The switches whose value changed since the last PLAY (`last`: its switch_args as JSON), sorted: those were
     chosen now and win over the F1 menu's saved values (scripts/play-d3d12.ps1 -Chosen); the others the launcher
-    passes at every start leave the menu's standing. None at the first PLAY, which has nothing to compare with."""
+    passes at every start leave the menu's standing. On the first PLAY only explicitly typed switches count."""
     try:
         before = json.loads(last) if last else None
     except json.JSONDecodeError:
         before = None
     if not isinstance(before, list):
-        return []
+        return sorted(switch_values(first_play or []))
     now, then = switch_values(args), switch_values([a for a in before if isinstance(a, str)])
     return sorted(k for k in now.keys() | then.keys() if now.get(k) != then.get(k))
 
@@ -221,6 +243,57 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chos
     if settings["series_x"]:
         command.append("--series-x")
     return command
+
+
+def custom_switch_args(parameters: str, settings_args: list[str]) -> list[str]:
+    """Split the desktop field into validated script arguments, preserving literal Windows backslashes."""
+    if any(char in parameters for char in "\r\n\0"):
+        raise ValueError("Enter custom launch parameters on a single line.")
+    lexer = shlex.shlex(parameters, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = lexer.escape = ""
+    tokens = iter(lexer)
+    args: list[str] = []
+    used = set(switch_values(settings_args))
+    for token in tokens:
+        if not re.fullmatch(r"-[A-Za-z]+", token):
+            raise ValueError(f"Expected a switch in custom launch parameters, got {token!r}.")
+        name = CUSTOM_NAMES.get(token.lower())
+        if name is None:
+            raise ValueError(f"{token} is unavailable in custom launch parameters.")
+        if name in used:
+            raise ValueError(f"-{name} is already set in Settings or in custom launch parameters.")
+        used.add(name)
+        for group in EXCLUSIVE_SWITCHES:
+            if name in group and len(used.intersection(group)) > 1:
+                other = next(s for s in group if s != name and s in used)
+                raise ValueError(f"-{name} cannot be combined with -{other}.")
+        args.append("-" + name)
+        if name in CUSTOM_FLAGS:
+            continue
+        value = next(tokens, "")
+        if not value.strip() or value.startswith("-"):
+            raise ValueError(f"-{name} needs a value.")
+        if name in CUSTOM_CHOICES and value.lower() not in CUSTOM_CHOICES[name]:
+            raise ValueError(f"-{name} accepts {', '.join(CUSTOM_CHOICES[name])}.")
+        if name in CUSTOM_PATTERNS and not CUSTOM_PATTERNS[name].fullmatch(value.lower()):
+            raise ValueError(f"Invalid value for -{name}: {value!r}.")
+        args.append(value)
+    return args
+
+
+def desktop_play_command(settings: dict, repo: str = REPO,
+                         windows: bool = WINDOWS) -> tuple[list[str], list[str] | None]:
+    """Build the desktop Play command and any Windows switch history to save after starting it."""
+    if not windows:
+        return play_command(settings, repo, windows), None
+    built_in = switch_args(settings)
+    custom = custom_switch_args(settings["custom_launch_parameters"], built_in)
+    args = built_in + custom
+    chosen = chosen_switches(args, settings["last_switches"], first_play=custom)
+    command = play_command(settings, repo, windows, chosen=chosen) + custom
+    # The script prints its proposed F1 changes during a dry run and leaves them unapplied.
+    return command, None if "-DryRun" in custom else args
 
 
 def tool_command(name: str, repo: str = REPO, windows: bool = WINDOWS) -> list[str]:
@@ -719,17 +792,16 @@ def run_gui() -> int:
                                        "Choose the folder of your own copy in Settings.")
                 self.show("Settings")
                 return
-            args = switch_args(self.settings)
             try:
-                command = play_command(self.settings, chosen=chosen_switches(args, self.settings["last_switches"]))
+                command, args = desktop_play_command(self.settings)
             except ValueError as exc:
-                messagebox.showwarning("Play", str(exc))
+                self.show("Settings")
+                messagebox.showwarning("Custom launch parameters", str(exc))
                 return
             self.run(command, "the game", "Starting")
-            # The options this start passed, for the next one to tell a changed option from one passed again; only
-            # once it started, so a start that failed leaves a change to count as one the next time.
             if self.process is not None:
-                self.settings["last_switches"] = json.dumps(args)
+                if args is not None:
+                    self.settings["last_switches"] = json.dumps(args)
                 try:
                     save_settings(self.settings)
                 except OSError:
@@ -845,8 +917,19 @@ def run_gui() -> int:
         def build_settings(self):
             page = self.pages["Settings"]
             page.columnconfigure(0, weight=1)
-            inner = ttk.Frame(page, padding=(28, 22))
-            inner.grid(row=0, column=0, sticky="nsew")
+            page.rowconfigure(0, weight=1)
+            canvas = tk.Canvas(page, bg=BG, highlightthickness=0)
+            scroll = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+            canvas.configure(yscrollcommand=scroll.set)
+            canvas.grid(row=0, column=0, sticky="nsew")
+            scroll.grid(row=0, column=1, sticky="ns")
+            inner = ttk.Frame(canvas, padding=(28, 22))
+            window = canvas.create_window(0, 0, window=inner, anchor="nw")
+            canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+            inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox(window)))
+            if WINDOWS:
+                self.root.bind("<MouseWheel>", lambda event: self.current == "Settings" and
+                               canvas.yview_scroll(-int(event.delta / 120), "units"), add="+")
             inner.columnconfigure(1, weight=1)
             ttk.Label(inner, text="Settings", font=("Segoe UI", 20, "bold")).grid(row=0, column=0, columnspan=3,
                                                                                     sticky="w")
@@ -858,8 +941,16 @@ def run_gui() -> int:
             self.folder_row(inner, 4, "Data folder", "data_dir",
                             "Shader caches and saves. Empty: the default (%LOCALAPPDATA%\\Leonida\\d3d12).")
             self.folder_row(inner, 6, "Mods folder", "mods_dir", "Empty: the mods folder of this repository.")
+            if WINDOWS:
+                ttk.Label(inner, text="Custom launch parameters").grid(row=8, column=0, sticky="w", pady=(10, 0))
+                custom = tk.StringVar(value=self.settings["custom_launch_parameters"])
+                self.vars["custom_launch_parameters"] = custom
+                ttk.Entry(inner, textvariable=custom).grid(row=8, column=1, columnspan=2, sticky="ew", padx=8,
+                                                           pady=(10, 0))
+                ttk.Label(inner, text="Example: -Fullscreen -Lowest 1080. Quote values that contain spaces.",
+                          style="Muted.TLabel", wraplength=450).grid(row=9, column=1, columnspan=2, sticky="w", padx=8)
             options = ttk.LabelFrame(inner, text="Options (the switches of scripts\\play-d3d12.ps1)", padding=12)
-            options.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(20, 0))
+            options.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(20, 0))
             options.columnconfigure(0, weight=1)
             options.columnconfigure(1, weight=1)
             checks = (("dlss", "DLSS (off = -NoDlss: the picture is stretched)"),
@@ -900,10 +991,10 @@ def run_gui() -> int:
             if not WINDOWS:
                 ttk.Label(inner, text="On Linux the launcher starts scripts/play-linux.sh, which takes the "
                           "game folder and the Series X profile; the other options are for Windows.",
-                          style="Muted.TLabel", wraplength=720).grid(row=9, column=0, columnspan=3, sticky="w",
+                          style="Muted.TLabel", wraplength=720).grid(row=11, column=0, columnspan=3, sticky="w",
                                                                      pady=(10, 0))
-            buttons = ttk.Frame(inner)
-            buttons.grid(row=10, column=0, columnspan=3, sticky="w", pady=(18, 0))
+            buttons = ttk.Frame(page, padding=(28, 10))
+            buttons.grid(row=1, column=0, columnspan=2, sticky="ew")
             ttk.Button(buttons, text="Save", command=self.save).pack(side="left")
             self.saved_var = tk.StringVar()
             ttk.Label(buttons, textvariable=self.saved_var, style="Muted.TLabel").pack(side="left", padx=12)
@@ -934,8 +1025,13 @@ def run_gui() -> int:
         def save(self):
             self.collect_settings()
             try:
+                if WINDOWS:
+                    custom_switch_args(self.settings["custom_launch_parameters"], switch_args(self.settings))
                 save_settings(self.settings)
                 self.saved_var.set("Saved to " + config_path())
+            except ValueError as exc:
+                self.saved_var.set("")
+                messagebox.showwarning("Custom launch parameters", str(exc))
             except OSError as exc:
                 self.saved_var.set(f"Could not save: {exc}")
             self.refresh_hint()
