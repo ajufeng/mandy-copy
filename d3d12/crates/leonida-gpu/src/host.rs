@@ -1493,7 +1493,14 @@ fn create() -> windows::core::Result<Host> {
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             crate::tdr::log();
         } else {
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            // The high-performance adapter first: on a hybrid-graphics laptop
+            // `D3D12CreateDevice(None, ...)` picks adapter 0 (the integrated
+            // GPU), leaving the discrete card idle and hitting GPU hangs.
+            if high_performance_adapter().is_none_or(|adapter| {
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_err()
+            }) {
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            }
             // Whether a GPU hang ends the run or freezes the PC (#1054).
             crate::tdr::log();
         }
@@ -1565,7 +1572,18 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        tracing::info!("host D3D12 device ready");
+        if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            tracing::info!(
+                adapter = %name,
+                vendor = format_args!("{:#x}", desc.VendorId),
+                memory_mb = desc.DedicatedVideoMemory / (1024 * 1024),
+                "host D3D12 device ready"
+            );
+        } else {
+            tracing::info!("host D3D12 device ready");
+        }
         Ok(Host {
             relay_copying: OnceLock::new(),
             device,
@@ -1641,6 +1659,23 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
             "LEONIDA_ADAPTER names no hardware card; Windows' default card is used"
         );
         None
+    }
+}
+
+/// The high-performance hardware adapter (`DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`),
+/// so hybrid-graphics laptops use their discrete GPU instead of adapter 0's
+/// integrated graphics when `LEONIDA_ADAPTER` is unset.
+fn high_performance_adapter() -> Option<IDXGIAdapter1> {
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        let adapter: IDXGIAdapter1 =
+            factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok()?;
+        let desc = adapter.GetDesc1().ok()?;
+        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            return None;
+        }
+        Some(adapter)
     }
 }
 

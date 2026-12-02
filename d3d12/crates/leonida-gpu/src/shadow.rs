@@ -1290,7 +1290,7 @@ impl Beside {
         let Some(left) = &self.0 else {
             return;
         };
-        if *left.0.lock().unwrap_or_else(|e| e.into_inner()) == 0 {
+        if left.0.load(Ordering::Acquire) == 0 {
             return;
         }
         wide_help(workers(), left);
@@ -2292,13 +2292,13 @@ fn wide(jobs: Vec<Job>) {
 
 /// What is left of jobs given to the kept threads ([`wide_queue`]): how
 /// many, and the word that none is.
-type Left = Arc<(Mutex<usize>, std::sync::Condvar)>;
+type Left = Arc<(std::sync::atomic::AtomicUsize, Mutex<()>, std::sync::Condvar)>;
 
 /// The first half of [`wide`]: `jobs` queued, each counting itself done in
 /// what is returned, and kept threads woken for `others` of them (no more
 /// of them than work now: `wide_half`).
 fn wide_queue(workers: &'static Workers, jobs: Vec<Job>, others: usize) -> Left {
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new((std::sync::atomic::AtomicUsize::new(jobs.len()), Mutex::new(()), std::sync::Condvar::new()));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
@@ -2306,10 +2306,9 @@ fn wide_queue(workers: &'static Workers, jobs: Vec<Job>, others: usize) -> Left 
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if left.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _guard = left.1.lock().unwrap_or_else(|e| e.into_inner());
+                    left.2.notify_all();
                 }
             }));
         }
@@ -2338,10 +2337,12 @@ fn wide_help(workers: &'static Workers, left: &Left) {
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    spin(|| left.0.load(Ordering::Acquire) == 0);
+    if left.0.load(Ordering::Acquire) > 0 {
+        let mut guard = left.1.lock().unwrap_or_else(|e| e.into_inner());
+        while left.0.load(Ordering::Acquire) > 0 {
+            guard = left.2.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -2355,19 +2356,35 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
+    // Keep the first `threads * 2` items one-at-a-time so heavy leading items
+    // (e.g. textures in `refresh_spans`) stay balanced, then hand out chunks of
+    // 16 to cut atomic contention across thousands of tiny buffer spans.
+    let single_prefix = threads * 2;
+    let chunk = if n > single_prefix + 16 { 16 } else { 1 };
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    let cur = next.load(Ordering::Relaxed);
+                    if cur >= n {
                         break;
                     }
-                    work(i);
+                    let step = if cur < single_prefix { 1 } else { chunk };
+                    let start = next.fetch_add(step, Ordering::Relaxed);
+                    if start >= n {
+                        break;
+                    }
+                    let end = (start + step).min(n);
+                    for i in start..end {
+                        work(i);
+                    }
                 }
             }) as Job
         })

@@ -86,7 +86,7 @@ param(
     [ValidatePattern('^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$')][string]$Aspect,
     [ValidateSet('fit', 'stretch')][string]$PresentScale,
     [string]$Adapter,
-    [ValidateSet('diag', 'release')][string]$Build = 'diag',
+    [ValidateSet('diag', 'play', 'release')][string]$Build = 'diag',
     [string]$DlssDir,
     [string]$StreamlineDir,
     [switch]$NoPrecompile,

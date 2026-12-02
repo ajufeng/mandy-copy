@@ -65,6 +65,7 @@ param(
     [string]$Aspect = '',
     [ValidateSet('', 'fit', 'stretch')][string]$PresentScale = '',
     [string]$Adapter = '',
+    [ValidateSet('diag', 'play', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{},
     [switch]$Rebuild,
     [switch]$SmoothMotion,
@@ -87,7 +88,7 @@ param(
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 $runtime = Join-Path $repo "d3d12"
-$exe = Join-Path $runtime "target\diag\leonida.exe"
+$exe = Join-Path $runtime "target\$Build\leonida.exe"
 $title = Join-Path $Game "game_scarlett_master.exe"
 if (-not (Test-Path $title)) { throw "missing: $title" }
 if (-not $DryRun -and ($Rebuild -or -not (Test-Path $exe))) {
@@ -102,7 +103,7 @@ $env:LEONIDA_DATA_DIR = Join-Path $Data "data"
 
 # Leonida: Smooth Motion only with -SmoothMotion (it was the default for one start, which the title did not
 # survive; -NoSmoothMotion is kept and means the same as leaving -SmoothMotion out).
-$launch = @{ Exe = $title; Build = 'diag'; NoSmoothMotion = (-not $SmoothMotion); More = $More }
+$launch = @{ Exe = $title; Build = $Build; NoSmoothMotion = (-not $SmoothMotion); More = $More }
 # Leonida: the Series X profile is the default (the user's call: 1080p-1440p as on the bigger consoles).
 if (-not $SeriesS) {
     $launch.SeriesX = $true
