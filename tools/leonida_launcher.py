@@ -68,7 +68,7 @@ DEFAULTS: dict = {
     "present_scale": "",     # -PresentScale, with -Aspect; empty = the script's default (fit)
     "adapter": "",           # -Adapter <part of the card's name, or #index>
     "custom_launch_parameters": "",
-    "last_switches": "",     # switches at the last PLAY, as JSON: only the ones changed since are -Chosen
+    "last_switches": "",     # switches applied at the last PLAY, as JSON: only changes are -Chosen
     "background": "",        # the picture behind PLAY in launcher/; "" = background.* in config_dir()
     "check_updates": True,   # at start: is the clone behind its upstream (git fetch)
 }
@@ -309,6 +309,11 @@ def tool_command(name: str, repo: str = REPO, windows: bool = WINDOWS) -> list[s
     raise ValueError(f"unknown tool {name}")
 
 
+def launch_settings_applied(line: str) -> bool:
+    """The Windows script prints the Series summary after applying the F1 settings."""
+    return line.strip().startswith(("Series X, ", "Series S, ")) and line.rstrip().endswith("F1 in the game: settings.")
+
+
 def state_for_line(state: str, line: str) -> str:
     """The state shown after a line of output (a heuristic over the scripts' own messages)."""
     text = line.strip()
@@ -318,7 +323,7 @@ def state_for_line(state: str, line: str) -> str:
         return "Preparing shaders"
     if state == "Preparing shaders" and text and not line.startswith(" "):
         return "Running"
-    if text.startswith("Series ") and "F1 in the game" in text:
+    if launch_settings_applied(text):
         return "Running" if state != "Starting" else state
     return state
 
@@ -588,6 +593,7 @@ def run_gui() -> int:
             self.root = root
             self.settings = load_settings()
             self.process: subprocess.Popen | None = None
+            self.pending_switches: list[str] | None = None
             self.what = ""
             self.lines: queue.Queue = queue.Queue()
             self.state = "Ready"
@@ -800,12 +806,14 @@ def run_gui() -> int:
                 return
             self.run(command, "the game", "Starting")
             if self.process is not None:
-                if args is not None:
-                    self.settings["last_switches"] = json.dumps(args)
-                try:
-                    save_settings(self.settings)
-                except OSError:
-                    pass
+                self.pending_switches = args
+                self.save_play_settings()
+
+        def save_play_settings(self):
+            try:
+                save_settings(self.settings)
+            except OSError:
+                pass
 
         def run(self, command, what, state):
             if self.process is not None:
@@ -847,6 +855,10 @@ def run_gui() -> int:
                     if kind == "line":
                         self.append(value)
                         if self.what == "the game":
+                            if self.pending_switches is not None and launch_settings_applied(value):
+                                self.settings["last_switches"] = json.dumps(self.pending_switches)
+                                self.pending_switches = None
+                                self.save_play_settings()
                             self.set_state(state_for_line(self.state, value))
                     else:
                         self.append(f"\nExited with code {value}.\n")
@@ -854,6 +866,7 @@ def run_gui() -> int:
                         if self.what == "the update":
                             self.check_updates(fetch=False)
                         self.process = None
+                        self.pending_switches = None
                         self.play_button.state(["!disabled"])
                         self.hero.itemconfigure(self.hero_window, window=self.play_button)
                         self.refresh_hint()

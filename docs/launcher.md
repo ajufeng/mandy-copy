@@ -66,7 +66,9 @@ Resolution before using `-Lowest`. Clear the field and click **Save** to remove 
 
 On the first PLAY, explicitly typed custom switches take precedence over their saved F1 settings. On later starts,
 adding, changing, or removing a switch takes precedence for that setting. An unchanged switch leaves the latest
-F1 choice in effect. A `-DryRun` previews those choices and leaves the previous launch's switch history in place.
+F1 choice in effect. The launcher records the switches after the script applies the F1 settings. A failed start
+before that point can be retried with the same overrides. A `-DryRun` previews those choices and keeps the previous
+launch's switch history.
 
 ## Tests
 

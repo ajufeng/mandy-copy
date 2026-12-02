@@ -121,7 +121,7 @@ if ($PSBoundParameters.ContainsKey('PrecompileAll')) { $launch.PrecompileAll = $
 if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Lowest) { $launch.Lowest = $Lowest }
 if ($Adapter) { $launch.Adapter = $Adapter }
-if ($PcGlyphs) { $launch.PcGlyphs = (Resolve-Path $PcGlyphs).Path }
+if ($PcGlyphs) { $launch.PcGlyphs = (Resolve-Path -LiteralPath $PcGlyphs).Path }
 # The switches typed here, by play-nvidia.ps1's names: those win over the F1 menu's saved values, while the Series X
 # default and its -Lowest 1080 above, which nobody typed, leave the menu's choice standing.
 # Launcher.bat names those it changed (-Chosen); a start by hand counts the switches typed.

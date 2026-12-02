@@ -1,7 +1,8 @@
-"""tools/leonida_launcher.py: settings, the command line and the mod list (no display, no game data).
+"""tools/leonida_launcher.py: settings, the command line and the mod list (no game data).
 
     python -I tests/test_leonida_launcher.py -v
 """
+import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -179,7 +182,7 @@ class CommandTests(unittest.TestCase):
             scripts = root / "scripts"
             runtime_scripts = root / "d3d12" / "scripts"
             game = root / "synthetic title"
-            glyphs = root / "O'Brien & $(literal)"
+            glyphs = root / "O'Brien & $(literal) [original]"
             for folder in (scripts, runtime_scripts, game, glyphs):
                 folder.mkdir(parents=True)
             shutil.copyfile(ROOT / "scripts" / "play-d3d12.ps1", scripts / "play-d3d12.ps1")
@@ -268,6 +271,56 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(state, want, line)
         self.assertEqual(launcher.state_for_line("Starting", "Building the layer (a few minutes) ...\n"),
                          "Building the runtime")
+
+
+@unittest.skipUnless(os.name == "nt", "Windows desktop launcher")
+class PlayHistoryTests(unittest.TestCase):
+    def test_retry_keeps_overrides_until_the_script_applies_them(self):
+        try:
+            import tkinter as tk
+            root = tk.Tk()
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"Tkinter unavailable: {exc}")
+        except tk.TclError as exc:
+            self.skipTest(f"Display unavailable: {exc}")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+
+        def process(output, code):
+            return SimpleNamespace(stdout=io.BytesIO(output), wait=lambda: code)
+
+        def inline_thread(*, target, args=(), daemon):
+            return SimpleNamespace(start=lambda: target(*args))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            configured = settings(check_updates=False, data_dir=tmp, mods_dir=tmp, last_switches="[]",
+                                  custom_launch_parameters="-Fullscreen")
+            saved = []
+            outputs = [process(b"Glyph directory missing\n", 1),
+                       process(b"Series X, native output. F1 in the game: settings.\n", 23)]
+            with (
+                patch.object(tk, "Tk", return_value=root),
+                patch.object(root, "protocol") as protocol,
+                patch.object(root, "mainloop"),
+                patch.object(launcher, "load_settings", return_value=configured),
+                patch.object(launcher, "save_settings", side_effect=lambda data: saved.append(data["last_switches"])),
+                patch.object(launcher, "newest_picture", return_value=None),
+                patch.object(launcher, "game_exe_present", return_value=True),
+                patch.object(launcher, "spawn", side_effect=outputs) as spawn,
+                patch.object(launcher.threading, "Thread", side_effect=inline_thread),
+            ):
+                launcher.run_gui()
+                app = protocol.call_args.args[1].__self__
+                app.play()
+                app.pump()
+                self.assertEqual(saved[-1], "[]")
+                app.play()
+                app.pump()
+                for call in spawn.call_args_list:
+                    command = call.args[0]
+                    self.assertEqual(command[command.index("-Chosen") + 1], "Fullscreen")
+                self.assertEqual(json.loads(saved[-1]), ["-Fullscreen"])
+                self.assertEqual(app.state, "Exited with code 23")
 
 
 class ModsAndPicturesTests(unittest.TestCase):
