@@ -11,16 +11,16 @@
 # -NoSmoothMotion  run target\<build>\leonida.exe itself. By default a copy named leonida_sm.exe is started instead,
 #                  so a Smooth Motion profile set for that exe in the NVIDIA App applies every time.
 # -NoDlss          no DLSS: the picture is stretched (fast, softer)
-# -SeriesX         the Series X profile instead (much slower). Without -Dlss or -FrameGen the title's own upscaler
-#                  makes its 3840x2160 output, as before.
+# -SeriesX         the Series X profile instead (much slower). The title's own upscaler makes its 3840x2160 output
+#                  by default.
 # -Dlss            DLSS makes the output, from a render height by mode: quality (2/3 of the output's lines: 1440 on
 #                  Series X, the game's own 720 on Series S), balanced (0.6: 1296), performance (1/2: 1080) or ultra
 #                  (1/3: 720). On Series X the title is made to upscale through FidelityFX as on Series S
 #                  (LEONIDA_FSR_UPSCALER), which is where DLSS takes over.
 # -FrameGen        DLSS frame generation: 2 (twice the frames shown), up to 6 where the card does more (RTX 40: 2).
-#                  It takes depth and motion vectors from the DLSS upscale, so on Series X it turns -Dlss quality on
-#                  unless a mode is given; with -Resolution, from the G-buffer pass, and it is then on (2) by
-#                  default on RTX 40 and 50 cards when its files are here.
+#                  It uses depth and motion vectors from the upscale or the G-buffer. On Series X it keeps the
+#                  title's own upscaler by default. With -Resolution or -Lowest it defaults to 2 on RTX 40 and 50
+#                  cards when the Streamline files are here and ray tracing is off.
 # -NoFrameGen      no DLSS frame generation (Smooth Motion instead, if the NVIDIA App has it on for leonida_sm.exe)
 # -MotionBlur      the title's own motion blur, left out by default: it blurs by the movement of one frame, so at
 #                  this port's frame rate its smears are twice as long as at 30 and break into blocks on camera turns
@@ -706,18 +706,20 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
 }
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)
 # can stand in for its FidelityFX upscale instead, which the title is then made to use (LEONIDA_FSR_UPSCALER, the
-# loader's hooks.rs): only when -Dlss asks for it, because that path lights nothing yet (the world is black with
-# the HUD over it, 2026-11-27). Frame generation alone keeps the title's own upscaler: its depth and motion
-# vectors are the G-buffer pass's (leonida-gpu's fg.rs, LEONIDA_FG_GBUFFER).
+# loader's hooks.rs). A launch option or a saved F1 choice can request this experimental path.
+# Frame generation alone keeps the title's own upscaler. It uses G-buffer depth and motion vectors (fg.rs,
+# LEONIDA_FG_GBUFFER).
 if ($console -eq 'series-x') {
-    if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $Dlss -and -not $More.ContainsKey('LEONIDA_UPSCALE')) {
-        # Asked for by -FrameGen alone ($wantDlss above), not by -Dlss: the title's own upscaler stays.
+    if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $Dlss -and
+        $menu['LEONIDA_UPSCALE'] -ne 'dlss' -and -not $More.ContainsKey('LEONIDA_UPSCALE')) {
+        # Frame generation alone keeps the title's upscaler. A saved F1 choice can request DLSS.
         $settings.Remove('LEONIDA_UPSCALE')
         if (-not $settings.LEONIDA_RENDER_SCALE) { $settings.LEONIDA_RENDER_SCALE = $dlssScale.quality }
         $settings.LEONIDA_OWN_UPSCALER = '1'
     }
     if ($settings.LEONIDA_UPSCALE -in 'dlss', 'stretch') {
-        Write-Host 'Series X with DLSS: experimental, the world is not lit on this path yet (leave -Dlss out for the picture).'
+        Write-Host 'Series X with DLSS: experimental.'
+        Write-Host 'If the world is unlit, set UPSCALER to GAME OWN in F1 and select SAVE AND RESTART NOW.'
         $settings.LEONIDA_FSR_UPSCALER = '1'; $settings.Remove('LEONIDA_OWN_UPSCALER')
         # Through FidelityFX the title renders 1.0 of its output there: 1440 lines (quality) unless a scale is set.
         if (-not $settings.LEONIDA_RENDER_SCALE) { $settings.LEONIDA_RENDER_SCALE = $dlssScale.quality }

@@ -307,13 +307,15 @@ of the parameters below, or its line in the F1 menu, is used.
   (`ffxDispatch`), and the title only upscales through FidelityFX when its device type is a Series S. On Series X
   its own temporal upscaler runs instead, as passes of its own that hand nothing over. Frame generation was tied
   to the same call: its depth and motion vectors are the ones that upscale is given.
-- **DLSS on Series X**: `-Dlss quality|balanced|performance|ultra` (UPSCALER and RENDER SCALE in the F1 menu).
-  The loader makes the title upscale through FidelityFX there too (`LEONIDA_FSR_UPSCALER=1`), at the mode's
-  render scale (2/3, 0.6, 1/2 or 1/3 of the 2160 lines: 1440, 1296, 1080 or 720), and DLSS makes the 3840x2160
-  output. DLSS's own mode follows those sizes.
-- **Frame generation on Series X**: `-FrameGen 2` (FRAME GEN in the menu). It needs the DLSS upscale there, so the
-  launcher turns DLSS on with it (quality unless a mode is given) and says so. The log says `frame generation: the
-  first upscale's numbers` once its inputs arrive, and after 600 presents without any says that too.
+- **DLSS upscaling on Series X (experimental).** Use `-Dlss quality|balanced|performance|ultra`, or select DLSS
+  under UPSCALER, choose a RENDER SCALE in F1, and select SAVE AND RESTART NOW. This uses FidelityFX
+  (`LEONIDA_FSR_UPSCALER=1`). At 3840x2160 output the DLSS modes render 1440, 1296, 1080 or 720 lines.
+  If the world is unlit, set UPSCALER to GAME OWN in F1 and select SAVE AND RESTART NOW.
+- **Frame generation on Series X.** `-FrameGen 2` (FRAME GEN in the menu) keeps the title's own upscaler by
+  default. Frame generation can take depth and motion vectors from the G-buffer (`LEONIDA_FG_GBUFFER=0` disables
+  this fallback). Streamline can generate frames once it has usable inputs and the game window has focus.
+  `-DryRun` reports the selected settings. In a game run, a `frame generation: state` log entry with `status=0`
+  and `presented>1` reports generated frames (see [#3137](https://github.com/ProjectLeonida/mandy/issues/3137)).
 - **A window of another shape**: `-Aspect 21:9|32:9|W:H|auto` with `-PresentScale fit|stretch` (WINDOW SHAPE and
   PICTURE IN ANOTHER SHAPE in the menu). The game still draws 16:9: `fit` shows it centred with black bars,
   `stretch` fills the window. What a real ultrawide picture needs, and the experimental `LEONIDA_OUTPUT`, are in

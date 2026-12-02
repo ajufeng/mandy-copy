@@ -262,8 +262,9 @@ class MenuRestartArgsTests(unittest.TestCase):
                 (without, here, "-Resolution 720 -MenuRestart", True, "dlss", None),
                 # A -Resolution typed for this start wins over the menu's choice, and the build is asked for all the same.
                 (without, here, "-Resolution 720", True, None, "1"),
-                # Series X drops a DLSS choice that -Dlss did not make; the SDK still asks for the build.
-                (without, here, "-SeriesX -MenuRestart", True, None, "1"),
+                # Series X honors the saved DLSS choice on restart and at the next launch.
+                (without, here, "-SeriesX -Lowest 1080 -MenuRestart", True, "dlss", None),
+                (without, here, "-SeriesX", True, "dlss", None),
                 # No menu file: Series S asks for DLSS by itself, and the dry run shows it after the build too.
                 (without, here - {"menu"}, "", True, "dlss", None),
                 (with_dlss, here, "-Resolution 720 -MenuRestart", False, "dlss", None),
@@ -276,7 +277,9 @@ class MenuRestartArgsTests(unittest.TestCase):
                 # Without cargo nothing can be built: the launcher says so and the build that is here runs.
                 (without, here - {"cargo"}, "-Resolution 720 -MenuRestart", False, "stretch", "1"),
             )
+            series_x_saved_scales = {"-SeriesX -Lowest 1080 -MenuRestart": "0.6", "-SeriesX": "0.6667"}
             for built, there, args, asked, upscaler, own in cases:
+                saved_scale = series_x_saved_scales.get(args)
                 with self.subTest(built=built, missing=sorted(here - there), args=args):
                     for build in ("diag", "release"):
                         (root / "target" / build / "built-with.txt").write_text(built, encoding="ascii")
@@ -286,7 +289,10 @@ class MenuRestartArgsTests(unittest.TestCase):
                         elif file.exists():
                             file.unlink()
                     if "menu" in there:
-                        menu.write_text("LEONIDA_UPSCALE=dlss\n", encoding="utf-8")
+                        saved = "LEONIDA_UPSCALE=dlss\n"
+                        if saved_scale:
+                            saved += f"LEONIDA_RENDER_SCALE={saved_scale}\n"
+                        menu.write_text(saved, encoding="utf-8")
                     elif menu.exists():
                         menu.unlink()
                     env["PATH"] = (str(tools) + os.pathsep if "cargo" in there else "") + no_cargo
@@ -297,6 +303,11 @@ class MenuRestartArgsTests(unittest.TestCase):
                     self.assertEqual("there is no cargo" in res.stdout, "cargo" not in there, res.stdout)
                     settings = dict(line.split("=", 1) for line in res.stdout.splitlines()
                                     if line.startswith("LEONIDA_") and "=" in line)
+                    if saved_scale:
+                        self.assertIn(f"Series X, DLSS from render scale {saved_scale}. F1 in the game: settings.",
+                                      res.stdout.splitlines())
+                        self.assertEqual(settings.get("LEONIDA_FSR_UPSCALER"), "1")
+                        self.assertEqual(settings.get("LEONIDA_RENDER_SCALE"), saved_scale)
                     self.assertEqual(settings.get("LEONIDA_UPSCALE"), upscaler)
                     self.assertEqual(settings.get("LEONIDA_OWN_UPSCALER"), own)
             # The note of a build whose exe is gone, and no cargo: nothing here "runs", so the dry run says neither.
