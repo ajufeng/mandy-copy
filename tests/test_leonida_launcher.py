@@ -94,6 +94,29 @@ class CommandTests(unittest.TestCase):
         self.assertEqual((kept["frame_gen"], kept["dlss_mode"], kept["aspect"], kept["adapter"]),
                          (4, "ultra", "auto", "#1"))
 
+    def test_only_switches_changed_since_the_last_play_are_chosen(self):
+        first = launcher.switch_args(settings(frame_gen=4, dlss_mode="performance", smooth_motion=True))
+        # The first PLAY has nothing to compare with: none chosen, the F1 menu's values stand.
+        self.assertEqual(launcher.chosen_switches(first, ""), [])
+        last = json.dumps(first)
+        # The same options again: none chosen.
+        self.assertEqual(launcher.chosen_switches(first, last), [])
+        # A changed value, a switch turned on and one turned off: those three.
+        now = launcher.switch_args(settings(frame_gen=2, dlss_mode="performance", log=True))
+        self.assertEqual(launcher.chosen_switches(now, last), ["FrameGen", "Log", "SmoothMotion"])
+        # A broken record counts as none.
+        self.assertEqual(launcher.chosen_switches(now, "not json"), [])
+
+    def test_play_command_names_the_chosen_switches(self):
+        s = settings(game_dir=r"C:\g", frame_gen=2)
+        command = launcher.play_command(s, repo="R", windows=True, chosen=["FrameGen"])
+        self.assertEqual(command[command.index("-Chosen") + 1], "FrameGen")
+        none = launcher.play_command(s, repo="R", windows=True, chosen=[])
+        self.assertEqual(none[none.index("-Chosen") + 1], "none")
+        self.assertNotIn("-Chosen", launcher.play_command(s, repo="R", windows=True))
+        text = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
+        self.assertIn("$Chosen", text)
+
     def test_switches_exist_in_the_script(self):
         text = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
         every = settings(dlss=False, ray_tracing=True, smooth_motion=True, precompile=False, series_x=True,
@@ -107,11 +130,14 @@ class CommandTests(unittest.TestCase):
         self.assertIn("$Data", text)
 
     def test_precompile_all_only_with_the_precompile(self):
-        self.assertIn("-PrecompileAll", launcher.switch_args(settings(precompile_all=True)))
-        off = launcher.switch_args(settings(precompile=False, precompile_all=True))
-        self.assertIn("-NoPrecompile", off)
-        self.assertNotIn("-PrecompileAll", off)
-        self.assertNotIn("-PrecompileAll", launcher.switch_args(settings()))
+        defaults = launcher.normalise({})
+        self.assertTrue(defaults["precompile_all"])
+        self.assertEqual(launcher.switch_args(defaults), [])
+        saved = launcher.normalise({"precompile_all": False})
+        self.assertEqual(launcher.switch_args(saved), ["-PrecompileUsed"])
+        off = launcher.normalise({"precompile": False})
+        self.assertFalse(off["precompile_all"])
+        self.assertEqual(launcher.switch_args(off), ["-NoPrecompile"])
 
     def test_linux_command(self):
         command = launcher.play_command(settings(game_dir="/g", series_x=True, dlss=False), repo="/r",
@@ -250,6 +276,13 @@ class UpdateTests(unittest.TestCase):
     def test_the_check_can_be_turned_off(self):
         self.assertTrue(launcher.DEFAULTS["check_updates"])
         self.assertFalse(launcher.normalise({"check_updates": False})["check_updates"])
+
+
+class NvidiaCacheNoteTests(unittest.TestCase):
+    def test_the_note_names_the_setting_and_where_it_is(self):
+        note = launcher.NVIDIA_CACHE_NOTE
+        for words in ("Shader Cache Size", "Unlimited", "Global Settings", "not per program"):
+            self.assertIn(words, note)
 
 
 if __name__ == "__main__":

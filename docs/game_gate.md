@@ -102,8 +102,9 @@ A crash after the stop request is a warning, except a device loss or a panic, wh
 
 ## Not in this version
 
-- A driver for the menus and a fixed route (a Lua mod).
-- An ABBA runner over several runs.
+- A fixed route from a saved place. The driver mod (`mods/gate_driver`, docs/lua-modding.md) gets through the menus
+  and walks a loop from wherever control comes. The ABBA runner over gate runs is `scripts/game-abba.ps1`
+  (docs/measuring_fps.md, section 3).
 - A "memory rising" warning.
 - The distance walked.
 - The Vulkan runtime (`gta6rt`).
