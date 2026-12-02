@@ -29,7 +29,7 @@ fn folder() -> Result<PathBuf> {
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, store: bool) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
-        return if store { store_these(&dir, &these) } else { make(&dir, &these) };
+        return if store { store_these(&dir, &these, jobs) } else { make(&dir, &these) };
     }
     let began = Instant::now();
     leonida_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
@@ -91,7 +91,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest = chunk;
                     while !rest.is_empty() {
-                        let (made, ended) = child(rest, None, |n, ms, there| {
+                        let (made, ended) = child(rest, None, None, |n, ms, there| {
                             if ms >= SLOW_MS {
                                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
                             }
@@ -155,7 +155,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
     todo.truncate(limit.unwrap_or(usize::MAX));
-    store_in_library(&dir, &fingerprint, &mark, &keys, &todo);
+    store_in_library(&dir, &fingerprint, &mark, &keys, &todo, jobs);
     Ok(())
 }
 
@@ -223,7 +223,7 @@ fn library_store_on() -> bool {
 /// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
 /// none of the driver's files was written in the four minutes of d287's compiling. The game loads
 /// from the library (run of 2026-11-27: 2,338 loaded, none made), which it writes only at a run's end.
-fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], todo: &[usize]) {
+fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], todo: &[usize], jobs: usize) {
     if !library_store_on() || todo.is_empty() {
         return;
     }
@@ -246,7 +246,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
         println!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
         return;
     }
-    let (_, ended) = child(todo, Some(&listed), |n, _, kept| {
+    let (_, ended) = child(todo, Some(&listed), Some(jobs), |n, _, kept| {
         if kept {
             there.push(n);
         }
@@ -289,7 +289,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
 }
 
 /// Leonida: what the process that puts pipelines into the library does ([`store_in_library`]).
-fn store_these(dir: &Path, these: &str) -> Result<()> {
+fn store_these(dir: &Path, these: &str, jobs: Option<usize>) -> Result<()> {
     let these = match these.strip_prefix('@') {
         Some(file) => std::fs::read_to_string(file).context("--these @file")?,
         None => these.to_owned(),
@@ -303,7 +303,7 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     let mut out = std::io::stdout();
     // As many threads as the precompile has processes: what the driver's cache lost is compiled again here.
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let threads = default_jobs(None, cores, leonida_gpu::limited_host_ram());
+    let threads = default_jobs(jobs, cores, leonida_gpu::limited_host_ram());
     known::store(dir, &these, threads, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
@@ -342,8 +342,22 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Command-line arguments passed to a `leonida warm` child process.
+/// Only the `--store` child runs in-process compiler workers, so `--jobs` is forwarded there.
+pub(crate) fn child_args(list: &str, store: bool, jobs: Option<usize>) -> Vec<String> {
+    let mut args = vec!["warm".to_owned(), "--these".to_owned(), list.to_owned()];
+    if store {
+        args.push("--store".to_owned());
+        if let Some(jobs) = jobs {
+            args.push("--jobs".to_owned());
+            args.push(jobs.max(1).to_string());
+        }
+    }
+    args
+}
+
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+fn child(these: &[usize], store: Option<&Path>, jobs: Option<usize>, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
     // (The store's list is in a file: thousands of numbers do not fit a command line.)
     let list = match store {
         Some(file) => format!("@{}", file.display()),
@@ -353,10 +367,8 @@ fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64,
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         let mut command = Command::new(exe);
-        command.args(["warm", "--these", &list]);
-        if store.is_some() {
-            command.arg("--store");
-        } else {
+        command.args(child_args(&list, store.is_some(), jobs));
+        if store.is_none() {
             // (The store is one process the launcher waits for: not idle.)
             command.creation_flags(IDLE_PRIORITY_CLASS);
         }
@@ -441,7 +453,7 @@ fn default_jobs(asked: Option<usize>, processors: usize, limited_ram: bool) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{default_jobs, into_library};
+    use super::{child_args, default_jobs, into_library};
 
     #[test]
     fn default_jobs_caps_by_cpu_and_host_ram() {
@@ -458,8 +470,24 @@ mod tests {
         assert_eq!(default_jobs(None, 1, true), 1);
         assert_eq!(default_jobs(None, 0, false), 1);
         // Explicit --jobs overrides the default, clamped to >= 1.
+        assert_eq!(default_jobs(Some(1), 32, true), 1);
         assert_eq!(default_jobs(Some(24), 32, true), 24);
         assert_eq!(default_jobs(Some(0), 32, false), 1);
+    }
+
+    #[test]
+    fn child_args_forwards_jobs_only_for_store() {
+        assert_eq!(child_args("0,1,2", false, None), vec!["warm", "--these", "0,1,2"]);
+        assert_eq!(child_args("0,1,2", false, Some(1)), vec!["warm", "--these", "0,1,2"]);
+        assert_eq!(child_args("@todo.txt", true, None), vec!["warm", "--these", "@todo.txt", "--store"]);
+        assert_eq!(
+            child_args("@todo.txt", true, Some(1)),
+            vec!["warm", "--these", "@todo.txt", "--store", "--jobs", "1"]
+        );
+        assert_eq!(
+            child_args("@todo.txt", true, Some(0)),
+            vec!["warm", "--these", "@todo.txt", "--store", "--jobs", "1"]
+        );
     }
 
     #[test]

@@ -123,7 +123,7 @@ enum Command {
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: capped by CPU count and host RAM).
+        /// Processes and library-store threads at once (default: capped by CPU count and host RAM).
         #[arg(long)]
         jobs: Option<usize>,
         /// At most this many pipelines.
@@ -300,4 +300,26 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see leonida.example.toml)"
     );
     Ok(all)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use clap::Parser;
+
+    use super::{Cli, Command, warm};
+
+    #[test]
+    fn warm_store_child_args_round_trip_jobs_through_cli() {
+        let mut argv = vec!["leonida".to_owned()];
+        argv.extend(warm::child_args("@library-todo.txt", true, Some(1)));
+        let cli = Cli::try_parse_from(argv).expect("warm --store --jobs should parse");
+        match cli.command {
+            Command::Warm { jobs, these, store, .. } => {
+                assert_eq!(jobs, Some(1));
+                assert_eq!(these.as_deref(), Some("@library-todo.txt"));
+                assert!(store);
+            }
+            _ => panic!("expected Command::Warm"),
+        }
+    }
 }
