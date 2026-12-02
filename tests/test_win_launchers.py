@@ -141,6 +141,74 @@ $options = @{
             for args in restart_args[1:]:
                 self.assertNotRegex(args, r"(?:^| )-MotionBlur(?: |$)")
 
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_windows_in_card_memory_by_ram_and_card(self) -> None:
+        """The launcher's own title memory windows cap: on PCs of under 48 GB, unless the card has under 6 GB, or
+        under 12 GB on a PC of 20 GB or more (its memory is the textures'), by the PC's RAM and the card's memory
+        (both faked here, in MiB as Windows and drivers report them); a cap typed on the command line wins."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ BuildNumber = '26100' } }
+    if ($ClassName -eq 'Win32_ComputerSystem') { return [pscustomobject]@{ TotalPhysicalMemory = [uint64]$env:TEST_RAM_MB * 1MB } }
+    throw "Unexpected CIM query: $ClassName"
+}
+function Get-ChildItem {
+    if ("$args" -like '*{4d36e968-e325-11ce-bfc1-08002be10318}*') { return [pscustomobject]@{ PSPath = 'fake-card' } }
+    Microsoft.PowerShell.Management\Get-ChildItem @args
+}
+function Get-ItemProperty {
+    param($Path, $Name)
+    if ($Path -eq 'fake-card') { return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$env:TEST_VRAM_MB * 1MB } }
+    Microsoft.PowerShell.Management\Get-ItemProperty @PSBoundParameters
+}
+$typed = @{}
+if ($env:TEST_BAR) { $typed.WindowsBarMB = [int]$env:TEST_BAR }
+& $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoPrecompile @typed
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable))
+            # (RAM MiB, VRAM MiB, typed cap, the cap set): as reported, a little under what was sold.
+            cases = [
+                (16_062, 10_240, "", "3072"),   # a 16 GB PC: its memory runs out first
+                (32_606, 10_240, "", None),     # a 32 GB PC, a 10 GB card: the card's memory is the textures'
+                (32_606, 8_188, "", None),
+                (24_400, 10_240, "", None),     # 24 GB as reported
+                (32_606, 12_284, "", "3072"),   # a 12 GB card as reported
+                (32_606, 16_376, "", "3072"),
+                (32_606, 4_096, "", None),      # under 6 GB: never
+                (65_200, 16_376, "", None),     # 48 GB and more: never
+                (32_606, 10_240, "3072", "3072"),  # typed: it wins
+            ]
+            for ram, vram, typed, cap in cases:
+                with self.subTest(ram=ram, vram=vram, typed=typed):
+                    result = subprocess.run(
+                        [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                        env={**env, "TEST_RAM_MB": str(ram), "TEST_VRAM_MB": str(vram), "TEST_BAR": typed},
+                        check=True,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                    )
+                    lines = [line for line in result.stdout.splitlines() if line.startswith("LEONIDA_WINDOWS_BAR_MB=")]
+                    self.assertEqual(lines, [f"LEONIDA_WINDOWS_BAR_MB={cap}"] if cap else [], result.stdout)
+                    # One line about the windows where the rule chose, none where it did not apply.
+                    said = sum(
+                        result.stdout.count(text)
+                        for text in ("title memory windows in the card's memory", "title memory windows stay in the PC's")
+                    )
+                    self.assertEqual(said, 0 if typed or ram >= 48_000 or vram < 6_144 else 1, result.stdout)
+
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")
         mods_txt = MODS_BAT.read_text(encoding="utf-8")

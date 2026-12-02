@@ -57,7 +57,8 @@
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM, which needs resizable BAR (by default
-#                  3072 on PCs with under 48 GB of RAM, unless the card has under 6 GB, else 0; -WindowsBarMB 0 turns it off).
+#                  3072 on PCs with under 48 GB of RAM, unless the card has under 6 GB, or under 12 GB on a PC with
+#                  20 GB or more, else 0; -WindowsBarMB 0 turns it off).
 # -More            other settings: -More @{LEONIDA_PANEL='1'}
 # -PcGlyphs        a folder of your own pictures for the keyboard-and-mouse button prompts (docs/prompt_glyphs.md)
 #                  instead of the built-in key caps
@@ -545,12 +546,22 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     # Under 48 GB since 2026-11-27: on a 32 GB PC the layer held 28 GB (19 of it in memory), the PC had 745 MB
     # free and read 100-200 pages a second from the page file; with the windows in the card's memory it held 24.7
     # GB and the PC had 3 GB free. The frame took as long either way.
+    # Not on a card of under 12 GB when the PC has 20 GB or more (2026-12-02, RTX 3080 10 GB, 32 GB, Series X, 300 s
+    # in the world from one save, two runs without them against seven with): there the windows' 2 GB of the card are
+    # what the textures lack. With them, 1.3-1.4 GB of textures alive, 28,000-30,000 made again and 600-1,000 texture
+    # passes turned down for room; without, 2.6-2.8 GB alive, 13,000 made again, 40-89 turned down; frames 23.8-23.9
+    # against 23.5-25.2 a second, and the layer's private bytes 1.1 GB more (26.8-26.9 GB at most, with shared command
+    # allocators, #3031). Under 20 GB the PC's memory runs out first, and the windows stay. (Cards and PCs report a
+    # little under what they are sold as, hence 11.5 GB and 20 GB.)
     $ram = try { (Get-CimInstance Win32_ComputerSystem -ErrorAction Stop).TotalPhysicalMemory } catch { 0 }
-    if ($ram -gt 0 -and $ram -lt 48GB -and -not $smallCard) {
+    $textureShort = $vram -gt 0 -and $vram -lt 11.5GB -and $ram -ge 20GB
+    if ($ram -gt 0 -and $ram -lt 48GB -and -not $smallCard -and -not $textureShort) {
         $settings.LEONIDA_WINDOWS_BAR_MB = '3072'
         # Only a card with GPU upload heaps (resizable BAR, and a Windows and driver that offer it) has that memory;
         # without them the runtime says so once and the cap does nothing.
         Write-Host "$([math]::Round($ram / 1GB)) GB of RAM: title memory windows in the card's memory the CPU maps, up to 3 GB, if the card has resizable BAR (-WindowsBarMB 0 turns this off)"
+    } elseif ($textureShort -and -not $smallCard -and $ram -lt 48GB) {
+        Write-Host "$([math]::Round($vram / 1GB, 1)) GB of video memory and $([math]::Round($ram / 1GB)) GB of RAM: title memory windows stay in the PC's memory, the card's is for textures (-WindowsBarMB 3072 puts them on the card)"
     }
 }
 

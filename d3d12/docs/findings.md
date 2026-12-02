@@ -1822,3 +1822,32 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+## Title memory windows in the card's memory on a 10 GB card (2026-12-02)
+
+GeForce RTX 3080 10 GB (driver 32.0.16.1088, resizable BAR), Core i7-10700K, 32 GB of RAM, Windows 11 Pro. Series X,
+2560x1440 output, game gate (`scripts/game-gate.ps1`) 300 s in the world from the same save each run, with shared
+command allocators (#3031; the windows' memory on the card is the same without them). A is the launcher as it is
+(`LEONIDA_WINDOWS_BAR_MB=3072`, as every PC of under 48 GB gets), B `LEONIDA_WINDOWS_BAR_MB=0`. Separate runs, not
+turns inside one: the cap is read once, when windows are made.
+
+The 2 GB the windows take of the card come in the world's first seconds, before most textures: the process's 32 MB
+write-combined regions (mapped card memory) go from 27 to 90 there and stay; the device census has 732 card buffers
+the CPU maps, 2,054 MB, at that point. Textures then find the card at its line.
+
+| Side | Runs | Textures alive at the end | Made again after being let go | Passes turned down for room |
+|---|---|---|---|---|
+| A | 7 | 1,313-1,441 MB | 27,607-30,566 | 609-1,008 |
+| B | 2 | 2,608-2,755 MB | 12,793-13,212 | 40-89 |
+
+| Side | Frames a second, median | p5 | Private bytes at most |
+|---|---|---|---|
+| A | 23.5-25.2 | 14.0-14.7 | 25.4-25.8 GB (27.7 without #3031) |
+| B | 23.8, 23.9 | 13.7, 14.2 | 26.8, 26.9 GB |
+
+So on this card the windows cost the textures half their room. The frame rate stays within the spread of the A runs
+(B at its low end, its p5 a little under), and the PC's memory takes 1.1 GB more. Without #3031 that would be about
+29 GB of a 32 GB PC, where the 2026-11-27 run that brought the windows to PCs of under 48 GB saw the page file read:
+this rests on #3031. The launcher keeps the windows in the PC's memory on cards of under 12 GB when the PC has 20 GB
+or more; under 20 GB the PC's memory runs out first (the 16 GB PCs of `d3d12/README.md`), and they stay on the card.
+Not measured: 12 GB cards, and 8 GB cards on 32 GB PCs (the rule's guess is that they lack card memory more).
