@@ -513,6 +513,10 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
+pub(super) fn available() -> bool {
+    library().is_some()
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
@@ -659,19 +663,24 @@ fn in_play_most() -> u64 {
 }
 
 pub(crate) fn save(now: bool) {
+    let _ = save_to_disk(now);
+}
+
+/// Whether the pipeline cache was saved, or had no changes to write.
+pub(super) fn save_to_disk(now: bool) -> bool {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
-    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
+    let (Some(dir), Some(library)) = (DIR.get(), library()) else { return false };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
-            return;
+            return false;
         }
         *last = Some(std::time::Instant::now());
     }
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
-        return;
+        return false;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
@@ -684,7 +693,7 @@ pub(crate) fn save(now: bool) {
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
-            return;
+            return true;
         }
         // SAFETY: a plain query.
         let size = if added == 0 { 0 } else { unsafe { library.library.GetSerializedSize() } };
@@ -711,7 +720,7 @@ pub(crate) fn save(now: bool) {
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
-                return;
+                return false;
             }
             library.added.store(0, Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
@@ -722,7 +731,8 @@ pub(crate) fn save(now: bool) {
     // must not write the earlier runs' list over with nothing.
     let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
-    if bytes > 0 && library_written.is_ok() {
+    let saved = library_written.is_ok();
+    if bytes > 0 && saved {
         // In place unless the system refused and the new one waits beside it.
         let in_place = !dir.join(NEXT_FILE).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
@@ -749,8 +759,10 @@ pub(crate) fn save(now: bool) {
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
+        Err(e) if saved => tracing::warn!(error = %e, "host pipeline library lists not saved"),
         Err(e) => tracing::warn!(error = %e, "host pipeline library not saved"),
     }
+    saved
 }
 
 /// Writes the library's `size` serialised bytes to the file `tmp`: through

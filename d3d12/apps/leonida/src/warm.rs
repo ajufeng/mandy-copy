@@ -1,7 +1,7 @@
 //! `leonida warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +18,9 @@ const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
 const LONGEST: Duration = Duration::from_secs(180);
 
+/// An I/O failure can succeed on a later launch, independent of the driver.
+const SAVE_FAILED: i32 = 3;
+
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
@@ -29,7 +32,7 @@ fn folder() -> Result<PathBuf> {
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, store: bool) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
-        return if store { store_these(&dir, &these) } else { make(&dir, &these) };
+        return if store { store_these(&dir, &these, jobs) } else { make(&dir, &these) };
     }
     let began = Instant::now();
     leonida_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
@@ -77,12 +80,56 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         bad.len(),
         all.len()
     );
+    // The launcher warms the previously drawn set. Build it where the game
+    // will load it from, since the driver's separate cache can discard work
+    // between processes. Keep the two-pass order for explicit retry/limit
+    // requests and for warming never-drawn pipelines into the driver's cache.
+    let library_first = used && !again && limit.is_none() && library_store_on();
+    let stored = if library_first {
+        let mut todo: Vec<_> = (0..keys.len())
+            .filter(|&n| {
+                let key = keys[n].as_str();
+                early.contains(key) && !bad.contains(key) && !(done.contains(key) && in_library.contains(key))
+            })
+            .collect();
+        todo.sort_by_key(|&n| &keys[n]);
+        store_in_library(&dir, &fingerprint, &mark, &keys, &todo, jobs.min(cores))
+    } else {
+        HashMap::new()
+    };
+    // A refusal, crash, or save failure leaves the still-unwarmed entries
+    // for the isolated driver workers. Prior driver-cache hits stay done.
+    let mut times = Vec::new();
+    let mut slow = String::new();
+    all.retain(|n| {
+        let Some(&ms) = stored.get(n) else { return true };
+        times.push(ms);
+        if ms >= SLOW_MS {
+            slow.push_str(&format!("\n{} {ms:.0}\n", keys[*n]));
+        }
+        false
+    });
     let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
     let next = AtomicUsize::new(0);
-    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+    let total = times.len() + all.len();
+    let state = Mutex::new((times, 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
-    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
+    let slow_out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("slow-pipelines.txt"))
+        .and_then(|mut file| {
+            file.write_all(slow.as_bytes())?;
+            Ok(file)
+        });
+    let slow_out = Mutex::new(match slow_out {
+        Ok(file) => Some(file),
+        Err(e) => {
+            eprintln!("slow pipeline times could not be recorded: {e}");
+            None
+        }
+    });
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
     let done_all = done_all();
     std::thread::scope(|s| {
@@ -92,15 +139,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                     let mut rest = chunk;
                     while !rest.is_empty() {
                         let (made, ended) = child(rest, None, |n, ms, there| {
-                            if ms >= SLOW_MS {
-                                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                            if ms >= SLOW_MS && let Some(file) = lock(&slow_out).as_mut() {
+                                let _ = writeln!(file, "\n{} {ms:.0}", keys[n]);
                             }
                             let mut state = lock(&state);
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
                             if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                                println!("{count} of {total}, {:.0} s", began.elapsed().as_secs_f64());
                             }
                             drop(state);
                             if there || done_all {
@@ -109,7 +156,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         });
                         rest = &rest[made.min(rest.len())..];
                         match (ended, rest.split_first()) {
-                            (Some(why), Some((&n, after))) => {
+                            (Some(ChildFailure::Worker(why)), Some((&n, after))) => {
                                 // The one it was at.
                                 println!("pipeline {n} {}: {why}", keys[n]);
                                 let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
@@ -136,6 +183,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    if library_first {
+        return Ok(());
+    }
     // Leonida: then the pipeline library, where the game looks first. Those made for this translation that
     // are not in it are put there, and those in it this name's driver cache has not seen are loaded from it
     // under this name (with `again`: all of them, its cache was emptied); in the order they were made in.
@@ -155,7 +205,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         .collect();
     todo.sort_by_key(|&n| &keys[n]);
     todo.truncate(limit.unwrap_or(usize::MAX));
-    store_in_library(&dir, &fingerprint, &mark, &keys, &todo);
+    store_in_library(&dir, &fingerprint, &mark, &keys, &todo, jobs.min(cores));
     Ok(())
 }
 
@@ -223,9 +273,16 @@ fn library_store_on() -> bool {
 /// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
 /// none of the driver's files was written in the four minutes of d287's compiling. The game loads
 /// from the library (run of 2026-11-27: 2,338 loaded, none made), which it writes only at a run's end.
-fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], todo: &[usize]) {
+fn store_in_library(
+    dir: &Path,
+    fingerprint: &str,
+    mark: &str,
+    keys: &[String],
+    todo: &[usize],
+    jobs: usize,
+) -> HashMap<usize, f64> {
     if !library_store_on() || todo.is_empty() {
-        return;
+        return HashMap::new();
     }
     let done_file = dir.join("library-done.txt");
     // A store that ended badly twice for this translation (a driver that fails on one of them) is not tried
@@ -234,21 +291,21 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
     let failed = std::fs::read_to_string(&failed_file).unwrap_or_default();
     if failed.lines().filter(|l| *l == fingerprint).count() >= 2 {
         println!("the pipeline library is not written for this translation (its store failed twice)");
-        return;
+        return HashMap::new();
     }
     println!("{} pipelines through the pipeline library (put there, or loaded for this name's driver cache)", todo.len());
     let began = Instant::now();
-    let mut there = Vec::new();
+    let mut there = HashMap::new();
     let mut count = 0;
     let listed = dir.join("library-todo.txt");
     let list: Vec<String> = todo.iter().map(usize::to_string).collect();
     if let Err(e) = std::fs::write(&listed, list.join(",")) {
-        println!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
-        return;
+        println!("the pipeline library was not written (its list: {e})");
+        return HashMap::new();
     }
-    let (_, ended) = child(todo, Some(&listed), |n, _, kept| {
+    let (_, ended) = child(todo, Some((&listed, jobs)), |n, ms, kept| {
         if kept {
-            there.push(n);
+            there.insert(n, ms);
         }
         count += 1;
         if count % 1000 == 0 {
@@ -260,7 +317,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
         None => {
             // In the library for the translation, and seen by this name's driver cache.
             for (file, of) in [(done_file, fingerprint), (dir.join("warm-done.txt"), mark)] {
-                let lines: String = there.iter().map(|&n| format!("{of} {}\n", keys[n])).collect();
+                let lines: String = todo.iter().filter(|n| there.contains_key(n)).map(|&n| format!("{of} {}\n", keys[n])).collect();
                 let noted = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -276,20 +333,26 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
                 todo.len(),
                 began.elapsed().as_secs_f64()
             );
+            there
         }
-        Some(why) => {
+        Some(ChildFailure::Save) => {
+            println!("the pipeline library could not be saved to disk");
+            HashMap::new()
+        }
+        Some(ChildFailure::Worker(why)) => {
             let _ = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&failed_file)
                 .and_then(|mut f| writeln!(f, "{fingerprint}"));
-            println!("the pipeline library was not written ({why}): the game makes those pipelines itself");
+            println!("the pipeline library was not written ({why})");
+            HashMap::new()
         }
     }
 }
 
 /// Leonida: what the process that puts pipelines into the library does ([`store_in_library`]).
-fn store_these(dir: &Path, these: &str) -> Result<()> {
+fn store_these(dir: &Path, these: &str, jobs: Option<usize>) -> Result<()> {
     let these = match these.strip_prefix('@') {
         Some(file) => std::fs::read_to_string(file).context("--these @file")?,
         None => these.to_owned(),
@@ -301,22 +364,28 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     known::use_library(dir.to_path_buf());
     leonida_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let mut out = std::io::stdout();
-    // As many threads as the precompile has processes: what the driver's cache lost is compiled again here.
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3;
+    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3);
+    let mut any_kept = false;
     known::store(dir, &these, threads, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+            Some((ms, there)) => {
+                any_kept |= there;
+                writeln!(out, "made {n} {ms:.2} {}", u8::from(there))
+            }
         };
         if told.and_then(|()| out.flush()).is_err() {
             std::process::exit(1);
         }
     });
     // (A line before the write, which takes a while: whoever waits hears from us.)
-    let _ = writeln!(out, "saving").and_then(|()| out.flush());
-    known::save_library();
-    let _ = out.flush();
-    // Only a process that wrote the library ends well.
+    if any_kept {
+        writeln!(out, "saving").and_then(|()| out.flush())?;
+        if !known::save_library() {
+            std::process::exit(SAVE_FAILED);
+        }
+    }
+    // A successful exit confirms that any reported hits can be loaded again.
     std::process::exit(0)
 }
 
@@ -341,11 +410,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+enum ChildFailure {
+    Save,
+    Worker(String),
+}
+
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+fn child(
+    these: &[usize],
+    store: Option<(&Path, usize)>,
+    mut each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<ChildFailure>) {
     // (The store's list is in a file: thousands of numbers do not fit a command line.)
     let list = match store {
-        Some(file) => format!("@{}", file.display()),
+        Some((file, _)) => format!("@{}", file.display()),
         None => these.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
     };
     let spawned = std::env::current_exe().and_then(|exe| {
@@ -353,8 +431,8 @@ fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64,
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         let mut command = Command::new(exe);
         command.args(["warm", "--these", &list]);
-        if store.is_some() {
-            command.arg("--store");
+        if let Some((_, jobs)) = store {
+            command.args(["--store", "--jobs", &jobs.to_string()]);
         } else {
             // (The store is one process the launcher waits for: not idle.)
             command.creation_flags(IDLE_PRIORITY_CLASS);
@@ -392,16 +470,18 @@ fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64,
         over.store(true, Ordering::Relaxed);
     });
     let status = lock(&process).wait();
-    let well = status.as_ref().is_ok_and(|s| s.success());
-    if well {
+    if status.as_ref().is_ok_and(|s| s.success()) {
         return (these.len(), None);
+    }
+    if store.is_some() && status.as_ref().is_ok_and(|s| s.code() == Some(SAVE_FAILED)) {
+        return (made, Some(ChildFailure::Save));
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
-    (made, Some(why))
+    (made, Some(ChildFailure::Worker(why)))
 }
 
 /// What such a process does.

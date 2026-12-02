@@ -226,9 +226,9 @@ pub fn use_library(dir: PathBuf) {
     super::library::use_pipeline_cache(dir);
 }
 
-/// Leonida: writes the pipeline library if anything was stored in it ([`store`]).
-pub fn save_library() {
-    super::library::save(true);
+/// Writes the library for [`store`], reporting whether its entries are available on disk.
+pub fn save_library() -> bool {
+    super::library::save_to_disk(true)
 }
 
 /// Leonida: as [`make`], on `threads` threads (as the game's pipeline workers), with the pipeline
@@ -273,6 +273,7 @@ pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize
                     let began = std::time::Instant::now();
                     let _ = super::library::take_last_kept();
                     let made = parse(entry, &mut read)
+                        .filter(|(shaders, _)| !shaders.is_empty() && super::library::available())
                         .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
                         .is_some();
                     let kept = made && super::library::take_last_kept();
