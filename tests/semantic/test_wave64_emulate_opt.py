@@ -1439,6 +1439,33 @@ class StructuredEmulationTests(unittest.TestCase):
                     for l in range(threads):
                         self.assertEqual(mem[512 + l * 4], v4[l] & 0xFFFFFFFF, f"lane {l} rev={rev}")
 
+    def test_append_consume_in_one_wave_branch_keeps_workgroup_barriers(self):
+        # Wave 0 enters the SCC branch, wave 1 skips it. The wave-wide LDS counter and its exchange still need an
+        # isolated scheduler with real workgroup barriers. Removing either op from _ALWAYS_BARRIER_OPS previously
+        # let every existing test pass even though this shape reaches the sync-free-block assertion in rdna2spirv.
+        for op in ("ds_append", "ds_consume"):
+            with self.subTest(op=op):
+                insns = [
+                    ("v_and_b32_e32 v1, 63, v0", 4),
+                    ("v_lshlrev_b32_e32 v6, 2, v0", 4),
+                    ("v_readfirstlane_b32 s20, v0", 4),
+                    ("s_cmp_eq_u32 s20, 0", 4),
+                    ("s_cbranch_scc0 4", 4),                  # Wave 0 enters; wave 1 skips all three instructions.
+                    ("v_mov_b32_e32 v8, 0xdead", 4),
+                    (f"{op} v8", 4),
+                    ("buffer_store_dword v8, v6, s[0:3], 0 offen", 8),
+                    ("s_mov_b64 exec, -1", 4),
+                    ("s_endpgm", 4),
+                ]
+                spv, gen = _translate_encoded(f"cs_{op}_one_wave_branch", insns, (128, 1, 1), emulate=True)
+                self.assertEqual(gen.emulate_plan["mode"], "structured_hybrid")
+                self.assertIn("mini_scheduler", [step[0] for step in gen.emulate_plan["steps"]])
+                self.assertGreaterEqual(spv.count("OpControlBarrier"), 3)
+                if op == "ds_append":
+                    self.assertIn("OpAtomicIAdd", spv)
+                else:
+                    self.assertIn("OpAtomicISub", spv)
+
     def test_mask_flbit_is_synchronized_in_a_branch_taken_by_only_one_wave(self):
         # One wave takes the SCC branch body. Its bit scan still needs a workgroup exchange.
         for op, ext_inst in (("s_flbit_i32_b32", "FindUMsb"), ("s_flbit_i32", "FindSMsb")):

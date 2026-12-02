@@ -6,6 +6,64 @@ card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by
 default. **`LEONIDA_AMBIENT=1`** puts an estimate of that light in its place
 for next to nothing (below).
 
+## On the card's ray-tracing hardware (`LEONIDA_HW_RT=1`, off: a trial)
+
+In place of `LEONIDA_BVH_BUILDER=1`, on a card with DXR 1.1 (on any other the switch does nothing: the title keeps its
+own `XboxBvhBuilder.dll`, the translator its software walk, and the log says so; `-HardwareRT` of the play scripts, the launcher's
+"Hardware ray tracing" box, or the F1 menu's HARDWARE RAY TRACING (TRIAL)). Taken from
+trustno1-coder/VIctory-NVIDIA (its #3706; from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0 and 5f55bca8, original by
+dakisback2 ecc49d5b and 72f8316a), GPL-3.0, and fitted to this tree:
+
+- the title's `XboxBvhBuilder.dll` is ours (`leonida-hle` `xboxbvh.rs`): its calls become host DXR 1.1 bottom and
+  top levels keyed by the console structure's address (`leonida-gpu` `hwrt.rs`), with refits, a scratch pool, the
+  instances' addresses remapped on the card, and eviction when the title frees the memory. The title's own builder
+  programs do not run; with both switches set, the hardware path is kept and the builder is turned off. The
+  structure work runs at its place in the title's list (`list::external`; with `LEONIDA_THIN=1` when the list's
+  calls are translated).
+- the translator lifts the traversal loops of the trace programs to `RayQuery` (`leonida-shader`
+  `emit/rayquery.rs`) where every value a loop leaves behind is accounted for. A loop that is not is left as it
+  was, and its node test misses every node (`emit/intersect.rs` `bvh_miss`): the console structures are never
+  written, so a walk of them would read memory nobody filled. A program in the paired form (one host lane for two
+  console lanes) is not lifted. The structure is bound as root SRV `t230..t241`.
+- the light stand-in (`LEONIDA_AMBIENT`) stands aside and the passes left out without structures run, as with the
+  title's builder. The play script leaves DLSS frame generation off with it, as with `-RayTracing`.
+- the log has, per ray-tracing program, "ray queries lifted N of M ..., fell back: <reason>", and every 5 s
+  "ray queries: lifted shaders N, partly N, fell back N (software)" and "hardware RT: BLAS live ...".
+
+`LEONIDA_HW_RT_REFIT=0` builds dynamic bottom levels whole every time; `LEONIDA_HW_RT_WHY=1` (`=2`: more) logs why
+a loop is not lifted; `LEONIDA_HW_RT_LIFT=0` keeps the structure work and lifts no loop (every ray misses).
+`LEONIDA_HW_RT_COPY_BACK=1` copies every shader write back to title memory, as VIctory-NVIDIA does with it (there,
+with writes left on the card, the lighting swapped between two states). Off here: with it on, textures stretched
+and flickered and the frame spent 30 to 45 ms copying back (below).
+
+Gaps, as written:
+
+- Only triangle candidates are committed: a candidate of an AABB (procedural) geometry is skipped, so such geometry
+  is never hit (`emit/rayquery.rs`, the `CandidateType` guard).
+- Structure copies of a mode other than clone and compact (serialize, deserialize, visualization decode) are not
+  done; the log says so once. A TLAS of instances by pointer (`ARRAY_OF_POINTERS`) is not built either.
+- Not spec-clean yet, from review: the compacted-size answer is written with `WriteBufferImmediate` into the
+  title's copy without a transition to `COPY_DEST`; a dynamic bottom level is refitted when its index buffer's
+  address is the same, though DXR forbids an update whose indices changed; the remap and sanitize dispatches have
+  no 65,535-group cap; `rehydrate_cpu` and `validate_rehydrate` answer `S_OK` without doing anything; prebuild
+  info is asked with null geometry pointers; instance transforms are not checked for non-finite values.
+- The memory budget covers bottom levels only (a tenth of the card's budget, 256 MB to 1.5 GB); top levels,
+  scratch and the remap tables come on top.
+- The ray-query opcodes are pinned against `dxc` (`rayquery_tests.rs` `the_ray_query_opcodes_are_dxils`), but no
+  test dispatches a ray: what a lifted loop returns is checked only by eye in the game.
+
+Measured once, by the person who asked for the port (RTX 4070 laptop, 12 GB, Series X profile, no frame
+generation, 2026-12-01, the frame log's lines): 22 to 25 frames a second with 3 MB a frame copied back, 14 of 14
+ray-tracing programs in use wholly lifted, about 4,900 bottom levels and 5 top levels alive in 650 MB. The same
+save with `-RayTracing` (the title's builder and the software walk): 6 frames a second, 104 to 118 ms of the card
+a frame. Over the 64 ray-tracing programs of one `known-shaders.bin` (the ignored test
+`the_local_shader_cache_lifts_its_ray_queries`): 56 wholly lifted, 6 partly, 2 that do not translate without it
+either, none lifted that does not validate; loops 76 of 76 (64-bit nodes) and 299 of 315 (32-bit).
+That run ended after six minutes with the device removed, the card's memory full (10,989 MB in use of a budget of
+10,793 MB, 1,095 MB of it bottom levels, and the PC with 125 MB left to commit): the Series X profile fills this
+12 GB card without the structures too.
+Not measured: other cards, AMD, the Series S profile, a long session, and the picture against the builder's.
+
 ## What the title does
 
 The title's indirect light (probes, bounce, reflections) and the

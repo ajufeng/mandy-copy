@@ -45,8 +45,10 @@ DEFAULTS: dict = {
     "mods_dir": "",
     "dlss": True,            # off = -NoDlss
     "ray_tracing": False,    # -RayTracing
+    "hardware_rt": False,    # -HardwareRT (a trial, in place of -RayTracing)
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
+    "precompile_all": False, # -PrecompileAll
     "series_x": False,       # -SeriesX
     "quality": False,        # -Quality
     "resolution": "",        # -Resolution <height>, empty = the default path
@@ -137,12 +139,16 @@ def switch_args(settings: dict) -> list[str]:
         args += ["-Dlss", settings["dlss_mode"]]
     if settings["frame_gen"]:
         args += ["-FrameGen", str(settings["frame_gen"])]
-    if settings["ray_tracing"]:
+    if settings.get("hardware_rt"):
+        args.append("-HardwareRT")
+    elif settings["ray_tracing"]:
         args.append("-RayTracing")
     if settings["smooth_motion"]:
         args.append("-SmoothMotion")
     if not settings["precompile"]:
         args.append("-NoPrecompile")
+    elif settings["precompile_all"]:
+        args.append("-PrecompileAll")
     if settings["series_x"] and not settings["series_s"]:
         args.append("-SeriesX")
     if settings["quality"]:
@@ -678,23 +684,34 @@ def run_gui() -> int:
             options.columnconfigure(1, weight=1)
             checks = (("dlss", "DLSS (off = -NoDlss: the picture is stretched)"),
                       ("ray_tracing", "Ray tracing (-RayTracing, slower)"),
+                      ("hardware_rt", "Hardware ray tracing (-HardwareRT, a trial)"),
                       ("smooth_motion", "Smooth Motion (-SmoothMotion, RTX 40 and 50)"),
                       ("precompile", "Prepare shaders before starting (off = -NoPrecompile)"),
                       ("series_x", "Series X profile (-SeriesX, much slower)"),
                       ("quality", "Quality (-Quality, slower)"),
                       ("capture", "Capture: F9 saves a frame (-Capture)"),
-                      ("log", "Log to a file (-Log)"))
+                      ("log", "Log to a file (-Log)"),
+                      ("precompile_all", "Precompile every pipeline (-PrecompileAll, with Prepare shaders; very long the first time)"))
             for index, (key, text) in enumerate(checks):
                 var = tk.BooleanVar(value=self.settings[key])
                 self.vars[key] = var
                 ttk.Checkbutton(options, text=text, variable=var).grid(row=index // 2, column=index % 2,
                                                                        sticky="w", pady=3)
-            ttk.Label(options, text="Resolution (-Resolution)").grid(row=4, column=0, sticky="w", pady=(10, 0))
+            # -PrecompileAll is only passed with the shader preparation on (switch_args): ticking it ticks that
+            # too, and turning the preparation off turns it off, so the two boxes never say what does not run.
+            self.vars["precompile_all"].trace_add(
+                "write", lambda *_: self.vars["precompile_all"].get() and self.vars["precompile"].set(True))
+            self.vars["precompile"].trace_add(
+                "write", lambda *_: self.vars["precompile"].get() or self.vars["precompile_all"].set(False))
+            ttk.Label(options, text="Resolution (-Resolution)").grid(row=5, column=0, sticky="w", pady=(10, 0))
             res = tk.StringVar(value=self.settings["resolution"] or "default")
             self.vars["resolution"] = res
             ttk.Combobox(options, textvariable=res, state="readonly", width=12,
-                         values=["default"] + [r for r in RESOLUTIONS if r]).grid(row=4, column=1, sticky="w",
+                         values=["default"] + [r for r in RESOLUTIONS if r]).grid(row=5, column=1, sticky="w",
                                                                                   pady=(10, 0))
+            ttk.Label(options, text="Precompile every pipeline needs Prepare shaders before starting ticked too: "
+                      "without it nothing is precompiled.", style="Muted.TLabel",
+                      wraplength=720).grid(row=6, column=0, columnspan=2, sticky="w", pady=(10, 0))
             if not WINDOWS:
                 ttk.Label(inner, text="On Linux the launcher starts scripts/play-linux.sh, which takes the "
                           "game folder and the Series X profile; the other options are for Windows.",

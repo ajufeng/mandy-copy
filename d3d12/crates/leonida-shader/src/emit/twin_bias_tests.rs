@@ -95,6 +95,7 @@ fn accesses_through_twins_begin_where_the_view_does() {
         v.validate(&mut dxil).unwrap();
     }
     let cs = HostShader {
+        ray_queries: Default::default(),
         stage: super::HwStage::Cs,
         dxil,
         user_data: l.user_data.clone(),
@@ -106,7 +107,7 @@ fn accesses_through_twins_begin_where_the_view_does() {
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
     };
-    let data: Vec<u32> = (0..32u32).map(|i| 0x5100_0000 | i * 0x0101).collect();
+    let data: Vec<u32> = (0..32u32).map(|i| 0x5100_0000 | (i * 0x0101)).collect();
     let title: Vec<u32> = vec![0xdead_beef; 32];
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
@@ -285,6 +286,7 @@ fn sentinel_and_wrapped_offsets_stay_out_of_bounds_on_biased_twins() {
         v.validate(&mut dxil).unwrap();
     }
     let cs = HostShader {
+        ray_queries: Default::default(),
         stage: super::HwStage::Cs,
         dxil,
         user_data: l.user_data.clone(),
@@ -411,6 +413,7 @@ fn resource_heap_structured_twins_validate_and_guard_wrapped_elements() {
         v.validate(&mut dxil).unwrap();
     }
     let cs = HostShader {
+        ray_queries: Default::default(),
         stage: super::HwStage::Cs,
         dxil,
         user_data: l.user_data.clone(),

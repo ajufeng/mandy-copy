@@ -4,6 +4,8 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -47,6 +49,16 @@ class Fake:
             while t < end:
                 self.log.append(f"{stamp(t)}  DEBUG leonida_gpu::frame: present token=1")
                 t += gap
+
+    def memory(self, t, private, used, budget=8000, left=3000, shared=500):
+        """The runtime's video memory line and memory line, as a diagnostics build writes them every 5 s."""
+        self.log.append(f"{stamp(t)}  INFO leonida_gpu::host: video memory as the system counts it, with the memory "
+                        f"line: the card's own: budget {budget} MB, in use {used} MB, 100 MB could still be reserved, "
+                        f"0 MB reserved; the PC's shared with the card: budget 16000 MB, in use {shared} MB, 0 MB could "
+                        f"still be reserved, 0 MB reserved (the layer reserves none)")
+        self.log.append(f"{stamp(t)}  INFO leonida_gpu::copystat: memory: {private} MB private ({private // 2} MB of it "
+                        f"in memory; the PC has 15000 MB free and {left} MB left to commit); host copies of title "
+                        f"memory: 1 alive 1 MB, of them 0 windows outside buffers 0 MB")
 
     def clean_stop(self, t, exit_code=0):
         self.event(t, "stop_requested", reason="target")
@@ -209,6 +221,27 @@ class Measures(unittest.TestCase):
         self.assertEqual(s["fps"]["under_2_at_s"], 300.0)
         self.assertEqual(s["verdict"]["result"], "PASS", s["verdict"])
 
+    def test_memory_peaks_come_from_the_runtimes_memory_lines(self):
+        f = passing()
+        for i, t in enumerate(range(70, 390, 5)):
+            # Private bytes grow, the PC's commit left shrinks, the card goes over its budget from 200 s on.
+            f.memory(t, 20000 + 10 * i, 7000 if t < 200 else 9000, left=3000 - i, shared=500 + i)
+        m = f.summarize()["memory"]
+        self.assertEqual((m["source"], m["lines"]), ("memory lines", 64))
+        self.assertEqual((m["private_max_mb"], m["private_max_at_s"]), (20630, 385.0))
+        self.assertEqual(m["in_memory_max_mb"], 10315)
+        self.assertEqual((m["pc_commit_left_min_mb"], m["pc_commit_left_min_at_s"]), (2937, 385.0))
+        self.assertEqual((m["vram_in_use_max_mb"], m["vram_max_at_s"], m["vram_budget_at_max_mb"]), (9000, 200.0, 8000))
+        self.assertEqual(m["vram_over_budget_s"], 185.0)
+        self.assertEqual(m["shared_in_use_max_mb"], 563)
+
+    def test_a_build_without_memory_lines_gives_no_memory_peaks(self):
+        m = passing().summarize()["memory"]
+        self.assertIsNone(m["source"])
+        self.assertEqual(m["lines"], 0)
+        self.assertIsNone(m["private_max_mb"])
+        self.assertIsNone(m["vram_in_use_max_mb"])
+
     def test_without_present_lines_the_frame_lines_give_the_rate(self):
         f = Fake()
         f.event(1, "game", pid=1)
@@ -279,6 +312,11 @@ class Command(unittest.TestCase):
 
 
 class Script(unittest.TestCase):
+    def test_it_needs_powershell_7(self):
+        # Under Windows PowerShell 5.1 it failed in about 2 s without saying why: it now says so before running.
+        with open(os.path.join(ROOT, "scripts", "game-gate.ps1"), encoding="utf-8") as f:
+            self.assertEqual(f.readline().strip(), "#Requires -Version 7.0")
+
     def test_no_variable_takes_a_parameters_name_in_another_case(self):
         # PowerShell names ignore case: a `$game` process held in the `[string]$Game` parameter became its name,
         # and the stop could not wait for it.
@@ -290,6 +328,62 @@ class Script(unittest.TestCase):
         for name in params:
             others = {m for m in re.findall(r"\$(\w+)\b", text) if m.lower() == name.lower() and m != name}
             self.assertFalse(others, f"${name} is also written {sorted(others)}")
+
+    # -PlayArgs, and whether they switch DLSS off for scripts/play-d3d12.ps1 as PowerShell binds them. The gate refuses
+    # a build made without DLSS once NVIDIA's SDK is there, unless the start says -NoDlss.
+    NO_DLSS = {
+        "": False,
+        "-SeriesS -NoFrameGen": False,
+        "-NoDlss": True,
+        "-NoD": True,
+        "-nodlss": True,
+        "-SeriesS -NoDlss -NoFrameGen": True,
+        "-NoDlss:$true": True,
+        "-NoDlss: $true": True,
+        "-SeriesS -NoDlss: $true -NoFrameGen": True,
+        "-NoDlss:$false": False,
+        "-NoDlss: $false": False,
+        "-SeriesS -NoDlss: $false -NoFrameGen": False,
+        "-Adapter 'Fixture -NoDlss Adapter'": False,
+        "-Adapter 'Fixture -NoDlss Adapter' -NoDlss:$false": False,
+        "-Adapter 'Fixture -NoDlss Adapter' -NoDlss": True,
+        "-No": False,  # several switches begin so: the play script refuses it as well
+        "-NoDlssX": False,  # no such switch
+        "-NoDlss -Bogus": False,  # does not bind at all: the start fails on it, and the gate says so
+        "-SeriesS; $true": False,  # what the text writes behind a `;` is not the answer
+    }
+
+    def test_the_dlss_preflight_asks_powershell_not_a_pattern(self):
+        with open(os.path.join(ROOT, "scripts", "game-gate.ps1"), encoding="utf-8") as f:
+            text = f.read()
+        self.assertNotRegex(text, r"\$PlayArgs\s+-(not)?match")
+        self.assertIn("$noDlss = Test-NoDlssBound $play $PlayArgs", text)
+
+    def test_the_dlss_preflight_follows_the_switch_powershell_binds(self):
+        # A pattern over the text took `-NoDlss: $true` (a space after the colon) for a start that wants DLSS, and a
+        # quoted adapter name with -NoDlss in it for one that does not. The gate's own function is taken out of the
+        # script and put to PowerShell 7 with each line of the table, against the real play script's parameters.
+        pwsh = shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("no PowerShell 7 here")
+        script = ("$ErrorActionPreference = 'Stop'; "
+                  "$language = 'System.Management.Automation.Language'; "
+                  "$ast = ($language + '.Parser' -as [type])::ParseFile($env:GATE_SCRIPT, [ref]$null, [ref]$null); "
+                  "$fn = $ast.Find({ $args[0].GetType().Name -eq 'FunctionDefinitionAst' -and "
+                  "$args[0].Name -eq 'Test-NoDlssBound' }, $true); "
+                  "if (-not $fn) { throw 'the gate has no Test-NoDlssBound' }; "
+                  ". ([scriptblock]::Create($fn.Extent.Text)); "
+                  "foreach ($line in ($env:GATE_PLAY_ARGS | ConvertFrom-Json)) "
+                  "{ [string]((Test-NoDlssBound $env:GATE_PLAY $line) -eq $true) }")
+        forms = list(self.NO_DLSS)
+        env = dict(os.environ, GATE_SCRIPT=os.path.join(ROOT, "scripts", "game-gate.ps1"),
+                   GATE_PLAY=os.path.join(ROOT, "scripts", "play-d3d12.ps1"), GATE_PLAY_ARGS=json.dumps(forms))
+        done = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                              text=True, timeout=120, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(len(done.stdout.split()), len(forms), done.stdout)
+        self.assertEqual(dict(zip(forms, done.stdout.split())),
+                         {form: str(said) for form, said in self.NO_DLSS.items()})
 
 
 class Contract(unittest.TestCase):

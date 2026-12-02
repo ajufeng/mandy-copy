@@ -4,7 +4,7 @@ LLVM_MC may be one executable (a path, spaces and all, with or without its .exe)
 needs the command-line form when llvm-mc runs inside WSL, because the official Windows LLVM build has no AMDGPU
 target:
 
-    set LLVM_MC=wsl -d Ubuntu -e /usr/lib/llvm-21/bin/llvm-mc
+    set LLVM_MC=wsl -d Ubuntu -e /usr/lib/llvm-23/bin/llvm-mc
 
 On Windows, arguments follow the MSVC C runtime's quoting rules. Double a trailing backslash in a quoted
 argument before the closing quote.
@@ -71,10 +71,17 @@ def split_command(raw: str) -> list[str]:
         return []
     if os.path.isfile(raw):
         return [raw]                    # a plain path, spaces and all
-    if ("/" in raw or "\\" in raw) and shutil.which(raw):
+    if "/" in raw or "\\" in raw:
         # A path whose extension is left out (C:\Program Files\LLVM\bin\llvm-mc): Windows finds llvm-mc.exe
         # for it, but it is no file under that exact name, so it used to be split at its spaces.
-        return [raw]
+        # Fallback for interpreters before Python 3.12 on Windows, where shutil.which() does not apply PATHEXT
+        # when a directory component is present.
+        if shutil.which(raw):
+            return [raw]
+        if os.name == "nt":
+            for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep):
+                if ext and os.path.isfile(raw + ext):
+                    return [raw]
     try:
         return split_windows_command(raw) if os.name == "nt" else shlex.split(raw)
     except ValueError as e:
@@ -116,7 +123,7 @@ def default_command() -> str:
 
 
 def mc_command(raw: str | None = None) -> list:
-    """LLVM_MC is a path, or a command line: 'wsl -d Ubuntu -e /usr/lib/llvm-21/bin/llvm-mc'. Unset or empty,
+    """LLVM_MC is a path, or a command line: 'wsl -d Ubuntu -e /usr/lib/llvm-23/bin/llvm-mc'. Unset or empty,
     default_command()."""
     if raw is None:
         raw = os.environ.get("LLVM_MC", "")
@@ -127,14 +134,14 @@ def install_hint() -> str:
     """Where to get an llvm-mc with the AMDGPU target on this OS, for the messages that report a missing one."""
     if os.name == "nt":
         return ("The official Windows LLVM build has no AMDGPU target: build a native one with "
-                "scripts\\build_llvm_mc.ps1 (it sets LLVM_MC), or install llvm-21 in WSL and set LLVM_MC to the "
-                "whole command, e.g.\n  LLVM_MC=wsl -d Ubuntu -e /usr/lib/llvm-21/bin/llvm-mc")
+                "scripts\\build_llvm_mc.ps1 (it sets LLVM_MC), or install llvm-23 in WSL and set LLVM_MC to the "
+                "whole command, e.g.\n  LLVM_MC=wsl -d Ubuntu -e /usr/lib/llvm-23/bin/llvm-mc")
     if sys.platform == "darwin":
         return ("Homebrew's llvm has the AMDGPU target but is keg-only (not on PATH): brew install llvm, then\n"
                 "  LLVM_MC=\"$(brew --prefix llvm)/bin/llvm-mc\"")
-    return ("Distribution LLVM packages include the AMDGPU target: on Debian or Ubuntu, sudo apt install llvm-21\n"
-            "(found as /usr/lib/llvm-21/bin/llvm-mc without further setup); elsewhere install your distribution's\n"
-            "LLVM 21+ package and put llvm-mc on PATH, or set LLVM_MC=/path/to/llvm-mc")
+    return ("Distribution LLVM packages include the AMDGPU target: on Debian or Ubuntu, sudo apt install llvm-23\n"
+            "(found as /usr/lib/llvm-23/bin/llvm-mc without further setup); elsewhere install your distribution's\n"
+            "LLVM 23+ package and put llvm-mc on PATH, or set LLVM_MC=/path/to/llvm-mc")
 
 
 def not_found(exe: str, error: OSError, flag: str | None = None) -> str:
