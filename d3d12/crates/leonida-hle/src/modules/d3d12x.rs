@@ -27,16 +27,23 @@ extern "system" fn create_device(
 }
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,
-/// then the process ends as the console ends a title.
+/// then the process ends as the console ends a title. A lost device gets the
+/// device-lost exit code (75) and a clean flush; anything else keeps the
+/// legacy `DXGI_ERROR_DEVICE_REMOVED` hard termination.
 #[cfg(windows)]
-fn host_gpu_failed(what: &str) -> ! {
+fn host_gpu_failed(what: &str, code: u32) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     leonida_loader::log_crash(&format!("Leonida: host GPU failure: {what}"));
-    // The pipelines noted in the last seconds, for the next run.
+    // The pipelines noted in the last seconds, for the next run; flush them
+    // before either exit path.
     leonida_gpu::pipeline::known::flush_on_gpu_failure();
+    if code == leonida_gpu::lost::EXIT_CODE {
+        leonida_loader::log_crash(&format!("Leonida: {what}"));
+        leonida_gpu::lost::end(code);
+    }
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
-    unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
     unreachable!("the process has ended")
 }
 

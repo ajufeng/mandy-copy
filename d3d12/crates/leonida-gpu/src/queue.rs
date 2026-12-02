@@ -1227,9 +1227,23 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
+/// The frame count the device-lost marker reports.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
+}
+
+/// `LEONIDA_TEST_DEVICE_LOST_AFTER=<frames>`: the real device-lost path after
+/// that many presents, for a run without a GPU that can be made to fail.
+/// Test and `diagnostics` builds only; release binaries do not read it.
+#[cfg(all(windows, any(test, feature = "diagnostics")))]
+pub(crate) fn injected_loss(frame: u64) {
+    if crate::lost::injected_after() == Some(frame) {
+        crate::host::device_lost(
+            format_args!("LEONIDA_TEST_DEVICE_LOST_AFTER={frame}"),
+            crate::lost::DXGI_ERROR_DEVICE_REMOVED,
+        );
+    }
 }
 
 /// Shows the first plane's first resource in our window.
@@ -1270,6 +1284,8 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(all(windows, any(test, feature = "diagnostics")))]
+    injected_loss(frame);
     // Leonida: with frame generation, the Reflex frame this present shows (`LEONIDA_FG_MARKERS`),
     // kept by its number for the presenter.
     #[cfg(windows)]

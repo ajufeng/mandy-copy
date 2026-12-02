@@ -28,6 +28,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
 | `LEONIDA_CRASH_SAVE` | see the code |  |  |  | `leonida/run.rs` | `LEONIDA_CRASH_SAVE=&lt;rva&gt;:&lt;len&gt;,...` (hex) writes those title ranges to `crash-&lt;rva&gt;.bin` in the cache dir on a crash. |
 | `LEONIDA_D3D12_DRED` | off unless set and not `0` |  | yes | yes | `leonida/replay.rs` +8 | Whether device-removed data is on (`LEONIDA_D3D12_DRED`, diagnostics builds). |
+| `LEONIDA_DEVICE_LOST_FILE` | see the code |  | yes |  | `leonida/run.rs` +2 | `LEONIDA_DEVICE_LOST_FILE` from the play script, else beside the data folder. |
 | `LEONIDA_DLSS_DIR` | see the code |  | yes |  | `leonida/leonida.rs` +3 | ... `LEONIDA_DLSS_SDK`, and `nvngx_dlss.dll` is looked for in `LEONIDA_DLSS_DIR` (else beside the executable).... |
 | `LEONIDA_DUMP_MATCH` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_DUMP_MATCH=&lt;dir&gt;;&lt;text&gt;\|&lt;text&gt;...`: the containers whose line holds one of the texts (a name, `#hash`), as the title has them. |
 | `LEONIDA_DXIL` | see the code |  |  |  | `leonida/main.rs` +1 | The DLL is found at `LEONIDA_DXIL` if set, else the newest Windows SDK's `bin\&lt;version&gt;\x64\dxil.dll`, else wherever `LoadLibrary` finds it. |
@@ -543,6 +544,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_TARGET_VARIANTS` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | Whether a draw into views of other formats than its pipeline declares gets a host pipeline for those formats ([`for_formats`]); on unless `LEONIDA_TARGET_VARIANTS=0`. |
 | `LEONIDA_TEARING` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_TEARING=1`, where the system has it; off by default (unset or `0`: presents wait for the refresh, as before). |
 | `LEONIDA_TELL_EARLY` | see the code | yes |  |  | `leonida-gpu/host.rs` | ...at their shaders wrote is back in title memory, not after (`LEONIDA_TELL_EARLY=1`, or by turns with `LEONIDA_AB=&lt;s&gt;,LEONIDA_TELL_EARLY`; off by default).... |
+| `LEONIDA_TEST_DEVICE_LOST_AFTER` | see the code |  |  |  | `leonida-gpu/lost.rs` +1 | `LEONIDA_TEST_DEVICE_LOST_AFTER=&lt;frames&gt;`: the frame to lose the device after, in builds with `diagnostics` (or tests). |
 | `LEONIDA_TEXBACK_ASYNC` | see the code |  |  |  | `leonida-gpu/land.rs` +1 | Writing texture read-backs into title memory (`texback::write`, on its own thread unless `LEONIDA_TEXBACK_ASYNC=0`): waiting for the locks against mapping changes, the work after, read-backs written, and those replaced b... |
 | `LEONIDA_TEXBACK_LIGHT` | on, `0` turns it off | yes |  |  | `leonida-gpu/texback.rs` | Whether read-backs go the light way (`LEONIDA_TEXBACK_LIGHT=0`: as before): a read-back is tiled outside the tickets' lock, which is taken for the write into title memory alone, into memory its thread keeps; and of a lis... |
 | `LEONIDA_TEXTURE_AWAY_MS` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | Only when it is still away `AWAY_MS` after it was first found away (`LEONIDA_TEXTURE_AWAY_MS`; 0: at once, as before). |
@@ -767,6 +769,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_BENCH_WARP`
 - `LEONIDA_BLOCK_WAY`
 - `LEONIDA_CONSOLE_DXC`
+- `LEONIDA_DEVICE_LOST_TEST_MARKER`
 - `LEONIDA_DIFF_ONLY`
 - `LEONIDA_EXIT_CHILD`
 - `LEONIDA_HOST_LOCK_CHILD`
@@ -798,6 +801,7 @@ Read by test code alone, or made up by it, one per line:
 Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 
 - `LEONIDA_BVH_SIZE_ANSWER`
+- `LEONIDA_EXIT_DEVICE_LOST`
 - `LEONIDA_PLAYER_PROBE_MAX`
 - `LEONIDA_READ_WATCH`
 - `LEONIDA_REFRESH_NEXT`

@@ -576,6 +576,9 @@ fn twin_texture(
         )
     };
     if let Err(e) = made {
+        if crate::lost::is_loss(e.code().0) {
+            crate::host::device_lost(format_args!("host depth twin creation: {e}"), e.code().0);
+        }
         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
     }
     let Some(texture) = texture else {
@@ -642,6 +645,9 @@ fn twin_texture(
             )
         };
         if let Err(e) = made {
+            if crate::lost::is_loss(e.code().0) {
+                crate::host::device_lost(format_args!("host depth plane twin creation: {e}"), e.code().0);
+            }
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
         }
         texture.map(|texture| {
@@ -2042,6 +2048,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 r.host.refused.store(true, Relaxed);
                 return None;
             }
+            // The host texture's creation already took the device-lost path
+            // with its HRESULT; nothing calls this arm in practice.
+            Err(NoTexture::Lost) => return None,
             // A texture whose host texture could not be made kept that
             // answer for the run (a placed texture's resource stays in
             // `PLACED_TEXTURES`), so one first asked for while the card was
@@ -3178,6 +3187,8 @@ enum NoTexture {
     /// The card had no room then (`E_OUTOFMEMORY`), or there was no host
     /// yet: asked again on a later use.
     ForNow,
+    /// The host device is gone: the device-lost path has ended the run.
+    Lost,
 }
 
 /// How long a texture the card had no room for waits before it is asked
@@ -3193,10 +3204,16 @@ pub(crate) static NOT_MADE_FOR_NOW: std::sync::atomic::AtomicU64 = std::sync::at
 pub(crate) static MADE_AFTER_NO_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// What a failed host texture creation means for the texture: only a card
-/// out of memory is worth asking again.
+/// out of memory is worth asking again, and a removed device is a loss.
 #[cfg(windows)]
 fn no_texture(code: HRESULT) -> NoTexture {
-    if code == E_OUTOFMEMORY { NoTexture::ForNow } else { NoTexture::Refused }
+    if crate::lost::is_loss(code) {
+        NoTexture::Lost
+    } else if code == E_OUTOFMEMORY {
+        NoTexture::ForNow
+    } else {
+        NoTexture::Refused
+    }
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -3353,6 +3370,9 @@ fn host_texture_as(
     };
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
+        if crate::lost::is_loss(e.code().0) {
+            crate::host::device_lost(format_args!("host texture creation: {e}"), e.code().0);
+        }
         let why = no_texture(e.code().0);
         if let Some(times) = said(why) {
             tracing::warn!(error = %e, desc = ?d, reserved, ?why, ?times, "no host texture");
@@ -3363,6 +3383,9 @@ fn host_texture_as(
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
+        if crate::lost::is_loss(e.code().0) {
+            crate::host::device_lost(format_args!("host texture residency: {e}"), e.code().0);
+        }
         let why = no_texture(e.code().0);
         if let Some(times) = said(why) {
             tracing::warn!(error = %e, desc = ?d, ?why, ?times, "a host texture is not resident");
@@ -4638,14 +4661,15 @@ mod tests {
         }
     }
 
-    /// Only a card out of memory is asked again; any other failure is a
-    /// refusal for good.
+    /// Only a card out of memory is asked again; a removed device is a loss;
+    /// any other failure is a refusal for good.
     #[cfg(windows)]
     #[test]
     fn only_a_card_without_room_is_asked_again() {
         assert_eq!(no_texture(E_OUTOFMEMORY), NoTexture::ForNow);
         assert_eq!(no_texture(E_INVALIDARG), NoTexture::Refused);
-        assert_eq!(no_texture(0x887A_0005_u32 as i32), NoTexture::Refused); // device removed
+        assert_eq!(no_texture(crate::lost::DXGI_ERROR_DEVICE_REMOVED), NoTexture::Lost);
+        assert_eq!(no_texture(crate::lost::DXGI_ERROR_DEVICE_RESET), NoTexture::Lost);
     }
 
     /// A texture the card had no room for is not refused: once its wait is

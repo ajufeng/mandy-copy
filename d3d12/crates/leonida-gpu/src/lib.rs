@@ -88,6 +88,7 @@ pub mod port_descriptors;
 #[cfg(windows)]
 mod land;
 pub mod list;
+pub mod lost;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

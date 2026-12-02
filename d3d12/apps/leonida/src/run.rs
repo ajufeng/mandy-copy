@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -35,6 +35,14 @@ fn check_cpu_features() -> Result<()> {
     check_cpu_features_with(has_avx2, skip.as_deref())
 }
 
+/// The title's return value as the process's exit status: the 32 bits are
+/// kept, so a title that returns an NTSTATUS exits with the same code the
+/// caller sees (0xC0000005 is -1073741819, not 0).
+#[cfg(windows)]
+fn title_status(code: u32) -> i32 {
+    code as i32
+}
+
 #[cfg(windows)]
 pub fn run(
     exe: &Path,
@@ -53,6 +61,15 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     leonida_hle::modules::lifecycle::wait_for_previous();
     let cfg = leonida_core::Config::load()?;
+    // The device-lost marker: `LEONIDA_DEVICE_LOST_FILE` from the play
+    // script, else beside the data folder. A stale one from an earlier run
+    // is removed before title code (the launcher reads it after the exit).
+    let lost_file = std::env::var_os("LEONIDA_DEVICE_LOST_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cfg.data_dir.join("device-lost.txt"));
+    leonida_gpu::lost::use_file(lost_file);
+    leonida_gpu::lost::clear();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = leonida_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -283,6 +300,12 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    let status = title_status(code);
+    if status != 0 {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        std::process::exit(status);
+    }
     Ok(())
 }
 
@@ -582,6 +605,15 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn the_title_exit_code_is_the_process_exit_code() {
+        assert_eq!(super::title_status(0), 0);
+        assert_eq!(super::title_status(3), 3);
+        assert_eq!(super::title_status(75), 75);
+        // An NTSTATUS keeps all 32 bits (0xC0000005 as a signed status).
+        assert_eq!(super::title_status(0xC000_0005), -1073741819);
     }
 
     #[test]

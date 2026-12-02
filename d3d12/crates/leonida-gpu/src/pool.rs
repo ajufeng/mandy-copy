@@ -885,6 +885,9 @@ pub(crate) unsafe fn texture_with_cast(
         // SAFETY: plain creation.
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
             crate::residency::allocation_error(&e);
+            if crate::lost::is_loss(e.code().0) {
+                crate::host::device_lost(format_args!("host texture-memory heap creation: {e}"), e.code().0);
+            }
             tracing::warn!(error = %e, "no block of texture memory");
         }
         if let Some(h) = &heap

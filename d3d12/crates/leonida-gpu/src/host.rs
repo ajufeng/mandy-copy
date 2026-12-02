@@ -1374,22 +1374,26 @@ fn private_bytes() -> u64 {
 
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
-/// draws nothing at seconds per frame.
-static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
+/// draws nothing at seconds per frame. The code tells a device loss (75,
+/// [`crate::lost::EXIT_CODE`]) from a legacy host GPU failure.
+static ON_FAILURE: OnceLock<fn(&str, u32) -> !> = OnceLock::new();
 
 /// Sets what a host GPU failure does (the runtime's crash report).
-pub fn on_failure(report: fn(&str) -> !) {
+pub fn on_failure(report: fn(&str, u32) -> !) {
     let _ = ON_FAILURE.set(report);
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LEONIDA_D3D12_DEBUG=1` in a
-/// diagnostics build names the command).
+/// diagnostics build names the command). A removed/reset device is a device
+/// loss ([`device_lost`]); everything else keeps the legacy code.
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
+    let mut removed = None;
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+            removed = Some(e.code().0);
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
         }
@@ -1401,13 +1405,42 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             None => {}
         }
     }
+    if let Some(code) = removed.filter(|&code| crate::lost::is_loss(code)) {
+        device_lost(format_args!("{text}"), code);
+    }
     tracing::error!("{text}");
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
     match ON_FAILURE.get() {
-        Some(report) => report(&text),
+        Some(report) => report(&text, crate::lost::LEGACY_GPU_FAILURE),
         None => std::process::abort(),
+    }
+}
+
+/// The device-lost path: records the reason, HRESULT and adapter in the
+/// marker, logs the stable `device lost:` line, then ends the run with
+/// [`crate::lost::EXIT_CODE`]. The runtime's crash report gets the chance to
+/// write its own log first (a lost device may not survive unwinding, so this
+/// is a hard end, not a return).
+pub(crate) fn device_lost(what: std::fmt::Arguments, code: i32) -> ! {
+    let mut report = crate::lost::Report::new(code, what.to_string(), crate::queue::presented());
+    // Only a host made already: detecting a loss must not create a device.
+    if let Some(host) = HOST.get().and_then(|host| host.as_ref()) {
+        report.luid = host.adapter_luid();
+        report.adapter = host.adapter_name();
+    }
+    let line = report.log_line();
+    if crate::lost::write(&report) {
+        tracing::error!("{}", report.what);
+        tracing::error!("{line}");
+        // Tests have no log: the line goes to their output.
+        #[cfg(test)]
+        eprintln!("{line}");
+    }
+    match ON_FAILURE.get() {
+        Some(report) => report(&line, crate::lost::EXIT_CODE),
+        None => crate::lost::end(crate::lost::EXIT_CODE),
     }
 }
 
@@ -14003,6 +14036,9 @@ impl Host {
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
+                Err(e) if crate::lost::is_loss(e.code().0) => {
+                    device_lost(format_args!("ResizeBuffers failed: {e}"), e.code().0);
+                }
                 Err(e) if planes.is_some()
                     && format == DXGI_FORMAT_R10G10B10A2_UNORM
                     && !TEN_REFUSED.swap(true, Ordering::Relaxed) =>
@@ -14297,12 +14333,21 @@ impl Host {
                 // ([`tearing`]: shown at once; a refused one ends that for the run.)
                 let shown = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
                 if shown.is_err() {
+                    if crate::lost::is_loss(shown.0) {
+                        device_lost(format_args!("Present failed: {shown}"), shown.0);
+                    }
                     tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
                     p.presents_tearing = false;
-                    let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                    let again = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                    if crate::lost::is_loss(again.0) {
+                        device_lost(format_args!("Present failed: {again}"), again.0);
+                    }
                 }
             } else {
-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                let shown = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                if crate::lost::is_loss(shown.0) {
+                    device_lost(format_args!("Present failed: {shown}"), shown.0);
+                }
             }
             crate::smooth::presented();
             crate::fg::present_end(frame);
@@ -14470,6 +14515,21 @@ impl Host {
     pub(crate) fn adapter_vendor_id(&self) -> Option<u32> {
         // SAFETY: a plain query on the adapter kept with this device.
         unsafe { self.adapter.as_ref()?.GetDesc1() }.ok().map(|desc| desc.VendorId)
+    }
+
+    /// The adapter's LUID as `(HighPart, LowPart)`, for the device-lost marker.
+    pub(crate) fn adapter_luid(&self) -> Option<(u32, u32)> {
+        // SAFETY: a plain query.
+        let luid = unsafe { self.device.GetAdapterLuid() };
+        Some((luid.HighPart as u32, luid.LowPart))
+    }
+
+    /// The adapter's description (its name), for the device-lost marker.
+    pub(crate) fn adapter_name(&self) -> Option<String> {
+        // SAFETY: a plain query on the adapter kept with this device.
+        let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(String::from_utf16_lossy(&desc.Description[..end]))
     }
 
     /// The card's memory as the system accounts it to this process, in

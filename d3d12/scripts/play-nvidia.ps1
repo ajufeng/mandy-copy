@@ -864,7 +864,7 @@ if ($smooth) {
 Get-ChildItem (Join-Path (Split-Path $leonida) '*.old-*') -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
 
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
+$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR', 'LEONIDA_DEVICE_LOST_FILE'
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 # Leonida: the keyboard-and-mouse and PlayStation button prompts. The title has only Xbox glyphs; the layer serves
@@ -916,6 +916,10 @@ if (-not $dataDir) {
         # (In a double-quoted TOML string a backslash is written twice.)
         $dataDir = $Matches[1] -replace '\\\\', '\'
     }
+}
+# The device-lost marker sits beside the data folder, where the launcher looks for it.
+if (-not $env:LEONIDA_DEVICE_LOST_FILE -and $dataDir) {
+    $env:LEONIDA_DEVICE_LOST_FILE = Join-Path (Split-Path $dataDir -Parent) 'device-lost.txt'
 }
 if (-not $DryRun -and $dataDir -and "$($settings.LEONIDA_OUTPUT)" -match '^(\d+)x(\d+)$') {
     $outW = $Matches[1]; $outH = $Matches[2]

@@ -103,6 +103,8 @@ New-Item -ItemType Directory -Force (Join-Path $Data "cache-2"), (Join-Path $Dat
 $env:LEONIDA_GAME_DIR = (Resolve-Path $Game).Path
 $env:LEONIDA_CACHE_DIR = Join-Path $Data "cache-2"
 $env:LEONIDA_DATA_DIR = Join-Path $Data "data"
+# The device-lost marker beside the data folder (the launcher reads it there).
+$env:LEONIDA_DEVICE_LOST_FILE = Join-Path $Data "device-lost.txt"
 
 # Leonida: Smooth Motion only with -SmoothMotion (it was the default for one start, which the title did not
 # survive; -NoSmoothMotion is kept and means the same as leaving -SmoothMotion out).
