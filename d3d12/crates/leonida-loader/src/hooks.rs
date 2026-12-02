@@ -18,8 +18,17 @@ pub(crate) fn is_build_1_0_2_1(hash: &blake3::Hash) -> bool {
     hash.to_hex().starts_with(BUILD_1_0_2_1)
 }
 
-/// Environment variable that turns the watchdog hook on.
+/// Environment variable for the watchdog hook: on unless `0`.
 pub(crate) const NO_WATCHDOG_ENV: &str = "LEONIDA_NO_WATCHDOG";
+
+/// Whether the watchdog hook applies, given [`NO_WATCHDOG_ENV`]'s value: always but for `0`, which leaves the
+/// title's watchdog alone. Leonida: on by default, as trustno1-coder/VIctory-NVIDIA aee4c45a (through
+/// KyleS98/VIctory-Neo b686df1, GPL-3.0) quiets the title's watchdog by default: a stall of the title's main thread
+/// past 30 s (a long load, the driver compiling) is then not ended as a crash. Those ports set the watchdog's own
+/// quit flag twice a second; the patches here (checked against the build and their bytes) skip its fault instead.
+pub(crate) fn watchdog_disarmed(switch: Option<&str>) -> bool {
+    switch.is_none_or(|value| value.trim() != "0")
+}
 
 /// One code patch: `rva` must hold exactly `expect` before `new` is written.
 pub(crate) struct Patch<'a> {
@@ -266,6 +275,99 @@ fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
     patches
 }
 
+/// Leonida: environment variable of the longest step the title's game time takes in one frame, in milliseconds
+/// (`100`, `125`, `200` or `250`; unset, `0` or `67`: the title's own 1/15 s).
+pub(crate) const MAX_STEP_ENV: &str = "LEONIDA_SIM_MAX_STEP_MS";
+
+/// The title's game timers step `clamp(real time, 1 / rate, 1/15 s)` a frame (+0x2226040, which the frame's own
+/// timer at +0x22264d0 runs): a frame longer than 66.7 ms moves game time 66.7 ms, so below 15 frames a second,
+/// and at every hitch longer than that, the world runs slower than the wall clock and the sound. The ceiling is
+/// the constant at [`MAX_STEP_TITLE`], loaded in these two places (`vmovss xmm, [rip + disp32]`, the displacement
+/// its last four bytes: xmm3 in the step, xmm0 in the frame's timer). After kylepelham/El1xr 9372c47f (GPL-3.0),
+/// whose runs measured game time against the wall clock at 0.92 and 0.89 with the title's ceiling and 0.97 and
+/// 0.98 with 100 ms; the places and constants are checked here against the 1.0.2.1 executable.
+const MAX_STEP_LOADS: [(usize, [u8; 4]); 2] = [(0x2226045, [0xC5, 0xFA, 0x10, 0x1D]), (0x2226833, [0xC5, 0xFA, 0x10, 0x05])];
+
+/// The title's ceiling of a frame's game step: its value and the `.rdata` constant that holds it.
+const MAX_STEP_TITLE: (f32, usize) = (1.0 / 15.0, 0x6159ec0);
+
+/// The ceilings that can be asked for: milliseconds, the value, and a constant of the image's `.rdata` that holds
+/// it (constants the title has, so nothing is added to the image).
+const MAX_STEPS: [(u32, f32, usize); 4] =
+    [(100, 0.1, 0x6159dfc), (125, 0.125, 0x615a6b8), (200, 0.2, 0x6159f8c), (250, 0.25, 0x6159ca4)];
+
+/// The ceiling `LEONIDA_SIM_MAX_STEP_MS` asks for: `Some(None)` for the title's own, `None` if not one of them.
+fn parse_max_step(text: &str) -> Option<Option<(u32, f32, usize)>> {
+    match text.trim() {
+        "" | "0" | "67" => Some(None),
+        v => {
+            let ms = v.parse::<u32>().ok()?;
+            MAX_STEPS.iter().copied().find(|s| s.0 == ms).map(Some)
+        }
+    }
+}
+
+/// The patches that make the title's game step stop at `value` seconds, the constant at `constant`: the title's
+/// ceiling and the new one checked to hold their values (the same bytes put back), then the two loads pointed at
+/// the new one. Applied all or none ([`apply_all`]).
+fn max_step_patches(value: f32, constant: usize) -> Vec<OwnedPatch> {
+    let load = |at: usize, op: [u8; 4], target: usize| {
+        let disp = (target as i64 - (at as i64 + 8)) as i32;
+        [&op[..], &disp.to_le_bytes()].concat()
+    };
+    let mut patches = vec![
+        OwnedPatch {
+            what: "game step: the title's longest step is 1/15 s",
+            rva: MAX_STEP_TITLE.1,
+            expect: MAX_STEP_TITLE.0.to_le_bytes().to_vec(),
+            new: MAX_STEP_TITLE.0.to_le_bytes().to_vec(),
+        },
+        OwnedPatch {
+            what: "game step: the constant of the longest step asked for holds it",
+            rva: constant,
+            expect: value.to_le_bytes().to_vec(),
+            new: value.to_le_bytes().to_vec(),
+        },
+    ];
+    for (at, op) in MAX_STEP_LOADS {
+        patches.push(OwnedPatch {
+            what: "game step: a load of the longest step a frame",
+            rva: at,
+            expect: load(at, op, MAX_STEP_TITLE.1),
+            new: load(at, op, constant),
+        });
+    }
+    patches
+}
+
+/// Leonida: [`MAX_STEP_ENV`] for the 1.0.2.1 executable mapped at `base`. Returns how many places were written.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+pub(crate) unsafe fn max_step(base: usize, hash: &blake3::Hash) -> usize {
+    let Ok(text) = std::env::var(MAX_STEP_ENV) else {
+        return 0;
+    };
+    let asked = match parse_max_step(&text) {
+        Some(Some(asked)) => asked,
+        Some(None) => return 0,
+        None => {
+            tracing::warn!(text, "{MAX_STEP_ENV} wants 100, 125, 200 or 250 (ms), or 0 for the title's 67");
+            return 0;
+        }
+    };
+    // Every image the loader maps comes here (the title's DLLs too); only the 1.0.2.1 executable has the places.
+    if !is_build_1_0_2_1(hash) {
+        tracing::debug!("{MAX_STEP_ENV}: not the 1.0.2.1 executable; nothing patched");
+        return 0;
+    }
+    let (ms, value, constant) = asked;
+    // SAFETY: forwarded from this function's contract.
+    let applied = unsafe { apply_all(base, &max_step_patches(value, constant)) };
+    tracing::info!(ms, applied, "the longest step the title's game time takes a frame ({MAX_STEP_ENV})");
+    applied
+}
+
 /// The scale `LEONIDA_RENDER_SCALE` asks for, if valid.
 fn parse_scale(text: &str) -> Option<f32> {
     let v: f32 = text.trim().parse().ok()?;
@@ -447,6 +549,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_watchdog_is_quieted_unless_told_not_to() {
+        assert!(watchdog_disarmed(None));
+        assert!(watchdog_disarmed(Some("1")));
+        assert!(watchdog_disarmed(Some("")));
+        assert!(!watchdog_disarmed(Some("0")));
+        assert!(!watchdog_disarmed(Some(" 0 ")));
+    }
+
+    #[test]
     fn the_output_patches_change_the_mode_row_the_reservation_and_the_settings_viewport() {
         let pair = |b: &[u8]| {
             (u32::from_le_bytes(b[0..4].try_into().unwrap()), u32::from_le_bytes(b[4..8].try_into().unwrap()))
@@ -546,6 +657,33 @@ mod tests {
         for (value, rva) in FSR_SCALES {
             assert_eq!(at(rva, 4), value.to_le_bytes(), "{value} at {rva:#x}");
         }
+        // The game step's places and its constants (`LEONIDA_SIM_MAX_STEP_MS`).
+        for (_, value, constant) in MAX_STEPS {
+            for p in max_step_patches(value, constant) {
+                assert_eq!(at(p.rva, p.expect.len()), p.expect, "{} at {:#x}", p.what, p.rva);
+            }
+        }
+    }
+
+    /// The game step's loads are pointed from the title's 1/15 s at the constant asked for, the displacement
+    /// counted from the next instruction; the two constants are checked by bytes put back unchanged.
+    #[test]
+    fn the_game_step_loads_point_at_the_ceiling_asked_for() {
+        assert_eq!(parse_max_step(""), Some(None));
+        assert_eq!(parse_max_step("67"), Some(None));
+        assert_eq!(parse_max_step(" 100 "), Some(Some((100, 0.1, 0x6159dfc))));
+        assert_eq!(parse_max_step("150"), None);
+        let p = max_step_patches(0.1, 0x6159dfc);
+        assert_eq!(p.len(), 4);
+        assert_eq!((p[0].rva, p[0].expect.as_slice()), (0x6159ec0, (1.0f32 / 15.0).to_le_bytes().as_slice()));
+        assert_eq!(p[0].new, p[0].expect);
+        assert_eq!((p[1].rva, p[1].expect.as_slice()), (0x6159dfc, 0.1f32.to_le_bytes().as_slice()));
+        assert_eq!(p[1].new, p[1].expect);
+        // The title's bytes at the two loads, and the displacements to 0.1 from +0x222604d and +0x222683b.
+        assert_eq!(p[2].expect, [0xC5, 0xFA, 0x10, 0x1D, 0x73, 0x3E, 0xF3, 0x03]);
+        assert_eq!(p[2].new, [0xC5, 0xFA, 0x10, 0x1D, 0xAF, 0x3D, 0xF3, 0x03]);
+        assert_eq!(p[3].expect, [0xC5, 0xFA, 0x10, 0x05, 0x85, 0x36, 0xF3, 0x03]);
+        assert_eq!(p[3].new, [0xC5, 0xFA, 0x10, 0x05, 0xC1, 0x35, 0xF3, 0x03]);
     }
 
     #[test]

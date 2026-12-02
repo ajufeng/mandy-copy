@@ -1,8 +1,13 @@
 """Read speaker slots and subtitle labels from typed PSIN conversation records."""
 
 import collections
+import os
 import re
 import struct
+import sys
+
+# `python -I` implies `-P`, so the script's directory is not on sys.path; the sibling modules are next to it.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from psin_data import Container
 

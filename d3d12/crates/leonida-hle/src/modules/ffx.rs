@@ -16,7 +16,6 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-
 /// The DLL whose `ffxDispatch` is taken.
 pub const LOADER: &str = "amd_fidelityfx_loader_xbox.dll";
 
@@ -31,6 +30,18 @@ pub fn set_real_dispatch(address: usize) {
 struct Header {
     kind: u64,
     next: *const Header,
+}
+
+/// The header of a dispatch or creation description. The description is the
+/// title's own buffer and need not be aligned for the struct, so it is read
+/// unaligned; `None` when the title passes none.
+fn read_header(desc: *const Header) -> Option<Header> {
+    if desc.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a description, whose header says what follows
+    // it.
+    Some(unsafe { std::ptr::read_unaligned(desc) })
 }
 
 #[repr(C)]
@@ -88,14 +99,12 @@ const UPSCALE: u64 = 0x0001_0001;
 type Dispatch = extern "system" fn(*mut *mut c_void, *const Header) -> u32;
 
 extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u32 {
-    // SAFETY: the title passes a dispatch description, whose header says
-    // what follows it.
-    if let Some(header) = unsafe { desc.as_ref() } {
+    if let Some(header) = read_header(desc) {
         static SEEN: AtomicU32 = AtomicU32::new(0);
         let first = SEEN.fetch_add(1, Ordering::Relaxed) < 4;
         if header.kind == UPSCALE {
             // SAFETY: an upscale description, by its type.
-            let d = unsafe { &*desc.cast::<Upscale>() };
+            let d = unsafe { std::ptr::read_unaligned(desc.cast::<Upscale>()) };
             if first {
                 tracing::info!(
                     list = ?d.list,
@@ -233,6 +242,18 @@ fn sizes_to_stand_in(render: [u32; 2], upscale: [u32; 2]) -> Option<([u32; 2], [
     (size(render) && size(upscale) && upscale != SHIPPED.1).then_some(SHIPPED)
 }
 
+/// The two sizes of the title's own creation description, written where the
+/// public API has them. The description is the title's own buffer and need
+/// not be aligned for the struct.
+fn write_sizes(desc: *mut Header, sizes: ([u32; 2], [u32; 2])) {
+    let d = desc.cast::<CreateUpscale>();
+    // SAFETY: the title's description holds both sizes.
+    unsafe {
+        std::ptr::addr_of_mut!((*d).max_render).write_unaligned(sizes.0);
+        std::ptr::addr_of_mut!((*d).max_upscale).write_unaligned(sizes.1);
+    }
+}
+
 /// `ffxCreateContext` while the dispatch is ours ([`dispatch`]: DLSS or the stretch).
 ///
 /// On the Series X profile the title asks for a context of 2560x1440 to 3840x2160; the DLL
@@ -241,29 +262,35 @@ fn sizes_to_stand_in(render: [u32; 2], upscale: [u32; 2]) -> Option<([u32; 2], [
 /// (0xC0000094 at title+0x28f03e8). The context passes are never run here, only its queries
 /// (the jitter sequence, which is arithmetic on the sizes each query names), so the DLL is
 /// asked for the context it does make and the description of the title is put back.
-extern "system" fn create(context: *mut *mut c_void, desc: *mut Header, memory: *const c_void) -> u32 {
+extern "system" fn create(
+    context: *mut *mut c_void,
+    desc: *mut Header,
+    memory: *const c_void,
+) -> u32 {
     let real = match REAL_CREATE.load(Ordering::Relaxed) {
         0 => return ERROR,
         // SAFETY: the title's own `ffxCreateContext`, set from its DLL's export.
         real => unsafe { std::mem::transmute::<usize, Create>(real) },
     };
-    // SAFETY: the title passes a creation description, whose header says what follows it.
-    if let Some(header) = unsafe { desc.as_ref() }
+    if let Some(header) = read_header(desc.cast_const())
         && header.kind == CREATE_UPSCALE
     {
         // SAFETY: an upscale context's description, by its type; the title's own memory,
         // which nothing else reads during its call.
-        let d = unsafe { &mut *desc.cast::<CreateUpscale>() };
+        let d = unsafe { std::ptr::read_unaligned(desc.cast::<CreateUpscale>()) };
         let asked = (d.max_render, d.max_upscale);
         if let Some(stand_in) = sizes_to_stand_in(asked.0, asked.1) {
-            (d.max_render, d.max_upscale) = stand_in;
+            write_sizes(desc, stand_in);
             let result = real(context, desc, memory);
-            (d.max_render, d.max_upscale) = asked;
+            write_sizes(desc, asked);
+            // The title's own upscaler may have changed the flags while it
+            // made the context.
+            let flags = unsafe { std::ptr::read_unaligned(desc.cast::<CreateUpscale>()).flags };
             tracing::info!(
                 render = ?asked.0,
                 upscale = ?asked.1,
                 made_for = ?stand_in,
-                flags = format_args!("{:#x}", d.flags),
+                flags = format_args!("{:#x}", flags),
                 result,
                 "upscale context: the title's upscaler makes one of its own sizes; the upscale itself is ours"
             );
@@ -290,6 +317,34 @@ pub fn dispatch_address() -> usize {
 mod tests {
     use super::*;
     use std::mem::offset_of;
+
+    /// A buffer at an address a title's own memory can be at: 8-byte
+    /// aligned, so that a byte into it is at an odd address for every type
+    /// the description holds.
+    #[repr(align(8))]
+    struct Aligned([u8; 512]);
+
+    /// The title's own dispatch and create, for the tests that set them:
+    /// they are process-wide, so the tests that change them take this.
+    static REALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// What the title's own create saw of the description.
+    static SEEN: std::sync::Mutex<Option<([u32; 2], [u32; 2])>> = std::sync::Mutex::new(None);
+
+    /// The title's own `ffxCreateContext`, for the tests: it reads the
+    /// sizes the way the DLL would and leaves them as they are.
+    extern "system" fn fake_create(
+        _: *mut *mut c_void,
+        desc: *mut Header,
+        _: *const c_void,
+    ) -> u32 {
+        // SAFETY: the description the title's own DLL would read.
+        let d = unsafe { std::ptr::read_unaligned(desc.cast::<CreateUpscale>()) };
+        SEEN.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace((d.max_render, d.max_upscale));
+        0
+    }
 
     /// The upscale description as the public API lays it out: what the
     /// stretch reads sits where the title wrote it.
@@ -333,6 +388,7 @@ mod tests {
     /// pass it to, is an error and not a silent success.
     #[test]
     fn a_dispatch_nothing_answers_is_an_error() {
+        let _guard = REALS.lock().unwrap_or_else(|e| e.into_inner());
         let before = REAL.swap(0, Ordering::Relaxed);
         let other = Header {
             kind: 0x0002_0001,
@@ -341,5 +397,105 @@ mod tests {
         assert_eq!(dispatch(std::ptr::null_mut(), &other), ERROR);
         assert_eq!(dispatch(std::ptr::null_mut(), std::ptr::null()), ERROR);
         REAL.store(before, Ordering::Relaxed);
+    }
+
+    /// A dispatch description in the title's own buffer need not be aligned
+    /// for the struct: the aligned access this replaces panics in a debug
+    /// build.
+    #[test]
+    fn a_dispatch_description_at_an_odd_address_is_read() {
+        let _guard = REALS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = REAL.swap(0, Ordering::Relaxed);
+
+        // The aligned description, for the misaligned one to match.
+        let mut aligned = Aligned([0u8; 512]);
+        // SAFETY: the buffer holds the description.
+        unsafe {
+            aligned
+                .0
+                .as_mut_ptr()
+                .cast::<u64>()
+                .write_unaligned(UPSCALE)
+        };
+        let expected = dispatch(
+            std::ptr::null_mut(),
+            aligned.0.as_mut_ptr().cast::<Header>(),
+        );
+
+        // An 8-byte aligned buffer plus 1: the description is at an odd
+        // address.
+        let mut buffer = Aligned([0u8; 512]);
+        let at = unsafe { buffer.0.as_mut_ptr().add(1) }.cast::<Header>();
+        assert_eq!((at as usize) % std::mem::align_of::<Header>(), 1);
+        // SAFETY: the buffer holds the description.
+        unsafe { at.cast::<u64>().write_unaligned(UPSCALE) };
+        assert_eq!(dispatch(std::ptr::null_mut(), at), expected);
+
+        REAL.store(before, Ordering::Relaxed);
+    }
+
+    /// The creation description in the title's own buffer need not be aligned
+    /// for the struct: the aligned access this replaces panics in a debug
+    /// build. The sizes are written into it, so the write is unaligned too.
+    #[test]
+    fn a_creation_description_at_an_odd_address_is_read_and_written() {
+        let _guard = REALS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = REAL_CREATE.swap(fake_create as *const () as usize, Ordering::Relaxed);
+        *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+
+        // The aligned description, for the misaligned one to match.
+        let mut aligned = Aligned([0u8; 512]);
+        let at = aligned.0.as_mut_ptr().cast::<CreateUpscale>();
+        // SAFETY: the buffer holds the description.
+        unsafe {
+            at.write_unaligned(CreateUpscale {
+                header: Header {
+                    kind: CREATE_UPSCALE,
+                    next: std::ptr::null(),
+                },
+                flags: 0,
+                max_render: [2560, 1440],
+                max_upscale: [3840, 2160],
+            })
+        };
+        let result = create(std::ptr::null_mut(), at.cast::<Header>(), std::ptr::null());
+        // The title's own upscaler was asked for the sizes it makes.
+        assert_eq!(
+            *SEEN.lock().unwrap_or_else(|e| e.into_inner()),
+            Some((SHIPPED.0, SHIPPED.1))
+        );
+        // The title's own sizes are back in its description.
+        // SAFETY: the buffer holds the description.
+        let d = unsafe { std::ptr::read_unaligned(at) };
+        assert_eq!((d.max_render, d.max_upscale), ([2560, 1440], [3840, 2160]));
+
+        // An 8-byte aligned buffer plus 1: the description is at an odd
+        // address.
+        let mut buffer = Aligned([0u8; 512]);
+        let odd = unsafe { buffer.0.as_mut_ptr().add(1) }.cast::<CreateUpscale>();
+        assert_eq!((odd as usize) % std::mem::align_of::<CreateUpscale>(), 1);
+        // SAFETY: the buffer holds the description.
+        unsafe {
+            odd.write_unaligned(CreateUpscale {
+                header: Header {
+                    kind: CREATE_UPSCALE,
+                    next: std::ptr::null(),
+                },
+                flags: 0,
+                max_render: [2560, 1440],
+                max_upscale: [3840, 2160],
+            })
+        };
+        let odd_result = create(std::ptr::null_mut(), odd.cast::<Header>(), std::ptr::null());
+        assert_eq!(odd_result, result);
+        assert_eq!(
+            *SEEN.lock().unwrap_or_else(|e| e.into_inner()),
+            Some((SHIPPED.0, SHIPPED.1))
+        );
+        // SAFETY: the buffer holds the description.
+        let d = unsafe { std::ptr::read_unaligned(odd) };
+        assert_eq!((d.max_render, d.max_upscale), ([2560, 1440], [3840, 2160]));
+
+        REAL_CREATE.store(before, Ordering::Relaxed);
     }
 }

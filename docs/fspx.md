@@ -297,8 +297,8 @@ title calls device slot 57 (`+0x1c8`) with `IID_ID3D12PipelineState` (`{765a30f3
   - `state blob`: `+0x000` version tag (`0x4005d800` in 15,632 records, `0x4005d808` in 9,159, `0x4005d810` in 6),
     `+0x004` family (`4` in 12,735 or `6` in 12,062), `+0x02c = 2`, `+0x07c` (`0xcc0010` / `0` / `0xcc0011`),
     `+0x0f4 = 5`, `+0x0f8 = 1`, `+0x0fc = 0x33333333` (`0.1f`), `+0x100..+0x11c` (`0x00060006` x8), `+0x150 = 0x40`,
-    `+0x158 = 0xffffffff`, `+0x17c = 0x10000a00`. The colour-target, depth, stencil and raster registers are decoded
-    (next paragraphs); depth bias is not.
+    `+0x158 = 0xffffffff`, `+0x17c = 0x10000a00`. The colour-target, depth, stencil, raster and depth-bias registers
+    are decoded (next paragraphs).
   - `stage blob`: `+0x00 = 2` (graphics stage blob), `+0x04` payload size (`196` in 208 B blobs), `+0x08 = 0x66`,
     `+0x0c = 0x40 | flags`, followed by records `0x41` (32 B input/output signature), `0x42` (32 B output signature)
     and `0x43` (20 B: tag + 16 B opaque digest).
@@ -310,11 +310,18 @@ headers). Measured on 1.0.2.1 over all 5,680 distinct blobs, which the 25,471 gr
 - **Shape:** 380 + 8k bytes (k = 0..5) for vertex-shader pipelines, and 464 + 8k (k = 0..7) for mesh pipelines. The
   mesh pipelines' stage block is 84 bytes longer, so every offset after `+0x28` moves by 84 there; the offsets below
   are the vertex ones. Word 0 is `0x4005d800` with bits 3 and 4 free in all 25,471 records.
-- **`+0x78` `CB_TARGET_MASK`:** four component bits (R, G, B, A, as in `D3D12_COLOR_WRITE_ENABLE`) per target:
-  `0xf` in 16,650 records, `0xff` in 2,805, `0xffffff` in 2,561. In 17,626 records the targets it enables are exactly
-  `0..rt_count-1` of blob B. In 1,937 it also enables target 1 of a one-target pipeline: those are the dual-source
-  pipelines below. The others leave a target with a format unwritten.
-- **`+0x7c` `CB_COLOR_CONTROL`:** ROP3 `0xcc` (copy) in every record, so no logic op.
+- **`+0x78` `CB_SHADER_MASK`:** pixel-shader export mask, four component bits (R, G, B, A) per target:
+  `0xf` in 16,650 records, `0xff` in 2,805, `0xffffff` in 2,561. In 1,937 one-target pipelines it also enables target 1:
+  those are the dual-source pipelines below.
+- **`+0x7c` `CB_COLOR_CONTROL`:** ROP3 `0xcc` (copy) in every record, so no logic op. `MODE` (bits `[6:4]`) is `0`
+  (`CB_DISABLE`, no colour writes) in 4 records with `rt_count > 0` (all 4 also have `CB_TARGET_MASK == 0`) and
+  `CB_NORMAL` (`1`) otherwise.
+- **`+0xcc` `CB_TARGET_MASK`:** actual D3D12 `RenderTargetWriteMask`, four component bits (R, G, B, A, as in
+  `D3D12_COLOR_WRITE_ENABLE`) per target. Across all 25,471 records: 4,553 records with `rt_count > 0` mask off every
+  render-target channel (`+0xcc & rt_mask == 0`, e.g. occlusion/depth-pass queries), and 5,444 more apply partial
+  per-channel or per-target masks (9,997 records total where `CB_TARGET_MASK` narrows `CB_SHADER_MASK`). In all 1,937
+  dual-source pipelines (`rt_count = 1`), `+0x78` is `0xff` while `+0xcc` is `0xf` (1,936) or `0x7` (1). The effective
+  per-target write mask is `0` when `CB_COLOR_CONTROL.MODE == 0`, otherwise `CB_SHADER_MASK & CB_TARGET_MASK`.
 - **`+0xd0..+0xec` `CB_BLEND0..7_CONTROL`:** one word per target. There are 34 distinct values, every one an
   in-range RDNA2 blend: factors 0 to 20 with neither `BOTH_*` value, `COMB_FCN` 0 to 4, `SEPARATE_ALPHA_BLEND` set
   wherever `ENABLE` is, and `DISABLE_ROP3` set in all. By target 0: `0x80000000` (blending off) in 15,373 records,
@@ -325,8 +332,9 @@ headers). Measured on 1.0.2.1 over all 5,680 distinct blobs, which the 25,471 gr
   They fit `SX_MRTn_BLEND_OPT`, whose `COMB_FCN` 6 is "blend disabled". They aren't read.
 
 `runtime/src/native_pso.h` (`decode_state_a_blend`, `d3d12_blend`) maps each target's `CB_BLENDn_CONTROL` and
-`CB_TARGET_MASK` nibble to a `D3D12_RENDER_TARGET_BLEND_DESC`, and `fill_blend_state` in
-`runtime/shims/d3d12_xs_native_pso.h` uses it for every native PSO:
+effective write-mask nibble (`CB_SHADER_MASK & CB_TARGET_MASK`, zeroed when `CB_COLOR_CONTROL.MODE == 0`) to a
+`D3D12_RENDER_TARGET_BLEND_DESC`, and `fill_blend_state` in `runtime/shims/d3d12_xs_native_pso.h` uses it for every
+native PSO:
 
 - **Before:** every target had blending off and wrote every component, so the first-run pages after #939 drew glyph
   quads solid, artwork hard-edged and composited backgrounds black.
@@ -355,8 +363,14 @@ measured over all 25,471 graphics records:
 - **`+0x9c` `PA_CL_CLIP_CNTL`:** `DX_CLIP_SPACE_DEF` set in every record. Both z clips are off in 960 records and on
   in the rest, so the near and far planes always agree.
 - **`+0xa0` `PA_SU_SC_MODE_CNTL`:** no culling in 13,534 records, back faces in 11,873 and front faces in 62.
-  `FACE` (clockwise is front) is clear in all but 2, `POLY_MODE` is 0 in all, and the polygon-offset enables are set
-  in all.
+  `FACE` (clockwise is front) is clear in all but 2, `POLY_MODE` is 0 in all, and `POLY_OFFSET_FRONT_ENABLE` /
+  `POLY_OFFSET_BACK_ENABLE` (bits 11–12) are set in all.
+- **`+0xac` `PA_SU_POLY_OFFSET_CLAMP`:** IEEE-754 float `DepthBiasClamp`, nonzero in 851 records (`0.003`, `0.00225`,
+  `0.00375`; all `D16_UNORM` depth targets).
+- **`+0xb0` `PA_SU_POLY_OFFSET_FRONT_SCALE`:** IEEE-754 float `16.0f * SlopeScaledDepthBias`, nonzero in 1,484 records
+  (`29.0`, `16.0`, `33.35`, `36.25`, `40.0`, `3.2`; divided by `16.0f` for D3D12 `SlopeScaledDepthBias`).
+- **`+0xb4` `PA_SU_POLY_OFFSET_FRONT_OFFSET`:** IEEE-754 float `DepthBias` (integer ULP offset), nonzero in 631 records
+  (`1.0`, `5.0`; all `D32*` depth targets).
 - **`+0xb8` `DB_DEPTH_CONTROL`:**
   - with no DSV in blob B, `Z_ENABLE` is clear in 7,040 of 7,079 records;
   - `STENCIL_ENABLE` is set only with formats that have stencil;
@@ -371,15 +385,16 @@ measured over all 25,471 graphics records:
   back, so the reference always comes from the title (`OMSetStencilRef`) and the PSO does not need it. 245 records use a back-face function of their own.
 
 `runtime/src/native_pso.h` (`decode_state_a_depth_raster`, `d3d12_depth_raster`) maps them to
-`D3D12_DEPTH_STENCIL_DESC` and the cull, front-face and depth-clip fields of `D3D12_RASTERIZER_DESC`, and
+`D3D12_DEPTH_STENCIL_DESC` and the cull, front-face, depth-clip and depth-bias fields of `D3D12_RASTERIZER_DESC`, and
 `fill_depth_raster_state` in `runtime/shims/d3d12_xs_native_pso.h` uses them for every native PSO:
 
 - **Before:** depth `ALWAYS` with writes wherever there was a DSV, no stencil, no culling and depth clip on.
 - **With the decoded state:** every one of the 25,471 records maps. A pipeline without a DSV keeps depth and stencil
   off.
-- **Not decoded:** depth bias (`PA_SU_POLY_OFFSET_*`). Its D3D12 units depend on the depth format, so it stays 0.
-  The polygon-offset enables in `PA_SU_SC_MODE_CNTL` are set in all 25,471 records. The values look like the floats at
-  `+0xac`/`+0xb0` (scale and offset), which are both 0 in 23,987 records and nonzero in about 1,480.
+- **Depth bias:** decoded from `+0xac` (`DepthBiasClamp`), `+0xb0` (`SlopeScaledDepthBias = scale / 16.0f`) and `+0xb4`
+  (`DepthBias`), gated on `PA_SU_SC_MODE_CNTL` bits 11–12 (`POLY_OFFSET_FRONT_ENABLE` / `POLY_OFFSET_BACK_ENABLE`, both
+  set in all 25,471 records). Non-finite floats or an offset outside `int32_t` range reject the depth/raster state so the
+  pipeline keeps its defaults.
 - **Front face:** `FACE` is the only field whose effect can't be seen before a world frame. It maps to
   `FrontCounterClockwise = !FACE`, as RADV and PAL program it.
 

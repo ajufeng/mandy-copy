@@ -7,6 +7,7 @@ Tests use synthetic manifests, mock environments, and isolated temporary directo
 fast, and contain zero game data.
 """
 from collections import namedtuple
+import ctypes
 import functools
 import io
 import json
@@ -552,7 +553,7 @@ class PreflightPrerequisiteTest(PreflightTestBase):
                 err = self.assert_fails(make_game.preflight, ["shaders", "assets", "runtime"], tmp_work, wav=True,
                                         match="Install these first, then run the build again:")
                 self.assertIn("ffmpeg (needed for --wav)", err)
-                self.assertIn("llvm-mc (LLVM 21+ with the AMDGPU target)", err)
+                self.assertIn("llvm-mc (LLVM 23+ with the AMDGPU target)", err)
                 self.assertIn("spirv-as:", err)
                 self.assertIn("spirv-val:", err)
                 self.assertIn(".NET 8 SDK", err)
@@ -578,7 +579,7 @@ class PreflightPrerequisiteTest(PreflightTestBase):
              mock.patch("shutil.which", side_effect=available.get), \
              mock.patch("os.path.isfile", return_value=False):
             err = self.assert_fails(make_game.preflight, ["shaders"], tmp_work,
-                                    match="llvm-mc (LLVM 21+ with the AMDGPU target)")
+                                    match="llvm-mc (LLVM 23+ with the AMDGPU target)")
         self.assertIn("LLVM_MC points into %LOCALAPPDATA%", err)
 
     def test_preflight_rejects_visual_studio_installer_without_cpp_tools(self):
@@ -904,10 +905,55 @@ class GameDiscoveryTest(unittest.TestCase):
         if os.name != "nt":
             self.assertEqual(folders, [])
             return
-        self.assertEqual(len(folders), len(make_game.KNOWN_FOLDERS))
+        # Without KF_FLAG_DONT_VERIFY the shell reports a known folder only where it exists, so the result is exactly
+        # the unverified paths that are directories: a missing or unreachable folder drops out, and an empty result
+        # passes only on a machine where none of the three exists.
+        self.assertEqual(folders, [path for path in self.unverified_known_folders() if os.path.isdir(path)])
         for folder in folders:
             self.assertTrue(os.path.isabs(folder), folder)
         self.assertEqual(make_game.known_folders(), folders)   # the shell's buffers are freed, calls repeat cleanly
+
+    @staticmethod
+    def unverified_known_folders():
+        """Each of make_game.KNOWN_FOLDERS as SHGetKnownFolderPath reports it with KF_FLAG_DONT_VERIFY (0x4000):
+        the configured path, whether or not the folder is there."""
+        import uuid
+        from ctypes import wintypes
+        shell32, ole32 = ctypes.WinDLL("shell32"), ctypes.WinDLL("ole32")
+        get = shell32.SHGetKnownFolderPath
+        get.argtypes = [ctypes.c_char_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p)]
+        get.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        paths = []
+        for folder in make_game.KNOWN_FOLDERS:
+            path = ctypes.c_void_p()
+            try:
+                if get(uuid.UUID(folder).bytes_le, 0x4000, None, ctypes.byref(path)) == 0 and path.value:
+                    paths.append(ctypes.wstring_at(path.value))
+            finally:
+                ole32.CoTaskMemFree(path)
+        return paths
+
+    def test_known_folders_keeps_available_paths_when_a_lookup_fails(self):
+        expected = [r"C:\Redirected\Downloads", r"C:\Redirected\Documents"]
+        first, last = [ctypes.create_unicode_buffer(path) for path in expected]
+        addresses = [ctypes.addressof(first), None, ctypes.addressof(last)]
+        results = iter(addresses)
+
+        def get_path(_folder, _flags, _token, path):
+            address = next(results)
+            if address is None:
+                return -1
+            ctypes.cast(path, ctypes.POINTER(ctypes.c_void_p)).contents.value = address
+            return 0
+
+        shell32, ole32 = mock.Mock(), mock.Mock()
+        shell32.SHGetKnownFolderPath.side_effect = get_path
+        libraries = {"shell32": shell32, "ole32": ole32}
+        with mock.patch.object(ctypes, "WinDLL", side_effect=libraries.__getitem__, create=True), \
+             mock.patch.object(os, "name", "nt"):
+            self.assertEqual(make_game.known_folders(), expected)
+        self.assertEqual([call.args[0].value for call in ole32.CoTaskMemFree.call_args_list], addresses)
 
     def test_find_searches_below_rejected_folder_with_config(self):
         outer = os.path.join(self.desktop, "Backup")
@@ -1103,7 +1149,7 @@ class PreflightExportedAssetsSpaceTest(PreflightTestBase):
             f.write(text)
         return len(text)
 
-    def run_preflight(self, work, free_gb, wav=False, ffmpeg=True):
+    def run_preflight(self, work, free_gb, wav=False, ffmpeg=True, no_audio=False):
         usage = Usage(1000 * 2**30, (1000 - free_gb) * 2**30, free_gb * 2**30)
 
         def which(cmd):
@@ -1118,7 +1164,23 @@ class PreflightExportedAssetsSpaceTest(PreflightTestBase):
              mock.patch("make_game.ensure_submodule", return_value=None), \
              mock.patch("sys.stdout", io.StringIO()), \
              mock.patch("shutil.disk_usage", return_value=usage):
-            make_game.preflight(["shaders", "assets"], work, wav=wav)
+            make_game.preflight(["shaders", "assets"], work, wav=wav, no_audio=no_audio)
+
+    def test_no_audio_uses_lower_fresh_asset_estimate(self):
+        with tempfile.TemporaryDirectory() as work:
+            self.assert_fails(self.run_preflight, work, free_gb=380,
+                              match="about 400 GB is needed")
+            self.run_preflight(work, free_gb=380, no_audio=True)
+
+    def test_no_audio_completion_marker_credits_non_audio_exports(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "assets", make_game.ASSETS_NO_AUDIO_MARKER)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write("audio export skipped finished\n")
+            self.assertTrue(make_game.assets_exported(work, no_audio=True))
+            self.assertFalse(make_game.assets_exported(work))
+            self.run_preflight(work, free_gb=220, no_audio=True)
 
     def write_xma(self, work, decoded):
         """One XMA2 stream as the assets stage leaves it, with or without the .wav that ffmpeg decodes it to."""
@@ -1316,6 +1378,7 @@ class PreflightExportedAssetsSpaceTest(PreflightTestBase):
                 f.write(b"\0" * 999)
             expected = (100 + 7 + r1) + (30 + 3 + r2) + (4096 + pool) + (200 + hashed) + (9 + 60 + 1) + 80
             self.assertEqual(make_game.assets_bytes_on_disk(work), expected)
+            self.assertEqual(make_game.assets_bytes_on_disk(work, no_audio=True), expected - (9 + 60 + 1 + 80))
 
     def test_unrelated_files_under_assets_are_not_credited(self):
         # A large file the exporter didn't write must not let a short drive through.

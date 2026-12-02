@@ -349,15 +349,15 @@ class ShadersStageWithTheExe(unittest.TestCase):
                     out = args[args.index("--out") + 1]
                     if args[0].startswith(exe_dir):
                         write('{"container_00": {"stage": "vs", "fssm_sha256": "%s"}}' % ("b" * 64), out, "index.json")
-                        write("", out, "container_00.spv")
+                        write("synthetic module", out, "container_00.spv")
                     elif args[0].startswith(bvh):
                         write('{"SortKeys": {"stage": "cs", "fssm_sha256": "%s"}}' % ("a" * 64), out, "index.json")
-                        write("", out, "SortKeys.spv")
+                        write("synthetic module", out, "SortKeys.spv")
                     else:
                         # the FSPX step keeps its output only when the index names a compute program whose module is
                         # there, keyed by fspx_code_sha256 (make_game.fspx_cache_complete)
                         write('{"Upscale": {"stage": "cs", "fspx_code_sha256": "%s"}}' % ("c" * 64), out, "index.json")
-                        write("", out, "Upscale.spv")
+                        write("synthetic module", out, "Upscale.spv")
 
             def fake_translate(disasm, spirv, jobs, emulate=False, fallbacks=()):
                 ran.append("translate")

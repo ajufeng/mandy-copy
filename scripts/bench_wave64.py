@@ -15,7 +15,6 @@ native 64-wide subgroup, such as Apple Silicon. Every process must complete the 
 output hash; there is deliberately no claim that the hash was compared with a native Wave64 device.
 """
 import argparse
-import json
 import os
 import re
 import statistics

@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -146,7 +147,47 @@ bool check_xs_proxy_slot14(ID3D12Device* real_device, bool expect_console) {
     const bool watched_ok = check_start("watched backing", true);
     leonida::kernel_writes::set_opener(nullptr);
     VirtualFree(watched, 0, MEM_RELEASE);
-    return watched_ok;
+    if (!watched_ok) return false;
+
+    // Console-extended SAMPLER heap uses 16-byte stride (4-dword S#), NOT 32 bytes.
+    const UINT sampler_inc = real_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    if (sampler_inc != 16) {
+        std::fprintf(stderr, "expected SAMPLER increment 16, got %u\n", sampler_inc);
+        return false;
+    }
+    console.desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    console.desc.NumDescriptors = 8;
+    console.desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    console.address = reinterpret_cast<std::uintptr_t>(storage);
+    console.size = console.desc.NumDescriptors * 16ull;
+    if (!check_start("sampler 16-byte backing", true)) return false;
+    console.size = console.desc.NumDescriptors * 32ull;
+    if (!check_start("sampler 32-byte size mismatch", false)) return false;
+    console.size = console.desc.NumDescriptors * 16ull;
+
+    // Adjacent 16-byte CreateSampler writes in a console sampler heap must not clobber slot N+1.
+    Ref<ID3D12DescriptorHeap> smp_heap;
+    if (FAILED(proxy->CreateDescriptorHeap(&console.desc, IID_PPV_ARGS(smp_heap.put()))) || !smp_heap.get())
+        return false;
+    D3D12_SAMPLER_DESC sd0{}, sd1{};
+    sd0.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sd0.AddressU = sd0.AddressV = sd0.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sd0.MaxAnisotropy = 1;
+    sd0.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    sd0.MaxLOD = 4.0f;
+    sd1 = sd0;
+    sd1.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
+    sd1.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sd1.MaxLOD = 5.0f;
+    proxy->CreateSampler(&sd1, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(console.address + 16)});
+    unsigned char slot1_before[16]{};
+    std::memcpy(slot1_before, storage + 16, 16);
+    proxy->CreateSampler(&sd0, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(console.address)});
+    if (std::memcmp(storage + 16, slot1_before, 16) != 0 || std::memcmp(storage, storage + 16, 16) == 0) {
+        std::fprintf(stderr, "console sampler heap slot 0 clobbered slot 1 at +16\n");
+        return false;
+    }
+    return true;
 }
 
 bool check_normal_heap_unchanged(ID3D12Device* device) {

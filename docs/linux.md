@@ -11,8 +11,8 @@ names; the build lists anything it can't find before it starts.
 
 | Piece | On Linux | How it is checked |
 |---|---|---|
-| `make_game.py`: check, shaders, assets, pipelines | Native | CI (`stdlib-tests-linux`, `translator-tests`, `semantic-tests`) |
-| `Build.sh`, `Mods.sh` | Native (`/bin/sh`) | `tests/test_shell_launchers.py`, in the standard-library loop of `stdlib-tests-linux` |
+| `make_game.py`: check, shaders, assets, pipelines | Native | CI (`linux-python-and-viewer`, `semantic-tests`) |
+| `Build.sh`, `Mods.sh` | Native (`/bin/sh`) | `tests/test_shell_launchers.py`, in the standard-library loop of `linux-python-and-viewer` |
 | Shader translator, its tests and the GPU test tools (`vk_harness`, `vk_pipeline_check`, ...) | Native, GCC or Clang | CI (`linux-gpu-tools`: GCC, tests on llvmpipe); Clang builds them too, but no CI job uses it yet |
 | `rpf9dump` (asset export) | Native, .NET 8 or newer | CI builds it on Windows only (the `check` job) |
 | `gta6rt`, its shims and their tests | Windows program, under Wine or Proton | Cross-built with clang-cl and xwin; CI runs the Windows build under Wine on pushes to `main` |
@@ -20,7 +20,14 @@ names; the build lists anything it can't find before it starts.
 
 ## Build the port
 
-Install the prerequisites (Ubuntu 26.04; the comment says what each is for):
+`scripts/install_deps_linux.sh` installs all of the prerequisites below with apt (Debian, Ubuntu and derivatives
+such as Parrot or Kali), dnf (Fedora) or pacman (Arch). It shows the commands and asks before running them
+(`--dry-run` only shows them, `--minimal` leaves out .NET, ffmpeg, zenity and Tk), then checks what the build needs.
+On apt it takes the newest `llvm-21` or later the system's own sources have: `llvm-22` on Debian 12 and 13 and their
+derivatives, `llvm-21` on Ubuntu 22.04 and 24.04, so apt.llvm.org isn't needed there. The check after the install
+reports a Python older than 3.12 (Debian 12 has 3.11, Ubuntu 22.04 3.10).
+
+Or install them by hand (Ubuntu 26.04; the comment says what each is for):
 
 ```sh
 sudo apt install git python3 \
@@ -53,9 +60,12 @@ default stages leave `runtime` out (`check,shaders,assets,pipelines`).
 
 Notes:
 
-- **llvm-mc**: Debian and Ubuntu's `llvm-21` installs it only as `llvm-mc-21` and `/usr/lib/llvm-21/bin/llvm-mc`.
+- **llvm-mc**: the `shaders` stage needs LLVM 23 or newer, so install `llvm-23` where the distribution has it. Debian and Ubuntu's `llvm-21` installs `llvm-mc` only as `llvm-mc-21` and `/usr/lib/llvm-21/bin/llvm-mc`.
   With `LLVM_MC` unset the tools use the plain `llvm-mc` when it is on `PATH` and otherwise the newest of those
-  versioned names (`tools/mc_command.py`). Set `LLVM_MC` to choose another one.
+  versioned names (`tools/mc_command.py`). Set `LLVM_MC` to choose another one. The `shaders` stage needs LLVM 23+
+  for its pipeline library: 21.1.8's listings of 840 of its 2,684 compute programs carry 79,490 undecodable words and
+  the translator refuses them, while 23.1.5 leaves none in those 840 and the stage translates 2,683 of 2,684
+  ([design.md](design.md#disassembling-shaders)).
 - **File names are case-sensitive.** The build opens the package's files by their exact names
   (`MicrosoftGame.Config`, `Catalog000.bin`, ...). A copy whose names changed case on the way is reported with the
   name it found and the one it needs; nothing is renamed for you.

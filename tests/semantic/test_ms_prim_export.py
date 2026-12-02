@@ -187,5 +187,55 @@ class MeshNullPrimitiveClamp(unittest.TestCase):
                     self.assertEqual(words, prim[0] + (int(prim[1]),) if prim else (None,) * 4)
 
 
+    def test_unemitted_primitive_slot_is_culled_with_zero_indices(self):
+        # Defensive epilogue (FIX 9b-3): if an invocation with %mli < %msp never executes `exp prim`
+        # (!%ms_has_prim), write CullPrimitiveEXT = true (1 in --mesh-compute) and indices (0, 0, 0)
+        # instead of leaving the primitive slot uninitialized.
+        # 64 threads allocate 4 vertices and 4 primitives, but only even threads (0, 2) run `exp prim`;
+        # odd threads (1, 3) skip `exp prim` (!%ms_has_prim).
+        lines = [
+            "s_mov_b64 exec, -1",
+            "s_mov_b32 m0, 0x00004004",          # 4 primitives << 12 | 4 vertices
+            "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)",
+            "v_mov_b32_e32 v1, 0",
+            "v_mov_b32_e32 v2, 0x3f800000",
+            "exp pos0 v1, v1, v1, v2 done",
+            "v_mbcnt_lo_u32_b32 v0, -1, 0",
+            "v_and_b32_e32 v3, 1, v0",
+            "v_cmp_eq_u32_e64 exec, 0, v3",      # only even threads execute `exp prim`
+            "v_mov_b32_e32 v4, 0x00200400",      # (0, 1, 2), non-null
+            "exp prim v4, off, off, off done",
+            "s_mov_b64 exec, -1",
+            "s_endpgm",
+        ]
+        for mesh_compute in (False, True):
+            with self.subTest(mesh_compute=mesh_compute):
+                old = rdna2spirv.MESH_COMPUTE
+                rdna2spirv.MESH_COMPUTE = mesh_compute
+                try:
+                    spv = support.translate_lines("ms_unemitted_prim", lines, dxbc=_dxbc_psv0(64, 64, 64))
+                    lay = rdna2spirv.translate.last_gen.msc_layout if mesh_compute else None
+                finally:
+                    rdna2spirv.MESH_COMPUTE = old
+                if not mesh_compute:
+                    _, outs = _run(spv, [0] * 36, 64)
+                    for t in range(4):
+                        idx = outs[t]["%ms_prim_idx"][3 * t:3 * t + 3]
+                        cull = outs[t]["%ms_cull"][t]
+                        if t % 2 == 0:
+                            self.assertEqual((idx, cull), ((0, 1, 2), 0))
+                        else:
+                            self.assertEqual((idx, cull), ((0, 0, 0), 1))
+                else:
+                    memory, _ = _run(spv, [0] * 36 + [OUT, 0], 64)
+                    for t in range(4):
+                        p = OUT + lay["primitives"] + t * lay["primitive_stride"]
+                        words = tuple(memory.get(p + 4 * k) for k in range(4))
+                        if t % 2 == 0:
+                            self.assertEqual(words, (0, 1, 2, 0))
+                        else:
+                            self.assertEqual(words, (0, 0, 0, 1))
+
+
 if __name__ == "__main__":
     unittest.main()

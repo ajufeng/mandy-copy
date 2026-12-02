@@ -63,6 +63,22 @@ class Contract(unittest.TestCase):
 
 
 class Tests(unittest.TestCase):
+    def test_junit_rejects_unrelated_xml_but_accepts_empty_reports(self):
+        with tempfile.TemporaryDirectory() as root:
+            paths = []
+            for tag in ("coverage", "testsuite", "testsuites"):
+                path = os.path.join(root, tag + ".xml")
+                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(f"<{tag}/>\n")
+                paths.append(path)
+            col = pd.Collector()
+            with mock.patch.object(pd, "ROOT", root), mock.patch.object(pd, "last_commit_time", return_value=None):
+                pd.collect_ctest(col, SimpleNamespace(junit=paths))
+        sources = [s for s in col.sources if s["id"] == "junit"]
+        self.assertEqual([(s["status"], s.get("records")) for s in sources],
+                         [("invalid", None), ("ok", 0), ("ok", 0)])
+        self.assertIn("expected a JUnit report", sources[0]["note"])
+
     def test_junit_honors_each_reports_encoding(self):
         xml = '<?xml version="1.0" encoding="{}"?><testsuite><testcase name="{}"><failure/></testcase></testsuite>'
         with tempfile.TemporaryDirectory() as root:
@@ -657,6 +673,34 @@ class Scrub(unittest.TestCase):
         self.assertEqual(pd.scrub(f"see /home/someone/work/{SENTINEL}.fssm now"), "see <path> now")
         self.assertEqual(pd.scrub("in " + os.path.join(pd.HOME, "work", f"{SENTINEL}.fssm")), "in <path>")
         self.assertEqual(pd.scrub(f"C:{sep}work{sep}{SENTINEL}_a.fssm, C:{sep}{SENTINEL}_b.fssm"), "<path> <path>")
+
+    def test_drive_paths_with_spaces_lose_their_whole_name(self):
+        for line, want in (
+            (rf"FAIL: cannot read D:\My work\shaders\{SENTINEL}.fssm", "FAIL: cannot read <path>"),
+            (rf"D:\My work\a b c\{SENTINEL}.fssm line 3", "<path> line 3"),
+            (rf"D:\My work\{SENTINEL}_a.fssm, D:\Other work\{SENTINEL}_b.fssm", "<path> <path>"),
+            (f"FAIL: cannot read D:/My work/shaders/{SENTINEL}.fssm", "FAIL: cannot read <path>"),
+            (rf"cannot read D:/My work\fixtures\{SENTINEL}.txt", "cannot read <path>"),
+            (rf"cannot read D:\My work/stubs/{SENTINEL}.spv", "cannot read <path>"),
+            (rf"D:\My own work/sub dir\a b/{SENTINEL}.fssm line 3", "<path> line 3"),
+            (rf"D:\My work/{SENTINEL}_a.fssm, D:/Other work\{SENTINEL}_b.fssm", "<path> <path>"),
+            (rf"Permission denied: 'D:\\My work\\{SENTINEL} one.fssm'", "Permission denied: '<path>'"),
+            (rf'File "D:\My work\{SENTINEL} one.py", line 3', 'File "<path>", line 3'),
+            (r"D:\work\a.txt is not a folder", "<path> is not a folder"),
+            (r"D:\work\a.txt, then tests/test_x.py failed", "<path> then tests/test_x.py failed"),
+            (r"D:\work\a.txt and tests/test_x.py failed", "<path> and tests/test_x.py failed"),
+            (r"D:\work\a.txt is 3/4 done", "<path> is 3/4 done"),
+            # The same separator, after a file name: the prose stays too.
+            ("D:/work/a.txt and tests/test_x.py failed", "<path> and tests/test_x.py failed"),
+            (r"D:\work\a.txt and tests\test_x.py failed", r"<path> and tests\test_x.py failed"),
+            ("D:/work/a.txt is 3/4 done", "<path> is 3/4 done"),
+            (f"D:/My work/Python 3.12 x/{SENTINEL}.fssm line 3", "<path> line 3"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(pd.scrub(line), want)
+        if os.name == "nt":
+            sibling = os.path.join(ROOT + " work", f"{SENTINEL} one.fssm")
+            self.assertEqual(pd.scrub(f"cannot read '{sibling}' now"), "cannot read '<path>' now")
 
     def test_paths_inside_the_repository_become_relative(self):
         line = "Error: " + os.path.join(ROOT, "tools", "text_tables.py") + " line 3"

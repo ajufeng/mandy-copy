@@ -3,13 +3,15 @@
 //! An Xbox Series shader is a standard DXBC container ([`dxbc`]). Its `DXIL`
 //! part ([`dxil`]) may carry Xbox additions around the LLVM bitcode: an
 //! `XDAT` table before it indexing blobs after it, among them `xbop`
-//! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
-//! console-only intrinsics, so the GFX10 code is translated in general.
+//! (compiler options) and the GFX10 code, zlib-compressed or stored as is.
+//! The bitcode may use console-only intrinsics, so the GFX10 code is
+//! translated in general.
 
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+mod fxhash;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -17,6 +19,8 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+#[cfg(test)]
+mod source_hash_tests;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

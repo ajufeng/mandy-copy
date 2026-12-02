@@ -138,7 +138,10 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
                 &root,
                 &pso,
                 &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
+                    // (A table of strides of zeros: raw twins that begin with their views.)
+                    roots: std::iter::once((0, Root::Constants(ud)))
+                        .chain(super::host::strides_root(shader, vec![0; views.len().max(1)]))
+                        .collect(),
                     views,
                     samplers: &samplers,
                     groups: [1, 1, 1],

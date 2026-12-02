@@ -118,6 +118,7 @@ pub extern "system" fn CreateWindowExW(
         )
     };
     hook(hwnd);
+    borderless_at_start(hwnd, parent, style);
     hwnd
 }
 
@@ -144,6 +145,7 @@ pub extern "system" fn CreateWindowExA(
         )
     };
     hook(hwnd);
+    borderless_at_start(hwnd, parent, style);
     hwnd
 }
 
@@ -251,12 +253,135 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// Leonida: a title window as it was before it went borderless (its styles and place on the screen), to be put back.
+struct Windowed {
+    hwnd: usize,
+    style: u32,
+    ex_style: u32,
+    rect: RECT,
+}
+
+/// Each window that is borderless now, with what to put back: its own, so two windows do not share one place.
+static WINDOWED: Mutex<Vec<Windowed>> = Mutex::new(Vec::new());
+
+/// Whether `hwnd` is borderless now.
+fn is_borderless(hwnd: HWND) -> bool {
+    WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|w| w.hwnd == hwnd as usize)
+}
+
+/// A child window, which lives inside another and never goes borderless over the monitor.
+fn is_child(hwnd: HWND) -> bool {
+    // SAFETY: a plain query of a window of this process.
+    unsafe { wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_CHILD != 0 }
+}
+
+/// The styles a borderless window drops: the caption, the frame and its buttons, and the edges.
+const FRAMED: u32 = wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX | wm::WS_MAXIMIZEBOX;
+const EDGES: u32 = wm::WS_EX_CLIENTEDGE | wm::WS_EX_WINDOWEDGE | wm::WS_EX_DLGMODALFRAME | wm::WS_EX_STATICEDGE;
+
+/// `LEONIDA_FULLSCREEN=1` (the launcher's `-Fullscreen`, or the F1 menu): the title's window starts borderless.
+fn fullscreen_asked() -> bool {
+    std::env::var_os("LEONIDA_FULLSCREEN").is_some_and(|v| v == "1")
+}
+
+/// A top-level window the title made, borderless from the start when [`fullscreen_asked`].
+fn borderless_at_start(hwnd: HWND, parent: HWND, style: u32) {
+    if hwnd.is_null() || !parent.is_null() || style & wm::WS_CHILD != 0 || !fullscreen_asked() {
+        return;
+    }
+    set_borderless(hwnd, true);
+}
+
+/// The whole of the monitor `hwnd` is on (most of it), in screen coordinates.
+fn monitor_of(hwnd: HWND) -> Option<RECT> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    // SAFETY: plain queries; `info` has its size set.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        (!monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.rcMonitor)
+    }
+}
+
+/// Leonida: `hwnd` without its frame over the whole of its monitor (`on`), or back as it was. The swap chain is not
+/// made again: its picture is scaled to the window as before (`LEONIDA_PRESENT_SCALE`). Whether it changed.
+fn set_borderless(hwnd: HWND, on: bool) -> bool {
+    let mut windowed = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = windowed.iter().position(|w| w.hwnd == hwnd as usize);
+    if on == at.is_some() || (on && is_child(hwnd)) {
+        return false;
+    }
+    // SAFETY: a window of this process; styles and places are read and set as Windows documents.
+    unsafe {
+        if on {
+            let Some(screen) = monitor_of(hwnd) else { return false };
+            let mut rect = RECT::default();
+            wm::GetWindowRect(hwnd, &mut rect);
+            let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+            let ex_style = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+            windowed.push(Windowed { hwnd: hwnd as usize, style, ex_style, rect });
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !FRAMED) | wm::WS_POPUP) as i32);
+            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, (ex_style & !EDGES) as i32);
+            wm::SetWindowPos(
+                hwnd,
+                wm::HWND_TOP,
+                screen.left,
+                screen.top,
+                screen.right - screen.left,
+                screen.bottom - screen.top,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOOWNERZORDER,
+            );
+            tracing::info!(screen = ?(screen.left, screen.top, screen.right - screen.left, screen.bottom - screen.top), "the title's window is borderless over its monitor (Alt+Enter: back)");
+        } else {
+            let Some(w) = at.map(|at| windowed.swap_remove(at)) else { return false };
+            // Only the frame and the edges come back: the rest is as the window is now. A window made borderless
+            // as it was made had not been shown yet, and its whole old style would hide it again.
+            let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+            let ex_style = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+            let changed = FRAMED | wm::WS_POPUP;
+            wm::SetWindowLongW(hwnd, wm::GWL_STYLE, ((style & !changed) | (w.style & changed)) as i32);
+            wm::SetWindowLongW(hwnd, wm::GWL_EXSTYLE, ((ex_style & !EDGES) | (w.ex_style & EDGES)) as i32);
+            wm::SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                w.rect.left,
+                w.rect.top,
+                w.rect.right - w.rect.left,
+                w.rect.bottom - w.rect.top,
+                wm::SWP_FRAMECHANGED | wm::SWP_NOZORDER | wm::SWP_NOOWNERZORDER,
+            );
+            tracing::info!("the title's window is a window again (Alt+Enter: borderless)");
+        }
+    }
+    true
+}
+
+/// Alt+Enter: `Some(true)` when pressed, `Some(false)` for the repeats of a held key (the key's previous state,
+/// bit 30, is down).
+fn alt_enter(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<bool> {
+    const VK_RETURN: usize = 0x0D;
+    (message == wm::WM_SYSKEYDOWN && wparam == VK_RETURN && lparam & (1 << 29) != 0).then_some(lparam & (1 << 30) == 0)
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Leonida: Alt+Enter switches between the window and borderless fullscreen. DXGI's own Alt+Enter (an exclusive
+    // fullscreen, which the presenter turns off with DXGI_MWA_NO_ALT_ENTER) left the picture frozen. Neither the
+    // key, its repeats while it is held, nor its character (a beep) reaches the title. A child window is left as it
+    // was, keys and all.
+    if let Some(pressed) = alt_enter(message, wparam, lparam).filter(|_| !is_child(hwnd)) {
+        if pressed {
+            set_borderless(hwnd, !is_borderless(hwnd));
+        }
+        return 0;
+    }
+    if message == wm::WM_SYSCHAR && wparam == 0x0D && !is_child(hwnd) {
+        return 0;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -286,6 +411,8 @@ extern "system" fn window_proc(
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
             wm::RemovePropW(hwnd, TITLE_PROC);
+            // Leonida: a later window may get the same handle.
+            WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.hwnd != hwnd as usize);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
@@ -638,5 +765,210 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    /// The borderless tests share [`WINDOWED`] and the monitor: one at a time.
+    static BORDERLESS: Mutex<()> = Mutex::new(());
+
+    /// Alt+Enter takes a framed window borderless over its monitor and back to its frame and place; a held key's
+    /// repeats and a plain Enter do not switch it.
+    #[test]
+    fn alt_enter_switches_borderless_and_back() {
+        let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("borderless"),
+            wm::WS_OVERLAPPEDWINDOW,
+            20,
+            30,
+            320,
+            200,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let alt_down = 1 << 29;
+        let held = alt_down | 1 << 30;
+        // SAFETY: our window, owned by this thread, so each message is handled before SendMessageW returns.
+        unsafe {
+            let style = || wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+            let rect = || {
+                let mut r = RECT::default();
+                wm::GetWindowRect(hwnd, &mut r);
+                (r.left, r.top, r.right, r.bottom)
+            };
+            let before = rect();
+            assert_ne!(style() & wm::WS_CAPTION, 0);
+            let send = |message: u32, key: usize, lparam: isize| wm::SendMessageW(hwnd, message, key, lparam);
+            send(wm::WM_KEYDOWN, 0x0D, 0);
+            assert_ne!(style() & wm::WS_CAPTION, 0, "Enter alone");
+            send(wm::WM_SYSKEYDOWN, 0x0D, alt_down);
+            assert_eq!(style() & (wm::WS_CAPTION | wm::WS_THICKFRAME), 0);
+            assert_ne!(style() & wm::WS_POPUP, 0);
+            let screen = monitor_of(hwnd).unwrap();
+            assert_eq!(rect(), (screen.left, screen.top, screen.right, screen.bottom));
+            send(wm::WM_SYSKEYDOWN, 0x0D, held);
+            assert_ne!(style() & wm::WS_POPUP, 0, "a repeat of the held key");
+            send(wm::WM_SYSKEYDOWN, 0x0D, alt_down);
+            assert_ne!(style() & wm::WS_CAPTION, 0);
+            assert_eq!(style() & wm::WS_POPUP, 0);
+            assert_eq!(rect(), before);
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// A window made borderless before it was first shown (`LEONIDA_FULLSCREEN=1`) stays shown when Alt+Enter
+    /// gives it its frame back.
+    #[test]
+    fn borderless_from_the_start_stays_shown_when_framed_again() {
+        let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("borderless from the start"),
+            wm::WS_OVERLAPPEDWINDOW,
+            20,
+            30,
+            320,
+            200,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        // SAFETY: our window, owned by this thread, so each message is handled before SendMessageW returns.
+        unsafe {
+            assert!(set_borderless(hwnd, true));
+            wm::ShowWindow(hwnd, wm::SW_SHOWNOACTIVATE);
+            assert_ne!(wm::IsWindowVisible(hwnd), 0);
+            wm::SendMessageW(hwnd, wm::WM_SYSKEYDOWN, 0x0D, 1 << 29);
+            let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+            assert_ne!(style & wm::WS_CAPTION, 0);
+            assert_ne!(wm::IsWindowVisible(hwnd), 0, "hidden again by the style it had before it was shown");
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// A framed window of the class STATIC at `(x, y)`, made through the hooked `CreateWindowExW`.
+    fn framed(x: i32, y: i32) -> HWND {
+        let null = std::ptr::null_mut();
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("borderless"),
+            wm::WS_OVERLAPPEDWINDOW,
+            x,
+            y,
+            320,
+            200,
+            null,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        hwnd
+    }
+
+    fn rect_of(hwnd: HWND) -> (i32, i32, i32, i32) {
+        let mut r = RECT::default();
+        // SAFETY: a plain query of our window.
+        unsafe { wm::GetWindowRect(hwnd, &mut r) };
+        (r.left, r.top, r.right, r.bottom)
+    }
+
+    /// Two windows switched in the order A, B, B, A each come back to their own frame and place.
+    #[test]
+    fn two_windows_keep_their_own_places() {
+        let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+        let (a, b) = (framed(30, 40), framed(90, 120));
+        let (was_a, was_b) = (rect_of(a), rect_of(b));
+        assert_ne!(was_a, was_b);
+        // SAFETY: our windows, owned by this thread, so each message is handled before SendMessageW returns.
+        unsafe {
+            for hwnd in [a, b, b, a] {
+                wm::SendMessageW(hwnd, wm::WM_SYSKEYDOWN, 0x0D, 1 << 29);
+            }
+            for (hwnd, was) in [(a, was_a), (b, was_b)] {
+                assert_eq!(rect_of(hwnd), was);
+                assert_ne!(wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_CAPTION, 0);
+                assert!(!is_borderless(hwnd));
+            }
+            wm::DestroyWindow(a);
+            wm::DestroyWindow(b);
+        }
+    }
+
+    /// Alt+Enter leaves a child window as it was: its place, its style and the key itself, which goes on to it.
+    #[test]
+    fn a_child_window_is_left_alone() {
+        let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+        let parent = framed(30, 40);
+        let null = std::ptr::null_mut();
+        let child = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!("child"),
+            wm::WS_CHILD | wm::WS_BORDER,
+            20,
+            30,
+            160,
+            100,
+            parent,
+            null,
+            null,
+            std::ptr::null(),
+        );
+        assert!(!child.is_null());
+        // SAFETY: our windows, owned by this thread, so each message is handled before SendMessageW returns.
+        unsafe {
+            let (rect, style) = (rect_of(child), wm::GetWindowLongW(child, wm::GWL_STYLE));
+            wm::SendMessageW(child, wm::WM_SYSKEYDOWN, 0x0D, 1 << 29);
+            assert_eq!(rect_of(child), rect);
+            assert_eq!(wm::GetWindowLongW(child, wm::GWL_STYLE), style);
+            assert!(!is_borderless(child));
+            assert!(!set_borderless(child, true));
+            wm::DestroyWindow(parent);
+        }
+    }
+
+    /// How many WM_SYSKEYDOWN messages reached [`counting`].
+    static SYSKEYS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A title procedure that counts the WM_SYSKEYDOWN messages it is given.
+    extern "system" fn counting(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if message == wm::WM_SYSKEYDOWN {
+            SYSKEYS.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: the default procedure, for a window of this thread.
+        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// Neither Alt+Enter nor the repeats of the held key reach the title's own procedure.
+    #[test]
+    fn a_held_alt_enter_does_not_reach_the_title() {
+        let _one = BORDERLESS.lock().unwrap_or_else(|e| e.into_inner());
+        let hwnd = framed(30, 40);
+        // SAFETY: our window, owned by this thread; the title's procedure `hook` stored is swapped for `counting`.
+        unsafe {
+            wm::SetPropW(hwnd, TITLE_PROC, counting as *const () as *mut c_void);
+            SYSKEYS.store(0, Ordering::SeqCst);
+            wm::SendMessageW(hwnd, wm::WM_SYSKEYDOWN, 0x0D, 1 << 29);
+            for _ in 0..3 {
+                wm::SendMessageW(hwnd, wm::WM_SYSKEYDOWN, 0x0D, 1 << 29 | 1 << 30);
+            }
+            assert_eq!(SYSKEYS.load(Ordering::SeqCst), 0);
+            assert!(is_borderless(hwnd), "the repeats do not switch it back");
+            wm::SendMessageW(hwnd, wm::WM_SYSKEYDOWN, 0x41, 1 << 29);
+            assert_eq!(SYSKEYS.load(Ordering::SeqCst), 1, "another Alt key still goes on");
+            wm::DestroyWindow(hwnd);
+            assert!(!is_borderless(hwnd), "forgotten with the window");
+        }
     }
 }

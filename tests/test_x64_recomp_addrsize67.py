@@ -20,7 +20,7 @@ def _find_runner():
         return lambda code, guest_va=0x46000000: xr.run_result(code, guest_va)
     qemu = os.environ.get("QEMU_AARCH64") or shutil.which("qemu-system-aarch64")
     if qemu and os.path.exists(qemu):
-        return lambda code, guest_va=0x46000000: xr.run_kernel(code, guest_va)
+        return lambda code, guest_va=0x46000000: xr.run_result(code, guest_va)
     return None
 
 

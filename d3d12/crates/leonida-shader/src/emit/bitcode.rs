@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use crate::fxhash::FxHashMap;
+
 pub mod census;
 pub mod opt;
 
@@ -217,12 +219,12 @@ enum MdDef {
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
-    type_ids: HashMap<TypeDef, u32>,
+    type_ids: FxHashMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
-    const_ids: HashMap<(Ty, Const), u32>,
+    const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
     funcs: Vec<Func>,
-    func_ids: HashMap<String, u32>,
+    func_ids: FxHashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
@@ -325,6 +327,17 @@ impl Module {
                 Const::Int(x) => Some(x),
                 _ => None,
             },
+            _ => None,
+        }
+    }
+
+    /// `x`, if `v` is the negation `0 - x` made here; `None` for anything else.
+    pub fn negated(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, zero, x) if self.int_value(zero) == Some(0) => Some(x),
             _ => None,
         }
     }

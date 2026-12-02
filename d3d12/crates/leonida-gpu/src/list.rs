@@ -155,7 +155,10 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    state.tick();
+    f(list, &mut state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -200,6 +203,11 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn with_test_list(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: Vec::new(), _state: Default::default() }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -247,6 +255,55 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// Host lists that have run, reset and closed again by the thread that recycles them ([`recycle`]), for
+/// [`detach`] and [`detach_parts`]: the title's list gets a new host list there, closed, as the title's next call on
+/// it is a reset. Taken from [`IDLE`] they were closed by the line's thread, which sends every submission (its
+/// `Close` calls 3.6 % of its samples, profile `submit-d61`, 2026-11-29). `LEONIDA_CLOSED_AHEAD=0`: closed there, as
+/// before.
+#[cfg(windows)]
+static IDLE_CLOSED: std::sync::Mutex<Vec<Closed>> = std::sync::Mutex::new(Vec::new());
+
+/// A list of [`IDLE_CLOSED`].
+#[cfg(windows)]
+struct Closed(crate::host::HostList);
+
+// SAFETY: as [`Idle`]'s: D3D12 objects are free-threaded, and a closed idle list is touched by nobody until it is
+// taken out again.
+#[cfg(windows)]
+unsafe impl Send for Closed {}
+
+/// The most lists [`IDLE_CLOSED`] keeps (a frame detaches some 250, the recycling thread gives back as many).
+#[cfg(windows)]
+const CLOSED_MOST: usize = 96;
+
+#[cfg(windows)]
+fn closed_ahead() -> bool {
+    crate::toggled!("LEONIDA_CLOSED_AHEAD")
+}
+
+/// Since the start: lists [`detach`] and [`detach_parts`] took closed from [`IDLE_CLOSED`], and those they closed
+/// themselves.
+#[cfg(windows)]
+pub(crate) static CLOSED_TAKEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A host list for the title's list after its submission: closed, for the reset that comes next.
+#[cfg(windows)]
+fn fresh_closed() -> Option<crate::host::HostList> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if closed_ahead()
+        && let Some(Closed(list)) = IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    {
+        CLOSED_TAKEN[0].fetch_add(1, Relaxed);
+        return Some(list);
+    }
+    let fresh = fresh_list()?;
+    // A new host list is open; the title's next call on its list is a
+    // reset, which wants it closed.
+    fresh.close();
+    CLOSED_TAKEN[1].fetch_add(1, Relaxed);
+    Some(fresh)
+}
+
 /// How many of the first of `put_by` (when each idle list was put by, the
 /// oldest first) are more than `max_age` old at `now`.
 #[cfg(any(windows, test))]
@@ -293,6 +350,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
+        // Reset and closed here for the line's next detaches ([`IDLE_CLOSED`]), while that pool wants some.
+        if ran.contains(&i) && closed_ahead() && IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).len() < CLOSED_MOST {
+            host.reset();
+            host.close_empty();
+            IDLE_CLOSED.lock().unwrap_or_else(|e| e.into_inner()).push(Closed(host));
+            continue;
+        }
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
@@ -433,12 +497,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_closed() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -496,8 +557,19 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// has had a view heap yet, or nothing of it changed), or no host list.
 #[cfg(windows)]
 pub(crate) fn ahead_of_frame() -> Option<Detached> {
+    ahead_list(crate::draw::record_passes_ahead)
+}
+
+/// [`ahead_of_frame`] for one part of the passes (`crate::draw::ahead_split`).
+#[cfg(windows)]
+pub(crate) fn ahead_of_frame_part(part: crate::draw::AheadPart) -> Option<Detached> {
+    ahead_list(|host| crate::draw::record_passes_ahead_part(host, part))
+}
+
+#[cfg(windows)]
+fn ahead_list(record: impl FnOnce(&crate::host::HostList) -> bool) -> Option<Detached> {
     let host = fresh_list()?;
-    let recorded = crate::draw::record_passes_ahead(&host);
+    let recorded = record(&host);
     // (Nothing recorded: no step, no texture, nothing kept.)
     let empty = !recorded || host.untouched();
     host.close();
@@ -525,12 +597,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_closed() else {
             continue;
         };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
@@ -815,6 +884,25 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
+/// Leonida: with the title's unordered access barrier on a depth texture that has a stencil plane, the same
+/// barrier on its depth plane's twin ([`crate::resource::twin_plane_resource`]), which shaders write through
+/// unordered access views of that plane as well; [`host_barrier`] names the colour twin alone.
+///
+/// The tiled lighting writes its material classes through the depth plane, so with the barrier on one twin a
+/// later pass could read classes still being written, or the frame before's, and the deferred lighting shaded
+/// tiles with the wrong class: a dark patch with blocky edges on a wall. After KyleS98/VIctory-Neo d533ce6, taken
+/// there from sub-north/Subsystem 664d7ec6 ("Wait for a depth plane's twin in a UAV barrier", GPL-3.0), whose
+/// tracer (gtport646, on an RTX 4090) saw the patch in 2 launches of 5 before and in none of 25 after.
+#[cfg(windows)]
+fn plane_twin_barrier(b: &Barrier) -> Option<Barrier> {
+    use windows::core::Interface;
+    if b.kind != 2 || b.first.is_null() {
+        return None;
+    }
+    let plane = crate::resource::twin_plane_resource(b.first)?;
+    Some(Barrier { first: plane.as_raw().cast_const().cast(), ..*b })
+}
+
 /// Whether a wait for every earlier shader write that the title asks for is
 /// recorded into its host list (`crate::draw::State::wait_for_writes`; always,
 /// unless `LEONIDA_BARRIER_MERGE=1`).
@@ -848,7 +936,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host: Vec<Barrier> = barriers
             .iter()
-            .filter_map(|b| host_barrier(list, b))
+            .flat_map(|b| host_barrier(list, b).into_iter().chain(plane_twin_barrier(b)))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it (unless
@@ -1029,7 +1117,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
             done = crate::stretch::record_stretch(&host.device, &list.list, to, from, up.render);
             // Frame generation's inputs from a stretched upscale as well (a DLSS one notes them itself): the
             // title's depth, motion vectors and jitter are the same whoever makes the output.
-            if done && crate::fg::active() {
+            if done && crate::fg::collecting() {
                 // SAFETY: a live resource.
                 let colour = unsafe { from.GetDesc() };
                 crate::fg::tag_plain(up, [colour.Width as u32, colour.Height]);
@@ -1037,6 +1125,36 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         }
         if done {
             crate::texture::host_written(output);
+        }
+        // Diagnostics (the black world of DLSS on Series X): for the first upscales, the output's title memory
+        // and every title texture placed in it, through which later passes may read what the upscale wrote.
+        #[cfg(feature = "diagnostics")]
+        {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if done
+                && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+                && let Some((at, desc)) = crate::resource::texture_memory(output)
+            {
+                // SAFETY: the description's 56 bytes in the layout of its words.
+                let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+                let bytes = crate::resource::placed_bytes(&words).unwrap_or(0);
+                let sharing: Vec<String> = crate::resource::textures_overlapping(at as u64, bytes)
+                    .into_iter()
+                    .map(|(t, a, w, h, f, written)| {
+                        format!("{t:#x} at {a:#x} {w}x{h} f{f}{}", if written { " written" } else { " filled" })
+                    })
+                    .collect();
+                tracing::info!(
+                    output = format_args!("{:#x}", output as usize),
+                    at = format_args!("{:#x}", at as usize),
+                    bytes,
+                    width = words[4],
+                    height = words[6],
+                    format = words[8],
+                    ?sharing,
+                    "the upscale's output and the title textures in its memory"
+                );
+            }
         }
         state.replay(list);
     });
@@ -1281,6 +1399,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
             crate::texture::host_written(dst);
+            crate::texture::host_write_listed(list, dst, to);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
@@ -1299,6 +1418,10 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
+            // Into title memory too, as the console's copy (`crate::texback`).
+            if crate::texture::title_written(to) {
+                list.texture_copied(dst, None);
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1490,6 +1613,7 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        crate::texture::host_write_listed(list, dst.resource, to);
         if same {
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
@@ -1603,6 +1727,11 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
+        // Into title memory too, as the console's copy (`crate::texback`): the
+        // level it wrote.
+        if crate::texture::title_written(to) {
+            list.texture_copied(dst.resource, Some(dst.footprint.offset as u32));
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1720,6 +1849,7 @@ extern "system" fn resolve(
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
+        crate::texture::host_write_listed(list, dst, to);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
@@ -1749,6 +1879,10 @@ extern "system" fn resolve(
                     D3D12_RESOLVE_MODE_AVERAGE,
                 );
             }
+        }
+        // Into title memory too, as the console's resolve (`crate::texback`).
+        if crate::texture::title_written(to) {
+            list.texture_copied(dst, Some(dst_sub));
         }
     }
     #[cfg(not(windows))]
@@ -2073,7 +2207,7 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 /// same for every pixel, so a draw under a mask that leaves pixels out takes its pipeline's
 /// masked twin, whose pixel shader discards them by a dword of its root constants
 /// (`leonida_shader::emit::USER_PIXEL_MASK`, `State::graphics_pipeline`); the twin is made on the
-/// first such draw, and the title's pipeline draws every pixel until it is there. Draws without a
+/// first such draw, before the draw is recorded. Draws without a
 /// pixel shader (depth only) are not masked. The first mask that leaves samples out is logged.
 ///
 /// `LEONIDA_SAMPLE_MASK=0`: ignored, as before.

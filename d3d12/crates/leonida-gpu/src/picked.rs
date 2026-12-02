@@ -1,5 +1,5 @@
 //! Buffers shaders write through views they pick from the heap by an index
-//! they compute (`LEONIDA_PICKED_WRITES`; off by default, [`stage`]).
+//! they compute (`LEONIDA_PICKED_WRITES`; on, stage 1, by default: [`stage`]).
 //!
 //! Which views a draw or dispatch writes through is known from its tables
 //! and root parameters, and their ranges are declared: what is written there
@@ -54,13 +54,31 @@ pub(crate) fn on() -> bool {
 
 /// `LEONIDA_PICKED_WRITES`: 0 (off), 1 (what is found is declared, so that
 /// no refresh sends title memory over it while a flight may write it, and
-/// not landed), 2 (landed too).
+/// not landed; the default), 2 (landed too). `LEONIDA_AB` can turn it between
+/// 0 and 1 while the title runs.
+///
+/// Leonida: on since 2026-11-29, as aki-gta6/aki-runtime 975f161 turned its own
+/// on for skinned characters' torn and flashing triangles (a refresh had put
+/// title memory's older bytes over what the skinning passes wrote). Here
+/// (Series X, RTX 4060 Ti, standing, in turns of 4 s, 87 phases in 19 views)
+/// it cost nothing to see: the frame's median -0.02 +-0.75 ms, the card's busy
+/// time +0.06 +-0.45, the submitting thread's work +0.08 +-0.47; it found 60 of
+/// the 575 buffers the heap shows unordered views of written through picked
+/// views (507 MB a frame declared for them), and a recorded tour of 598 frames
+/// had no fault.
 fn stage() -> u8 {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("LEONIDA_PICKED_WRITES")) {
+            return u8::from(crate::ab::on(bit));
+        }
+    }
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("LEONIDA_PICKED_WRITES").as_deref() {
-        Ok("1") => 1,
+        Ok("0") => 0,
         Ok("2") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 

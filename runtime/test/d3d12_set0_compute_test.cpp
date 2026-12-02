@@ -211,7 +211,7 @@ int main() {
         const UINT sampler_step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
         EXPECT(view_cpu && sampler_cpu && view_gpu >= 0x10000 && sampler_gpu >= 0x10000);
         EXPECT(view_gpu < (1ull << 32) && sampler_gpu < (1ull << 32));
-        EXPECT(view_step >= 32 && view_step % 4 == 0 && sampler_step >= 16);
+        EXPECT(view_step == 32 && sampler_step == 16);
 
         for (UINT i = 0; i < 2; ++i) {
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};

@@ -87,8 +87,9 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
-    // LOCAL (leonida-perf, via our wt5): opt-in title patches, each checked against the 1.0.2.1 hash and its bytes.
-    if std::env::var_os(crate::hooks::NO_WATCHDOG_ENV).is_some() {
+    // LOCAL (leonida-perf, via our wt5): title patches, each checked against the 1.0.2.1 hash and its bytes. The
+    // watchdog's is on unless LEONIDA_NO_WATCHDOG=0 (see `hooks::watchdog_disarmed`).
+    if crate::hooks::watchdog_disarmed(std::env::var(crate::hooks::NO_WATCHDOG_ENV).ok().as_deref()) {
         // SAFETY: just mapped, and no title code has run.
         let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
         tracing::info!(applied, "title watchdog hooks ({})", crate::hooks::NO_WATCHDOG_ENV);
@@ -104,6 +105,13 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             crate::hooks::FSR_UPSCALER_ENV,
             crate::hooks::OUTPUT_ENV
         );
+    }
+    // Leonida: the longest step the title's game time takes a frame (`LEONIDA_SIM_MAX_STEP_MS`), so that frames
+    // under 15 a second do not run in slow motion.
+    // SAFETY: just mapped, and no title code has run.
+    let stepped = unsafe { crate::hooks::max_step(loaded.base(), &prepared.original_hash) };
+    if stepped > 0 {
+        tracing::info!(places = stepped, "game step ({})", crate::hooks::MAX_STEP_ENV);
     }
     // Leonida: the game patches after VI-Patch (`vipatch.rs`, docs/vi_patch.md), for the title's executable
     // only (its DLLs come here too): 60 frames a second always, the others by their switches.

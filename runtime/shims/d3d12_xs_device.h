@@ -428,13 +428,21 @@ bool heap_slot_overridden(unsigned slot);
 inline constexpr unsigned kListNotForwarded = ~0u;
 inline constexpr unsigned console_to_pc_list_slot(unsigned slot) {
     if (slot <= 26) return slot;               // PC order, measured
-    if (slot <= 30) return kListNotForwarded;  // console-only extras
-    if (slot <= 59) return slot - 4;           // PC chain, shifted +4
-    if (slot == 60) return 58;                 // EndEvent (no console SetMarker/BeginEvent)
+    if (slot == 28) return 52;                 // BeginQuery (Xbox layout, right after ResourceBarrier)
+    if (slot == 29) return 53;                 // EndQuery
+    if (slot == 30) return 54;                 // ResolveQueryData
+    if (slot <= 30) return kListNotForwarded;  // slot 27: console-only
+    if (slot <= 55) return slot - 4;           // PC chain (ExecuteBundle..DiscardResource), shifted +4
+    if (slot <= 58) return kListNotForwarded;  // console slots 56-58 are not queries (queries live at 28-30)
+    if (slot == 59) return 55;                 // SetPredication
+    if (slot == 60) return 58;                 // EndEvent (newer layout; older layout slot 60 is CopyMemoryToMemoryX)
     if (slot == 61) return 59;                 // ExecuteIndirect (Package)
-    // Slot 85 is CopyTextureRegionX in the newer console layout; in the older one the tail sits two slots earlier
-    // (list_tail_slot_name), and 85 is another method. The retail title has not been seen calling 85.
+    if (slot == 80) return 14;                 // DispatchX(x, y, z, flags) -> PC Dispatch
+    // Slots 85 and 86 are CopyTextureRegionX and CopyResourceX in the newer console layout; in the older one the
+    // tail sits two slots earlier (list_tail_slot_name).
     if (slot == 85) return 16;                 // CopyTextureRegionX -> CopyTextureRegion
+    if (slot == 86) return 17;                 // CopyResourceX -> CopyResource
+    if (slot == 129) return 79;                // DispatchMesh (newer console layout)
     if (slot == 139) return 10;                // Reset(allocator, pso), as the retail title calls it (measured, Pipodi)
     if (slot == 146) return 80;                // D3D12_BARRIER_GROUP (Package; PC GCL7)
     return kListNotForwarded;
@@ -475,9 +483,11 @@ inline constexpr bool console_value_met(std::uint32_t comparison, std::uint64_t 
 struct ListValueStats {
     std::uint64_t writes_recorded, writes_landed, writes_failed;
     std::uint64_t waits_recorded, waits_met_at_submit, waits_relayed;  // relayed: a GPU wait on a write in flight
-    std::uint64_t gates_held, gates_met, gates_timed_out;               // gate: opened from the CPU
+    std::uint64_t gates_held, gates_met, gates_released;                // gate: opened from the CPU; released unmet
+    // Released unmet because nothing else could run with a present queued, in a cycle, with the title stalled, at
+    // device loss (part of gates_released); released waits that memory met afterwards.
+    std::uint64_t released_present, released_cycle, released_stalled, released_lost, met_after_release;
     std::uint64_t cuts, cuts_deferred, cut_failures;                    // a list split at a wait after work
-    std::uint64_t gates_short, demotions, late_met;  // short timeouts, every wait demoted, short waits met later
     std::uint64_t bundle_ops;                         // writes and waits on bundles, not modelled
     std::uint64_t releases, release_us, release_us_max, pass_us_max;  // the releaser's signals, the pump's passes
     std::uint64_t release_stalls;                     // gate Signals still running after a second
@@ -488,8 +498,23 @@ struct ListValueStats {
 };
 ListValueStats list_value_stats();
 void reset_list_value_stats();
-// How long a queue stands at an unmet wait before it runs on (LEONIDA_VALUE_WAIT_TIMEOUT_MS, default 200 ms).
-void set_list_value_wait_timeout_ms(unsigned ms);
+// Test helper: whether a Signal of the value reached the GPU (null: the layer answers; without it, always). A test
+// says "held" for a fence whose Signal the real layer would hold behind a wait.
+void set_list_value_signal_submitted_hook(bool (*hook)(ID3D12Fence*, std::uint64_t));
+// Test helper: intercept retroactive wait relay in list_values::Pump (null: use Vulkan QueueHolds when available).
+void set_list_value_relay_wait_hook(bool (*hook)(ID3D12Fence* gate, std::uint64_t gate_value,
+                                                 ID3D12Fence* target_fence, std::uint64_t target_value));
+// Test helper: intercept console CopyMemoryToMemoryX (slot 62, older layout slot 60) after upload_translate.
+void set_copy_memory_hook(bool (*hook)(ID3D12GraphicsCommandList*, std::uint64_t dst, std::uint64_t src,
+                                       std::uint64_t size));
+// Test helpers: intercept console OMSetSampleMaskX (newer list slot 142, 0x470) and refresh LEONIDA_SAMPLE_MASK.
+void set_sample_mask_hook(bool (*hook)(ID3D12GraphicsCommandList*, std::uint64_t mask));
+void refresh_sample_mask_env();
+// Test helper: intercept console pipeline syncs (SyncTopOfPipeX / SyncBottomOfPipeX: newer slots 131/132, older 129/130).
+void set_pipeline_sync_hook(bool (*hook)(ID3D12GraphicsCommandList*, unsigned slot, std::uint64_t flags,
+                                         std::uint64_t control, std::uint64_t address, std::uint64_t size));
+// The title called PresentX (the queue proxy calls it; a test may too): a present stands behind the held work.
+void note_list_value_present();
 // Test helper: LEONIDA_LIST_VALUES as if set to 0 (false) or unset (true), for lists made afterwards.
 void set_list_values_enabled(bool on);
 // Before the process exits: the threads that land list writes and open gates finish and end (up to `ms`).
@@ -518,6 +543,16 @@ void set_reference_settler(ReferenceSettler settle);
 // counts. Calls made before that are not counted (the counter stays 0); they set only the first-call flags.
 std::uint64_t device_slot_hits(unsigned slot);
 bool device_slot_first_call_seen(unsigned slot);
+// For a slot that enters the proxy's generic branch (no compile-time handler of its own; Xbox slots routed at run
+// time and slots refused past the PC table included): the caller of its first call since the last
+// reset_device_proxy_stats, named by the formatter below, the same text the first-call log line shows; "" before
+// one. Diagnostic only: the first-call flag is set before the caller is stored, so a concurrent reader can see
+// device_slot_first_call_seen true with this still "".
+std::string device_slot_first_caller(unsigned slot);
+// Names a caller address in the first-call log line and device_slot_first_caller. gta6rt sets
+// rt::shims::module_offset (module+offset); with none set (the default, and in tests) the address is shown in hex.
+using CallerFormatter = std::string (*)(std::uint64_t address);
+void set_device_slot_caller_formatter(CallerFormatter formatter);
 std::uint64_t heap_slot_hits(unsigned slot);
 bool heap_slot_first_call_seen(unsigned slot);
 void reset_device_proxy_stats();
@@ -540,5 +575,20 @@ bool parse_xbox_pipeline_blob_input_layout(const void* blob, std::size_t blob_si
 // Looks up the stage ("vs", "ps", "ms", "gs") of a bare RDNA2 program by its SHA-256 (`fspx_code_sha256`) in the
 // configured shader library (`LEONIDA_SHADERS`, including `fspx_gfx/index.json`). Returns an empty string on miss.
 std::string lookup_xbox_fspx_program_stage(const void* program_bytes, std::size_t program_size);
+
+// Scopes internal D3D12 child creations owned by DeviceProxy (e.g. list-value Timestamps, UploadArena chunks) so the
+// inner Vulkan device attaches itself rather than the outer DeviceProxy, avoiding a DeviceProxy -> child -> DeviceProxy
+// COM refcount cycle while still keeping the inner device alive for the child's lifetime. Trivially destructible TLS
+// scalar (no C++ TLS destructor callback in gta6rt.exe).
+inline thread_local int t_internal_device_child_depth = 0;
+
+inline bool in_internal_device_child() noexcept { return t_internal_device_child_depth > 0; }
+
+struct InternalDeviceChildGuard {
+    InternalDeviceChildGuard() noexcept { ++t_internal_device_child_depth; }
+    ~InternalDeviceChildGuard() noexcept { --t_internal_device_child_depth; }
+    InternalDeviceChildGuard(const InternalDeviceChildGuard&) = delete;
+    InternalDeviceChildGuard& operator=(const InternalDeviceChildGuard&) = delete;
+};
 
 }  // namespace rt::d3d12_xs

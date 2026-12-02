@@ -246,6 +246,26 @@ pub(super) fn reader(
     })
 }
 
+/// After a copy at its place: its destination back to the common state, then
+/// [`wait_for_all`]. The copy promoted the destination to `COPY_DEST`, a write
+/// state, and a write promotion holds to the end of the `ExecuteCommandLists`
+/// call: a root view of the buffer later in the list (the indirect clamp, a
+/// batch) and the compare sent with the lists could not promote it again (the
+/// debug layer's message 538, "COPY_DEST (promoted from COMMON state) ...
+/// invalid for use as a root shader resource", 369,094 times in one run on an
+/// RTX 5070). After TaynanGT/Vice-Tay 6ca29bc1, from upstream Belobug#425 by
+/// MamaLeVrai (GPL-3.0-or-later).
+///
+/// # Safety
+/// An open list; a live buffer the list's last command copied into.
+unsafe fn dest_back_to_common(host: &Host, list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource) {
+    // SAFETY: the caller's.
+    unsafe {
+        list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+        wait_for_all(host, list);
+    }
+}
+
 /// Everything recorded so far is done, and seen, before what follows.
 ///
 /// # Safety
@@ -349,7 +369,14 @@ impl HostList {
                     };
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        // The host copy was promoted to a copy's source, a
+                        // state it keeps to the end of the call: back to
+                        // common, so that it can be promoted to the
+                        // destination below.
+                        self.list.ResourceBarrier(&[
+                            transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            transition(&from.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                        ]);
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
@@ -363,7 +390,8 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        // SAFETY: an open list; a live buffer.
+        unsafe { dest_back_to_common(host, &self.list, &to.buffer) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);

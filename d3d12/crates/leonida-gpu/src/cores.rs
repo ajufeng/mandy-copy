@@ -98,6 +98,8 @@ fn ask(what: &str, from: u32) {
 /// threads that translate lists. They are the threads that spread its work
 /// (`shadow::wide`, the pools of `land`), the one that makes the heaps'
 /// records and the one that passes over the heap's views beside the lists.
+/// (A thread that translates a list in the line while the submitting thread
+/// stands runs above normal too, until it leaves it: `crate::list::thin::hurry_on`.)
 ///
 /// Ported from trustno1-coder/VIctory-NVIDIA 80c70b7 (Indy2l, pull request
 /// #22, after readmet3xt-lab's 002cf4a; GPL-3.0, as this). On a processor

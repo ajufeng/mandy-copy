@@ -12,7 +12,7 @@ for (int i = 0; i < argv.Count; )
 {
     if (argv[i] == "--jobs")
     {
-        if (i + 1 >= argv.Count || !int.TryParse(argv[i + 1], out jobs) || jobs < 1)
+        if (i + 1 >= argv.Count || !int.TryParse(argv[i + 1], NumberStyles.None, CultureInfo.InvariantCulture, out jobs) || jobs < 1)
         {
             Console.Error.WriteLine("--jobs must be at least 1");
             return 2;
@@ -36,14 +36,18 @@ string mode = argv[0], src = Path.GetFullPath(argv[1]), outRoot = Path.GetFullPa
 long scanStart = 0; long? scanLength = null;
 for (int i = 3; i < argv.Count; i += 2)
 {
+    if (argv[i] is not ("--start" or "--length"))
+    {
+        Console.Error.WriteLine($"Unknown option {argv[i]}.");
+        return 2;
+    }
     if (i + 1 >= argv.Count || !long.TryParse(argv[i + 1], NumberStyles.None, CultureInfo.InvariantCulture, out long bytes) || bytes < 0)
     {
-        Console.WriteLine($"{argv[i]} needs a non-negative byte count.");
+        Console.Error.WriteLine($"{argv[i]} needs a non-negative byte count.");
         return 2;
     }
     if (argv[i] == "--start") scanStart = bytes;
-    else if (argv[i] == "--length") scanLength = bytes;
-    else { Console.WriteLine($"Unknown option {argv[i]}."); return 2; }
+    else scanLength = bytes;
 }
 bool window = scanStart != 0 || scanLength is not null;
 if (window && mode is not ("models" or "textures"))
@@ -83,7 +87,7 @@ if (mode == "ttpf")
         string path = Path.Combine(outDir, name);
         string? file = t.CanExtract ? name : null, limitation = t.Limitation;
         if (!t.CanExtract) Interlocked.Increment(ref skip);
-        else if (File.Exists(path)) Interlocked.Increment(ref ok);
+        else if (HasNonemptyDds(path)) Interlocked.Increment(ref ok);
         else
         {
             try
@@ -398,6 +402,20 @@ else if (mode is "models" or "textures")
 }
 Console.WriteLine($"{mode} {baseName}: ok={ok} fail={fail} skip={skip} in {sw.Elapsed.TotalSeconds:0}s");
 return (mode == "ttpf" && fail != 0) || writeFail != 0 ? 1 : 0;
+
+static bool HasNonemptyDds(string path)
+{
+    try
+    {
+        FileSystemInfo output = new FileInfo(path);
+        if (!output.Exists) return false;
+        // FileInfo.Length can report the link's length instead of its target's length.
+        if ((output.Attributes & FileAttributes.ReparsePoint) != 0)
+            output = output.ResolveLinkTarget(returnFinalTarget: true) ?? output;
+        return output is FileInfo file && file.Exists && file.Length > 0;
+    }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+}
 
 // A stale marker may be read-only from an earlier interrupted run; clear the attribute so the withdraw works.
 static void WithdrawMarker(string path)

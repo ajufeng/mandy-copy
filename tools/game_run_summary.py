@@ -6,12 +6,15 @@ Reads, in the run folder:
 
 * `stderr.log`: the `[d3d12-trace] #<seq> <method> <outcome>` lines (`--trace-d3d12`) and the `[rt] ...` lines;
 * `boot.jsonl`: the startup trace (`--trace`, runtime/README.md "Startup trace");
-* `exit_code` and `seconds`: written by the launcher (the process exit code and the run time).
+* `exit_code` and `seconds`: written by the launcher (the process exit code and the run time);
+* `memory_peak`: the run cgroup's `memory.peak` in bytes, when the launcher found it (cgroup v2, kernel 5.19+):
+  the peak of the run's own systemd scope when it has one, else of the caller's cgroup.
 
 Prints the run time, how the run ended, the exceptions by code, the startup trace events by kind, the D3D12 calls by
-outcome, the presents, the most frequent failing calls by method name, whether the runtime served its silent audio
-endpoint (`LEONIDA_AUDIO=silent`), and the `[rt]` lines counted by category: the text before the line's first colon,
-with every number masked as `#` (`slot 31` counts as `slot #`; a name such as `d3d12` stays) and anything that is not a short list of plain words counted as `(other)`.
+outcome, the presents, the most frequent failing calls by method name, the cgroup's peak memory, whether the runtime
+served its silent audio endpoint (`LEONIDA_AUDIO=silent`), and the `[rt]` lines counted by category: the text before
+the line's first colon, with every number masked as `#` (`slot 31` counts as `slot #`; a name such as `d3d12` stays)
+and anything that is not a short list of plain words counted as `(other)`.
 
 It never prints a log line. The logs and traces in the run folder can quote what the title prints (debug strings,
 file paths, the title's own messages), so they stay on the machine that made them: share this summary in issues and
@@ -54,13 +57,16 @@ def _lines(path):
     except OSError:
         return
     encoding = "utf-16" if head in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
-    with open(path, encoding=encoding, errors="replace") as f:
-        yield from f
+    try:
+        with open(path, encoding=encoding, errors="replace") as f:
+            yield from f
+    except OSError:
+        return
 
 
 def _read_int(path):
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             return int(f.read().strip())
     except (OSError, ValueError):
         return None
@@ -113,7 +119,7 @@ def summarize(run: str, limit_seconds: int | None = None, top: int = 12) -> dict
             continue
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             bad_lines += 1
             continue
         if not isinstance(event, dict) or "kind" not in event:
@@ -132,6 +138,7 @@ def summarize(run: str, limit_seconds: int | None = None, top: int = 12) -> dict
 
     code = _read_int(os.path.join(run, "exit_code"))
     seconds = _read_int(os.path.join(run, "seconds"))
+    memory_peak = _read_int(os.path.join(run, "memory_peak"))
     # GNU timeout also forwards a child's exit status and can report a SIGKILL before its deadline.
     finished_before_limit = limit_seconds is not None and seconds is not None and 0 <= seconds < limit_seconds
     if code is None:
@@ -148,6 +155,7 @@ def summarize(run: str, limit_seconds: int | None = None, top: int = 12) -> dict
     return {
         "seconds": seconds,
         "exit_code": code,
+        "memory_peak_bytes": memory_peak,
         "end": end,
         "exceptions": sum(exception_codes.values()),
         "exception_codes": dict(exception_codes.most_common()),
@@ -174,6 +182,9 @@ def _pairs(counts, sep=" "):
 def render(s: dict, top: int = 12) -> str:
     secs = "unknown" if s["seconds"] is None else f"{s['seconds']} s"
     out = [f"run time: {secs}; end: {s['end']}"]
+    if s["memory_peak_bytes"] is not None:
+        out.append(f"cgroup memory peak: {s['memory_peak_bytes'] / 2**30:.1f} GiB "
+                   f"(the run's scope, else the caller cgroup's lifetime peak)")
     exc = f"exceptions traced: {s['exceptions']}"
     if s["exception_codes"]:
         exc += f" (by code: {_pairs(s['exception_codes'])})"
@@ -217,6 +228,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if not os.path.isdir(args.run):
         parser.error(f"no run folder: {args.run}")
+    if args.limit_seconds is not None and args.limit_seconds < 1:
+        parser.error("--limit-seconds must be 1 or more")
     if args.top < 1:
         parser.error("--top must be 1 or more")
     s = summarize(args.run, args.limit_seconds, args.top)

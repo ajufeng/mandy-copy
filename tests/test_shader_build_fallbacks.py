@@ -63,7 +63,7 @@ class BuildUnderFallbackTest(unittest.TestCase):
         self.out = Path(tmp.name) / "out"
         self.asked = []
 
-    def fake_translate(self, work, names):
+    def fake_translate(self, work, names, gpu_flags=None):
         """What rdna2spirv.py leaves in <work>/spirv: a module and an index entry per shader it validated."""
         self.asked.append(list(names))
         bary = os.environ.get("LEONIDA_BARY_FALLBACK") == "1"
@@ -152,6 +152,26 @@ class BuildUnderFallbackTest(unittest.TestCase):
                 proc = SimpleNamespace(stdout=json.dumps({"barycentric_fallback": probe}) + "\n")
                 with mock.patch.object(self.build.subprocess, "run", return_value=proc):
                     self.assertIs(self.build.barycentric_fallback(), want)
+                    self.assertEqual("--bary-fallback" in self.build.gpu_fallback_flags(), want)
+
+    def test_ftz32_flag_follows_the_probed_device_even_with_a_barycentric_override(self):
+        for report, disable in (({"denorm_flush_to_zero_f32": False}, True),
+                                ({"denorm_flush_to_zero_f32": True}, False),
+                                ({"denorm_flush_to_zero_f32": None}, False), ({}, False)):
+            with self.subTest(report=report), tempfile.TemporaryDirectory() as tmp:
+                assembled = SimpleNamespace(stdout="\ts_endpgm\n", stderr="", returncode=0)
+                probe = SimpleNamespace(stdout=json.dumps(report), returncode=0)
+                translator = SimpleNamespace(returncode=23)  # stop after recording the translator command
+                with mock.patch.dict(os.environ, {"LEONIDA_BARY_FALLBACK": "0", "LEONIDA_EXPLICIT_LOD_BIAS": "0"}), \
+                        mock.patch.object(sys, "argv", ["build.py", tmp, "cs_store"]), \
+                        mock.patch.object(self.build.mc_command, "run", return_value=assembled), \
+                        mock.patch.object(self.build.subprocess, "run", side_effect=[probe, translator]) as calls:
+                    self.assertEqual(self.build.main(), 23)
+                self.assertEqual(calls.call_count, 2)
+                command = calls.call_args.args[0]
+                self.assertIn(self.build.TRANSLATOR, command)
+                self.assertEqual("--no-ftz32" in command, disable)
+                self.assertNotIn("--bary-fallback", command)
 
     def test_a_device_without_per_vertex_inputs_selects_the_f16_fallback(self):
         # MoltenVK, neither variable set: --f16-interp-fallback is picked and ps_ij_computed builds via DerivativeControl.
@@ -223,8 +243,8 @@ class BuildUnderFallbackTest(unittest.TestCase):
     def test_a_missing_module_without_a_fallback_still_fails_the_batch(self):
         keep = self.fake_translate
 
-        def refuse(work, names):
-            keep(work, names)
+        def refuse(work, names, gpu_flags=None):
+            keep(work, names, gpu_flags)
             os.remove(os.path.join(work, "spirv", "cs_store.spv"))
             return 0
         self.fake_translate = refuse

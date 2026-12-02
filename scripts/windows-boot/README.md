@@ -25,6 +25,9 @@ Set `LEONIDA_GAME_DIR`, `LEONIDA_SHADERS` (and `GTA6RT`, `LEONIDA_RUNS` if you u
 profile and the parameters can be left out. Defaults: `gta6rt` from `runtime\build\RelWithDebInfo\` of this
 checkout, the executable from the game folder (`-Exe` or `LEONIDA_EXE` when it lives elsewhere), outputs in `$HOME\leonida-runs`.
 The script refuses an output folder inside the repository.
+The runtime starts in `<out>\work_<name>`, where driver artifacts such as `ucode.elf` can land. Relative path
+parameters are resolved from the caller's PowerShell location. Use absolute paths for additional runtime switches
+supplied through `-ExtraArgs` or custom environment variables.
 
 ### Private crash diagnostics
 
@@ -50,9 +53,9 @@ Only when your shell has not set them already (`-DryRun` prints the final list):
 | `LEONIDA_PIPELINE_CACHE_BYTES` | `4294967296` | pipeline cache size limit |
 | `LEONIDA_STARTUP_CACHE_CHECKPOINTS` | `1` | save the pipeline cache during startup |
 | `LEONIDA_PIPELINE_CACHE_DIR` | `<out>\pipeline-cache` | one warmed cache shared by every build you boot |
-| `LEONIDA_PIPELINE_JOURNAL_SEED_DIR` | `pipeline_cache.d` beside `gta6rt.exe`, when it exists | the journal `gta6rt --precompile-pipelines` fills there when it runs without `LEONIDA_PIPELINE_CACHE_DIR`, read-only, so its pipelines are not compiled again. Not set when the boot's own journal (`<cache folder>\pipeline_cache.d`, or beside `gta6rt.exe` when the cache folder is empty) is that folder or one holds the other, compared through Windows' final paths (so a junction, symbolic link, substituted or mapped drive, 8.3 name or `\\?\` / `\\.\` prefix counts as the same folder), or when the cache folder is a relative path. `LEONIDA_PIPELINE_JOURNAL_SEED_DIR=` (empty) turns the seed off. If the runtime still logs `[rt] d3d12: invalid or overlapping compute journal directories; journal disabled`, set it so. On NVIDIA, run the pre-compile with the same `LEONIDA_DEVICE_FAULT` as the boot (this script sets `1`): the diagnostics config is part of the journal's file names |
+| `LEONIDA_PIPELINE_JOURNAL_SEED_DIR` | `pipeline_cache.d` beside `gta6rt.exe`, when it exists | the journal `gta6rt --precompile-pipelines` fills there when it runs without `LEONIDA_PIPELINE_CACHE_DIR`, read-only, so its pipelines are not compiled again. Not set when the boot's own journal (`<cache folder>\pipeline_cache.d`, or beside `gta6rt.exe` when the cache folder is empty) is that folder or one holds the other, compared through Windows' final paths (so a junction, symbolic link, substituted or mapped drive, 8.3 name or `\\?\` / `\\.\` prefix counts as the same folder), or when the cache folder is a relative path. `LEONIDA_PIPELINE_JOURNAL_SEED_DIR=` (empty) turns the seed off. If the runtime still logs `[rt] d3d12: invalid or overlapping compute journal directories; journal disabled`, set it so. On NVIDIA, `LEONIDA_DEVICE_FAULT=1` puts the diagnostics config into the journal's file names, so the pre-compile and the boot have to agree on it; this script sets `2`, which names them as a pre-compile without the variable does, except with `LEONIDA_AFTERMATH=1` (see `LEONIDA_DEVICE_FAULT`) |
 | `LEONIDA_PEEK` / `_SECONDS` | the game-state and session-state RVAs from `LEONIDA_GAME_STATE_RVA` and `LEONIDA_SESSION_STATE_RVA` (measured locally, not kept here; unset: no peek) / `5` | game state and session state (low dword), the two numbers every RESULT reports |
-| `LEONIDA_DEVICE_FAULT` | `1` | on device loss: `VK_EXT_device_fault` info, checkpoints, last replay steps |
+| `LEONIDA_DEVICE_FAULT` | `2` | on device loss: `VK_EXT_device_fault` info, NVIDIA checkpoints, last replay steps, without NVIDIA's diagnostics config, so a pre-compiled compute journal still matches (that config is part of every compute journal file name). `1` adds the config (shader debug info in a crash dump); `LEONIDA_DEVICE_FAULT=1` turns it on for a boot, and the script uses `1` by itself when `LEONIDA_AFTERMATH=1` and you did not set this variable. Under `2`, "NVIDIA diagnostics config unavailable" in the runtime's `[rt] device-fault: enabled` line means it was not requested, not a driver problem |
 | `LEONIDA_KEYBOARD_PAD` | `always` (with an input script) | keyboard as a pad even unfocused, so the script's presses arrive |
 | `LEONIDA_CAPTURE_EVERY` / `_LIMIT` | `60` / `40` | a swapchain read-back every 60 presents, at most 40 |
 | `DISABLE_RTSS_LAYER`, `DISABLE_VULKAN_OBS_CAPTURE` | `1` | keep third-party Vulkan overlay layers out of the process |
@@ -86,6 +89,12 @@ the log recorded device loss and counts Vulkan address records by type (for exam
 Several records can describe one loss. A driver can also report loss without any address records.
 Share counts and states on the board. Keep paths, logs, traces, captures and dumps on your machine
 ([AGENTS.md](../../AGENTS.md), "No game data").
+
+When the log contains a device loss, a fault query outcome or checkpoint records, `fault context` shows the first
+recognized Vulkan API that reported loss and the first observed fault query outcome. An unrecognized operation is
+shown as `other`. A missing outcome is `not observed`. The queue count includes queries that returned zero
+checkpoints. `reported` sums the driver counts from the queue headers. `decoded` and `unrecognized` count the
+two kinds of printed stage records, so a truncated log can have fewer printed records than reported checkpoints.
 
 How to read the states: game state goes 1, 2 (init), 3 (running); session state goes 0, 1, 3 (landing
 screen waiting for A), `d` after A.

@@ -1,0 +1,5 @@
+{
+  "name": "Gate driver",
+  "enabled": false,
+  "script": "main.lua"
+}

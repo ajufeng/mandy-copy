@@ -138,6 +138,9 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (With --these: the process that puts them into the pipeline library.)
+        #[arg(long, hide = true)]
+        store: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -185,7 +188,7 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     agility::match_d3d12_core();
     // Leonida's settings names (LEONIDA_X for LEONIDA_X), before any thread starts.
-    leonida::apply_settings_names();
+    let renamed = leonida::apply_settings_names();
     leonida_core::logging::init("info");
     // The audio recorder `run` starts for `LEONIDA_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -233,7 +236,7 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
         Command::Run {
             exe,
             unimplemented,
@@ -243,6 +246,8 @@ fn main() -> Result<()> {
             title_args,
         } => {
             leonida_hle::runtime::set_title_args(title_args);
+            // What this run was started with, in its log.
+            leonida_hle::runtime::log_settings(&leonida::settings_line(std::env::vars(), &renamed));
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
