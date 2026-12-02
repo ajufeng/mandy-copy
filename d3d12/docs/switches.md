@@ -91,7 +91,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_TITLE_RANGE` | see the code |  |  |  | `leonida/main.rs` +2 | The addresses translated shaders reach, held for the title (`LEONIDA_TITLE_RANGE`). |
 | `LEONIDA_TRANSLATE_ONLY` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_TRANSLATE_ONLY=&lt;hash prefix&gt;,...` translates those containers alone. |
 | `LEONIDA_UPSCALE` | see the code |  | yes |  | `leonida/run.rs` +6 | `LEONIDA_UPSCALE=stretch\|dlss`: the upscale dispatch is ours (`leonida_hle::modules::ffx`: DLSS, or a plain stretch) instead of the title's own FidelityFX passes, which are slow translated on 32-lane hosts; the rest of t... |
-| `LEONIDA_VICE_CITY` | see the code |  |  |  | `leonida/player.rs` | ... a position slightly under it does not trap the player). - `LEONIDA_VICE_CITY=&lt;x&gt;,&lt;y&gt;,&lt;z&gt;` (or the file `vice.txt` beside the paths) is the place the menu's "To Vice City" item goes to.... |
+| `LEONIDA_VICE_CITY` | see the code |  |  |  | `leonida/player.rs` +1 | ... a position slightly under it does not trap the player). - `LEONIDA_VICE_CITY=&lt;x&gt;,&lt;y&gt;,&lt;z&gt;` (or the file `vice.txt` beside the paths) is the place the menu's "To Vice City" item goes to.... |
 | `LEONIDA_VIEW_LIMIT` | see the code |  |  |  | `leonida/main.rs` | Set `LEONIDA_HOST_WAVE` and `LEONIDA_VIEW_LIMIT` to what the run's log says of the host. |
 | `LEONIDA_WARM_DONE_ALL` | see the code |  |  |  | `leonida/warm.rs` | `LEONIDA_WARM_DONE_ALL=1`, as before; unset or `0` (the default): only those that have one are done. |
 | `LEONIDA_WARM_LIBRARY` | see the code |  |  | yes | `leonida/warm.rs` | Leonida: whether the precompile puts what it made into the pipeline library (`LEONIDA_WARM_LIBRARY`, on unless `0`). |
@@ -703,6 +703,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 |---|---|---|---|---|---|---|
 | `LEONIDA_MENU_OPEN` | see the code |  |  |  | `leonida-menu/app.rs` +1 | `LEONIDA_MENU_OPEN=1` starts it open, for a test with no keyboard. |
 | `LEONIDA_SCREENSHOTS` | see the code |  |  |  | `leonida-menu/knobs.rs` | `LEONIDA_SCREENSHOTS`, else `screenshots` beside the runtime. |
+| `LEONIDA_VEHICLES_FILE` | see the code |  |  |  | `leonida-menu/vehicles.rs` | If the player supplies a tab-separated vehicle list at `%LOCALAPPDATA%\Leonida\vehicles.tsv` (or `LEONIDA_VEHICLES_FILE`), Leonida loads it and builds categorized `Model` / `Spawn` submenus. 2. |
 
 ## leonida-shader
 

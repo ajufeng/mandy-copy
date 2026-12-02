@@ -37,6 +37,7 @@ pub mod png;
 #[cfg(windows)]
 mod poll;
 pub mod tree;
+pub mod vehicles;
 
 pub use app::{
     App, Frame, VISIBLE, enabled, frame, is_open, preview, scale_for, set_height, start,

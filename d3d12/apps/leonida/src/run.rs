@@ -231,6 +231,9 @@ pub fn run(
     // What the player is in, for the keyboard and mouse layout (player_context.rs): read only, with or without
     // the game actions.
     if execute {
+        if let Some(dir) = exe.parent() {
+            leonida_menu::vehicles::set_game_dir(dir.to_path_buf());
+        }
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         let found = unsafe { crate::game_actions::install(image.base(), image.info()) };
         // SAFETY: as above.

@@ -16,7 +16,7 @@ use crate::input::{Held, Keys, Withheld};
 use crate::knobs;
 use crate::model::{Input, Menu, View};
 use crate::paint::{Fonts, Layers, paint};
-use crate::tree::{Leonida, MODS, pages_with_mods};
+use crate::tree::{Leonida, mods_page, pages_with_mods};
 
 /// Rows shown at once.
 pub const VISIBLE: usize = 11;
@@ -131,12 +131,15 @@ pub struct App {
     painted_at: Option<Instant>,
     /// The generation of the Lua mods' pages the menu was made from.
     mods_seen: u64,
+    /// The generation of the vehicle pages (updated once runtime type classification runs).
+    vehicles_seen: u64,
 }
 
 impl App {
     pub fn new(source: Box<dyn FontSource + Send>) -> App {
         App {
             mods_seen: crate::mods::generation(),
+            vehicles_seen: crate::vehicles::generation(),
             menu: Menu::new(pages_with_mods(), VISIBLE),
             backend: Leonida::new(Box::new(Player::default())),
             fonts: None,
@@ -146,14 +149,23 @@ impl App {
         }
     }
 
-    /// Takes in the Lua mods' pages if they changed; whether they did.
+    /// Takes in the Lua mods' or runtime-classified vehicle pages if they changed; whether they did.
     pub fn refresh_mods(&mut self) -> bool {
-        let now = crate::mods::generation();
-        if now == self.mods_seen {
+        let now_mods = crate::mods::generation();
+        let now_veh = crate::vehicles::generation();
+        if now_mods == self.mods_seen && now_veh == self.vehicles_seen {
             return false;
         }
-        self.mods_seen = now;
-        self.menu.replace_pages(pages_with_mods(), MODS + 1);
+        let veh_changed = now_veh != self.vehicles_seen;
+        self.mods_seen = now_mods;
+        self.vehicles_seen = now_veh;
+        // Vehicle page indices shift when classified: pop back above the dynamic vehicle pages.
+        let volatile = if veh_changed {
+            crate::tree::VEHICLE_GROUPS
+        } else {
+            mods_page() + 1
+        };
+        self.menu.replace_pages(pages_with_mods(), volatile);
         true
     }
 

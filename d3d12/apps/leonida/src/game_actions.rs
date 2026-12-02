@@ -33,6 +33,7 @@ use std::time::Duration;
 use leonida_loader::game_actions::{self as places, Site, Sites};
 use leonida_loader::natives::{self, Natives};
 use leonida_menu::model::Value;
+use leonida_menu::vehicles;
 
 use crate::player::mem;
 
@@ -76,6 +77,14 @@ pub enum Request {
     God(bool),
     /// The player's ped set at a place by the title's own teleport: SET_ENTITY_COORDS on PLAYER_PED_ID's reference.
     Teleport { to: [f32; 3] },
+    /// Sky-Cam warp to the current map waypoint (`crate::warp`).
+    WarpWaypoint,
+    /// Sky-Cam warp to an explicit world position (`crate::warp`).
+    WarpSkyCam { to: [f32; 3] },
+    /// Instant forward hop via `CEntity::SetPosition` (`crate::warp`).
+    WarpForward(f32),
+    /// Streaming vehicle spawn for a verified model hash (`crate::vehicle_spawn`).
+    SpawnPreset { label: &'static str, hash: u64 },
     /// The player's ped set so many metres above (or below) its place in the world (GET_ENTITY_COORDS, then
     /// [`Request::Teleport`]).
     Lift(f32),
@@ -118,6 +127,33 @@ static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 /// death or a switch of character, is not invincible).
 static GOD: AtomicBool = AtomicBool::new(false);
 static GOD_AT: AtomicU64 = AtomicU64::new(0);
+/// The model picked on each dynamically loaded vehicle category's page (`leonida_menu::vehicles`),
+/// keyed by [`vehicles::generation`] so picks reset cleanly when runtime classification runs.
+static CATEGORY_PICKS: Mutex<(u64, Vec<usize>)> = Mutex::new((0, Vec::new()));
+
+fn get_category_pick(idx: usize, max_len: usize) -> usize {
+    let generation = vehicles::generation();
+    let mut guard = CATEGORY_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != generation {
+        guard.0 = generation;
+        guard.1.clear();
+    }
+    let pick = guard.1.get(idx).copied().unwrap_or(0);
+    if max_len == 0 { 0 } else { pick.min(max_len - 1) }
+}
+
+fn set_category_pick(idx: usize, pick: usize) {
+    let generation = vehicles::generation();
+    let mut guard = CATEGORY_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.0 != generation {
+        guard.0 = generation;
+        guard.1.clear();
+    }
+    if guard.1.len() <= idx {
+        guard.1.resize(idx + 1, 0);
+    }
+    guard.1[idx] = pick;
+}
 /// Whether the natives that give the player's place in the world were found; that place, and the update it was read
 /// at (on the title's thread, every [`WORLD_EVERY`] updates: the menu's thread may not call a native).
 static WORLD_ON: AtomicBool = AtomicBool::new(false);
@@ -592,13 +628,26 @@ impl Game {
                 if !valid_time(hour, minute, second) {
                     return Err(format!("{hour}:{minute}:{second} is not a time of day"));
                 }
-                let Some(set) = self.at(Site::ClockSet) else { return Err(missing.into()) };
+                let set_at = self.at(Site::ClockSet);
+                let time_at = self.at(Site::ClockTime);
+                if set_at.is_none() && time_at.is_none() {
+                    return Err(missing.into());
+                }
                 let before = self.clock();
-                let set: unsafe extern "win64" fn(i32, i32, i32) =
-                    // SAFETY: the address of the title's function, found by its pattern.
-                    unsafe { std::mem::transmute(set) };
-                // SAFETY: the title's own setter of the time of day, three numbers in range.
-                unsafe { set(hour, minute, second) };
+                if let Some(set) = set_at {
+                    let set: unsafe extern "win64" fn(i32, i32, i32) =
+                        // SAFETY: the address of the title's function, found by its pattern.
+                        unsafe { std::mem::transmute(set) };
+                    // SAFETY: the title's own setter of the time of day, three numbers in range.
+                    unsafe { set(hour, minute, second) };
+                }
+                // Also write the pattern-scanned clock `[hour, minute, second]` directly so the
+                // time updates reliably even if `ClockSet` is ignored.
+                if let Some(clk) = time_at {
+                    let _ = mem::write(clk, &(hour as u32).to_le_bytes());
+                    let _ = mem::write(clk + 4, &(minute as u32).to_le_bytes());
+                    let _ = mem::write(clk + 8, &(second as u32).to_le_bytes());
+                }
                 Ok(format!("time {before:?} -> {:?}", self.clock()))
             }
             Request::Hour(hour) => {
@@ -700,6 +749,46 @@ impl Game {
                     to[2],
                     self.position()
                 ))
+            }
+            Request::WarpWaypoint => {
+                if !crate::warp::supported_build(&self.sites, self.size) {
+                    return Err("not supported on this build".into());
+                }
+                // SAFETY: on the title's thread from the deferred call.
+                let (x, y) = unsafe { crate::warp::waypoint(self.base, self.size) }
+                    .ok_or("no map waypoint is set")?;
+                // SAFETY: on the title's thread.
+                unsafe { crate::warp::start_sky_cam(self.base, self.size, x, y, None) }
+            }
+            Request::WarpSkyCam { to } => {
+                if !crate::warp::supported_build(&self.sites, self.size) {
+                    return Err("not supported on this build".into());
+                }
+                // SAFETY: on the title's thread.
+                unsafe { crate::warp::start_sky_cam(self.base, self.size, to[0], to[1], Some(to[2])) }
+            }
+            Request::WarpForward(distance) => {
+                if !crate::warp::supported_build(&self.sites, self.size) {
+                    return Err("not supported on this build".into());
+                }
+                // SAFETY: on the title's thread.
+                unsafe { crate::warp::step_forward(self.base, self.size, distance) }
+            }
+            Request::SpawnPreset { label, hash } => {
+                if !crate::warp::supported_build(&self.sites, self.size) {
+                    return Err("not supported on this build".into());
+                }
+                // SAFETY: on the title's thread.
+                match unsafe { crate::vehicle_spawn::start(self.base, self.size, label, hash) } {
+                    Ok(line) => Ok(line),
+                    // The model not resolved by this path: the title's own spawn instead (it drops the vehicle
+                    // from higher, but it is there).
+                    Err(why) if why.contains("not found") || why.contains("not a vehicle") => {
+                        // SAFETY: forwarded from this function's contract.
+                        unsafe { self.perform(&Request::Spawn(hash), frame) }.map(|line| format!("{why}; {line}"))
+                    }
+                    Err(why) => Err(why),
+                }
             }
             Request::Lift(by) => {
                 // SAFETY: forwarded from this function's contract.
@@ -886,6 +975,18 @@ impl Game {
                 let _ = unsafe { self.perform(&Request::Time { hour, minute, second }, frame) };
             }
         }
+        if let Some(line) = unsafe { crate::warp::tick(self.base, self.size) } {
+            log(&format!("update {frame}: {line}"));
+        }
+        if let Some(line) = unsafe { crate::vehicle_spawn::tick(self.base, self.size) } {
+            log(&format!("update {frame}: {line}"));
+        }
+        if crate::vehicle_spawn::classify_pending()
+            && crate::warp::supported_build(&self.sites, self.size)
+            && let Some(line) = unsafe { crate::vehicle_spawn::classify_once(self.base, self.size) }
+        {
+            log(&format!("update {frame}: {line}"));
+        }
         let mut warp = WARP.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((to, left)) = *warp {
             let mut bytes = [0u8; 12];
@@ -915,6 +1016,9 @@ fn work_waits(frame: u64) -> bool {
     asked
         || SAMPLE.load(Ordering::Relaxed)
         || WARP.try_lock().is_ok_and(|w| w.is_some())
+        || crate::warp::active()
+        || crate::vehicle_spawn::active()
+        || (frame.is_multiple_of(30) && crate::vehicle_spawn::classify_pending())
         // What is kept up is looked at twice a second or so.
         || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
@@ -1033,7 +1137,22 @@ fn available(id: &str) -> Option<Result<(), String>> {
                 .then_some(())
                 .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
         }),
+        id if vehicles::category(id).is_some() && crate::warp::supported_build(&game.sites, game.size) => {
+            game.ready(&[Site::PlayerPed], true)
+        }
         id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
+        "teleport.waypoint" | "teleport.save" | "teleport.forward" | "teleport.vice"
+            if crate::warp::supported_build(&game.sites, game.size) =>
+        {
+            game.ready(&[Site::PlayerPed], true)
+        }
+        "teleport.load" if crate::warp::supported_build(&game.sites, game.size) => {
+            game.ready(&[Site::PlayerPed], true).and_then(|()| {
+                crate::warp::saved_position()
+                    .map(|_| ())
+                    .ok_or_else(|| "Nothing saved yet: use Save position first.".to_owned())
+            })
+        }
         "player.wanted" | "player.clear_wanted" | "player.never_wanted" => game.ready(WANTED_SITES, true),
         "time.hour" | "time.forward" | "time.back" | "time.system" => game.ready(CLOCK_SITES, false),
         "time.paused" => game.ready(PAUSE_SITES, false),
@@ -1054,6 +1173,10 @@ fn value(id: &str) -> Option<Value> {
         }
         "player.never_wanted" => Value::Bool(NEVER_WANTED.load(Ordering::Relaxed)),
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
+        id if vehicles::category(id).is_some_and(|(_, c)| c.choice == id) => {
+            let (i, c) = vehicles::category(id)?;
+            Value::Index(get_category_pick(i, c.models.len()))
+        }
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
         "time.paused" => {
             let paused = game.at(Site::ClockPaused).and_then(|at| mem::read_vec(at, 1));
@@ -1083,11 +1206,73 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Request::Cheat(CHEAT_HEALTH),
             "Asked the title for its own health cheat.".into(),
         ),
+        (id, value) if vehicles::category(id).is_some() && crate::warp::supported_build(&game.sites, game.size) => {
+            let (i, category) = vehicles::category(id)?;
+            if id == category.choice {
+                let Value::Index(pick) = value else { return Some(Err("Not a model.".into())) };
+                let Some(name) = category.names.get(pick) else { return Some(Err("No such model.".into())) };
+                set_category_pick(i, pick);
+                Ok(Some(format!("Selected {name}. Choose Spawn to spawn it.")))
+            } else {
+                let pick = get_category_pick(i, category.models.len());
+                let (Some(&model), Some(name)) = (category.models.get(pick), category.names.get(pick)) else {
+                    return Some(Err("No such model.".into()));
+                };
+                // The streaming spawn puts it on the ground in front of the player; the title's own (dropped from
+                // higher, then set on the ground) if that one cannot.
+                asked(Request::SpawnPreset { label: model, hash: model_key(model) }, format!("Spawning {name}."))
+            }
+        }
         (id, _) if SPAWNS.contains(&id) => {
             let number = CHEAT_VEHICLES + SPAWNS.iter().position(|s| *s == id).unwrap_or(0) as u32;
             asked(
                 Request::Cheat(number),
                 format!("Asked the title for its vehicle cheat {number}. Which vehicle each of the nine holds is not known yet."),
+            )
+        }
+        ("teleport.waypoint", _) if crate::warp::supported_build(&game.sites, game.size) => asked(
+            Request::WarpWaypoint,
+            "Sky-Cam warp to map waypoint requested.".into(),
+        ),
+        ("teleport.save", _) if crate::warp::supported_build(&game.sites, game.size) => {
+            match game.ped().and_then(crate::warp::entity_position) {
+                Some(pos) => match crate::warp::save_position(pos) {
+                    Ok(()) => {
+                        log(&format!("saved position ({:.2}, {:.2}, {:.2})", pos[0], pos[1], pos[2]));
+                        Ok(Some(format!("Saved ({:.1}, {:.1}, {:.1}).", pos[0], pos[1], pos[2])))
+                    }
+                    Err(why) => {
+                        log(&format!(
+                            "saved position ({:.2}, {:.2}, {:.2}) in memory only (file write failed: {why})",
+                            pos[0], pos[1], pos[2]
+                        ));
+                        Ok(Some(format!(
+                            "Saved ({:.1}, {:.1}, {:.1}) for this session only (file write failed: {why}).",
+                            pos[0], pos[1], pos[2]
+                        )))
+                    }
+                },
+                None => Err("Player position is not readable right now.".into()),
+            }
+        }
+        ("teleport.load", _) if crate::warp::supported_build(&game.sites, game.size) => {
+            match crate::warp::saved_position() {
+                Some(to) => asked(
+                    Request::WarpSkyCam { to },
+                    format!("Sky-Cam warp to saved position ({:.1}, {:.1}, {:.1}).", to[0], to[1], to[2]),
+                ),
+                None => Err("Nothing saved yet: use Save position first.".into()),
+            }
+        }
+        ("teleport.forward", _) if crate::warp::supported_build(&game.sites, game.size) => asked(
+            Request::WarpForward(10.0),
+            "Stepping 10 m forward.".into(),
+        ),
+        ("teleport.vice", _) if crate::warp::supported_build(&game.sites, game.size) => {
+            let to = crate::warp::vice_city_coords();
+            asked(
+                Request::WarpSkyCam { to },
+                format!("Sky-Cam warp to Vice City ({:.1}, {:.1}, {:.1}).", to[0], to[1], to[2]),
             )
         }
         ("player.wanted", Value::Number(level)) => {

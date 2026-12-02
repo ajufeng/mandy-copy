@@ -17,6 +17,10 @@ mod game_actions;
 mod player;
 #[cfg(windows)]
 mod player_context;
+#[cfg(windows)]
+mod vehicle_spawn;
+#[cfg(windows)]
+mod warp;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod player_find;
 mod run;

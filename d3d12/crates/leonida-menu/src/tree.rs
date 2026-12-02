@@ -24,9 +24,18 @@ const SETTINGS: usize = 10;
 const DISPLAY: usize = 11;
 const MENU: usize = 12;
 
+/// The vehicle groups' pages (`crate::vehicles`), then their categories'.
+pub(crate) const VEHICLE_GROUPS: usize = MENU + 1;
+
+fn vehicle_categories_start() -> usize {
+    VEHICLE_GROUPS + crate::vehicles::groups().len()
+}
+
 /// The Lua mods' page, when the mods run (`crate::mods`): the first page
 /// after Leonida's own, and the mods' pages follow it.
-pub const MODS: usize = MENU + 1;
+pub fn mods_page() -> usize {
+    vehicle_categories_start() + crate::vehicles::category_count()
+}
 
 /// Frame-rate caps offered: the title's own pace, frames a second, none.
 const CAPS: [&str; 8] = ["Game", "30", "40", "60", "90", "120", "144", "None"];
@@ -54,12 +63,15 @@ const fn page(id: Id, label: &'static str, help: &'static str, to: usize) -> Ite
 
 /// The pages; the first is the main menu.
 pub fn pages() -> Vec<Page> {
+    let groups = crate::vehicles::groups();
+    let cat_start = VEHICLE_GROUPS + groups.len();
+    let cat_count: usize = groups.iter().map(|g| g.categories.len()).sum();
     let mut pages = vec![
         Page {
             title: "",
             items: Vec::new()
         };
-        MENU + 1
+        cat_start + cat_count
     ];
     pages[MAIN] = Page {
         title: "Main menu",
@@ -191,9 +203,41 @@ pub fn pages() -> Vec<Page> {
             ),
         ],
     };
-    pages[SPAWN] = Page {
-        title: "Spawn vehicle",
-        items: vec![
+    let mut spawn: Vec<Item> = groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| page(g.page, g.label, g.help, VEHICLE_GROUPS + i))
+        .collect();
+    let mut next = cat_start;
+    for (i, group) in groups.iter().enumerate() {
+        let mut items = Vec::new();
+        for c in group.categories {
+            items.push(page(c.page, c.label, "Pick a model, then Spawn.", next));
+            pages[next] = Page {
+                title: c.label,
+                items: vec![
+                    Item::new(
+                        c.choice,
+                        "Model",
+                        "Use Left and Right to pick a model, then choose Spawn.",
+                        Kind::Choice(c.names),
+                    ),
+                    action(
+                        c.spawn,
+                        "Spawn",
+                        "The model chosen above, on the ground in front of the player.",
+                    ),
+                ],
+            };
+            next += 1;
+        }
+        pages[VEHICLE_GROUPS + i] = Page {
+            title: group.label,
+            items,
+        };
+    }
+    if spawn.is_empty() {
+        spawn.extend([
             action(
                 "spawn.sports",
                 "Sports car",
@@ -223,7 +267,11 @@ pub fn pages() -> Vec<Page> {
                 "A helicopter beside the player.",
             ),
             action("spawn.plane", "Plane", "A small plane beside the player."),
-        ],
+        ]);
+    }
+    pages[SPAWN] = Page {
+        title: "Spawn vehicle",
+        items: spawn,
     };
     pages[WEAPONS] = Page {
         title: "Weapons",
@@ -440,13 +488,14 @@ pub fn pages_with_mods() -> Vec<Page> {
 
 fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
     if on {
+        let mods = all.len();
         all[MAIN].items.push(page(
             "go.mods",
             "Mods",
             "Pages the Lua mods add, and a reload of them.",
-            MODS,
+            mods,
         ));
-        all.extend(crate::mods::pages(MODS));
+        all.extend(crate::mods::pages(mods));
     }
     all
 }
@@ -664,12 +713,13 @@ mod tests {
                 kind: crate::mods::ModKind::Action,
             }],
         }]);
-        assert_eq!(with_mods(pages(), false).len(), MODS);
+        let mods = mods_page();
+        assert_eq!(with_mods(pages(), false).len(), mods);
         let all = with_mods(pages(), true);
-        assert_eq!(all.len(), MODS + 2);
-        assert_eq!(all[MAIN].items.last().unwrap().kind, Kind::Submenu(MODS));
-        assert_eq!(all[MODS].title, "Mods");
-        assert_eq!(all[MODS + 1].title, "Mine");
+        assert_eq!(all.len(), mods + 2);
+        assert_eq!(all[MAIN].items.last().unwrap().kind, Kind::Submenu(mods));
+        assert_eq!(all[mods].title, "Mods");
+        assert_eq!(all[mods + 1].title, "Mine");
         // Through the menu: Mods > Mine > Go reaches the mods' queue.
         let mut b = Leonida::new(Box::new(NotYet));
         let mut m = Menu::new(all, 11);
