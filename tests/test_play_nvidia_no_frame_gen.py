@@ -51,6 +51,8 @@ $result.clean_opt_out = Read-Launch @{ NoFrameGen = $true }
 Set-Content -LiteralPath $env:LEONIDA_TEST_MENU_FILE -Value 'LEONIDA_FRAME_GEN=3' -Encoding Ascii
 $result.saved = Read-Launch @{}
 $result.saved_opt_out = Read-Launch @{ NoFrameGen = $true }
+Set-Content -LiteralPath $env:LEONIDA_TEST_MENU_FILE -Value 'LEONIDA_FRAME_GEN=3' -Encoding Ascii
+$result.menu_restart_opt_out = Read-Launch @{ NoFrameGen = $true; MenuRestart = $true }
 $result.extra = Read-Launch @{ More = @{ LEONIDA_FRAME_GEN = '4' } }
 $result.extra_opt_out = Read-Launch @{ More = @{ LEONIDA_FRAME_GEN = '4' }; NoFrameGen = $true }
 $result.fsr_opt_out = Read-Launch @{
@@ -73,6 +75,8 @@ class PlayNvidiaNoFrameGenTest(unittest.TestCase):
             "clean_opt_out": ([], True),
             "saved": (["LEONIDA_FRAME_GEN=3"], False),
             "saved_opt_out": ([], True),
+            # SAVE AND RESTART replays -NoFrameGen, and there the menu's saved frame generation wins.
+            "menu_restart_opt_out": (["LEONIDA_FRAME_GEN=3"], True),
             "extra": (["LEONIDA_FRAME_GEN=4"], False),
             "extra_opt_out": ([], True),
             "fsr_opt_out": ([], True),

@@ -635,7 +635,9 @@ if (-not $DryRun -and $menu.Count -ne $menuRead) {
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
-if ($NoFrameGen) { $settings.Remove('LEONIDA_FRAME_GEN') }
+# A typed -NoFrameGen wins over -More's LEONIDA_FRAME_GEN, but not after the menu's SAVE AND RESTART (-MenuRestart):
+# that start replays -NoFrameGen, and there the frame generation the menu saved wins (see "What the F1 menu saved").
+if ($NoFrameGen -and -not $MenuRestart) { $settings.Remove('LEONIDA_FRAME_GEN') }
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
