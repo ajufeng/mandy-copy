@@ -8080,12 +8080,26 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
+/// Diagnostics: the scissor sets of title lists ([`scissors`]) since the start, and of them those
+/// `LEONIDA_EXP_NO_PIXELS` made empty, for the A/B counters line (`crate::ab`): whether the experiment
+/// reaches the title's draws at all.
+#[cfg(feature = "diagnostics")]
+pub(crate) static SCISSOR_TOTALS: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// Their names in the A/B counters line.
+#[cfg(feature = "diagnostics")]
+pub(crate) const SCISSOR_NAMES: [&str; 2] = ["scissor_sets", "scissor_sets_empty"];
+
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    #[cfg(feature = "diagnostics")]
+    SCISSOR_TOTALS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Timing experiment (`LEONIDA_AB=<s>,LEONIDA_EXP_NO_PIXELS`): every scissor is empty while it is on,
     // so the title's draws run their vertex and mesh programs and shade no pixel: a phase's frame time
     // against the next one's is what the pixels cost the card. For timing only.
     #[cfg(feature = "diagnostics")]
     if crate::ab::pick("LEONIDA_EXP_NO_PIXELS").unwrap_or(false) {
+        SCISSOR_TOTALS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let empty = vec![RECT::default(); rects.len().max(1)];
         // SAFETY: an open list.
         unsafe { list.list.RSSetScissorRects(&empty) };

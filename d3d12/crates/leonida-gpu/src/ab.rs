@@ -85,18 +85,26 @@ pub(crate) fn load<const N: usize>(total: &[AtomicU64; N]) -> [u64; N] {
 
 /// The frame lines' counters a phase reports, in the order of [`names`]: asking about title memory
 /// (`crate::watch::ask_totals`), the title's faults (`crate::watch::fault_totals`) and the
-/// submitting thread's preparing (`crate::host::split_totals`).
+/// submitting thread's preparing (`crate::host::split_totals`), and the title lists' scissor sets
+/// (`crate::draw::SCISSOR_TOTALS`).
 fn snapshot() -> Vec<u64> {
     let mut all = Vec::new();
     all.extend(crate::watch::ask_totals());
     all.extend(crate::watch::fault_totals());
     all.extend(crate::host::split_totals());
+    all.extend(load(&crate::draw::SCISSOR_TOTALS));
     all
 }
 
 /// Their names: those ending in `_ns` are nanoseconds.
 fn names() -> Vec<&'static str> {
-    crate::watch::ASK_NAMES.iter().chain(&crate::watch::FAULT_NAMES).chain(&crate::host::SPLIT_NAMES).copied().collect()
+    crate::watch::ASK_NAMES
+        .iter()
+        .chain(&crate::watch::FAULT_NAMES)
+        .chain(&crate::host::SPLIT_NAMES)
+        .chain(&crate::draw::SCISSOR_NAMES)
+        .copied()
+        .collect()
 }
 
 /// A phase's counters line: each counter that moved between the snapshots `from` and `to`, per
