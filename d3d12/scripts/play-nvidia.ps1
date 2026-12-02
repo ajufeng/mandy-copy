@@ -52,6 +52,11 @@
 #                  pipelines earlier runs drew with are made before the title starts (minutes the first time
 #                  and after a change of the layer, seconds otherwise), so that the world does not come up
 #                  half drawn or stall while they are made.
+# -FullWarm        make every known pipeline, not only those earlier runs drew with; this can take much longer.
+# -Jobs            worker count for shader translation and pipeline precompile; the launcher sets this from
+#                  available RAM and logical CPU count.
+# -RuntimeExe      use the portable runtime executable directly instead of target\<build>\leonida.exe.
+# -MenuFile        F1 settings file path (the portable launcher keeps it under AppData).
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM, which needs resizable BAR (by default
@@ -64,6 +69,9 @@
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
     [Parameter(Mandatory)][string]$Exe,
+    [string]$RuntimeExe,
+    [string]$MenuFile,
+    [ValidateRange(0, 128)][int]$Jobs,
     [switch]$NoSmoothMotion,
     [switch]$NoDlss,
     [switch]$SeriesX,
@@ -85,20 +93,24 @@ param(
     [string]$DlssDir,
     [string]$StreamlineDir,
     [switch]$NoPrecompile,
+    [switch]$FullWarm,
     [switch]$Log,
     [switch]$Capture,
     [hashtable]$More = @{},
     [string]$PcGlyphs,
     [uint32]$WindowsBarMB,
     [switch]$DryRun,
-    # The switches the user typed, by this script's names, when another script starts this one with switches of its
-    # own (scripts\play-d3d12.ps1's Series X default): they win over the F1 menu's saved values. Unset: this start's.
     [string[]]$Typed,
-    # Set by the F1 menu's SAVE AND RESTART: the switches are the last start's again, so the menu's values win.
     [switch]$MenuRestart
 )
-$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
+if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
+if ($RuntimeExe) {
+    if (-not (Test-Path -LiteralPath $RuntimeExe)) { Write-Host "No portable runtime $RuntimeExe."; return }
+    $RuntimeExe = (Resolve-Path -LiteralPath $RuntimeExe).Path
+    $root = Split-Path -Parent $RuntimeExe
+} else {
+    $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+}
 if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution and -Lowest out with it.'; return }
 if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; return }
 if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; return }
@@ -120,24 +132,21 @@ if ($wantDlss -and -not $DlssDir) {
 }
 
 # The build: made here if there is none, and made again with DLSS once its SDK is there (the diag build only),
-# whatever this start's switches ask for: the F1 menu's saved settings are read further down, and a DLSS choice saved
-# there stands behind a replayed -Resolution too. Asked for only when the switches wanted DLSS, that build was never
-# made for such a start, which fell back from DLSS every time (D3D12-F1-DLSS-REBUILD). -NoDlss: not for this start.
-$leonida = Join-Path $root "target\$Build\leonida.exe"
-$built = Join-Path $root "target\$Build\built-with.txt"
-$hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
+# whatever this start's switches ask for: a DLSS choice may be in the F1 settings read further down. -NoDlss opts out.
+$leonida = if ($RuntimeExe) { $RuntimeExe } else { Join-Path $root "target\$Build\leonida.exe" }
+$built = if ($RuntimeExe) { $null } else { Join-Path $root "target\$Build\built-with.txt" }
+$hasDlss = if ($RuntimeExe) { $env:LEONIDA_PORTABLE_DLSS -eq '1' } else {
+    (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
+}
 $canDlss = -not $NoDlss -and (Test-Path $sdkDlssLib)
-# A build noted as made without DLSS, and the SDK here: it is made again.
-$stale = $Build -eq 'diag' -and $canDlss -and -not $hasDlss -and (Test-Path $built)
+$stale = -not $RuntimeExe -and $Build -eq 'diag' -and $canDlss -and -not $hasDlss -and (Test-Path $built)
 $noCargo = -not (Get-Command cargo -ErrorAction SilentlyContinue)
 if ($stale -and $noCargo -and (Test-Path $leonida)) {
-    # The build that is here still runs: only DLSS waits for cargo.
     Write-Host "NVIDIA's SDK is here, but there is no cargo to build the layer again with DLSS (README.md): the build that is here runs."
 } elseif ($stale -and $DryRun -and -not $noCargo) {
-    # Nothing is built in a dry run: it says what a start does first, and prints the settings of the start after it.
     Write-Host "NVIDIA's SDK is here: a start builds the layer again with DLSS first."
     $hasDlss = $true
-} elseif (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or $stale)) {
+} elseif (-not $RuntimeExe -and -not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or $stale)) {
     if ($noCargo) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; return }
     Write-Host 'Building the layer (a few minutes the first time) ...'
     & (Join-Path $PSScriptRoot 'build-nvidia.ps1')
@@ -157,7 +166,9 @@ if ($windowsBuild -lt 22000 -and -not (Test-Path $agility)) {
 }
 # A build nobody noted the making of (cargo by hand) is taken at its word: with DLSS if the files are there.
 # $dlssCan: DLSS can run (its files and a build with it), whoever asks for it: this start, or the F1 menu later.
-$dlssCan = -not $NoDlss -and $DlssDir -and ($hasDlss -or -not (Test-Path $built))
+$dlssCan = if ($RuntimeExe) { -not $NoDlss -and $DlssDir -and $hasDlss } else {
+    -not $NoDlss -and $DlssDir -and ($hasDlss -or -not (Test-Path $built))
+}
 $dlssOn = $wantDlss -and $dlssCan
 
 $settings = @{
@@ -526,13 +537,11 @@ if ($PSBoundParameters.ContainsKey('WindowsBarMB')) {
     }
 }
 
-# What the F1 menu saved (leonida-settings.txt, git-ignored) and the command line: the user's last choice wins, one
-# setting at a time. A setting a switch typed for this start makes (-Resolution, -SeriesS, -Fullscreen ...: $Typed,
-# which scripts\play-d3d12.ps1 passes, else this start's own switches) was chosen now: it wins over the menu's, and
-# the menu file drops that value, so F1 shows and saves the command line's. Every other setting keeps the menu's, which
-# was chosen after the defaults. A start that the menu's SAVE AND RESTART made (-MenuRestart) replays the switches of
-# the start before, so there the menu's values win: they were chosen after them. An empty value unsets a setting.
-# -More wins over the menu like a typed switch.
+# What the F1 menu saved (leonida-settings.txt, git-ignored), over the settings above. An empty value unsets one.
+# The user's last choice wins, one setting at a time. A setting a switch
+# typed for this start makes was chosen now: it wins over the menu's saved value, and the menu file drops that value.
+# Every other setting keeps the menu's. A start that SAVE AND RESTART made (-MenuRestart) replays the switches of the
+# last start, so the menu's values win there. An empty value unsets a setting; -More wins over the menu like a switch.
 function Read-SettingsFile([string]$path) {
     $read = [ordered]@{}
     if (Test-Path $path) {
@@ -542,7 +551,6 @@ function Read-SettingsFile([string]$path) {
     }
     $read
 }
-# The settings each switch makes; a switch not listed makes none the menu holds.
 $switchSettings = @{
     SeriesX = 'LEONIDA_MENU_CONSOLE'
     NoSmoothMotion = 'LEONIDA_MENU_SMOOTH_MOTION'
@@ -550,7 +558,6 @@ $switchSettings = @{
     Lowest = 'LEONIDA_RENDER_SCALE', 'LEONIDA_RENDER_SCALE_MIN', 'LEONIDA_OWN_UPSCALER', 'LEONIDA_UPSCALE', 'LEONIDA_FSR_UPSCALER', 'LEONIDA_OUTPUT'
     Dlss = 'LEONIDA_RENDER_SCALE', 'LEONIDA_RENDER_SCALE_MIN', 'LEONIDA_UPSCALE', 'LEONIDA_OWN_UPSCALER', 'LEONIDA_FSR_UPSCALER', 'LEONIDA_OUTPUT'
     NoDlss = 'LEONIDA_UPSCALE'
-    # DLSS's and FSR 3's frame generation are one choice (never both, below): a typed one replaces the menu's other.
     FrameGen = 'LEONIDA_FRAME_GEN', 'LEONIDA_FSR_FRAMEGEN'
     NoFrameGen = 'LEONIDA_FRAME_GEN'
     FsrFrameGen = 'LEONIDA_FSR_FRAMEGEN', 'LEONIDA_FRAME_GEN'
@@ -565,8 +572,6 @@ $typedNames = if ($PSBoundParameters.ContainsKey('Typed')) { @($Typed) } else { 
 $chosenNow = @{}
 if (-not $MenuRestart) {
     foreach ($name in $typedNames) {
-        # -SeriesS reaches this script as the console's switch, SeriesX.
-        # play-d3d12.ps1's -SeriesS and -SmoothMotion reach this script as SeriesX and NoSmoothMotion.
         $said = switch ($name) {
             'SeriesX' { '-SeriesS/-SeriesX' }
             'NoSmoothMotion' { '-SmoothMotion/-NoSmoothMotion' }
@@ -576,13 +581,11 @@ if (-not $MenuRestart) {
     }
     foreach ($k in $More.Keys) { $chosenNow[$k] = '-More' }
 }
-$menuFile = Join-Path $root 'leonida-settings.txt'
+$menuFile = if ($MenuFile) { $MenuFile } else { Join-Path $root 'leonida-settings.txt' }
 $smooth = -not $NoSmoothMotion
-# The menu's console and Smooth Motion lines stand for $console and $smooth here.
 $fromLine = @{} + $settings
 $fromLine.LEONIDA_MENU_CONSOLE = $console
 $fromLine.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
-# -More is applied over the settings below; its values are what replaces the menu's.
 foreach ($k in $More.Keys) { $fromLine[$k] = "$($More[$k])" }
 $menu = Read-SettingsFile $menuFile
 $menuRead = $menu.Count
@@ -602,20 +605,16 @@ foreach ($k in @($menu.Keys)) {
 }
 if ($fromMenu) { Write-Host "F1 menu settings (leonida-settings.txt, for what the command line did not set): $($fromMenu -join ', ')" }
 if ($replaced) { Write-Host "Command line over the F1 menu's saved values: $($replaced -join ', ')" }
-# The menu file keeps the rest as it was; a value the command line set leaves it. If the file cannot be written, this
-# start still runs with the command line's values and the file stays whole, so nothing saved is lost.
 if (-not $DryRun -and $menu.Count -ne $menuRead) {
     $tmp = "$menuFile.tmp"
     $wrote = $false
     try {
-        # CRLF, as the menu writes the file (host/menu.rs).
         $text = "# Saved by the F1 menu; play.ps1 applies these after its own settings (an empty value: unset).`r`n" +
             (($menu.Keys | ForEach-Object { "$_=$($menu[$_])`r`n" }) -join '')
         [IO.File]::WriteAllText($tmp, $text, [Text.UTF8Encoding]::new($false))
         $wrote = $true
         Move-Item -LiteralPath $tmp -Destination $menuFile -Force -ErrorAction Stop
     } catch {
-        # Only the file this start wrote goes: whatever stood at that name before is left alone.
         if ($wrote) { Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue }
         Write-Host "The F1 menu file was not updated ($($_.Exception.Message)): this start runs with the command line's values, and the file keeps the menu's."
     }
@@ -703,16 +702,15 @@ $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
+if ($RuntimeExe) { $again += "-RuntimeExe '$($RuntimeExe -replace "'", "''")'" }
+if ($MenuFile) { $again += "-MenuFile '$($MenuFile -replace "'", "''")'" }
+foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'FsrFrameGen', 'NoPrecompile', 'FullWarm', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
-foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'Jobs') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
-# The menu's SAVE AND RESTART starts this script again with these switches, the ones this start was given (not the
-# settings they made), and -MenuRestart: the menu's values, saved after these switches were typed, win over them there
-# (see "What the F1 menu saved" above). Without it a typed -Resolution would undo the scale the menu had just saved.
 $again += '-MenuRestart'
 $settings.LEONIDA_MENU_ARGS = $again -join ' '
 
@@ -733,11 +731,12 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $extras += ', FSR 3 frame generati
 if ($settings.LEONIDA_BVH_BUILDER -eq '1') { $extras += ', ray tracing' }
 Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."
 if ($DryRun) {
+    if ($Jobs) { Write-Host "Automatic precompile worker count: $Jobs" }
     $settings.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Output "$($_.Name)=$($_.Value)" }
     return
 }
 
-if ($smooth) {
+if ($smooth -and -not $RuntimeExe) {
     # A copy under the name the NVIDIA App's Smooth Motion profile is set for, refreshed when the build changes.
     $sm = Join-Path (Split-Path $leonida) 'leonida_sm.exe'
     if (-not (Test-Path $sm) -or (Get-Item $sm).LastWriteTime -lt (Get-Item $leonida).LastWriteTime) {
@@ -753,7 +752,7 @@ if ($smooth) {
 Get-ChildItem (Join-Path (Split-Path $leonida) '*.old-*') -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
 
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
+$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR', 'LEONIDA_PORTABLE_DLSS'
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 # Leonida: the keyboard-and-mouse and PlayStation button prompts. The title has only Xbox glyphs; the layer serves
@@ -767,7 +766,7 @@ $glyphTool = Join-Path (Split-Path $root) 'tools\prompt_glyph_movies.py'
 # an answer, and a start from a window nobody types in stood still there (10 minutes and 0 s of the processor's
 # time, 2026-11-30); python, the same manager's, ran the tool.
 $python = Get-Command python, py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if ((Test-Path $glyphTool) -and $python) {
+if (-not $RuntimeExe -and (Test-Path $glyphTool) -and $python) {
     $glyphArgs = @('-I', $glyphTool, '--game', (Split-Path $Exe))
     if ($python.Name -eq 'py.exe') { $glyphArgs = @('-3') + $glyphArgs }
     if ($PcGlyphs) { $glyphArgs += @('--pc-glyphs', $PcGlyphs) }
@@ -860,9 +859,13 @@ if (-not $NoPrecompile) {
     $stopWas = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try {
         Write-Host 'Precompiling shaders (minutes the first time, seconds after; -NoPrecompile skips it) ...'
-        & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate' } |
+        if ($Jobs) { Write-Host "  Using $Jobs automatic workers for shader translation." }
+        $shaderArgs = @('shaders', $from)
+        if ($Jobs) { $shaderArgs += @('--jobs', "$Jobs") }
+        & $leonida @shaderArgs | Where-Object { $_ -match 'shaders in the cache|do not translate|warm-up.*shaders so far' } |
             ForEach-Object { Write-Host "  $_" }
-        Write-Host 'Precompiling the pipelines earlier runs drew with ...'
+        if ($FullWarm) { Write-Host 'Precompiling all known pipelines ...' }
+        else { Write-Host 'Precompiling the pipelines earlier runs drew with ...' }
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each
         # (4 GB unless raised). A full one keeps nothing new: every start then compiles in the game again, at a
         # frame every few seconds and with draws missing (2026-11-27, twice in a day of translator changes).
@@ -883,7 +886,9 @@ if (-not $NoPrecompile) {
         }
         $pipelineDir = if ($cacheRoot) { Join-Path $cacheRoot 'pipelines' } else { $null }
         $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
-        $warmArgs = @('warm', '--used')
+        $warmArgs = @('warm')
+        if (-not $FullWarm) { $warmArgs += '--used' }
+        if ($Jobs) { $warmArgs += @('--jobs', "$Jobs") }
         $gone = @()
         if ($dxNoted -and (Test-Path $dxNoted)) {
             # Lines are "<file>" (older launchers) or "<file> <bytes>".
@@ -933,6 +938,7 @@ if ($Capture) {
     Write-Host "F9 saves a frame to $env:LEONIDA_CAPTURE"
 }
 $runArgs = @('run', "`"$Exe`"", '--execute', '--console', $console)
+Write-Host 'Starting the game...'
 Push-Location $root   # leonida.toml is looked for here
 try {
     if ($Log) {
