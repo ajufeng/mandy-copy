@@ -330,6 +330,7 @@ fn dump_buffer_view_descriptor_bytes() {
 /// `constant_raw_at` clears any prior bias when recycling a dynamic slot.
 #[test]
 fn sub_dword_views_null_twins_and_recycled_raw_cbv_clears_bias() {
+    let _moved = TwinMove::set(false);
     if !twin_bias() {
         return;
     }
