@@ -899,7 +899,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
             scratch.written.clear();
             scratch.written.extend_from_slice(&line.written);
         }
-        super::blocked_by_into(&scratch.written, &[], runs, false, false, &mut scratch.placed_check).0?;
+        super::blocked_by_into(&scratch.written, &[], runs, false, false, false, &mut scratch.placed_check).0?;
         does_of_into(runs, scratch);
         let mut behind = None;
         if plan_indices(&scratch.does, &scratch.active, stage(), true, &mut behind, &mut scratch.plan) != Err(BEHIND_PLACED) {
@@ -1356,6 +1356,7 @@ impl Host {
                 runs,
                 false,
                 true,
+                false,
                 &mut scratch.placed_check,
             );
             blocked?;
@@ -2571,19 +2572,37 @@ mod tests {
             (&runs_copy, &[(0x4000_2000, 0x4000_2100)], &[]),
             (&runs_copy, &[(0x4000_2000, 0x4000_2100)], &[Writer { shadow: None, from: 0x4000_1000, to: 0x4000_1040, copy: true }]),
             (&runs_copy, &[], &[writer_other]),
+            (&runs_copy, &[(0x4000_9000, 0x4000_9040)], &[Writer { shadow: None, from: 0x4000_1000, to: 0x4000_1040, copy: true }]),
             (&runs_copy, &[(0x4000_6000, 0x4000_6040)], &[Writer { shadow: None, from: 0x4000_1000, to: 0x4000_1040, copy: true }]),
             (&runs_run, &[(0x4000_9000, 0x4000_9040)], &[Writer { shadow: None, from: 0x4000_1000, to: 0x4000_1040, copy: true }]),
         ];
         let mut placed = Vec::new();
         for &(runs, written, copies) in cases {
+            #[cfg(feature = "diagnostics")]
+            let legacy_blamed = {
+                *super::BLAMED.lock().unwrap_or_else(|e| e.into_inner()) = (None, "");
+                let blk = super::blocked_by(written, runs, false);
+                let cpy = blk.is_none() && copied_read(copies, runs);
+                let blamed = *super::BLAMED.lock().unwrap_or_else(|e| e.into_inner());
+                (blk, cpy, blamed)
+            };
             let legacy_blk = super::blocked_by(written, runs, false);
             let legacy_copied = copied_read(copies, runs);
             let (blk_need_both, cpy_need_both) =
-                super::blocked_by_into(written, copies, runs, false, true, &mut placed);
+                super::blocked_by_into(written, copies, runs, false, true, false, &mut placed);
             assert_eq!(blk_need_both, legacy_blk);
             assert_eq!(cpy_need_both, legacy_copied);
-            let (blk_fast, cpy_fast) = super::blocked_by_into(written, copies, runs, false, false, &mut placed);
+            #[cfg(feature = "diagnostics")]
+            {
+                *super::BLAMED.lock().unwrap_or_else(|e| e.into_inner()) = (None, "");
+            }
+            let (blk_fast, cpy_fast) = super::blocked_by_into(written, copies, runs, false, false, true, &mut placed);
             assert_eq!(blk_fast.is_some() || cpy_fast, legacy_blk.is_some() || legacy_copied);
+            #[cfg(feature = "diagnostics")]
+            {
+                let got_blamed = *super::BLAMED.lock().unwrap_or_else(|e| e.into_inner());
+                assert_eq!((blk_fast, blk_fast.is_none() && cpy_fast, got_blamed), legacy_blamed);
+            }
         }
         l1.keep(&up);
     }

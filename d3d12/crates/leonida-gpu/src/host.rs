@@ -4517,7 +4517,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         (line.written.clone(), card_steps::copies(&line))
     };
     let mut placed = Vec::new();
-    let (blocked, copied) = blocked_by_into(&written, &copies, runs, true, false, &mut placed);
+    let (blocked, copied) = blocked_by_into(&written, &copies, runs, true, false, true, &mut placed);
     blocked.or(copied.then_some(WHY_READ))
 }
 
@@ -4758,22 +4758,23 @@ fn copy_blocked(written: &[(usize, usize)], dst: usize, src: usize, len: usize) 
 /// counted for the frame line.
 fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
     let mut placed = Vec::new();
-    blocked_by_into(written, &[], runs, count, false, &mut placed).0
+    blocked_by_into(written, &[], runs, count, false, false, &mut placed).0
 }
 
 /// Single-pass check of `runs` against flights' declared shader writes
 /// (`written`) and card-step copy destinations (`copies`), reusing `placed`.
 ///
-/// When `need_copied_if_blocked` is `false`, returns as soon as either kind is
-/// resolved (preserving `blocked_by`'s precedence over `copied` when `count` is
-/// `true`). When `true`, still reports whether `copies` was read even if a
-/// `written`-blocked step was also found.
+/// When `need_copied_if_blocked` is `false`, returns early once blocked, or once
+/// `copied` is found unless `count` / diagnostics `blame_copied` still needs to
+/// confirm no shader-write blocker takes precedence. When `true`, still reports
+/// whether `copies` was read even if a `written`-blocked step was also found.
 fn blocked_by_into(
     written: &[(usize, usize)],
     copies: &[card_steps::Writer],
     runs: &[&HostList],
     count: bool,
     need_copied_if_blocked: bool,
+    blame_copied: bool,
     placed: &mut Vec<(usize, usize, usize)>,
 ) -> (Option<usize>, bool) {
     placed.clear();
@@ -4782,6 +4783,7 @@ fn blocked_by_into(
     }
     let check_written = !written.is_empty();
     let check_copied = !copies.is_empty();
+    let record_copied_blame = cfg!(feature = "diagnostics") && blame_copied;
     // Copies at their place that wait if a step reads their destination: each by its address in its list's
     // steps, and that destination.
     // Diagnostics: and why each was not taken for the title's own.
@@ -4790,17 +4792,27 @@ fn blocked_by_into(
     let mut blocked: Option<usize> = None;
     let mut copied_hit: Option<(&'static str, usize, usize, usize, usize)> = None;
     let mut copied = false;
+    let emit_copied_blame = |hit: Option<(&'static str, usize, usize, usize, usize)>| {
+        if let Some((_kind, _w_from, _w_to, _at, _len)) = hit {
+            #[cfg(feature = "diagnostics")]
+            blame(_kind, &[(_w_from, _w_to)], _at.max(_w_from), _len);
+            let _ = (_kind, _w_from, _w_to, _at, _len);
+        }
+    };
     for list in runs {
         for step in &list.deferred().copies {
             if check_copied && !copied && let Some(hit) = card_steps::copied_step_hit(copies, step) {
                 copied = true;
-                if count {
+                if record_copied_blame {
                     copied_hit = Some(hit);
                 }
                 if blocked.is_some() || !check_written {
+                    if blocked.is_none() {
+                        emit_copied_blame(copied_hit);
+                    }
                     return (blocked, true);
                 }
-                if !need_copied_if_blocked && !count {
+                if !need_copied_if_blocked && !count && !record_copied_blame {
                     return (None, true);
                 }
             }
@@ -4898,10 +4910,8 @@ fn blocked_by_into(
             blocked = Some(WHY_READ);
         }
     }
-    if blocked.is_none() && let Some((_kind, _w_from, _w_to, _at, _len)) = copied_hit {
-        #[cfg(feature = "diagnostics")]
-        blame(_kind, &[(_w_from, _w_to)], _at.max(_w_from), _len);
-        let _ = (_kind, _w_from, _w_to, _at, _len);
+    if blocked.is_none() {
+        emit_copied_blame(copied_hit);
     }
     (blocked, copied)
 }
@@ -8192,7 +8202,7 @@ impl Host {
                 relay_wait(why, |line| {
                     copies.clear();
                     card_steps::copies_into(line, &mut copies);
-                    let (blocked, copied) = blocked_by_into(&line.written, &copies, runs, false, false, &mut placed);
+                    let (blocked, copied) = blocked_by_into(&line.written, &copies, runs, false, false, true, &mut placed);
                     blocked.is_none() && !copied
                 });
             } else {
