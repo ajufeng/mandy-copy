@@ -15,6 +15,8 @@ fn a_run_logs_the_settings_it_starts_with() {
     }
     let output = command
         .env("NO_COLOR", "1")
+        // The assertion needs this INFO event even when the caller uses a stricter filter.
+        .env("LEONIDA_LOG", "settings=info")
         .env("LEONIDA_TEST_KEYS", "5:Enter,10-20:W")
         .env("LEONIDA_TEST_FOLDER", r"C:\Users\someone\folder")
         .arg("run")
