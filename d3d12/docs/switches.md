@@ -409,7 +409,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_PICKED_MB` | see the code |  |  |  | `leonida-gpu/picked.rs` | Bytes looked at in turn per frame (`LEONIDA_PICKED_MB`). |
 | `LEONIDA_PICKED_WRITES` | see the code | yes |  | yes | `leonida-gpu/picked.rs` | Buffers shaders write through views they pick from the heap by an index they compute (`LEONIDA_PICKED_WRITES`; on, stage 1, by default: [`stage`]). |
 | `LEONIDA_PIPELINE_AWAIT_FIRST` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_AWAIT_FIRST=0`: in the order asked, as before. |
-| `LEONIDA_PIPELINE_LOWEST` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | Requested builds run at normal priority; background builds use lowest (`LEONIDA_PIPELINE_LOWEST=0`: below normal instead). |
+| `LEONIDA_PIPELINE_LOWEST` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | Workers run at normal priority while a caller waits; otherwise general workers run at lowest (`LEONIDA_PIPELINE_LOWEST=0`: below normal instead). |
 | `LEONIDA_PIPELINE_PANIC_CATCH` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_PANIC_CATCH=0`: the panic goes on, as before. |
 | `LEONIDA_PIPELINE_SLOW` | see the code |  |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_SLOW=0`: in the order the title creates them, as before. |
 | `LEONIDA_PIPELINE_WAIT_DEADLINE` | on, `0` turns it off | yes |  |  | `leonida-gpu/pipeline/make.rs` | `LEONIDA_PIPELINE_WAIT_DEADLINE=0` reserves the frame's budget as before (only the frame's: a pipeline's own budget is counted in real time in every mode, [`wait_once`]; with `LEONIDA_AB`, on and off while the title runs... |

@@ -82,13 +82,14 @@ fn priority() -> i32 {
 }
 
 #[test]
-fn requested_builds_restore_the_worker_priority_even_on_unwind() {
+fn a_worker_with_a_waiter_restores_its_priority_even_on_unwind() {
     std::thread::spawn(|| {
         for base in [THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_BELOW_NORMAL] {
             completion::set_current(base);
             for panics in [false, true] {
                 let p = pending();
                 start(&p, REQUESTED);
+                let _caller = p.completion.demand();
                 let mut observed = None;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     p.completion.build(base, || {
@@ -106,28 +107,76 @@ fn requested_builds_restore_the_worker_priority_even_on_unwind() {
 }
 
 #[test]
-fn request_during_early_build_boosts_that_worker_only_for_its_current_job() {
+fn priority_tracks_live_waiters_during_an_early_build() {
     let (p, next) = (pending(), pending());
-    let (entered, inside) = mpsc::channel();
-    let (release, resume) = mpsc::channel();
+    let (query, queries) = mpsc::channel();
+    let (answer, answers) = mpsc::channel();
+    let (entered, entering) = mpsc::channel();
     std::thread::scope(|s| {
         let (p, next) = (&p, &next);
         let worker = s.spawn(move || {
             completion::set_current(THREAD_PRIORITY_LOWEST);
             p.completion.build(THREAD_PRIORITY_LOWEST, || {
-                entered.send(priority()).unwrap();
-                resume.recv_timeout(LIMIT).unwrap();
-                assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+                while queries.recv_timeout(LIMIT).is_ok() {
+                    answer.send(priority()).unwrap();
+                }
             });
             next.completion.build(THREAD_PRIORITY_LOWEST, || {
-                // A late request for the first job cannot boost its former worker.
-                start(p, REQUESTED);
+                let _late = p.completion.demand();
                 assert_eq!(priority(), THREAD_PRIORITY_LOWEST);
             });
         });
-        assert_eq!(inside.recv_timeout(LIMIT).unwrap(), THREAD_PRIORITY_LOWEST);
+        let sample = || {
+            query.send(()).unwrap();
+            answers.recv_timeout(LIMIT).unwrap()
+        };
         start(p, REQUESTED);
-        release.send(()).unwrap();
+        assert_eq!(
+            sample(),
+            THREAD_PRIORITY_LOWEST,
+            "a request need not block a frame"
+        );
+        let waiter = s.spawn(move || {
+            let mut entered = Some(entered);
+            p.completion.wait(Instant::now(), LIMIT * 3, || {
+                if let Some(entered) = entered.take() {
+                    entered.send(()).unwrap();
+                }
+                p.made.get().is_some()
+            });
+        });
+        entering.recv_timeout(LIMIT).unwrap();
+        // Pass the predicate lock after the first waiter has joined and parked.
+        p.completion.wait(Instant::now(), Duration::ZERO, || true);
+        assert_eq!(sample(), THREAD_PRIORITY_NORMAL);
+        let synchronous = p.completion.demand();
+        p.make_with(|| None);
+        waiter.join().unwrap();
+        assert_eq!(
+            sample(),
+            THREAD_PRIORITY_NORMAL,
+            "the synchronous caller still waits"
+        );
+        drop(synchronous);
+        assert_eq!(sample(), THREAD_PRIORITY_LOWEST, "the last caller left");
+        drop(query);
         worker.join().unwrap();
     });
+}
+
+#[test]
+fn a_request_whose_wait_budget_expired_does_not_boost_a_later_build() {
+    std::thread::spawn(|| {
+        completion::set_current(THREAD_PRIORITY_LOWEST);
+        for budget in [Duration::ZERO, Duration::from_millis(1)] {
+            let p = pending();
+            start(&p, REQUESTED);
+            until_made(&p, budget, &Mutex::new(Queue::new()));
+            p.completion.build(THREAD_PRIORITY_LOWEST, || {
+                assert_eq!(priority(), THREAD_PRIORITY_LOWEST);
+            });
+        }
+    })
+    .join()
+    .unwrap();
 }

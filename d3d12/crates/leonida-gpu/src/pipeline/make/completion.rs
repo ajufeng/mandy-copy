@@ -10,17 +10,48 @@ use windows_sys::Win32::System::Threading::{
 /// readmet3xt-lab/foxhound effe3e3 (JokerAttack), GPL-3.0.
 #[derive(Default)]
 pub(super) struct Completion {
-    state: Mutex<Demand>,
+    state: Mutex<State>,
     done: Condvar,
 }
 
 #[derive(Default)]
-enum Demand {
-    #[default]
-    Background,
-    /// Valid only while the worker owns its Build guard.
-    Running(u32),
-    Requested,
+struct State {
+    waiters: usize,
+    worker: Option<Worker>,
+}
+
+struct Worker {
+    id: u32,
+    base: i32,
+    boosted: bool,
+}
+
+impl Worker {
+    /// Build must withdraw the ID under the same lock before changing jobs
+    /// or exiting. Never give a pseudo-handle to another thread.
+    fn boost(&mut self, on: bool) {
+        if self.boosted == on {
+            return;
+        }
+        // SAFETY: the Build guard keeps the worker live under the lock.
+        unsafe {
+            let thread = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, self.id);
+            if !thread.is_null() {
+                if SetThreadPriority(
+                    thread,
+                    if on {
+                        THREAD_PRIORITY_NORMAL
+                    } else {
+                        self.base
+                    },
+                ) != 0
+                {
+                    self.boosted = on;
+                }
+                CloseHandle(thread);
+            }
+        }
+    }
 }
 
 impl Completion {
@@ -31,11 +62,19 @@ impl Completion {
     }
 
     pub(super) fn wait(&self, began: Instant, budget: Duration, mut made: impl FnMut() -> bool) {
+        // Drop `state` first: the waiter's destructor takes the same lock.
+        let mut waiter = None;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while !made() {
             let left = budget.saturating_sub(began.elapsed());
             if left.is_zero() {
                 break;
+            }
+            if waiter.is_none() {
+                waiter = Some(self.join(&mut state));
+                // The Win32 priority call can consume the remaining budget,
+                // and the OnceLock may have been published in the meantime.
+                continue;
             }
             state = self
                 .done
@@ -45,62 +84,67 @@ impl Completion {
         }
     }
 
-    pub(super) fn request(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Demand::Running(id) = *state {
-            // SAFETY: Build must take this lock to withdraw its ID before the
-            // worker can change jobs or exit. Never share a pseudo-handle.
-            unsafe {
-                let thread = OpenThread(THREAD_SET_LIMITED_INFORMATION, 0, id);
-                if !thread.is_null() {
-                    SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
-                    CloseHandle(thread);
-                }
-            }
+    fn join(&self, state: &mut State) -> Waiter<'_> {
+        if state.waiters == 0
+            && let Some(worker) = &mut state.worker
+        {
+            worker.boost(true);
         }
-        *state = Demand::Requested;
+        state.waiters += 1;
+        Waiter(self)
     }
 
-    /// A request can precede dequeue, race registration, or arrive in the
-    /// driver call. The same lock orders all three with restoration.
+    /// A synchronous caller may wait in OnceLock instead of on the condvar.
+    pub(super) fn demand(&self) -> Waiter<'_> {
+        self.join(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Only live callers donate priority. Queuing a cold backlog or running
+    /// out of wait budget must not leave the whole worker pool boosted.
     pub(super) fn build(&self, base: i32, make: impl FnOnce()) {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*state, Demand::Requested) {
-                set_current(THREAD_PRIORITY_NORMAL);
-            } else {
+            let boosted = state.waiters != 0 && set_current(THREAD_PRIORITY_NORMAL);
+            state.worker = Some(Worker {
                 // SAFETY: plain query on the calling worker.
-                *state = Demand::Running(unsafe { GetCurrentThreadId() });
-            }
+                id: unsafe { GetCurrentThreadId() },
+                base,
+                boosted,
+            });
         }
-        let _active = Build {
-            completion: self,
-            base,
-        };
+        let _active = Build(self);
         make();
     }
 }
 
-pub(super) fn set_current(priority: i32) {
+pub(super) fn set_current(priority: i32) -> bool {
     // SAFETY: the pseudo-handle is used only on the calling thread.
-    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
 }
 
-struct Build<'a> {
-    completion: &'a Completion,
-    base: i32,
+pub(super) struct Waiter<'a>(&'a Completion);
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiters -= 1;
+        if state.waiters == 0
+            && let Some(worker) = &mut state.worker
+        {
+            worker.boost(false);
+        }
+    }
 }
+
+struct Build<'a>(&'a Completion);
 
 impl Drop for Build<'_> {
     fn drop(&mut self) {
-        let mut state = self
-            .completion
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if matches!(*state, Demand::Requested) {
-            set_current(self.base);
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = state.worker.take()
+            && worker.boosted
+        {
+            set_current(worker.base);
         }
-        *state = Demand::Background;
     }
 }
