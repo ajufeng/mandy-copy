@@ -223,6 +223,13 @@ before the first run keeps the index out of the checkout.
 - PSO metadata is a new variant (`PSIN`, `LSCH` schema, `LENM`, `LSNS`, `LGID`, `LRSC`, `CHKS`, little-endian).
   CodeWalker's parser reads the container but not the new schema; dump it once the exe gives the field names.
 
+## Native D3D12 shader translation (RDNA → DXIL)
+
+| Piece | Contract and verification |
+| --- | --- |
+| Empty forward branches in selected native compute shaders | With `LEONIDA_EMPTY_FORWARD_FOR`, a block with one predecessor, one unconditional forward edge, and no live computation can be bypassed when the incoming edge also goes forward and the predecessor has no other edge to the successor. The emitter updates the branch and its corresponding phi predecessor together. Hand-written control-flow fixtures cover chains, live phi values, duplicate edges and backward edges. |
+| NaN classification in selected compute shaders | `LEONIDA_KNOWN_NON_NAN_FOR` selects a program by container hash on a native RDNA wave64-capable adapter. The optimizer can fold `(asuint(x) & 0x7fffffff) > 0x7f800000` to false for integer-to-float conversions, saturation, absolute value of a proven number, and floating minimum or maximum with a proven numeric operand. It preserves the computed value and the classification when both operands may be NaN. Generated compute fixtures compared output words on the RX 6800 and WARP for signed zero, infinities, subnormals and quiet and signaling NaNs. [D3D floating-point rules](https://learn.microsoft.com/en-us/windows/win32/direct3d11/floating-point-rules) · [Saturate](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/saturate) |
+
 ## Shader translation (RDNA → SPIR-V)
 
 `tools\rdna2spirv.py` (needs `spirv-val` on PATH — Vulkan SDK, or `spirv-tools` in WSL — and `spirv-as` too

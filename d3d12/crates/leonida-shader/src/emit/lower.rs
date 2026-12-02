@@ -1909,6 +1909,11 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The device selected by the runtime has RDNA wave operations and native 64-lane support.
+pub fn native_rdna_wave64() -> bool {
+    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) && host_max_wave() >= 64
+}
+
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Leonida: tells the translator that the host's shaders run on NVIDIA hardware

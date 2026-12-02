@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use leonida_pipeline::{Cache, Converter};
-use leonida_shader::emit::{FormsFor, HostShader, PixelMask, StaticSampler, UserData};
+use leonida_shader::emit::{FormsFor, HostShader, PixelMask, StaticSampler, TranslationForms, UserData};
 use leonida_shader::resource::RootIndexedView;
 use leonida_shader::{HwStage, RootType};
 
@@ -114,7 +114,30 @@ fn build() -> [u8; 32] {
 
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
-    build()
+    let base = build();
+    warm_key(base, named_programs(), leonida_shader::emit::native_rdna_wave64())
+}
+
+/// The warm-up ledger covers all selected compute programs. Individual shader keys only
+/// include the forms selected for that program.
+fn warm_key(mut key: [u8; 32], named: &[Vec<String>; 5], native: bool) -> [u8; 32] {
+    if !native { return key; }
+    let [_, _, _, classification, forward] = named;
+    for (names, label) in [
+        (classification, "native compute non-NaN predicates"),
+        (forward, "native compute empty forward blocks"),
+    ] {
+        if names.is_empty() { continue; }
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(label.as_bytes());
+        for name in names {
+            h.update(name.as_bytes());
+            h.update(&[0]);
+        }
+        key = *h.finalize().as_bytes();
+    }
+    key
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -146,7 +169,7 @@ pub(crate) fn host_shader_masked(container: &[u8], mask: PixelMask) -> Result<Ho
 fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShader, String> {
     let forms = forms_for(container);
     let translate = |c: &[u8]| {
-        let run = || leonida_shader::emit::with_forms_for(forms, || leonida_shader::emit::translate(c));
+        let run = || leonida_shader::emit::with_translation_forms(forms, || leonida_shader::emit::translate(c));
         match mask {
             Some(mask) => leonida_shader::emit::with_pixel_mask(mask, run),
             None => run(),
@@ -159,6 +182,17 @@ fn host_shader_as(container: &[u8], mask: Option<PixelMask>) -> Result<HostShade
     }?;
     #[cfg(feature = "diagnostics")]
     let shader = paired_override(container, shader);
+    #[cfg(feature = "diagnostics")]
+    if (forms.known_non_nan || forms.empty_forward) && shader.stage == leonida_shader::HwStage::Cs {
+        let input = blake3::hash(container).to_hex();
+        let dxil = blake3::hash(&shader.dxil).to_hex();
+        if forms.known_non_nan {
+            tracing::info!(program = %&input[..16], %dxil, "selected native compute classification translation");
+        }
+        if forms.empty_forward {
+            tracing::info!(program = %&input[..16], %dxil, "selected native compute empty-forward-block translation");
+        }
+    }
     Ok(shader)
 }
 
@@ -195,17 +229,25 @@ fn parse_names(value: Option<&str>) -> (Vec<String>, Vec<String>) {
 /// And `LEONIDA_LDS_BOUNDS_EXEMPT=<hash>,<hash>`: the programs whose LDS accesses are taken as in
 /// bounds (`FormsFor::lds_unbounded`); unset, the face programs ([`FACE_PROGRAMS`]); `0` or
 /// empty, none.
-fn forms_for(container: &[u8]) -> FormsFor {
-    static NAMED: OnceLock<[Vec<String>; 3]> = OnceLock::new();
-    let [paired, wide, unbounded] = NAMED.get_or_init(|| {
-        ["LEONIDA_PAIRED_FOR", "LEONIDA_WAVE_WIDE_FOR", "LEONIDA_LDS_BOUNDS_EXEMPT"].map(|switch| {
+/// `LEONIDA_KNOWN_NON_NAN_FOR` folds proven non-NaN predicates in named RDNA compute programs.
+/// `LEONIDA_EMPTY_FORWARD_FOR` bypasses empty forward branches in named RDNA compute programs.
+/// Both use the same hash-prefix syntax and default to empty.
+fn named_programs() -> &'static [Vec<String>; 5] {
+    static NAMED: OnceLock<[Vec<String>; 5]> = OnceLock::new();
+    NAMED.get_or_init(|| {
+        [
+            "LEONIDA_PAIRED_FOR", "LEONIDA_WAVE_WIDE_FOR", "LEONIDA_LDS_BOUNDS_EXEMPT",
+            "LEONIDA_KNOWN_NON_NAN_FOR", "LEONIDA_EMPTY_FORWARD_FOR",
+        ].map(|switch| {
             let value = std::env::var(switch).ok();
             let value = match (switch, value) {
                 ("LEONIDA_LDS_BOUNDS_EXEMPT", None) => FACE_PROGRAMS.join(","),
                 (_, Some(v)) if v.trim() == "0" => String::new(),
                 (_, v) => v.unwrap_or_default(),
             };
-            let (named, refused) = parse_names(Some(&value));
+            let (mut named, refused) = parse_names(Some(&value));
+            named.sort_unstable();
+            named.dedup();
             if !refused.is_empty() {
                 tracing::warn!(switch, ?refused, "not shader hashes (8 to 64 hex digits each): left out");
             }
@@ -214,13 +256,33 @@ fn forms_for(container: &[u8]) -> FormsFor {
             }
             named
         })
-    });
-    if paired.is_empty() && wide.is_empty() && unbounded.is_empty() {
-        return FormsFor::default();
+    })
+}
+
+fn forms_for(container: &[u8]) -> TranslationForms {
+    let names = named_programs();
+    let native = if names[3].is_empty() && names[4].is_empty() {
+        false
+    } else {
+        // A first translation can precede the first lookup in the disk cache.
+        crate::descriptor::host::probe_view_limit();
+        leonida_shader::emit::native_rdna_wave64()
+    };
+    select_forms(container, names, native)
+}
+
+fn select_forms(container: &[u8], named: &[Vec<String>; 5], native: bool) -> TranslationForms {
+    let [paired, wide, unbounded, classification, forward] = named;
+    if named.iter().all(Vec::is_empty) {
+        return TranslationForms::default();
     }
     let hash = blake3::hash(container).to_hex();
     let is = |names: &[String]| names.iter().any(|h| hash.starts_with(h.as_str()));
-    FormsFor { paired_first: is(paired), wide: is(wide), lds_unbounded: is(unbounded) }
+    TranslationForms {
+        program: FormsFor { paired_first: is(paired), wide: is(wide), lds_unbounded: is(unbounded) },
+        known_non_nan: native && is(classification),
+        empty_forward: native && is(forward),
+    }
 }
 
 /// The programs that use group-shared memory past the size their header gives: the face
@@ -244,16 +306,22 @@ const FACE_PROGRAMS: [&str; 25] = [
 /// The cache's key for a translation with `forms` asked for its program: `build` itself when
 /// none is (every entry made before stays good), else one of its own for each choice. (A program
 /// with LDS unbounded only gets one more word in it: the keys of the forms named before stay.)
-fn key_for(build: [u8; 32], forms: FormsFor) -> [u8; 32] {
-    if forms == FormsFor::default() {
+fn key_for(build: [u8; 32], forms: TranslationForms) -> [u8; 32] {
+    if forms == TranslationForms::default() {
         return build;
     }
     let mut hash = blake3::Hasher::new();
     hash.update(&build);
     hash.update(b"forms asked for this program");
-    hash.update(&[u8::from(forms.paired_first), u8::from(forms.wide)]);
-    if forms.lds_unbounded {
+    hash.update(&[u8::from(forms.program.paired_first), u8::from(forms.program.wide)]);
+    if forms.program.lds_unbounded {
         hash.update(b"lds unbounded");
+    }
+    if forms.known_non_nan {
+        hash.update(b"DXIL known non-NaN predicate v1");
+    }
+    if forms.empty_forward {
+        hash.update(b"DXIL empty forward blocks v1");
     }
     *hash.finalize().as_bytes()
 }
@@ -622,20 +690,51 @@ mod tests {
             FormsFor { wide: true, ..Default::default() },
         );
         let unbounded = FormsFor { lds_unbounded: true, ..Default::default() };
-        assert_eq!(key_for(build, FormsFor::default()), build);
+        let with = |program| TranslationForms { program, ..Default::default() };
+        assert_eq!(key_for(build, TranslationForms::default()), build);
         let keys = [
-            key_for(build, paired),
-            key_for(build, wide),
-            key_for(build, FormsFor { paired_first: true, wide: true, ..Default::default() }),
-            key_for(build, unbounded),
-            key_for(build, FormsFor { paired_first: true, ..unbounded }),
+            key_for(build, with(paired)),
+            key_for(build, with(wide)),
+            key_for(build, TranslationForms { known_non_nan: true, ..Default::default() }),
+            key_for(build, TranslationForms { known_non_nan: true, ..with(paired) }),
+            key_for(build, TranslationForms { empty_forward: true, ..Default::default() }),
+            key_for(build, TranslationForms { empty_forward: true, known_non_nan: true, ..Default::default() }),
+            key_for(build, with(FormsFor { paired_first: true, wide: true, ..Default::default() })),
+            key_for(build, with(unbounded)),
+            key_for(build, with(FormsFor { paired_first: true, ..unbounded })),
         ];
         for (i, k) in keys.iter().enumerate() {
             assert_ne!(*k, build);
             assert!(keys[..i].iter().all(|other| other != k));
         }
         // (and still by the translation: another build, another key)
-        assert_ne!(key_for([8u8; 32], paired), keys[0]);
+        assert_ne!(key_for([8u8; 32], with(paired)), keys[0]);
+    }
+
+    #[test]
+    fn named_compute_forms_require_a_capable_adapter_and_isolate_the_warmup() {
+        let build = [9; 32];
+        let input = b"hand-written selector input";
+        let prefix = blake3::hash(input).to_hex()[..12].to_owned();
+        let mut names: [Vec<String>; 5] = Default::default();
+        let ordinary = TranslationForms::default();
+        assert_eq!(warm_key(build, &names, true), build);
+        names[4].push(prefix.clone());
+        assert_eq!(select_forms(input, &names, false), ordinary);
+        assert_eq!(warm_key(build, &names, false), build);
+        assert_eq!(select_forms(b"unlisted", &names, true), ordinary);
+        assert_eq!(select_forms(input, &names, true), TranslationForms { empty_forward: true, ..ordinary });
+        let forward = warm_key(build, &names, true);
+        assert_ne!(forward, build);
+        names[3].push(prefix);
+        let both = warm_key(build, &names, true);
+        assert_eq!(select_forms(input, &names, true), TranslationForms { known_non_nan: true, empty_forward: true, ..ordinary });
+        names[4].clear();
+        let classification = warm_key(build, &names, true);
+        assert_ne!(both, forward);
+        assert_ne!(both, classification);
+        assert_ne!(classification, forward);
+        assert_ne!(classification, build);
     }
 
     /// The masked form of a pixel program (`host_shader_masked`) has keys of its own, one for
@@ -647,7 +746,7 @@ mod tests {
         let mut seen = Vec::new();
         for build in [[7u8; 32], [8u8; 32]] {
             for forms in [FormsFor::default(), FormsFor { paired_first: true, ..Default::default() }] {
-                let plain = key_for(build, forms);
+                let plain = key_for(build, TranslationForms { program: forms, ..Default::default() });
                 assert_eq!(mask_key(plain, None), plain);
                 seen.push(plain);
                 for position_row in rows {

@@ -82,6 +82,8 @@ pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// which no card has shown a gain for yet (`LEONIDA_SHADER_OPT=511` asks
 /// for it).
 pub const DEFAULT: u32 = ALL & !WIDE;
+/// Selected per native compute program. Excluded from the general pass mask and defaults.
+pub(crate) const KNOWN_NON_NAN: u32 = 512;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -245,7 +247,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | GUARDS | CHAINS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | GUARDS | CHAINS | KNOWN_NON_NAN) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -455,6 +457,42 @@ impl Module {
                 (bits == 32).then_some(f32::from_bits(x as u32))
             }
             _ => None,
+        }
+    }
+
+    /// Matches the exact integer classification emitted by Lower::is_nan_f32. Keep every
+    /// other unsigned comparison, even one with a nearby threshold or a different bit mask.
+    fn known_non_nan_magnitude(&self, mag: V) -> bool {
+        let V::Inst(i) = mag else { return false };
+        let Op::Bin(Bin::And, a, b) = self.insts[i as usize].op else { return false };
+        let mask = Some((32, 0x7FFF_FFFF));
+        let bits = if self.int_k(a) == mask { b } else if self.int_k(b) == mask { a } else { return false };
+        let V::Inst(i) = bits else { return false };
+        let Op::Cast(Cast::Bitcast, float) = self.insts[i as usize].op else { return false };
+        self.known_non_nan(float, 8)
+    }
+
+    /// Direct3D specifies Saturate(NaN) = 0 and FMin/FMax with exactly one NaN returning
+    /// the other operand, including for signaling NaNs. This proves the classification only.
+    /// The float, its sign, and every unproved NaN check keep their original instructions.
+    fn known_non_nan(&self, v: V, depth: u8) -> bool {
+        if !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float) { return false; }
+        if let Some(k) = self.float_k(v) { return !k.is_nan(); }
+        let (V::Inst(i), Some(depth)) = (v, depth.checked_sub(1)) else { return false };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::SiToFp | Cast::UiToFp, _) => true,
+            Op::Call(f, args) => match (self.funcs[*f as usize].name.as_str(), args.as_slice()) {
+                ("dx.op.unary.f32", [op, x]) => match self.int_k(*op) {
+                    Some((32, 7)) => true, // Saturate
+                    Some((32, 6)) => self.known_non_nan(*x, depth), // FAbs
+                    _ => false,
+                },
+                ("dx.op.binary.f32", [op, a, b]) if matches!(self.int_k(*op), Some((32, 35 | 36))) => {
+                    self.known_non_nan(*a, depth) || self.known_non_nan(*b, depth)
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
 
@@ -1130,6 +1168,15 @@ impl Module {
                     && let Some(&holds) = facts.compares.get(&(p, x, y))
                 {
                     repl[i as usize] = Some(if holds { yes } else { no });
+                    changed = true;
+                    continue;
+                }
+                if passes & KNOWN_NON_NAN != 0
+                    && let Op::Cmp(pred::IUGT, mag, inf) = self.insts[i as usize].op
+                    && self.int_k(inf) == Some((32, 0x7F80_0000))
+                    && self.known_non_nan_magnitude(mag)
+                {
+                    repl[i as usize] = Some(no);
                     changed = true;
                     continue;
                 }

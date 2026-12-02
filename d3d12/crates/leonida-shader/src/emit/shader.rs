@@ -939,7 +939,11 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        if compute && super::FORMS_FOR.get().known_non_nan {
+            passes |= super::bitcode::opt::KNOWN_NON_NAN;
+        }
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -961,7 +965,6 @@ impl Shader {
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (Leonida a1a2077a).
-        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }
@@ -1299,7 +1302,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        let bitcode = self.m.write();
+        let bitcode = if kind == 5 && super::FORMS_FOR.get().empty_forward {
+            self.m.write_with_forward_blocks(true)
+        } else {
+            self.m.write()
+        };
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());

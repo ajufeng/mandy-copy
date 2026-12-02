@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-682 names; 642 have a sentence of a comment below, the others no comment or only a bare list.
+684 names; 644 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -242,6 +242,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_EARLY_ALL` | see the code |  |  |  | `leonida-gpu/pipeline/known.rs` +1 | `LEONIDA_EARLY_ALL=1`: every title pipeline is started at creation, requested before or not, so that the driver's own cache holds it for later runs. |
 | `LEONIDA_EARLY_DEPTH` | see the code |  | yes | yes | `leonida-gpu/queue.rs` +3 | `LEONIDA_EARLY_DEPTH=1` (off unless asked for): a pixel program whose console code tests depth and stencil before it runs ([`DEPTH_BEFORE_SHADER`]) gets D3D12's early depth-stencil test too (the DXIL shader flag ForceEar... |
 | `LEONIDA_EARLY_TEXTURES_MS` | see the code |  |  |  | `leonida-gpu/draw.rs` | The milliseconds of every frame the pass that uploads textures picked by index takes before a shader that picks by index has asked for it (`LEONIDA_EARLY_TEXTURES_MS`, 12; 0: never, as before), and the milliseconds it ma... |
+| `LEONIDA_EMPTY_FORWARD_FOR` | see the code |  |  | yes | `leonida-gpu/shader_cache.rs` | `LEONIDA_EMPTY_FORWARD_FOR` bypasses empty forward branches in named RDNA compute programs. |
 | `LEONIDA_ENTRY_ONCE` | on, `0` turns it off | yes |  | yes | `leonida-gpu/draw.rs` | `LEONIDA_ENTRY_ONCE=0`: every entry is brought up to date at every draw, as before; by turns under A/B. |
 | `LEONIDA_EXACT_BACK` | see the code |  |  |  | `leonida-gpu/shadow.rs` | Whether what shaders wrote goes into title memory run by run ([`put_changed`]; on by default, `LEONIDA_EXACT_BACK=0` writes the whole stretch from the first changed byte to the last, as before). |
 | `LEONIDA_EXCHANGE_SITES` | see the code |  |  | yes | `leonida-gpu/shader_cache.rs` +1 | How many exchanges of a console wave64 program in two host waves get dwords of their own (`LEONIDA_EXCHANGE_SITES`, 24 unless set; 0: all share one pair, as before). |
@@ -337,6 +338,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_KEEP_SNAPSHOTS_MB` | see the code |  |  |  | `leonida-gpu/shadow.rs` | `LEONIDA_KEEP_SNAPSHOTS_MB`, 256 unless set (it was 768: run 80, with kept snapshots beside copies in the card's memory, ran the PC out of memory in 27 s; kept snapshots are the PC's memory, all of it resident). |
 | `LEONIDA_KEEP_VIEWS` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_KEEP_VIEWS=0` makes it null at once, as before. |
 | `LEONIDA_KNOWN_HOLES` | see the code |  |  |  | `leonida-gpu/watch.rs` | Whether placeholders are known for what they are (`LEONIDA_KNOWN_HOLES=0`: every hole is looked at at every asking, as before). |
+| `LEONIDA_KNOWN_NON_NAN_FOR` | see the code |  |  | yes | `leonida-gpu/shader_cache.rs` | `LEONIDA_KNOWN_NON_NAN_FOR` folds proven non-NaN predicates in named RDNA compute programs. |
 | `LEONIDA_LAND` | see the code |  |  |  | `leonida-gpu/land.rs` +1 | What shaders wrote goes into title memory on a few threads (`LEONIDA_LAND`, on by default; `=0` merges piece by piece on the thread that lands flights, as before). |
 | `LEONIDA_LANDED_EXACT` | see the code | yes |  |  | `leonida-gpu/host.rs` | Whether a shader's write went into `[at, at + len)` lately: into a 4 KiB page of them in the last 600 frames, or with `LEONIDA_LANDED_EXACT=1` into those bytes, by cells of 8 (`crate::watch::landed_lately_exact`: this sp... |
 | `LEONIDA_LAND_ANYTIME` | see the code |  |  |  | `leonida-gpu/land.rs` | Whether a piece is put through a view of ours while the runtime changes a mapping too (`LEONIDA_LAND_ANYTIME=0`: through the title's address, as before). |

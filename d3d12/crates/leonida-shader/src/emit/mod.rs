@@ -132,7 +132,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{PixelMask, host_settings, set_host_inline_rt, set_host_max_wave, set_host_nvidia, set_host_rdna, take_pack_why, with_pixel_mask};
+pub use lower::{PixelMask, host_settings, native_rdna_wave64, set_host_inline_rt, set_host_max_wave, set_host_nvidia, set_host_rdna, take_pack_why, with_pixel_mask};
 
 /// The row of its output signature a translated vertex or mesh program (`dxil`, as [`translate`]
 /// makes it) writes `SV_Position` in: where a pixel program translated for the console's sample
@@ -626,16 +626,30 @@ pub struct FormsFor {
     pub lds_unbounded: bool,
 }
 
+/// Per-program translation options, including the opt-in DXIL compute passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TranslationForms {
+    /// The wave and LDS choices accepted by [`with_forms_for`].
+    pub program: FormsFor,
+    /// In native compute programs, fold the integer NaN predicate when the float producer
+    /// guarantees a non-NaN result, including for signaling and quiet NaN inputs.
+    pub known_non_nan: bool,
+    /// In native compute programs bypass empty single-predecessor forward blocks.
+    pub empty_forward: bool,
+}
+
 thread_local! {
     /// See [`with_forms_for`].
-    static FORMS_FOR: std::cell::Cell<FormsFor> =
-        const { std::cell::Cell::new(FormsFor { paired_first: false, wide: false, lds_unbounded: false }) };
+    static FORMS_FOR: std::cell::Cell<TranslationForms> = const { std::cell::Cell::new(TranslationForms {
+        program: FormsFor { paired_first: false, wide: false, lds_unbounded: false },
+        known_non_nan: false, empty_forward: false,
+    }) };
 }
 
 /// Whether the program being translated on this thread takes its LDS accesses as in bounds
 /// ([`FormsFor::lds_unbounded`]).
 pub(super) fn lds_unbounded() -> bool {
-    FORMS_FOR.get().lds_unbounded
+    FORMS_FOR.get().program.lds_unbounded
 }
 
 /// Runs `f` (a translation, on this thread) with `forms` asked for its program.
@@ -659,9 +673,14 @@ pub(super) fn lds_unbounded() -> bool {
 /// `VICTORY_WAVE_PAIRED_FOR`), GPL-3.0. The paired form itself is this tree's
 /// ([`PairedLanes`]), not theirs.
 pub fn with_forms_for<R>(forms: FormsFor, f: impl FnOnce() -> R) -> R {
+    with_translation_forms(TranslationForms { program: forms, ..Default::default() }, f)
+}
+
+/// Runs a translation with the named program's options, restoring the previous scope on exit.
+pub fn with_translation_forms<R>(forms: TranslationForms, f: impl FnOnce() -> R) -> R {
     /// Puts the thread's choice back, also when `f` panics (a pipeline's build is caught and
     /// its thread goes on to other programs).
-    struct Back(FormsFor);
+    struct Back(TranslationForms);
     impl Drop for Back {
         fn drop(&mut self) {
             FORMS_FOR.set(self.0);
@@ -840,7 +859,7 @@ pub fn emit(
     // 32-lane halves, the decal heap's block movers (`CS_DefragHeap_Defrag` and the others) copy
     // overlapping blocks of 1 KB, one half storing over what the other has not read yet (white
     // blotches; voidopcode/vilocity add4873). Refused, it goes the usual way.
-    let named = FORMS_FOR.get();
+    let named = FORMS_FOR.get().program;
     let paired_tried = named.paired_first && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
     if paired_tried {
         let why = std::env::var_os("LEONIDA_WAVE_WHY").is_some();

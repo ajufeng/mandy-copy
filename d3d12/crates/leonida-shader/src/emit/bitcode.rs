@@ -566,6 +566,10 @@ impl Module {
     }
 
     pub fn write(&self) -> Vec<u8> {
+        self.write_with_forward_blocks(false)
+    }
+
+    pub(super) fn write_with_forward_blocks(&self, bypass: bool) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -751,14 +755,23 @@ impl Module {
                 fold[b] = Some((*p, h));
             }
         }
-        let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
+        let forward = bypass.then(|| self.forward_blocks(&post, &pos, &fold, &live));
+        let layout: Vec<usize> = post.into_iter().filter(|&b| {
+            fold[b].is_none() && forward.as_ref().is_none_or(|edges| edges.to[b] == b)
+        }).collect();
         let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
         }
         // Branch targets and phi blocks through folded latches.
-        let target = |t: usize| fold[t].map_or(pos[t], |(_, h)| pos[h]);
-        let from = |b: usize| fold[b].map_or(pos[b], |(p, _)| pos[p]);
+        let target = |t: usize| {
+            let t = fold[t].map_or(t, |(_, h)| h);
+            pos[forward.as_ref().map_or(t, |edges| edges.to[t])]
+        };
+        let from = |b: usize| {
+            let b = fold[b].map_or(b, |(p, _)| p);
+            pos[forward.as_ref().map_or(b, |edges| edges.from[b])]
+        };
 
         // Instruction value ids, in layout order.
         let base = funcs + self.consts.len() as u32;
@@ -941,6 +954,66 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*p);
             idx.iter().copied().for_each(f);
         }
+    }
+}
+
+/// Branch destinations and phi predecessors after removing empty forward blocks.
+struct ForwardEdges {
+    to: Vec<usize>,
+    from: Vec<usize>,
+}
+
+#[cfg(test)]
+mod forward_tests;
+
+impl Module {
+    fn forward_blocks(
+        &self,
+        order: &[usize],
+        pos: &[u64],
+        latches: &[Option<(usize, usize)>],
+        live: &[bool],
+    ) -> ForwardEdges {
+        // Work on the graph the ordinary writer would give the driver, after its
+        // empty back-edge latches have already been removed.
+        let n = self.blocks.len();
+        let mut next: Vec<_> = self.blocks.iter().map(|b| successors(b.term)).collect();
+        let mut predecessors = vec![(0usize, 0usize); n];
+        for &b in order.iter().filter(|&&b| latches[b].is_none()) {
+            let edges = &mut next[b];
+            for t in &mut edges.to[..edges.len] {
+                *t = latches[*t].map_or(*t, |(_, h)| h);
+                predecessors[*t].0 += 1;
+                predecessors[*t].1 = b;
+            }
+        }
+        let mut removed = Vec::new();
+        for &b in order {
+            let [h] = *next[b] else { continue };
+            let (count, p) = predecessors[b];
+            if b == 0 || latches[b].is_some() || count != 1 || pos[p] >= pos[b] || pos[h] <= pos[b]
+                || !self.blocks[b].body.is_empty()
+                || self.blocks[b].phis.iter().any(|&i| live[i as usize])
+                || next[p].contains(&h)
+            {
+                continue;
+            }
+            // p already branching to h would merge two incoming edges of a phi.
+            // Every other target keeps precisely its previous number of predecessors.
+            let edges = &mut next[p];
+            for t in &mut edges.to[..edges.len] {
+                if *t == b { *t = h; }
+            }
+            if predecessors[h].0 == 1 { predecessors[h].1 = p; }
+            removed.push((b, p, h));
+        }
+        let mut to: Vec<_> = (0..n).collect();
+        let mut from = to.clone();
+        for (b, p, h) in removed.into_iter().rev() {
+            to[b] = to[h];
+            from[b] = from[p];
+        }
+        ForwardEdges { to, from }
     }
 }
 

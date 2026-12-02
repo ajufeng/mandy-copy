@@ -221,13 +221,17 @@ fn expected(shape: [u32; 3], grid: [u32; 3], extra: usize, neighbour: bool) -> V
 /// Runs `shader` over the console `grid` and returns the records (`extra` zeros' worth past the
 /// grid's) it stored.
 fn run(host: &Host, shader: &HostShader, grid: [u32; 3], extra: usize) -> Vec<u32> {
+    run_constants(host, shader, grid, extra, [0, 0])
+}
+
+fn run_constants(host: &Host, shader: &HostShader, grid: [u32; 3], extra: usize, words: [u32; 2]) -> Vec<u32> {
     let (root, pso) = host
         .compute_pipeline(shader)
         .expect("the host makes the pipeline");
     let mut constants = vec![0u32; shader.user_data_dwords().max(1) as usize];
     for u in &shader.user_data {
         if u.root == RootType::Constants {
-            constants[u.index as usize] = [grid[0], grid[1], 0, 0][u.dword as usize];
+            constants[u.index as usize] = [grid[0], grid[1], words[0], words[1]][u.dword as usize];
         }
     }
     let groups = match packed_by(shader) {
@@ -631,3 +635,6 @@ fn packing_times() {
         }
     }
 }
+
+#[cfg(test)]
+mod known_non_nan_tests;

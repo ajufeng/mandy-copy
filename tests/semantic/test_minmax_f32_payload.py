@@ -6,6 +6,21 @@ from support import mrt0_words, translate_lines
 
 
 class MinMaxPayloadTests(unittest.TestCase):
+    def test_nan_predicate_after_saturation_and_minmax(self) -> None:
+        fixture = Path(__file__).with_name("fixtures") / "ps_nan_after_minmax.asm"
+        module = translate_lines(fixture.stem, fixture.read_text(encoding="ascii").splitlines())
+        one, two = 0x3F800000, 0x40000000
+        for lhs, rhs, unbounded in (
+            (0, 0x80000000, one),
+            (0x7F800000, 0xFF800000, one),
+            (0x7FC00042, one, one),
+            (one, 0xFFC00001, one),
+            (0x7FC00042, 0xFFC00001, two),
+        ):
+            with self.subTest(lhs=hex(lhs), rhs=hex(rhs)):
+                words = mrt0_words(module, push_constants=[lhs, rhs] + [0] * 30)
+                self.assertEqual(words, [one, one, one, unbounded])
+
     def test_minmax_f32_payload(self) -> None:
         fixture = Path(__file__).with_name("fixtures") / "ps_minmax_f32_payload.asm"
         module = translate_lines(fixture.stem, fixture.read_text(encoding="ascii").splitlines())

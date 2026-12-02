@@ -1803,3 +1803,23 @@ container 19).
   818, 820 and 821 s.
 - Left: the `ite` itself (`masks_in_order`, `paths`, `finish`: 232 s), lowering of the compute programs (167 s) and
   `spill::build` (98 s).
+
+### Two opt-in native compute translations on the RX 6800 (2026-12-01)
+
+Both experiments used Windows 11, AMD Radeon RX 6800 driver 32.0.21030.2001 and a build based on
+`65f372c08`. Each switch selects compute programs by private container hash prefix. Both lists
+default to empty. The runtime enables the requested forms on AMD RDNA adapters with native wave64.
+
+- `LEONIDA_EMPTY_FORWARD_FOR` bypassed empty single-predecessor forward branches in three programs.
+  Four ordinary Boat bridge drives on one warmed executable, in off/on/on/off order, measured
+  **18.02 / 18.62 / 19.00 / 18.31 rendered FPS** at a 1600×900 scene target. The on/off means
+  differed by 0.64 FPS across two pairs. Separate serialized GPU timings of those three dispatches
+  fell from 4.71 to 3.62 ms/frame while driving. The largest program gave byte-identical results
+  in ten writable views on matched synthetic worklists. Those inputs covered a subset of its paths.
+- `LEONIDA_KNOWN_NON_NAN_FOR` folded classification predicates in four programs. Exceptional-value
+  fixtures matched on the RX 6800 and WARP. The four timed commands took 5.89 ms/frame with the
+  original translation and 5.88 ms/frame with the fold while driving. An initial gameplay gain
+  did not repeat.
+
+These measurements come from the original experimental build. They cover one physical GPU and
+driver. The per-program shader keys and pipeline warm-up fingerprint distinguish the selected forms.
