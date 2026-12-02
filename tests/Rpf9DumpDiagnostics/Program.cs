@@ -103,11 +103,20 @@ Console.WriteLine("Mesh key tests passed.");
         var pastEnd = Entry(new ArchiveSegment(32, file.Length, system.Length));
         try { RecoveredResource.Read(path, pastEnd); Check(false, "block past the end is rejected"); }
         catch (InvalidDataException) { }
+        var overflow = Entry(new ArchiveSegment(32, long.MaxValue, system.Length));
+        try { RecoveredResource.Read(path, overflow); Check(false, "an overflowing block size is rejected"); }
+        catch (InvalidDataException) { }
         // A raw block reads its own bytes; the 6-byte minimum is the smallest block the recovery step records.
         var shortRaw = Entry(new ArchiveSegment(32 + zblock.Length + 16, 8, 8) { IsRaw = true });
         Check(RecoveredResource.Read(path, shortRaw).SequenceEqual(gfx[..8]), "a raw block reads its own bytes");
         var tooSmall = Entry(new ArchiveSegment(32 + zblock.Length + 16, 4, 4) { IsRaw = true });
         try { RecoveredResource.Read(path, tooSmall); Check(false, "a block under six bytes is rejected"); }
+        catch (InvalidDataException) { }
+        var rawLargerStored = Entry(new ArchiveSegment(32 + zblock.Length + 16, 16, 8) { IsRaw = true });
+        try { RecoveredResource.Read(path, rawLargerStored); Check(false, "a raw block with StoredSize > Size is rejected"); }
+        catch (InvalidDataException) { }
+        var rawSmallerStored = Entry(new ArchiveSegment(32 + zblock.Length + 16, 8, 16) { IsRaw = true });
+        try { RecoveredResource.Read(path, rawSmallerStored); Check(false, "a raw block with StoredSize < Size is rejected"); }
         catch (InvalidDataException) { }
         // An entry that records no blocks is rejected rather than returning an empty resource.
         var oversize = new ArchiveEntry("recovered/models/x.r9modeldata", 1, 1, 32, false, false, false, "Recovered model", 0);
@@ -127,6 +136,23 @@ Check(ScanCounts.IsFullScan(Index(ScanCounts.Coverage(183801, 149811), false)), 
 Check(ScanCounts.IsFullScan(Index(string.Format(System.Globalization.CultureInfo.GetCultureInfo("de-CH"), "rpf9dump full scan, {0:N0} candidates, {1:N0} recovered", 183801, 149811), false)), "culture-formatted rpf9dump index");
 Check(!ScanCounts.IsFullScan(null), "no cached index");
 Console.WriteLine("Cached index tests passed.");
+
+// Util.Safe sanitizes illegal filename chars cross-platform, avoids trailing dots/spaces after truncation,
+// and escapes Windows reserved DOS device names.
+Check(Util.Safe("a<b>c:d\"e/f\\g|h?i*j\x01k\tl") == "a_b_c_d_e_f_g_h_i_j_k_l", "cross-platform illegal and control chars");
+Check(Util.Safe("") == "x" && Util.Safe("...") == "x" && Util.Safe(" . ") == "x", "empty or dots/spaces only");
+Check(Util.Safe(new string('a', 119) + ".foo") == new string('a', 119), "trailing dot after 120-char truncation");
+Check(Util.Safe(new string('a', 119) + " bar") == new string('a', 119), "trailing space after 120-char truncation");
+Check(Util.Safe("a" + new string('.', 130) + "b") == "a", "truncation inside run of dots");
+Check(Util.Safe(new string('.', 120) + "a") == "a", "leading dots trimmed before cap");
+foreach (string reserved in new[] { "CON", "con", "PRN.mesh", "Aux", "NUL.dds", "com1", "COM9.bin", "LPT1", "lpt9.x", "CON .txt" })
+    Check(Util.Safe(reserved) == "_" + reserved, "reserved device name: " + reserved);
+foreach (string normal in new[] { "console", "COM0", "COM10", "LPT0", "LPT10", "_CON" })
+    Check(Util.Safe(normal) == normal, "non-reserved name: " + normal);
+string longReserved = Util.Safe("CON." + new string('a', 120));
+Check(longReserved.StartsWith("_CON.", StringComparison.Ordinal) && longReserved.Length <= 120 && !longReserved.EndsWith('.'),
+    "long reserved device name stays bounded and escaped");
+Console.WriteLine("Util.Safe filename tests passed.");
 
 static void Check(bool ok, string what)
 {

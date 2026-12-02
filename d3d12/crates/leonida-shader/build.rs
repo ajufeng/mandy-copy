@@ -7,11 +7,12 @@
 use std::path::{Path, PathBuf};
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let p = e.path();
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()));
+    for entry in entries {
+        let p = entry
+            .unwrap_or_else(|e| panic!("reading entry in {}: {e}", dir.display()))
+            .path();
         if p.is_dir() {
             files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
@@ -37,9 +38,12 @@ fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
 }
 
 fn main() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .expect("CARGO_MANIFEST_DIR must be set by Cargo");
+    let src = PathBuf::from(manifest_dir).join("src");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=build.rs");
     let mut list = Vec::new();
     files(&src, &mut list);
     // Not the test modules (`*_tests.rs`, each declared under `#[cfg(test)]`): they never change what the
@@ -47,12 +51,18 @@ fn main() {
     // and its pipelines made again (as `leonida-gpu`'s build script already says for its own fingerprint). The
     // switches only they read (`LEONIDA_PROBE`, ...) are no part of the key either.
     list.retain(|p| !is_tests(p));
+    assert!(
+        !list.is_empty(),
+        "no translator sources found in {}",
+        src.display()
+    );
     list.sort();
     let mut state = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
     let mut switches = std::collections::BTreeSet::new();
     for p in &list {
         let rel = p.strip_prefix(&src).unwrap_or(p).to_string_lossy().replace('\\', "/");
-        let text = std::fs::read(p).unwrap_or_default();
+        let text = std::fs::read(p)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", p.display()));
         fnv(&mut state, rel.as_bytes());
         fnv(&mut state, &(text.len() as u64).to_le_bytes());
         fnv(&mut state, &text);

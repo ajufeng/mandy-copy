@@ -61,6 +61,7 @@ if ROOT not in sys.path:
 from file_mode import published_mode  # noqa: E402
 from hashdict import joaat  # noqa: E402
 from psin_dialogue import speaker_rows  # noqa: E402
+from report_paths import same_report_path  # noqa: E402
 
 RESOURCE_MAGIC = b"0DRP"
 RPF9_MAGIC = b"9FPR"
@@ -261,8 +262,12 @@ def blobs(source: str):
             def scan_failed(error: OSError) -> None:
                 raise error
 
-            paths = [os.path.join(r, f) for r, _d, fs in os.walk(source, onerror=scan_failed)
-                     for f in sorted(fs)]
+            # os.walk lists subfolders in the file system's own order (by name on NTFS, by hash on ext4), and the
+            # dialogue table keeps the last text read for a label, so the subfolders are sorted like the files.
+            paths = []
+            for root, dirs, files in os.walk(source, onerror=scan_failed):
+                dirs.sort()
+                paths += [os.path.join(root, f) for f in sorted(files)]
         for path in paths:
             if os.path.getsize(path) <= MAX_RESOURCE_BYTES:
                 with open(path, "rb") as fh:
@@ -280,7 +285,6 @@ def input_under(source: str, address: str):
         return gamedata_index.carved_stream(address, source)
     if not os.path.isfile(address):          # a new file is written after the scan, so it was never read
         return None
-    from report_paths import same_report_path
     for root, _dirs, names in os.walk(source):   # an unlistable folder fails the scan before anything is written
         for name in names:
             if same_report_path(address, os.path.join(root, name)):
@@ -459,15 +463,6 @@ def _write_csv(path, fields, rows):
     return n
 
 
-def _same_output_path(first: str, second: str) -> bool:
-    if os.path.normcase(os.path.realpath(first)) == os.path.normcase(os.path.realpath(second)):
-        return True
-    try:
-        return os.path.samefile(first, second)
-    except OSError:
-        return False
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("sources", nargs="+", help="rpf9_carve.py directory, .rpf archive, or resource files/dirs")
@@ -483,7 +478,7 @@ def main(argv=None) -> int:
     outs = [path for _, path in out_flags]
     seen = []
     for flag, p in out_flags:
-        if any(_same_output_path(p, prev) for prev in seen):
+        if any(same_report_path(p, prev) for prev in seen):
             ap.error("outputs must be distinct files")
         seen.append(p)
         parent = os.path.dirname(os.path.abspath(p))
@@ -497,7 +492,7 @@ def main(argv=None) -> int:
             ap.error("an output must not overwrite an input")
     for source in a.sources:
         index = os.path.join(source, "index.json")
-        if os.path.isdir(source) and os.path.isfile(index) and any(_same_output_path(index, o) for o in outs):
+        if os.path.isdir(source) and os.path.isfile(index) and any(same_report_path(index, o) for o in outs):
             ap.error(f"an output must not overwrite an input: {index}")
         if os.path.isdir(source):
             for flag, path in out_flags:

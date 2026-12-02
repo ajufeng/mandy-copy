@@ -14,6 +14,7 @@ use super::bitcode::{Attr, Bin, Cast, Rmw, Tag, Term, Ty, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
@@ -412,25 +413,25 @@ fn half_shift(width: u32) -> u32 {
 
 /// [`Lower::load_uses`]'s index: per scalar load, (the descriptor's place in
 /// [`Resources::descriptors`], the instruction using it, the dword the source starts at).
-type LoadUses = HashMap<Site, Vec<(usize, Site, u8)>>;
+type LoadUses = FxHashMap<Site, Vec<(usize, Site, u8)>>;
 
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
-    lane_fail: HashMap<Value, Why>,
-    vals: HashMap<Value, Val>,
-    floats: HashMap<Value, V>,
+    lane_fail: FxHashMap<Value, Why>,
+    vals: FxHashMap<Value, Val>,
+    floats: FxHashMap<Value, V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
-    bools: HashMap<(usize, Bool), V>,
-    lane_bits: HashMap<Value, V>,
+    bools: FxHashMap<(usize, Bool), V>,
+    lane_bits: FxHashMap<Value, V>,
     /// IR phi location by value.
-    phi_at: HashMap<Value, (usize, usize)>,
+    phi_at: FxHashMap<Value, (usize, usize)>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
-    stale: HashSet<Value>,
+    stale: FxHashSet<Value>,
     /// See [`ordered_section`] (pixel programs).
     ordered: HashSet<Site>,
     /// Raw UAV buffers (see [`Lower::entry`]) the program loads from past its
@@ -443,11 +444,11 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
-    mask_phis: HashMap<Value, V>,
+    mask_phis: FxHashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
-    read_phis: HashSet<Value>,
-    params: HashMap<Value, (usize, u32)>,
+    read_phis: FxHashSet<Value>,
+    params: FxHashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     /// Table descriptors read or written sixteen bits a channel
@@ -456,33 +457,33 @@ struct Lower<'a> {
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
-    descriptors: HashMap<(Site, bool), &'a Source>,
-    scalar: HashMap<Site, Address>,
+    descriptors: FxHashMap<(Site, bool), &'a Source>,
+    scalar: FxHashMap<Site, Address>,
     /// The values a scalar or vector instruction or a phi reads, gathered on the first call
     /// of [`Self::read_as_number`] (which scanned the whole program on every call before).
-    numbers: OnceCell<HashSet<Value>>,
+    numbers: OnceCell<FxHashSet<Value>>,
     /// The instructions reading each value, in program order and each once, gathered on the
     /// first call of [`Self::computed_with`] (which scanned the whole program on every call,
     /// and again for each move it followed, before).
-    readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
+    readers: OnceCell<FxHashMap<Value, Vec<&'a Inst>>>,
     /// Which resource descriptors take each scalar load as (a leaf of) their source, gathered
     /// on the first call of [`Self::load_uses`] (see there).
     load_uses: OnceCell<LoadUses>,
     /// The scalar loads a sampler's source is, gathered on the first call of
     /// [`Self::is_sampler_load`].
-    sampler_loads: OnceCell<HashSet<Site>>,
-    exports: HashMap<Site, &'a Export>,
-    interps: HashMap<Site, &'a Interp>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    sampler_loads: OnceCell<FxHashSet<Site>>,
+    exports: FxHashMap<Site, &'a Export>,
+    interps: FxHashMap<Site, &'a Interp>,
+    handles: FxHashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
-    strides: HashMap<(usize, Site, u8), V>,
+    strides: FxHashMap<(usize, Site, u8), V>,
     /// Handles of raw twins ([`Lower::raw_twin`]) and the bytes each twin
     /// begins before its view ([`super::shader::VIEW_BIAS_MASK`]), added to
     /// every offset through it ([`Lower::buffer_op`]).
-    twin_bias: HashMap<V, V>,
+    twin_bias: FxHashMap<V, V>,
     /// Blocks splitting the edge from one IR block to another.
-    edges: HashMap<(usize, usize), usize>,
+    edges: FxHashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
@@ -613,16 +614,16 @@ struct Lower<'a> {
 /// The paired form: what the lowering keeps per console lane ([`Lower::swap_lanes`]).
 #[derive(Default)]
 struct LaneState {
-    vals: HashMap<Value, Val>,
-    floats: HashMap<Value, V>,
-    bools: HashMap<(usize, Bool), V>,
-    lane_bits: HashMap<Value, V>,
-    lane_fail: HashMap<Value, Why>,
-    mask_phis: HashMap<Value, V>,
+    vals: FxHashMap<Value, Val>,
+    floats: FxHashMap<Value, V>,
+    bools: FxHashMap<(usize, Bool), V>,
+    lane_bits: FxHashMap<Value, V>,
+    lane_fail: FxHashMap<Value, Why>,
+    mask_phis: FxHashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
-    handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
-    strides: HashMap<(usize, Site, u8), V>,
+    handles: FxHashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    strides: FxHashMap<(usize, Site, u8), V>,
     clane: Option<V>,
     partial_active: Option<V>,
 }
@@ -1713,13 +1714,13 @@ pub(super) fn with_paired_lanes<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// As [`with_local_waves`], with every other use of a lane mask as a number
-/// and every lane read and write taken per host wave too: the program runs
-/// as it would on a console of 32-lane waves, lanes numbered 0..31 or
-/// 32..63 by half. Right for code that only relies on what HLSL's wave
-/// operations promise; a program that takes one wave to be its whole
-/// thread group gets per-half results. The last resort for programs that
-/// do not translate otherwise.
+// As `with_local_waves`, with every other use of a lane mask as a number
+// and every lane read and write taken per host wave too: the program runs
+// as it would on a console of 32-lane waves, lanes numbered 0..31 or
+// 32..63 by half. Right for code that only relies on what HLSL's wave
+// operations promise; a program that takes one wave to be its whole
+// thread group gets per-half results. The last resort for programs that
+// do not translate otherwise.
 thread_local! {
     /// [`with_lds_loose`] is running.
     static LDS_LOOSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1837,19 +1838,34 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Leonida: tells the translator that the host's shaders run on NVIDIA hardware
+/// ([`super::host_float`]: its forms were checked on such a card only).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// The bits of [`super::rdna`] that count on this host.
+/// The bits of [`super::rdna`] that count on this host: [`super::rdna_float`]'s on AMD's RDNA cards,
+/// [`super::host_float`]'s on NVIDIA's, none on others.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::host_float()
+    } else {
+        0
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -2419,7 +2435,7 @@ fn div_fixup_zero_first() -> bool {
 impl<'a> Lower<'a> {
     fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, counted: bool) -> Self {
         let p = x.p;
-        let mut phi_at = HashMap::new();
+        let mut phi_at = FxHashMap::default();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, phi) in block.phis.iter().enumerate() {
                 phi_at.insert(phi.value, (b, i));
@@ -2557,7 +2573,7 @@ impl<'a> Lower<'a> {
                                 // (each host wave on its own, `with_local_waves`, gives and
                                 // takes nothing through LDS: no dwords where a program with all
                                 // of D3D12's 32 KiB of its own has not got them)
-                                if !LOCAL_WAVES.get() || s.lds_dwords + 2 * waves + 1 <= 8192 {
+                                if !LOCAL_WAVES.get() || s.lds_dwords + 2 * waves < 8192 {
                                     s.lds_dwords += 2 * waves;
                                 }
                                 if group > 32 {
@@ -2814,19 +2830,19 @@ impl<'a> Lower<'a> {
             s,
             x,
             bad,
-            lane_fail: HashMap::new(),
-            vals: HashMap::new(),
-            floats: HashMap::new(),
+            lane_fail: FxHashMap::default(),
+            vals: FxHashMap::default(),
+            floats: FxHashMap::default(),
             block: vec![None; p.blocks.len()],
             cur: 0,
-            bools: HashMap::new(),
-            lane_bits: HashMap::new(),
+            bools: FxHashMap::default(),
+            lane_bits: FxHashMap::default(),
             phi_at,
-            mask_phis: HashMap::new(),
+            mask_phis: FxHashMap::default(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
-            read_phis: HashSet::new(),
-            stale: HashSet::new(),
+            read_phis: FxHashSet::default(),
+            stale: FxHashSet::default(),
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
@@ -2854,7 +2870,7 @@ impl<'a> Lower<'a> {
             sampler_loads: OnceCell::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
-                let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
+                let mut m: FxHashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
                 // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
                 // starts. Approximate for those other bits (P0 + i P10 on the console); a
@@ -2872,10 +2888,10 @@ impl<'a> Lower<'a> {
                 }
                 m
             },
-            handles: HashMap::new(),
-            strides: HashMap::new(),
-            twin_bias: HashMap::new(),
-            edges: HashMap::new(),
+            handles: FxHashMap::default(),
+            strides: FxHashMap::default(),
+            twin_bias: FxHashMap::default(),
+            edges: FxHashMap::default(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -4484,7 +4500,7 @@ impl<'a> Lower<'a> {
     /// first call ([`Self::numbers`]; see [`Self::computed_with`]).
     fn read_as_number(&self, v: Value) -> bool {
         let numbers = self.numbers.get_or_init(|| {
-            let mut read = HashSet::new();
+            let mut read = FxHashSet::default();
             for b in &self.x.p.blocks {
                 read.extend(b.phis.iter().flat_map(|p| p.args.iter().copied()));
                 for i in &b.insts {
@@ -4515,7 +4531,7 @@ impl<'a> Lower<'a> {
     /// "39f0 translate 25 s to 2.6 s". Not timed in this tree yet.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
         let readers = self.readers.get_or_init(|| {
-            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::new();
+            let mut readers: FxHashMap<Value, Vec<&'a Inst>> = FxHashMap::default();
             for i in self.x.p.blocks.iter().flat_map(|b| &b.insts) {
                 for r in &i.reads {
                     // (an instruction that reads the value twice is listed once)
@@ -4562,7 +4578,7 @@ impl<'a> Lower<'a> {
     /// `the_index_of_load_uses_answers_as_the_scan_did`).
     fn load_uses(&self, of: Site) -> impl Iterator<Item = (Site, u8)> + '_ {
         let all = self.load_uses.get_or_init(|| {
-            let mut all = LoadUses::new();
+            let mut all = LoadUses::default();
             for (n, d) in self.x.res.descriptors.iter().enumerate() {
                 if d.role != Role::Resource {
                     continue;
@@ -4586,7 +4602,7 @@ impl<'a> Lower<'a> {
     fn is_sampler_load(&self, load: Site) -> bool {
         self.sampler_loads
             .get_or_init(|| {
-                let mut loads = HashSet::new();
+                let mut loads = FxHashSet::default();
                 for d in self.x.res.descriptors.iter().filter(|d| d.role == Role::Sampler) {
                     d.source.for_each_leaf(&mut |leaf| {
                         if let Source::Loaded { load, .. } = *leaf {
@@ -5696,20 +5712,32 @@ impl<'a> Lower<'a> {
             let z = self.s.m.bin(c, Bin::Or, az, bz);
             return self.s.m.select(c, z, zero, m);
         }
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
-            let zero = self.s.m.f32(0);
+        let bits = host_rdna();
+        if bits & super::rdna::LEGACY != 0 {
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
-                return m;
+            if a == b {
+                // Never -0.
+                return self.s.m.bin(c, Bin::Mul, a, b);
             }
+            // Leonida, after KyleS98/VIctory-Neo e23accf (from readmet3xt-lab/foxhound 9b11fac5,
+            // GPL-3.0): with [`super::rdna::ZERO_SIGN`] (NVIDIA's [`super::host_float`]) the zero is the
+            // hardware's, +0 exactly where a factor is 0, asked of the factors and not of the product
+            // (a product of two numbers that are not 0 may round to -0, and stays -0).
+            let exact = bits & super::rdna::ZERO_SIGN != 0;
+            if !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
+            let zero = self.s.m.f32(0);
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)
@@ -5756,7 +5784,9 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.f32(0);
         // +0 + addend: a zero addend's sign comes out as an addition makes it.
         let plain = self.s.m.bin(c, Bin::Add, zero, addend);
-        if host_rdna() & super::rdna::LEGACY != 0 {
+        // (Not with [`super::rdna::ZERO_SIGN`]: these forms were checked on RDNA only, and a fused
+        // product of a bounded zero keeps its sign; NVIDIA's [`super::host_float`] spells it out.)
+        if host_rdna() & super::rdna::LEGACY != 0 && host_rdna() & super::rdna::ZERO_SIGN == 0 {
             let (fa, fb) = (self.s.m.bounded(orig_a, 12).is_some(), self.s.m.bounded(orig_b, 12).is_some());
             let normal_finite = |l: &Self, x: V| {
                 l.s.m
@@ -8398,6 +8428,10 @@ impl<'a> Lower<'a> {
     /// to four of them (`bitcode::opt::WIDE` of `LEONIDA_SHADER_OPT`), not
     /// by a call each.
     fn wide_loads() -> bool {
+        #[cfg(test)]
+        if let Some(on) = TEST_WIDE_LOADS.get() {
+            return on;
+        }
         super::shader_opt() & super::bitcode::opt::WIDE != 0
     }
 
@@ -8593,7 +8627,7 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
-            if Self::wide_loads() {
+            if Self::wide_loads() && !(size && root) {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
@@ -15707,6 +15741,12 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// A test's choice for [`Lower::wide_loads`], for its thread only.
+    static TEST_WIDE_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
     use crate::native::{
@@ -16910,5 +16950,103 @@ mod tests {
             panic!("v2 exported whole translated");
         };
         assert_eq!(what, "the primitive id");
+    }
+
+    /// With `bitcode::opt::WIDE` enabled, a 1-dword root SRV header size load
+    /// (offset 4 on a spilled builder descriptor) must still emit the
+    /// `builder_bounds` sanity clamp (`x < (1 << 20) ? x : 0`), matching the
+    /// scalar path and differing from an unclamped load at offset 8.
+    #[test]
+    fn wide_loads_keeps_builder_root_header_size_clamp() {
+        let lower_root_load = |offset: u32, wide: bool| -> (super::V, Vec<u8>) {
+            // Spilled compute shader:
+            //   s_and_b32 s3, s1, 0xff
+            //   s_mov_b32 s2, s0
+            //   s_load_dwordx2 s[4:5], s[2:3], 0
+            //   s_mov_b32 s6, 0xFFFF_FFFF
+            //   s_mov_b32 s7, 0x0002_0000
+            //   s_buffer_load_dword s8, s[4:7], <offset>
+            //   s_endpgm
+            let words: [u32; 12] = [
+                0x8703_FF01, 0x0000_00FF, // s_and_b32 s3, s1, 0xff
+                0xBE82_0300,              // s_mov_b32 s2, s0
+                0xF404_0101, 0xFA00_0000, // s_load_dwordx2 s[4:5], s[2:3], 0
+                0xBE86_03FF, 0xFFFF_FFFF, // s_mov_b32 s6, 0xffff_ffff
+                0xBE87_03FF, 0x0002_0000, // s_mov_b32 s7, 0x0002_0000
+                0xF420_0202, 0xFA00_0000 | offset, // s_buffer_load_dword s8, s[4:7], offset
+                S_ENDPGM,
+            ];
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![root(RootType::Descriptor, 16, 0)],
+                used: vec![UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 16,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads: [1, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            assert!(crate::spill::is_spilled(&native));
+            let p = crate::spill::build(&native).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let parts = Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            };
+            let (idx, inst) = p.blocks[0]
+                .insts
+                .iter()
+                .enumerate()
+                .find(|(_, inst)| inst.name() == "s_buffer_load_dword")
+                .expect("s_buffer_load_dword in IR");
+            let dst = inst.write(crate::ir::Reg::S(8)).expect("s8 write");
+            let bad = std::collections::HashMap::new();
+            let mut l = super::Lower::new(&parts, &bad, false);
+            let prev = super::TEST_WIDE_LOADS.replace(Some(wide));
+            let r = l.smem(inst, (0, idx));
+            super::TEST_WIDE_LOADS.set(prev);
+            r.expect("smem lowering succeeds");
+            let v = l.i32_of(dst).expect("s8 i32 value");
+            l.s.m.terminate(l.cur, super::Term::Ret);
+            (v, l.s.m.write())
+        };
+
+        let (v_off4_scalar, bc_off4_scalar) = lower_root_load(4, false);
+        let (v_off4_wide, bc_off4_wide) = lower_root_load(4, true);
+        let (v_off8_wide, _) = lower_root_load(8, true);
+
+        assert_eq!(
+            v_off4_wide, v_off4_scalar,
+            "wide_loads must emit the same builder_bounds size clamp for offset 4"
+        );
+        assert_eq!(
+            bc_off4_wide, bc_off4_scalar,
+            "wide_loads bitcode for offset 4 must match the clamped scalar path"
+        );
+        // Offset 4 emits cmp(IULT, x, 1 << 20) + select(sane, x, 0) beyond offset 8.
+        let (super::V::Inst(i4), super::V::Inst(i8)) = (v_off4_wide, v_off8_wide) else {
+            panic!("expected lowered instruction values");
+        };
+        assert_eq!(i4, i8 + 2, "offset 4 must emit the 2-instruction sanity clamp");
     }
 }

@@ -398,6 +398,52 @@ class ExportBankTest(unittest.TestCase):
             f.write(bank)
         return path, pcm16, floats
 
+    def test_skip_existing_leaves_written_files_alone(self):
+        path, _, _ = self.make_bank()
+        awc.export_bank(path, self.out)
+        written = {}
+        for root, _, files in os.walk(self.out):
+            for name in files:
+                full = os.path.join(root, name)
+                written[full] = os.stat(full).st_mtime_ns
+        self.assertEqual(len(written), 3, written)
+        # Freeze one output so a rewrite is visible, then export again with the flag.
+        target = sorted(written)[0]
+        os.utime(target, ns=(0, 0))
+        counts = awc.export_bank(path, self.out, skip_existing=True)
+        self.assertEqual(os.stat(target).st_mtime_ns, 0, "an existing file was rewritten")
+        for full, mtime in written.items():
+            if full != target:
+                self.assertEqual(os.stat(full).st_mtime_ns, mtime, full)
+        self.assertEqual((counts["opus"], counts["pcm"]), (1, 2), counts)
+        # Control: the same export without the flag does rewrite the frozen file.
+        awc.export_bank(path, self.out)
+        self.assertNotEqual(os.stat(target).st_mtime_ns, 0,
+                            "a plain export should have rewritten the file, so the flag is what spares it")
+
+    def test_skip_existing_reaches_the_parallel_workers(self):
+        # The test above calls export_bank() directly, which is the function and not the CLI: the flag also has to
+        # survive main() and cross into the pool, and it did not - the submit call passed four arguments where the
+        # serial one passed five, so --jobs 2 rewrote every existing output. This runs the tool as a subprocess,
+        # like the parallel test below, because the pool cannot pickle a module imported under a test-only name.
+        path, _, _ = self.make_bank()
+        for jobs in (1, 2):
+            with self.subTest(jobs=jobs):
+                out = Path(self.out) / str(jobs)
+                awc.export_bank(path, str(out))
+                files = sorted(str(p) for p in out.rglob("*") if p.is_file())
+                self.assertEqual(len(files), 3, files)
+                os.utime(files[0], ns=(0, 0))
+                subprocess.run([sys.executable, "-I", awc.__file__, path, str(out), "--skip-existing",
+                                "--jobs", str(jobs)], check=True, capture_output=True)
+                self.assertEqual(os.stat(files[0]).st_mtime_ns, 0,
+                                 f"--skip-existing was lost with --jobs {jobs}: an existing file was rewritten")
+                # Control: the same command without the flag does rewrite the frozen file, so the assertion above is
+                # about the flag and not about the export being unable to write.
+                subprocess.run([sys.executable, "-I", awc.__file__, path, str(out), "--jobs", str(jobs)],
+                               check=True, capture_output=True)
+                self.assertNotEqual(os.stat(files[0]).st_mtime_ns, 0,
+                                    f"--jobs {jobs}: the control did not rewrite the file")
     def test_recursive_cli_preserves_bank_paths(self):
         src = Path(self.tmp.name) / "banks"
         samples = {"north/shared": 11, "south/shared": 22, "flat": 33}

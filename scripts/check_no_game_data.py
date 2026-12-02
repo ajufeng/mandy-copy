@@ -2,6 +2,7 @@
 
     python3 -I scripts/check_no_game_data.py            # every file `git ls-files` lists
     python3 -I scripts/check_no_game_data.py PATH...    # only these files
+    python3 -I scripts/check_no_game_data.py --help     # this text
 
 Explicit PATH inputs must be regular files, not directories or symlinks. A missing, unreadable or non-regular
 explicit input is reported on stderr and causes exit 2 unless another input matches game data (exit 1).
@@ -312,6 +313,9 @@ def display(path):
 
 
 def main(argv):
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
     if argv:
         paths = argv
     else:

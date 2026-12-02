@@ -22,6 +22,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from file_mode import published_mode
 from mc_command import install_hint, mc_command, not_found  # noqa: E402
 from report_paths import path_key, same_report_path  # noqa: E402
 from shader_stage_manifest import shader_stems  # noqa: E402
@@ -85,7 +86,7 @@ def probe(mcpu: str) -> None:
     if p.returncode != 0 or "s_endpgm" not in p.stdout:
         why = (p.stderr.strip().splitlines() or [f"exit code {p.returncode}"])[0]
         fail(f"'{' '.join(MC)}' did not disassemble an s_endpgm: {why}\n"
-             f"The disassembler needs LLVM 21+ with the AMDGPU target (docs/design.md, 'Disassembling shaders').\n"
+             f"The disassembler needs LLVM 23+ with the AMDGPU target (LLVM 21 cannot decode some pipeline-library compute programs; docs/design.md, 'Disassembling shaders').\n"
              f"{install_hint()}")
 
 
@@ -345,9 +346,15 @@ def one(path, out, mcpu, backend="llvm-mc", failed=None):
             listing.write(asm)
             if err.strip():
                 listing.write("\n; --- llvm-mc messages ---\n; " + err.strip().replace("\n", "\n; ") + "\n")
-        os.replace(listing.name, output_path(path, out))
+        out_file = output_path(path, out)
+        os.chmod(listing.name, published_mode(out_file))
+        os.replace(listing.name, out_file)
     finally:
         if os.path.exists(listing.name):
+            try:
+                os.chmod(listing.name, 0o600)
+            except OSError:
+                pass
             os.unlink(listing.name)
     return "clean" if bad == 0 else "invalid words"
 

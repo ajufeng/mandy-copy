@@ -338,11 +338,13 @@ pub(crate) fn log() {
     for line in lines(&stands()) {
         tracing::info!("{line}");
     }
-    let [waiting, handed] = crate::host::waiting_to_go();
+    let [waiting, handed, in_place, limit] = crate::host::waiting_to_go();
     tracing::info!(
         "memory, what waits to be let go: {waiting} objects let go that wait for the submissions that may use them (LEONIDA_BURY_LAG), \
          {handed} retired objects, landed host lists and lists' fronts handed to the thread that lets them go \
-         and not let go yet (LEONIDA_REAPER=0: let go by the submitting thread)"
+         and not let go yet (LEONIDA_REAPER=0: let go by the submitting thread); \
+         {in_place} let go by the thread done with them instead, since the start, the reaper thread's line holding \
+         LEONIDA_REAPER_LIMIT={limit} or more (0: no bound)"
     );
 }
 
