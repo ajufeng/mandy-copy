@@ -54,8 +54,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=merge_group&head_sha=$GITHUB_SHA&status=success&per_page=100" \
-            --jq '[.workflow_runs[] | select(.path | startswith(".github/workflows/ci.yml"))] | length') || passed=0
+          # The queue can move main a few seconds before its run is marked complete, so ask up to three times.
+          passed=0
+          for attempt in 1 2 3; do
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?event=merge_group&head_sha=$GITHUB_SHA&status=success&per_page=100" \
+              --jq '[.workflow_runs[] | select(.path | startswith(".github/workflows/ci.yml"))] | length') || passed=0
+            if [ "${passed:-0}" -gt 0 ] 2>/dev/null; then break; fi
+            if [ "$attempt" -lt 3 ]; then sleep 10; fi
+          done
           if [ "${passed:-0}" -gt 0 ] 2>/dev/null; then
             echo "queue-tested=true" >> "$GITHUB_OUTPUT"
             echo "Merge queue already passed CI on $GITHUB_SHA; the other jobs are skipped."
