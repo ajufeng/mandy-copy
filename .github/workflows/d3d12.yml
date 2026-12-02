@@ -106,7 +106,6 @@ jobs:
       # Report only until host.rs and lower.rs are split under the limit; make it blocking then.
       - name: Asset policy (report)
         continue-on-error: true
-        if: github.event_name != 'pull_request'
         run: cargo test -p xtask --locked
       # Report only until the existing findings are fixed; make it blocking (-D warnings) then. It stays on pull requests
       # so an author sees a new finding before the merge.
