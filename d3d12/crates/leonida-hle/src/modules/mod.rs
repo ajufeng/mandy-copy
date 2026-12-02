@@ -36,6 +36,8 @@ pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
 pub mod xasync;
+#[cfg(windows)]
+pub mod xboxbvh;
 pub mod xg;
 pub mod xgame;
 pub mod xgameruntime;
@@ -80,5 +82,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // Hardware ray tracing (`LEONIDA_HW_RT=1`, on a card with DXR 1.1): the title's
+    // `XboxBvhBuilder.dll` is ours. On any other card the title keeps its own.
+    #[cfg(windows)]
+    if leonida_gpu::hwrt::active() {
+        all.push(xboxbvh::module());
+    }
     all
 }

@@ -3763,6 +3763,10 @@ struct Deferred {
     /// when the list is closed ([`Fronts`]); the submission's refreshes in
     /// front take them out ([`Batch::refresh_front`]).
     fronts: Option<Box<Fronts>>,
+    /// What of ours the list's commands use and that may be used again only
+    /// once the list has run its last time: let go when it is reset
+    /// ([`HostList::hold`]; the scratch memory of `crate::hwrt`'s builds).
+    held: Vec<Box<dyn Send>>,
 }
 
 impl Deferred {
@@ -5813,6 +5817,7 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     read_backs_line(frames);
     batch_scratch_line(frames);
+    crate::hwrt::report_line(frames);
     allocator_trim_line();
     dynamic_wait_line(frames);
     crate::draw::waits_line(frames);
@@ -10237,6 +10242,13 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    /// Keeps `object` until the list is reset, after its last execution:
+    /// what it gives back when dropped is used again only then (the scratch
+    /// memory of `crate::hwrt`'s structure builds).
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
     }
 
     /// Keeps `object` alive until the list is reset.
