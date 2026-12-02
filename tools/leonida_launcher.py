@@ -51,6 +51,7 @@ DEFAULTS: dict = {
     "ray_tracing": False,    # -RayTracing
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
+    "precompile_all": False, # -PrecompileAll
     "series_x": False,       # -SeriesX
     "quality": False,        # -Quality
     "resolution": "",        # -Resolution <height>, empty = the default path
@@ -232,6 +233,8 @@ def switch_args(settings: dict, picture: dict | None = None) -> list[str]:
         args.append("-SmoothMotion")
     if not settings["precompile"]:
         args.append("-NoPrecompile")
+    elif settings["precompile_all"]:
+        args.append("-PrecompileAll")
     if settings["series_x"] and not settings["series_s"]:
         args.append("-SeriesX")
     if settings["quality"]:
@@ -794,7 +797,8 @@ def run_gui() -> int:
                       ("series_x", "Series X profile (-SeriesX, much slower)"),
                       ("quality", "Quality (-Quality, slower)"),
                       ("capture", "Capture: F9 saves a frame (-Capture)"),
-                      ("log", "Log to a file (-Log)"))
+                      ("log", "Log to a file (-Log)"),
+                      ("precompile_all", "Precompile every pipeline (-PrecompileAll, very long the first time)"))
             for index, (key, text) in enumerate(checks):
                 var = tk.BooleanVar(value=self.settings[key])
                 self.vars[key] = var
@@ -812,9 +816,10 @@ def run_gui() -> int:
                 box.grid(row=row, column=1, sticky="w", pady=(8, 0))
                 return name, box
 
-            picture_choice(4, "resolution", "Resolution (-Resolution)")
-            self.aspect_controls = picture_choice(5, "aspect_ratio", "Aspect ratio (-AspectRatio)")
-            self.hud_controls = picture_choice(6, "hud_position", "Ultrawide HUD correction (-HudPosition)")
+            picture_row = (len(checks) + 1) // 2
+            picture_choice(picture_row, "resolution", "Resolution (-Resolution)")
+            self.aspect_controls = picture_choice(picture_row + 1, "aspect_ratio", "Aspect ratio (-AspectRatio)")
+            self.hud_controls = picture_choice(picture_row + 2, "hud_position", "Ultrawide HUD correction (-HudPosition)")
             for key in ("aspect_ratio", "resolution", "series_x", "dlss"):
                 self.vars[key].trace_add("write", self.update_picture_choices)
             self.update_picture_choices()

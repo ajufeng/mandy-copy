@@ -23,10 +23,11 @@ Standard library only (`tools/leonida_launcher.py`).
   confirmation, ends the process and everything it started (`taskkill /T /F`; on Linux the process group).
 - **Settings**: the game folder (a picker, and a check that `game_scarlett_master.exe` is in it), the data folder
   (empty = the script's default), the mods folder, and the options of `play-d3d12.ps1`: DLSS (off is `-NoDlss`),
-  `-RayTracing`, `-SmoothMotion`, shader preparation (off is `-NoPrecompile`), `-SeriesX`, `-Quality`, `-Resolution`
-  (default = none), `-Capture`, `-Log`. Check **Series X profile** to show **Aspect ratio (-AspectRatio)**.
-  **Ultrawide HUD correction (-HudPosition)** appears when the resulting aspect is ultrawide. The same
-  settings are available on Linux. See [Ultrawide](ultrawide.md).
+  `-RayTracing`, `-SmoothMotion`, shader preparation (off is `-NoPrecompile`), precompiling every pipeline
+  (`-PrecompileAll`), `-SeriesX`, `-Quality`, `-Resolution` (default leaves it unset), `-Capture`, and `-Log`.
+  Check **Series X profile** to show **Aspect ratio (-AspectRatio)**. **Ultrawide HUD correction (-HudPosition)**
+  appears when the resulting aspect is ultrawide. Linux uses the game folder, Series X profile, aspect ratio,
+  and HUD settings. See [Ultrawide](ultrawide.md).
 - **Mods**: the `mods\*\mod.json` of the mods folder (this repository's `mods` unless changed), with the enabled flag
   written back as the mod manager does it (`tools/leonida_mods.py`); a button opens that manager.
 - **Saves**: the D3D12 runtime's saves under the data folder, `<data>\data\7952987A\saves\<user id>\<configuration>\<Name>~<FNV-1a 64

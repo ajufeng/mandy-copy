@@ -118,6 +118,7 @@ Useful switches of `scripts\play-d3d12.ps1` (the launcher's Settings page has th
 | `-AspectRatio auto\|16:9\|21:9\|32:9` | Series X aspect ratio, with `-HudPosition edges\|center\|off` for ultrawide HUD correction ([details](docs/ultrawide.md)) |
 | `-RayTracing` | the game's real ray tracing: slower, shaders build for minutes the first time, not with frame generation |
 | `-NoPrecompile` | start at once, without translating the shaders first |
+| `-PrecompileAll` | before the start, compile every pipeline the game has created in earlier runs into the driver's cache, not only those drawn with (an hour or more the first time; set NVIDIA's Shader Cache Size to Unlimited) |
 | `-Capture` | F9 in the game saves that frame |
 | `-Log` | the runtime's log goes to `%LOCALAPPDATA%\Leonida\logs` |
 | `-DryRun` | print the settings a start would use, and stop |

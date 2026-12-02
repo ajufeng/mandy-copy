@@ -99,12 +99,19 @@ class CommandTests(unittest.TestCase):
         every = settings(dlss=False, ray_tracing=True, smooth_motion=True, precompile=False, series_x=True,
                          quality=True, resolution="720", capture=True, log=True, aspect="32:9",
                          present_scale="fit", adapter="#1", frame_gen=2)
-        newer = settings(series_s=True, dlss_mode="quality")
+        newer = settings(series_s=True, dlss_mode="quality", precompile_all=True)
         for arg in launcher.switch_args(every) + launcher.switch_args(newer):
             if arg.startswith("-") and arg[1:].isalpha():
                 self.assertIn("$" + arg[1:], text, arg)
         self.assertIn("$Game", text)
         self.assertIn("$Data", text)
+
+    def test_precompile_all_only_with_the_precompile(self):
+        self.assertIn("-PrecompileAll", launcher.switch_args(settings(precompile_all=True)))
+        off = launcher.switch_args(settings(precompile=False, precompile_all=True))
+        self.assertIn("-NoPrecompile", off)
+        self.assertNotIn("-PrecompileAll", off)
+        self.assertNotIn("-PrecompileAll", launcher.switch_args(settings()))
 
     def test_linux_command(self):
         command = launcher.play_command(settings(game_dir="/g", series_x=True, dlss=False), repo="/r",

@@ -69,7 +69,9 @@ measurements and what is still wrong in the picture are in the [top-level README
 ## Shaders and pipelines are made before the title starts
 
 `scripts/play-d3d12.ps1` (through `d3d12/scripts/play-nvidia.ps1`) precompiles before it starts the title, as
-Hookshot's release builds do; `-NoPrecompile` skips it.
+Hookshot's release builds do; `-NoPrecompile` skips it. `-PrecompileAll` makes every pipeline the title has created in
+earlier runs, not only those drawn with; those never drawn with go into the driver's cache only, not the pipeline
+library.
 
 1. `leonida shaders <the title's shaders.rpf>` translates every shader into the cache with the settings of this
    start. That takes minutes the first time and after a change of the translator or of a setting a translation
