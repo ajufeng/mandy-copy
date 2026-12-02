@@ -11196,10 +11196,12 @@ mod batch_scratch_tests {
         for (n, list) in lists.iter().enumerate() {
             list.open().unwrap();
             slots.insert(list.recordings.lock().unwrap().last().unwrap().slot());
+            // One way only: a buffer a list first reads from is in the copy-source state for the rest of it, and a
+            // copy into it there is an error the debug layer puts in the device's messages, which other tests read
+            // (copies both ways failed seven of them in parallel with LEONIDA_D3D12_DEBUG=1).
             for i in 0..20_000u64 {
-                let (from, to) = if i % 2 == 0 { (&a, &b) } else { (&b, &a) };
                 // SAFETY: an open list of ours, live buffers.
-                unsafe { list.list.CopyBufferRegion(to, (i % 1024) * 256, from, 0, 256) };
+                unsafe { list.list.CopyBufferRegion(&b, (i % 1024) * 256, &a, (i % 4096) * 256, 256) };
             }
             list.close();
             let n = n as u64 + 1;
