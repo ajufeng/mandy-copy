@@ -936,6 +936,9 @@ if (-not $NoPrecompile) {
         Write-Host 'Precompiling shaders (minutes the first time, seconds after; -NoPrecompile skips it) ...'
         & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate' } |
             ForEach-Object { Write-Host "  $_" }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Shader translation failed (exit code $LASTEXITCODE). More shaders may compile during play."
+        }
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each
         # (4 GB unless raised). A full one keeps nothing new: every start then compiles in the game again, at a
         # frame every few seconds and with draws missing (2026-11-27, twice in a day of translator changes).
@@ -981,6 +984,9 @@ if (-not $NoPrecompile) {
         }
         & $leonida @warmArgs | Where-Object { $_ -match 'pipelines known|^\d+ of |made in|pipeline library' } |
             ForEach-Object { Write-Host "  $_" }
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "Pipeline warm-up failed (exit code $LASTEXITCODE). More pipelines may compile during play."
+        }
         if ($dxNoted -and (Test-Path $pipelineDir)) {
             # Leonida: the files this precompile wrote, at their sizes now, and those noted before that it left
             # alone. A precompile with nothing to make writes few of them: with the note replaced by those, a
