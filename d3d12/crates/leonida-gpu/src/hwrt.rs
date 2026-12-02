@@ -34,7 +34,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -692,18 +692,25 @@ fn sane_triangle(t: [u32; 3], vertex_count: u32) -> [u32; 3] {
 /// indices, 16 or 32 bits, to 32-bit ones in range) and `copy_vb` (float
 /// positions to float3 with [`sane_position`]'s rule). Integer work on the
 /// bits only, so no compiler folds a NaN test away. Sources are read through
-/// a root view 16-byte aligned, `src_bias` bytes in.
+/// a root view 16-byte aligned, `src_bias` bytes in: a root view has no
+/// bounds, so nothing past the range asked for is read (a `?:` of HLSL reads
+/// both sides). A `copy_vb` that makes a vertex NaN writes `mark_stamp` at
+/// word `mark_slot - 1` of `g_marks` (0: no mark), read back by
+/// [`NanMarks`].
 const SANITIZE_HLSL: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
 
 cbuffer Params : register(b0) {
     uint count;     // triangles (clamp_ib) or vertices (copy_vb)
     uint limit;     // vertex count (clamp_ib) or source stride in bytes (copy_vb)
     uint src_bias;
     uint mode;      // clamp_ib: 1 for 32-bit indices; copy_vb: components (2 or 3)
+    uint mark_slot; // copy_vb: 1 + the word of g_marks a NaN vertex marks (0: none)
+    uint mark_stamp;
 };
 ByteAddressBuffer g_src : register(t0);
 RWByteAddressBuffer g_dst : register(u0);
+RWByteAddressBuffer g_marks : register(u1);
 
 uint index_at(uint i) {
     if (mode == 1) {
@@ -736,10 +743,16 @@ void copy_vb(uint3 tid : SV_DispatchThreadID) {
         return;
     }
     uint at = src_bias + v * limit;
-    uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), mode >= 3 ? g_src.Load(at + 8) : 0u);
+    uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), 0u);
+    if (mode >= 3) {
+        p.z = g_src.Load(at + 8);
+    }
     uint3 m = p & 0x7FFFFFFFu;
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
         p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        if (mark_slot != 0u) {
+            g_marks.Store((mark_slot - 1u) * 4u, mark_stamp);
+        }
     }
     g_dst.Store3(v * 12, p);
 }
@@ -1144,6 +1157,116 @@ impl Drop for Feedback {
             retire_resource(over);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Refits and inactive triangles (DXR: "Inactive primitives and instances")
+// ---------------------------------------------------------------------------
+
+// The sanitising copies make a triangle with a vertex not finite or past 1e10
+// inactive (NaN). DXR leaves an update undefined when a primitive inactive at
+// the structure's first build becomes active, or one active becomes inactive;
+// a title's dynamic vertices that are NaN or far in some frames only did that
+// through `PERFORM_UPDATE` refits. What a card makes of such a refit is its
+// own (NVIDIA's showed nothing wrong; an RX card's lighting differed, not yet
+// shown to be this). A BLAS whose vertices were ever made NaN is built whole
+// from then on, never refitted: at once where the vertices are decoded on the
+// CPU, from the card's marks (read once the list is reset) where they are
+// copied on the card.
+
+/// Since the start: 0 BLASes found with a vertex made NaN (and so no longer
+/// refitted), 1 refits the title asked for that were built whole for it.
+static NAN_GUARD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The marks of one BLAS batch's vertex copies ([`SANITIZE_HLSL`]'s
+/// `g_marks`): a word per BLAS, the batch's stamp where a vertex was made
+/// NaN. Leased on its first use.
+struct BatchMarks {
+    cap: u32,
+    stamp: u32,
+    buffer: Option<(ID3D12Resource, u64)>,
+    /// The console BLAS of each word.
+    keys: Vec<u64>,
+}
+
+impl BatchMarks {
+    fn new(cap: usize) -> Self {
+        static STAMP: AtomicU32 = AtomicU32::new(0);
+        let mut stamp = STAMP.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if stamp == 0 {
+            stamp = STAMP.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        }
+        BatchMarks { cap: cap.max(1) as u32, stamp, buffer: None, keys: Vec::new() }
+    }
+
+    /// The word (from 1) for `key`: the last one if it is `key`'s (the
+    /// geometries of one BLAS come together), else a new one; `None` when
+    /// they are all taken.
+    fn slot(&mut self, key: u64) -> Option<u32> {
+        if self.keys.last() == Some(&key) {
+            return Some(self.keys.len() as u32);
+        }
+        if self.keys.len() as u32 >= self.cap {
+            return None;
+        }
+        self.keys.push(key);
+        Some(self.keys.len() as u32)
+    }
+}
+
+/// The marks of [`BatchMarks`] copied into `readback`, held by the list
+/// ([`HostList::hold`]) and read when it is reset after its last execution:
+/// the BLASes marked are refitted no more ([`HwRtManager::no_refit`]).
+struct NanMarks {
+    stamp: u32,
+    keys: Vec<u64>,
+    readback: Option<ID3D12Resource>,
+    bucket: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for NanMarks {}
+
+/// The keys of `marks` equal to `stamp`.
+fn nan_marked(marks: &[u32], stamp: u32, keys: &[u64]) -> Vec<u64> {
+    marks.iter().zip(keys).filter(|&(&m, _)| m == stamp).map(|(_, &k)| k).collect()
+}
+
+impl Drop for NanMarks {
+    fn drop(&mut self) {
+        let Some(mgr) = manager() else { return };
+        let Some(rb) = self.readback.take() else { return };
+        let n = self.keys.len();
+        let mut ptr = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: n * 4 };
+        // SAFETY: a readback buffer of at least `n` words, the list that
+        // copied into it reset after its last execution.
+        if unsafe { rb.Map(0, Some(&range), Some(&mut ptr)) }.is_ok() && !ptr.is_null() {
+            // SAFETY: mapped above, `n` words.
+            let marks = unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), n) };
+            let found = nan_marked(marks, self.stamp, &self.keys);
+            // SAFETY: mapped above; nothing written.
+            unsafe { rb.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+            for key in found {
+                mgr.mark_no_refit(key);
+            }
+        }
+        if let Some(over) = mgr.readbacks.lock().unwrap_or_else(|e| e.into_inner()).give(self.bucket, rb) {
+            retire_resource(over);
+        }
+    }
+}
+
+/// Whether `stage[at..]` holds a NaN among `count` float3 positions (the
+/// vertices decoded on the CPU, [`sane_position`]'s rule applied).
+fn staged_has_nan(stage: &[u8], at: u64, count: u32) -> bool {
+    let at = at as usize;
+    let end = at.saturating_add(count as usize * 12).min(stage.len());
+    stage.get(at..end).is_some_and(|bytes| {
+        bytes
+            .chunks_exact(4)
+            .any(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) & 0x7FFF_FFFF > 0x7F80_0000)
+    })
 }
 
 /// The sanitised copies of one BLAS batch: pieces of [`LeasePool`] filled in
@@ -1797,6 +1920,9 @@ struct HwRtManager {
     lru: Mutex<BlasLru>,
     /// Readback buffers for the TLASes' marks ([`Feedback`]).
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
+    /// The BLASes (console keys) a vertex of was made NaN: built whole,
+    /// never refitted ([`NanMarks`]).
+    no_refit: Mutex<std::collections::HashSet<u64>>,
     /// The BLAS budget in bytes and the frame it was looked at.
     blas_budget: Mutex<(u64, u64)>,
 }
@@ -1907,7 +2033,8 @@ pub(crate) fn report_line(frames: f64) {
     tracing::info!(
         "hardware RT inputs: index buffers clamped on the card {}, vertex buffers sanitised {}, geometries \
          given inactive in their place {}, with indices past their vertex count {}; build memory pieces made {} \
-         ({} MB), spare {} MB",
+         ({} MB), spare {} MB; BLASes with a vertex made NaN (built whole, never refitted) {}, refits built \
+         whole for it {}",
         z(0),
         z(1),
         z(2),
@@ -1915,6 +2042,8 @@ pub(crate) fn report_line(frames: f64) {
         z(4),
         z(5) >> 20,
         spare >> 20,
+        NAN_GUARD[0].load(Ordering::Relaxed),
+        NAN_GUARD[1].load(Ordering::Relaxed),
     );
     let waiting = mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.len();
     // The card's count of instances masked for a BLAS not built yet, as of
@@ -2165,6 +2294,7 @@ impl HwRtManager {
             queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             readbacks: Mutex::new(LeasePool::new()),
+            no_refit: Mutex::new(std::collections::HashSet::new()),
             blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
         })
     }
@@ -2261,6 +2391,7 @@ impl HwRtManager {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )
                 .ok()?;
+                crate::host::name(&made, || format!("hardware RT: scratch/instances/copies piece, {bucket} bytes"));
                 SANITY[4].fetch_add(1, Ordering::Relaxed);
                 SANITY[5].fetch_add(bucket, Ordering::Relaxed);
                 made
@@ -2301,7 +2432,50 @@ impl HwRtManager {
             )
         }
         .ok()?;
-        res.map(|r| (r, bucket))
+        let res = res?;
+        crate::host::name(&res, || format!("hardware RT: readback of marks, {bucket} bytes"));
+        Some((res, bucket))
+    }
+
+    /// `key` had a vertex made NaN: built whole from now on.
+    fn mark_no_refit(&self, key: u64) {
+        if key != 0 && self.no_refit.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+            NAN_GUARD[0].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a refit of `dest` from `source` could change which triangles
+    /// are inactive (either had a vertex made NaN).
+    fn refit_unsafe(&self, dest: u64, source: u64) -> bool {
+        let set = self.no_refit.lock().unwrap_or_else(|e| e.into_inner());
+        !set.is_empty() && (set.contains(&dest) || set.contains(&source))
+    }
+
+    /// The marks of `marks`' batch copied back, read when `list` is reset.
+    fn read_back_marks(&self, list: &HostList, list4: &ID3D12GraphicsCommandList4, marks: BatchMarks) {
+        let Some((buffer, _)) = marks.buffer else { return };
+        if marks.keys.is_empty() {
+            return;
+        }
+        let bytes = marks.keys.len() as u64 * 4;
+        let Some((readback, bucket)) = self.readback(bytes) else { return };
+        // SAFETY: open list; the marks are a lease the list holds, the
+        // readback is kept on it.
+        unsafe {
+            list4.ResourceBarrier(&[crate::host::transition(
+                &buffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list4.CopyBufferRegion(&readback, 0, &buffer, 0, bytes);
+            list4.ResourceBarrier(&[crate::host::transition(
+                &buffer,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+        list.keep(&readback);
+        list.hold(Box::new(NanMarks { stamp: marks.stamp, keys: marks.keys, readback: Some(readback), bucket }));
     }
 
     /// The BLAS budget (#3706): [`blas_budget`] of the card's local budget,
@@ -2410,17 +2584,23 @@ impl HwRtManager {
         count: u32,
         limit: u32,
         mode: u32,
+        mark: Option<(u64, u32, u32)>,
     ) {
-        let params: [u32; 4] = [count, limit, (src & 15) as u32, mode];
+        // `mark`: the marks buffer, the word (from 1) and the stamp a NaN
+        // vertex writes there ([`NanMarks`]). Without one, `u1` is bound to
+        // the destination and never written.
+        let (marks_va, slot, stamp) = mark.unwrap_or((dst, 0, 0));
+        let params: [u32; 6] = [count, limit, (src & 15) as u32, mode, slot, stamp];
         // SAFETY: open list; the source is a shadow kept on the list, the
-        // destination a lease it holds; the title's binding is set again
-        // after it (`bound`).
+        // destination and the marks leases it holds; the title's binding is
+        // set again after it (`bound`).
         unsafe {
             list4.SetComputeRootSignature(&self.sanitize_root);
             list4.SetPipelineState(pso);
-            list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
+            list4.SetComputeRoot32BitConstants(0, 6, params.as_ptr().cast(), 0);
             list4.SetComputeRootShaderResourceView(1, src & !15);
             list4.SetComputeRootUnorderedAccessView(2, dst);
+            list4.SetComputeRootUnorderedAccessView(3, marks_va);
             list4.Dispatch(count.div_ceil(64), 1, 1);
         }
     }
@@ -2501,6 +2681,12 @@ impl HwRtManager {
             D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         )
         .ok()?;
+        // Named for the device-removed report (and the book): a page fault
+        // in a structure let go says whose it was.
+        crate::host::name(&buffer, || {
+            let what = if kind == AsKind::Blas { "BLAS" } else { "TLAS" };
+            format!("hardware RT: {what} for console {console_va:#x}, {alloc_size} bytes")
+        });
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         STATS[14].fetch_add(alloc_size, Ordering::Relaxed);
@@ -2636,6 +2822,7 @@ impl HwRtManager {
                 )
                 .ok()?;
             let buffer = res?;
+            crate::host::name(&buffer, || format!("hardware RT: decoded meshlet index buffer of {ib_va:#x}, {width} bytes"));
             let mut ptr = std::ptr::null_mut();
             buffer.Map(0, None, Some(&mut ptr)).ok()?;
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
@@ -2857,9 +3044,19 @@ impl HwRtManager {
             // Attempt a spec-compliant DXR 1.1 BLAS PERFORM_UPDATE refit when
             // source exists with ALLOW_UPDATE, identical base flags, and exact
             // geometry topology parity (no PrebuildInfo COM call needed!).
+            // Never a refit that could make a triangle inactive at the first
+            // build active, or the reverse (`NanMarks`): built whole.
+            let nan_seen = pb.was_update_req
+                && refit_on
+                && pb.source_va != 0
+                && self.refit_unsafe(pb.dest_va, pb.source_va);
+            if nan_seen {
+                NAN_GUARD[1].fetch_add(1, Ordering::Relaxed);
+            }
             let refit_match: Option<(Arc<HostAs>, Arc<HostAs>, i32, u64)> = if pb.was_update_req
                 && refit_on
                 && pb.source_va != 0
+                && !nan_seen
             {
                 enum RefitPlan {
                     Ready(Arc<HostAs>, Arc<HostAs>, i32, u64),
@@ -3191,6 +3388,7 @@ impl HwRtManager {
         let started = std::time::Instant::now();
         let mut stage: Vec<u8> = Vec::new();
         let mut work = Work::default();
+        let mut marks = BatchMarks::new(builds.len());
         let mut prepared: Vec<PreparedBlas<'_>> = Vec::with_capacity(builds.len().min(64));
 
         for b in builds {
@@ -3217,7 +3415,7 @@ impl HwRtManager {
                 let gi = host_geoms.len();
                 match *g {
                     OwnedGeometry::Triangles { flags: gflags, index_buffer, .. } => {
-                        match self.prepare_triangles(list, &list4, bound, b, g, &mut stage, &mut work, was_update_req) {
+                        match self.prepare_triangles(list, &list4, bound, b, g, &mut stage, &mut work, &mut marks, was_update_req) {
                             Some((desc, staged)) => {
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
@@ -3264,6 +3462,7 @@ impl HwRtManager {
             }
         }
         self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+        self.read_back_marks(list, &list4, marks);
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -3319,6 +3518,7 @@ impl HwRtManager {
         g: &OwnedGeometry,
         stage: &mut Vec<u8>,
         work: &mut Work,
+        marks: &mut BatchMarks,
         was_update_req: bool,
     ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8)> {
         let OwnedGeometry::Triangles {
@@ -3364,6 +3564,10 @@ impl HwRtManager {
                 return None;
             };
             STATS[15].fetch_add(u64::from(vertex_count) * 12, Ordering::Relaxed);
+            // Known now, before this batch's refits are chosen.
+            if staged_has_nan(stage, vb_off, vertex_count) {
+                self.mark_no_refit(b.dest_va);
+            }
             let qn = STATS[8].fetch_add(1, Ordering::Relaxed);
             if qn < 6 {
                 tracing::debug!(
@@ -3546,7 +3750,7 @@ impl HwRtManager {
                 let dst = self.work(list, work, u64::from(tris) * 12)?;
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices"));
-                self.sanitize(list4, &self.clamp_ib_pso, host_ib, dst, tris, eff_vc, u32::from(isize == 4));
+                self.sanitize(list4, &self.clamp_ib_pso, host_ib, dst, tris, eff_vc, u32::from(isize == 4), None);
                 *bound = true;
                 SANITY[0].fetch_add(1, Ordering::Relaxed);
                 (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
@@ -3570,7 +3774,15 @@ impl HwRtManager {
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
-            self.sanitize(list4, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
+            if marks.buffer.is_none() {
+                marks.buffer = self.lease(list, u64::from(marks.cap) * 4);
+            }
+            let slot = marks.slot(b.dest_va);
+            let mark = match (&marks.buffer, slot) {
+                (Some((_, va)), Some(slot)) => Some((*va, slot, marks.stamp)),
+                _ => None,
+            };
+            self.sanitize(list4, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components, mark);
             *bound = true;
             SANITY[1].fetch_add(1, Ordering::Relaxed);
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
@@ -4495,6 +4707,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
     // Nor are those evicted built again.
     mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
+    mgr.no_refit.lock().unwrap_or_else(|e| e.into_inner()).retain(|&va| !(lo <= va && va < hi));
     {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
         ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
@@ -4715,10 +4928,43 @@ mod tests {
     }
 
     #[test]
+    fn a_blas_with_a_vertex_made_nan_is_found_by_its_marks_and_its_staged_vertices() {
+        use super::{BatchMarks, nan_marked, staged_has_nan};
+        // The words of a batch: one per BLAS, its geometries sharing it.
+        let mut marks = BatchMarks::new(2);
+        assert_eq!(marks.slot(0x100), Some(1));
+        assert_eq!(marks.slot(0x100), Some(1), "the same BLAS's next geometry");
+        assert_eq!(marks.slot(0x200), Some(2));
+        assert_eq!(marks.slot(0x300), None, "past the words leased");
+        assert_ne!(marks.stamp, 0);
+        // Words left from an earlier batch never count.
+        let s = marks.stamp;
+        assert_eq!(nan_marked(&[s, s.wrapping_add(1)], s, &marks.keys), vec![0x100]);
+        assert!(nan_marked(&[s.wrapping_add(2), s.wrapping_sub(1)], s, &marks.keys).is_empty());
+        // Decoded vertices: a NaN anywhere in the range, nothing past it.
+        let mut stage = Vec::new();
+        for p in [[1.0f32, 2.0, 3.0], [4.0, 5.0, 6.0]] {
+            for c in p {
+                stage.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        assert!(!staged_has_nan(&stage, 0, 2));
+        stage.extend_from_slice(&f32::from_bits(NAN_BITS).to_le_bytes());
+        assert!(!staged_has_nan(&stage, 0, 2), "past the range");
+        assert!(staged_has_nan(&stage, 12, 2));
+        assert!(!staged_has_nan(&stage, 0, 0));
+        assert!(!staged_has_nan(&[], 64, 4), "a range past the stage");
+    }
+
+    #[test]
     fn the_card_copies_follow_the_cpu_rules_and_compile() {
         assert!(SANITIZE_HLSL.contains("0x501502F9u"), "copy_vb compares FAR_BITS");
         assert!(SANITIZE_HLSL.contains("0x7FC00000u"), "copy_vb writes NAN_BITS");
         assert!(SANITIZE_HLSL.contains("tri.x >= limit || tri.y >= limit || tri.z >= limit"));
+        // A root view has no bounds: the third component of a two-component
+        // vertex is never read (a `?:` reads both sides).
+        assert!(!SANITIZE_HLSL.contains("? g_src.Load"), "no load on both sides of a ?:");
+        assert!(SANITIZE_HLSL.contains("g_marks.Store((mark_slot - 1u) * 4u, mark_stamp)"), "copy_vb marks a NaN vertex");
         for entry in [windows::core::s!("clamp_ib"), windows::core::s!("copy_vb")] {
             let code = crate::host::compile(SANITIZE_HLSL, entry, windows::core::s!("cs_5_1"));
             assert!(code.is_ok_and(|c| !c.is_empty()), "SANITIZE_HLSL compiles");
