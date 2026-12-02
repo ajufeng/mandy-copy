@@ -527,6 +527,8 @@ def run_gui() -> int:
             s.configure("Muted.TLabel", foreground=MUTED)
             s.configure("TCheckbutton", background=BG, foreground=TEXT)
             s.map("TCheckbutton", background=[("active", BG)], foreground=[("disabled", MUTED)])
+            s.configure("TRadiobutton", background=BG, foreground=TEXT)
+            s.map("TRadiobutton", background=[("active", BG), ("selected", BG), ("!disabled", BG)], foreground=[("disabled", MUTED)])
             s.configure("TButton", background=PANEL, foreground=TEXT, padding=(14, 7), borderwidth=1)
             s.map("TButton", background=[("active", LINE), ("disabled", NAV)], foreground=[("disabled", MUTED)])
             s.configure("TEntry", insertcolor=TEXT, padding=5)
@@ -845,10 +847,15 @@ def run_gui() -> int:
             console = tk.StringVar(value="series_s" if self.settings["series_s"]
                                    else "series_x" if self.settings["series_x"] else default_console)
             self.vars["console"] = console
+            self._console_touched = False
+
+            def _console_pick():
+                self._console_touched = True
+
             ttk.Radiobutton(console_row, text="Series X profile (-SeriesX, much slower)", variable=console,
-                            value="series_x").pack(side="left")
+                            value="series_x", command=_console_pick).pack(side="left")
             ttk.Radiobutton(console_row, text="Series S profile (-SeriesS, for 8 GB cards)", variable=console,
-                            value="series_s").pack(side="left", padx=(8, 0))
+                            value="series_s", command=_console_pick).pack(side="left", padx=(8, 0))
             ttk.Label(options, text="Resolution (-Resolution)").grid(row=6, column=0, sticky="w", pady=(10, 0))
             res = tk.StringVar(value=self.settings["resolution"] or "default")
             self.vars["resolution"] = res
@@ -890,6 +897,12 @@ def run_gui() -> int:
                 if key == "resolution":
                     value = "" if value == "default" else value
                 elif key == "console":
+                    # A legacy profile with neither flag set stays implicit until the
+                    # user picks a radio option. The displayed platform fallback must
+                    # not become an explicit override, or it would clobber a console
+                    # chosen in the in-game F1 menu.
+                    if not getattr(self, "_console_touched", False) and not self.settings.get("series_x") and not self.settings.get("series_s"):
+                        continue
                     self.settings["series_s"] = (value == "series_s")
                     self.settings["series_x"] = (value == "series_x")
                     continue
