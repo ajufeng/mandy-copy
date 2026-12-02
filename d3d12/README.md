@@ -516,17 +516,17 @@ preset's output height.
 
 | Script | Console | World drawn at | Render scale | Tested on the RTX 5070 |
 |---|---|---|---|---|
-| `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | not yet; it crashed at start until the loader gave Series S larger budgets (below), and runs since on an RTX 3060 (11-22 fps in the world) |
+| `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | not yet on the 5070; it crashed at start until the loader gave Series S larger budgets (below), and runs since on an RTX 3060 (11-22 fps in the world). On an RTX 5080 about 27 fps shown (26.6 fps over 78 s, the median of the window medians 35.7 ms, no frame over 100 ms), the card's own memory 2.3 GB |
 | `play-S-720p.ps1` | Series S | 1280x720 | 0.667 | not yet on the 5070; on an RTX 5080 about 27 fps shown (two starts, 26.6 and 26.9 fps over 78 and 88 s, the median of the window medians 35.7 ms both, no frame over 100 ms), the card's own memory about 1.8 GB of 15,209 |
 | `play-S-540p.ps1` | Series S | 960x540 | 0.5 | yes: the default, about 18-22 fps |
 | `play-S-480p.ps1` | Series S | 853x480 | 0.444 | not yet on the 5070; on an RTX 5080 about 27 fps shown (two starts, 26.9 fps each over 88 s, the median of the window medians 35.7 ms both, no frame over 100 ms), the card's own memory 1.7 GB. Same as 720p: the generation cap of 28 is what holds these, not the card |
 | `play-X-2160p.ps1` | Series X | 3840x2160 | 1.0 | yes, about 6 fps |
 | `play-X-1440p.ps1` | Series X | 2560x1440 | 1.0 | not yet on the 5070; on an RTX 5080 about 32 fps in the world (62 windows over 317 s, the median of the window medians 31.4 ms, 38 of 10,195 frames over 100 ms, none over 1 s but the 3.4 s of the first stream), the card's own memory 13,899 MB of its 15,209 MB budget |
-| `play-X-1080-1440p.ps1` | Series X | 1920x1080 to 2560x1440, picked by the title's own dynamic resolution (`-Lowest 1080`) | 0.75 to 1.0 | not yet (on an RTX 4060 Ti about 13% shorter frames than 1440p: 57.0 and 59.6 ms against 66.0 and 67.9) |
+| `play-X-1080-1440p.ps1` | Series X | 1920x1080 to 2560x1440, picked by the title's own dynamic resolution (`-Lowest 1080`) | 0.75 to 1.0 | not yet on the 5070 (on an RTX 4060 Ti about 13% shorter frames than 1440p: 57.0 and 59.6 ms against 66.0 and 67.9); on an RTX 5080 about 27 fps shown (26.6 fps over 78 s, the median of the window medians 35.7 ms, no frame over 100 ms), the card's own memory 1.9 GB - the same cadence as the fixed presets, so on this card the dynamic range costs nothing and gains nothing against the 1440p preset |
 | `play-X-1080p.ps1` | Series X | 1920x1080 | 0.75 | about 7 fps in the Series X baseline |
 | `play-X-720p.ps1` | Series X | 1280x720 | 0.5 | not yet on the 5070; on an RTX 5080 about 27 fps shown (two starts, 26.8 fps each over 88 s, the median of the window medians 35.7 ms both, no frame over 100 ms), the card's own memory 1.9 GB. The three 720p and 480p starts land within 0.3 fps of each other, so between render scale 0.444 and 0.667 the frame time is set by the one thread and the 28 fps generation cap, not by the card |
-| `play-X-540p.ps1` | Series X | 960x540 | 0.375 | not yet |
-| `play-X-480p.ps1` | Series X | 853x480 | 0.3333 | not yet |
+| `play-X-540p.ps1` | Series X | 960x540 | 0.375 | not yet on the 5070; on an RTX 5080 about 27 fps shown (26.5 fps over 78 s, the median of the window medians 35.7 ms, no frame over 100 ms), the card's own memory 3.2 GB |
+| `play-X-480p.ps1` | Series X | 853x480 | 0.3333 | not yet on the 5070; on an RTX 5080 the median of the window medians 37.1 ms (941 frames over 70 s, the first window's 227 ms is the boot, nothing over 100 ms after it), the card's own memory 6.1 GB. Its average is below the 540p start's because its first window is still streaming |
 
 What to expect:
 
