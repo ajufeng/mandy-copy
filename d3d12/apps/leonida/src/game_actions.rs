@@ -117,7 +117,6 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 /// The wanted level last seen (-1: not yet), and whether the menu wants it read again.
 static WANTED: AtomicI32 = AtomicI32::new(-1);
 static SAMPLE: AtomicBool = AtomicBool::new(false);
-static NEVER_WANTED: AtomicBool = AtomicBool::new(false);
 /// God mode as last asked, and the update it was last given to the title at: kept up (a ped made anew, after a
 /// death or a switch of character, is not invincible).
 static GOD: AtomicBool = AtomicBool::new(false);
@@ -857,20 +856,13 @@ impl Game {
                 Err(why) => log(&format!("update {frame}: {request:?} not done: {why}")),
             }
         }
-        let never = NEVER_WANTED.load(Ordering::Relaxed);
-        if (SAMPLE.swap(false, Ordering::Relaxed) || never)
+        if SAMPLE.swap(false, Ordering::Relaxed)
             && self.sites.has(WANTED_SITES)
             && let Some(ped) = self.ped()
         {
             // SAFETY: forwarded from this function's contract.
             let level = unsafe { self.wanted_level(ped) }.unwrap_or(-1);
             WANTED.store(level, Ordering::Relaxed);
-            if never && level > 0 {
-                // SAFETY: forwarded from this function's contract.
-                if let Err(why) = unsafe { self.perform(&Request::Wanted(0), frame) } {
-                    log(&format!("update {frame}: never wanted: {why}"));
-                }
-            }
         }
         if WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY {
             WORLD_AT.store(frame, Ordering::Relaxed);
@@ -924,7 +916,7 @@ fn work_waits(frame: u64) -> bool {
         || SAMPLE.load(Ordering::Relaxed)
         || WARP.try_lock().is_ok_and(|w| w.is_some())
         // What is kept up is looked at twice a second or so.
-        || (frame.is_multiple_of(30) && (NEVER_WANTED.load(Ordering::Relaxed) || CLOCK_SYNC.load(Ordering::Relaxed)))
+        || (frame.is_multiple_of(30) && CLOCK_SYNC.load(Ordering::Relaxed))
         || (GOD.load(Ordering::Relaxed) && frame >= GOD_AT.load(Ordering::Relaxed) + GOD_EVERY)
         || (WORLD_ON.load(Ordering::Relaxed) && frame >= WORLD_AT.load(Ordering::Relaxed) + WORLD_EVERY)
         || effects::waits(frame)
@@ -1043,7 +1035,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
                 .ok_or_else(|| "Not in this executable: the title's natives for it were not found.".to_owned())
         }),
         id if SPAWNS.contains(&id) => game.ready(CHEAT_SITES, true),
-        "player.wanted" | "player.clear_wanted" | "player.never_wanted" => game.ready(WANTED_SITES, true),
+        "player.wanted" | "player.clear_wanted" => game.ready(WANTED_SITES, true),
         "time.hour" | "time.forward" | "time.back" | "time.system" => game.ready(CLOCK_SITES, false),
         "time.paused" => game.ready(PAUSE_SITES, false),
         "weather.type" | "weather.freeze" => game.ready(WEATHER_SITES, false).and_then(|()| {
@@ -1061,7 +1053,6 @@ fn value(id: &str) -> Option<Value> {
             SAMPLE.store(true, Ordering::Relaxed);
             Value::Number(f64::from(WANTED.load(Ordering::Relaxed).max(0)))
         }
-        "player.never_wanted" => Value::Bool(NEVER_WANTED.load(Ordering::Relaxed)),
         "player.god" => Value::Bool(GOD.load(Ordering::Relaxed)),
         "time.hour" => Value::Number(f64::from(game.clock().map_or(0, |(hour, _, _)| hour))),
         "time.paused" => {
@@ -1113,10 +1104,6 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
                 Request::God(on),
                 if on { "God mode: the title is asked to make the player invincible." } else { "God mode off." }.into(),
             )
-        }
-        ("player.never_wanted", Value::Bool(on)) => {
-            NEVER_WANTED.store(on, Ordering::Relaxed);
-            Ok(Some(if on { "The wanted level is cleared whenever it rises." } else { "The wanted level is the title's again." }.into()))
         }
         ("time.hour", Value::Number(hour)) => {
             let hour = (hour.round() as i32).rem_euclid(24);

@@ -40,13 +40,15 @@ const SET_VEHICLE_CHEAT_POWER_INCREASE: u64 = 0xAD41_E5E7_3182_066B;
 const SET_PED_INFINITE_AMMO_CLIP: u64 = 0x4943_58BE_0455_E1F9;
 /// _REFILL_AMMO_IN_CURRENT_PED_WEAPON (Ped) -> BOOL: a `guide` name.
 const REFILL_AMMO_IN_CURRENT_PED_WEAPON: u64 = 0x543F_AA0B_F5D5_4848;
-/// SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, SET_RANDOM_VEHICLE_..., SET_PARKED_VEHICLE_... (float): corroborated.
-const VEHICLE_DENSITY: [u64; 3] = [0x03D8_4ECC_9F9C_8B14, 0x6F1E_15F3_E06E_2BBB, 0xC729_E2B5_0120_5689];
-/// SET_PED_DENSITY_MULTIPLIER_THIS_FRAME (float): inferred-medium; SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME
-/// (float): corroborated.
-const PED_DENSITY: [u64; 2] = [0x20E1_0293_D13A_DD21, 0x5E3F_C767_85AA_9EBC];
-/// SET_CREATE_RANDOM_COPS (BOOL): corroborated.
-const SET_CREATE_RANDOM_COPS: u64 = 0xFDB2_AC92_EFD1_974D;
+/// _SET_DISABLE_PLAYER_WANTED_LEVEL (Ped player, BOOL disable), SET_POLICE_IGNORE_PLAYER (Ped player, BOOL),
+/// SET_MAX_WANTED_LEVEL (int) and GET_MAX_WANTED_LEVEL () -> int. Together they keep the police away on 1.0.2.1
+/// (seen in game: crimes gave no stars).
+const SET_DISABLE_PLAYER_WANTED_LEVEL: u64 = 0xC6E0_04E4_798B_2EC7;
+const SET_POLICE_IGNORE_PLAYER: u64 = 0x3CDC_5451_252F_7504;
+const SET_MAX_WANTED_LEVEL: u64 = 0x11DC_91E6_D75B_42D3;
+const GET_MAX_WANTED_LEVEL: u64 = 0x1D48_67B5_2FB3_052E;
+/// The most stars the title allowed before Never wanted set it to 0 (-1: not read yet).
+static MAX_WANTED_BEFORE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
 /// SET_GRAVITY_LEVEL (int): inferred-medium. In the studio's earlier games 0 is the usual gravity and 1 a low one.
 const SET_GRAVITY_LEVEL: u64 = 0x469B_4D71_49A5_CD26;
 
@@ -93,7 +95,7 @@ struct Action {
     run: unsafe fn(&Game) -> Result<String, String>,
 }
 
-static TOGGLES: [Toggle; 13] = [
+static TOGGLES: [Toggle; 11] = [
     Toggle { id: "player.invisible", natives: &[PLAYER_PED_ID, SET_ENTITY_VISIBLE], keep: Keep::Every(60), set: invisible },
     Toggle { id: "player.no_ragdoll", natives: &[PLAYER_PED_ID, SET_PED_CAN_RAGDOLL], keep: Keep::Every(60), set: no_ragdoll },
     Toggle { id: "player.stamina", natives: &[PLAYER_PED_ID, RESTORE_PED_STAMINA], keep: Keep::Every(15), set: stamina },
@@ -129,9 +131,12 @@ static TOGGLES: [Toggle; 13] = [
         keep: Keep::Every(15),
         set: infinite_ammo,
     },
-    Toggle { id: "world.no_traffic", natives: &VEHICLE_DENSITY, keep: Keep::EveryUpdate, set: no_traffic },
-    Toggle { id: "world.no_peds", natives: &PED_DENSITY, keep: Keep::EveryUpdate, set: no_peds },
-    Toggle { id: "world.no_police", natives: &[SET_CREATE_RANDOM_COPS], keep: Keep::OnChange, set: no_police },
+    Toggle {
+        id: "player.never_wanted",
+        natives: &[PLAYER_PED_ID, SET_DISABLE_PLAYER_WANTED_LEVEL, SET_POLICE_IGNORE_PLAYER, SET_MAX_WANTED_LEVEL, GET_MAX_WANTED_LEVEL],
+        keep: Keep::Every(30),
+        set: never_wanted,
+    },
 ];
 
 static ACTIONS: [Action; 6] = [
@@ -367,31 +372,26 @@ unsafe fn infinite_ammo(game: &Game, on: bool) -> Result<(), String> {
     Ok(())
 }
 
-unsafe fn no_traffic(game: &Game, on: bool) -> Result<(), String> {
-    if !on {
-        return Ok(());
+/// The police never look for the player: the title's wanted level disabled for the player, the police told to ignore
+/// them, the most stars allowed 0 (put back as it was when off), and stars already there cleared.
+unsafe fn never_wanted(game: &Game, on: bool) -> Result<(), String> {
+    if on && MAX_WANTED_BEFORE.load(Ordering::Relaxed) < 0 {
+        // SAFETY: GET_MAX_WANTED_LEVEL takes no arguments.
+        let max = unsafe { game.native(GET_MAX_WANTED_LEVEL, &[]) }?[0] as u32 as i32;
+        MAX_WANTED_BEFORE.store(i64::from(max.clamp(1, 6)), Ordering::Relaxed);
     }
-    for hash in VEHICLE_DENSITY {
-        // SAFETY: each takes one float, for this update.
-        unsafe { game.native(hash, &[float(0.0)]) }?;
+    // SAFETY: the player's two slots, then a BOOL.
+    unsafe { game.on_player(SET_DISABLE_PLAYER_WANTED_LEVEL, &[u64::from(on)]) }?;
+    // SAFETY: as above.
+    unsafe { game.on_player(SET_POLICE_IGNORE_PLAYER, &[u64::from(on)]) }?;
+    let max = if on { 0 } else { MAX_WANTED_BEFORE.swap(-1, Ordering::Relaxed).max(1) as u64 };
+    // SAFETY: SET_MAX_WANTED_LEVEL takes an int.
+    unsafe { game.native(SET_MAX_WANTED_LEVEL, &[max]) }?;
+    if on && game.natives.find(super::CLEAR_PLAYER_WANTED_LEVEL).is_some() {
+        // SAFETY: CLEAR_PLAYER_WANTED_LEVEL takes the player's two slots.
+        unsafe { game.on_player(super::CLEAR_PLAYER_WANTED_LEVEL, &[]) }?;
     }
     Ok(())
-}
-
-unsafe fn no_peds(game: &Game, on: bool) -> Result<(), String> {
-    if !on {
-        return Ok(());
-    }
-    for hash in PED_DENSITY {
-        // SAFETY: each takes one float, for this update.
-        unsafe { game.native(hash, &[float(0.0)]) }?;
-    }
-    Ok(())
-}
-
-unsafe fn no_police(game: &Game, on: bool) -> Result<(), String> {
-    // SAFETY: SET_CREATE_RANDOM_COPS takes a BOOL.
-    unsafe { game.native(SET_CREATE_RANDOM_COPS, &[u64::from(!on)]) }.map(|_| ())
 }
 
 unsafe fn moon_gravity(game: &Game, on: bool) -> Result<(), String> {
@@ -624,12 +624,12 @@ mod tests {
 
     #[test]
     fn set_marks_a_change_and_keeps_up_by_its_rule() {
-        let (i, t) = toggle("world.no_traffic").unwrap();
-        assert!(set("world.no_traffic", true).is_some());
+        let (i, t) = toggle("player.fast_run").unwrap();
+        assert!(set("player.fast_run", true).is_some());
         assert!(CHANGED[i].load(Ordering::Relaxed));
-        assert_eq!(value("world.no_traffic"), Some(true));
-        assert!(due(i, t, 5), "a this-frame native is given at every update");
-        set("world.no_traffic", false);
+        assert_eq!(value("player.fast_run"), Some(true));
+        assert!(due(i, t, 5), "given at every update");
+        set("player.fast_run", false);
         assert!(!due(i, t, 5));
         let (g, gt) = toggle("world.moon_gravity").unwrap();
         set("world.moon_gravity", true);
