@@ -144,10 +144,12 @@ python -I scripts/red_green.py <pull request number>
   cherry-picked with a 3-way merge. A conflict, or a pull request that changes no test, is "red not constructible".
   A hunk that mixes test and other code stays on the green side only.
 - It runs `cargo test --no-fail-fast` for the crates under `d3d12/crates` and `d3d12/apps` the pull request touches,
-  from `d3d12/` so the pinned toolchain applies. It also runs each changed `tests/**/test*.py` with unittest. Both
-  sides run in one worktree with one cargo target dir, red first, under `<git common dir>/red-green` (`--work-dir`
-  to move it). The worktree and the target dir stay for the next run, which then builds only what changed. The
-  target dir takes several GB; delete the folder (and run `git worktree prune`) when done.
+  from `d3d12/` so the pinned toolchain applies. It also runs each changed `tests/**/test*.py` with unittest, after
+  removing the worktree's `__pycache__` folders so that no test runs stale bytecode. Both sides run in one worktree
+  with one cargo target dir, red first, under `<git common dir>/red-green` (`--work-dir` to move it). The worktree
+  and the target dir stay for the next run, which then builds only what changed. The target dir takes several GB.
+  The worktree stays registered in git, in the default folder as with `--work-dir`: when done, run
+  `git worktree remove --force <folder>/tree` and delete the folder, or delete the folder and run `git worktree prune`.
 - It prints the tests that go from red to green, those that pass on red and fail on green, those that fail on both
   (failing on `main` too), and those found on one side only. The verdict is one of: `red then green` (exit 0),
   `no red`, `red does not build`, `green fails`, `red not constructible`, `green not constructible`, `no tests ran`,
@@ -157,6 +159,25 @@ python -I scripts/red_green.py <pull request number>
   and the report says so; a second crash gives `compiler crashed`. Run it again later, or on another machine.
 - `red does not build` is the case the fork-CI steps above call "does not build without the pull request's new
   file": the test needs the new code, which does not show that it catches the bug.
+- `--mutate` also checks that the tests catch the change itself, what verifiers do by hand by removing a line of the
+  fix. After the green side, it undoes each hunk of the pull request's code alone (Rust and Python files it changes,
+  outside the tests and `#[cfg(test)]` code) and runs the tests again. A hunk is `caught` when a test that went red
+  then green fails, `not caught` when they all still pass, `does not build` when those tests no longer run,
+  `compiler crashed` when the compiler crashed twice, or `does not apply` when `main` moved those lines since. Each
+  mutation starts from the green tree, reset and cleaned, so what a test writes into the tree changes no other. It
+  tries at most `--mutate-max` hunks (10) and lists the others as `not tried, past --mutate-max`
+  (`mutations_skipped` in `--json`). A `not caught` hunk is code no new test looks at; it does not change the
+  verdict.
+- Files the pull request adds are not mutated: undoing one would delete it, which only shows that something uses it.
+  The report lists them (`not mutated, added by the pull request`), so a fix whose code sits in a new file is not
+  read as covered. When no hunk is undone, the report says why: `nothing to undo` when the pull request changes no
+  Rust or Python code outside its tests (a test-only one, whose `no red` then says nothing against its test), or
+  `not run` when no test went red then green. `--json` has these in `mutations_not_run` and `added_not_mutated`.
+- Each command of a mutated run (`cargo test`, one Python test file) is stopped with the processes it started after
+  `--mutate-timeout` seconds (600). The hunk is then `caught by timeout` when a test was running (the undone code
+  made it hang), or `timed out building` when cargo had not started a test yet, which says nothing about the tests
+  (raise the option for a crate that builds slowly). When the command ends, the processes it left behind are
+  stopped too (a Windows job object, the process group elsewhere).
 - `--crate <name>` adds a crate, `--no-cargo` or `--no-python` leaves one kind out, `--base <ref>` tests on another
   base, and `--no-fetch` uses the refs as they are.
 

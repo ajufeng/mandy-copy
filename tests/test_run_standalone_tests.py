@@ -62,6 +62,24 @@ class StandaloneRunnerTest(unittest.TestCase):
         self.assertIn(f"== {name}".encode(), result.stdout.splitlines())
         self.assertIn(f"::error file={name}::{name} failed".encode(), result.stdout.splitlines())
 
+    def test_only_newlines_separate_test_paths(self):
+        names = ["test_before\u2028after.py", "test_before\u0085after.py"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, name in enumerate(names):
+                (Path(tmp) / name).write_bytes(f"print('child {index} ran')\n".encode())
+            for separator in ("\n", "\r\n"):
+                with self.subTest(separator=separator):
+                    result = subprocess.run(
+                        [sys.executable, "-I", str(RUNNER), "-j", "2"],
+                        cwd=tmp, input=separator.join(names).encode("utf-8"),
+                        capture_output=True, timeout=30,
+                    )
+                    output = result.stdout.decode("utf-8").replace("\r\n", "\n")
+                    self.assertEqual(result.returncode, 0, output + result.stderr.decode("utf-8"))
+                    for index, name in enumerate(names):
+                        self.assertIn(f"== {name}\nchild {index} ran\n", output)
+                    self.assertIn("2 files, 0 files failed", output)
+
     def test_bounds_concurrency_without_timing_assumptions(self):
         lock = threading.Lock()
         rendezvous = threading.Barrier(2)

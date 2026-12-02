@@ -94,6 +94,29 @@ class CommandTests(unittest.TestCase):
         self.assertEqual((kept["frame_gen"], kept["dlss_mode"], kept["aspect"], kept["adapter"]),
                          (4, "ultra", "auto", "#1"))
 
+    def test_only_switches_changed_since_the_last_play_are_chosen(self):
+        first = launcher.switch_args(settings(frame_gen=4, dlss_mode="performance", smooth_motion=True))
+        # The first PLAY has nothing to compare with: none chosen, the F1 menu's values stand.
+        self.assertEqual(launcher.chosen_switches(first, ""), [])
+        last = json.dumps(first)
+        # The same options again: none chosen.
+        self.assertEqual(launcher.chosen_switches(first, last), [])
+        # A changed value, a switch turned on and one turned off: those three.
+        now = launcher.switch_args(settings(frame_gen=2, dlss_mode="performance", log=True))
+        self.assertEqual(launcher.chosen_switches(now, last), ["FrameGen", "Log", "SmoothMotion"])
+        # A broken record counts as none.
+        self.assertEqual(launcher.chosen_switches(now, "not json"), [])
+
+    def test_play_command_names_the_chosen_switches(self):
+        s = settings(game_dir=r"C:\g", frame_gen=2)
+        command = launcher.play_command(s, repo="R", windows=True, chosen=["FrameGen"])
+        self.assertEqual(command[command.index("-Chosen") + 1], "FrameGen")
+        none = launcher.play_command(s, repo="R", windows=True, chosen=[])
+        self.assertEqual(none[none.index("-Chosen") + 1], "none")
+        self.assertNotIn("-Chosen", launcher.play_command(s, repo="R", windows=True))
+        text = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
+        self.assertIn("$Chosen", text)
+
     def test_switches_exist_in_the_script(self):
         text = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
         every = settings(dlss=False, ray_tracing=True, smooth_motion=True, precompile=False, series_x=True,
@@ -176,6 +199,87 @@ class ModsAndPicturesTests(unittest.TestCase):
             os.utime(new, (2000, 2000))
             self.assertEqual(launcher.newest_picture([tmp]), str(new))
             self.assertIsNone(launcher.newest_picture([os.path.join(tmp, "none")]))
+
+
+class FakeGit:
+    """`git -C repo <args>` answered from a table of the first argument; records each call."""
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.calls = []
+
+    def __call__(self, repo, *args, timeout=60):
+        self.calls.append(args)
+        code, out = self.answers.get(args[0], (0, ""))
+        if callable(out):
+            out = out(args)
+        return launcher.subprocess.CompletedProcess(["git", *args], code, out, "")
+
+
+class UpdateTests(unittest.TestCase):
+    def repo(self, tmp, git=True):
+        if git:
+            os.mkdir(os.path.join(tmp, ".git"))
+        return tmp
+
+    def test_a_zip_copy_is_told_to_clone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            status = launcher.update_status(self.repo(tmp, git=False), FakeGit({}))
+        self.assertEqual(status["kind"], "zip")
+        self.assertIn("git clone", launcher.update_note(status))
+
+    def test_behind_counts_the_new_commits_after_a_fetch(self):
+        git = FakeGit({"rev-list": (0, "3\n")})
+        with tempfile.TemporaryDirectory() as tmp:
+            status = launcher.update_status(self.repo(tmp), git)
+        self.assertEqual((status["kind"], status["behind"]), ("behind", 3))
+        self.assertIn(("fetch", "--quiet"), git.calls)
+        self.assertIn("3 new commits", launcher.update_note(status))
+        self.assertEqual(launcher.update_note({"kind": "current", "behind": 0}), "")
+
+    def test_a_failed_fetch_or_no_upstream_is_said_not_raised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.repo(tmp)
+            self.assertEqual(launcher.update_status(repo, FakeGit({"rev-parse": (128, "")}))["kind"], "noupstream")
+            failed = launcher.update_status(repo, FakeGit({"fetch": (128, "no network")}))
+        self.assertEqual(failed["kind"], "error")
+        self.assertIn("no network", launcher.update_note(failed))
+
+    def test_update_rebuilds_only_when_d3d12_moved(self):
+        heads = iter(["aaa", "bbb", "aaa", "bbb"])
+        for d3d12_changed in (False, True):
+            built = []
+            git = FakeGit({"rev-list": (0, "2"), "rev-parse": (0, lambda a: "origin/main" if "@{u}" in a else next(heads)),
+                           "diff": (1 if d3d12_changed else 0, "")})
+            with tempfile.TemporaryDirectory() as tmp:
+                code = launcher.run_update(self.repo(tmp), git, build=lambda: built.append(1) or 0, windows=True)
+            self.assertEqual(code, 0)
+            self.assertIn(("pull", "--ff-only"), git.calls)
+            self.assertEqual(built, [1] if d3d12_changed else [])
+
+    def test_a_pull_that_cannot_fast_forward_stops_without_a_build(self):
+        built = []
+        git = FakeGit({"rev-list": (0, "1"), "pull": (128, "Not possible to fast-forward")})
+        with tempfile.TemporaryDirectory() as tmp:
+            code = launcher.run_update(self.repo(tmp), git, build=lambda: built.append(1) or 0, windows=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(built, [])
+
+    def test_the_update_command_is_this_file_in_isolated_mode(self):
+        command = launcher.update_command("C:/mandy")
+        self.assertEqual(command[1:2] + command[3:], ["-I", "--update", "C:/mandy"])
+        self.assertTrue(command[2].endswith("leonida_launcher.py"))
+
+    def test_the_check_can_be_turned_off(self):
+        self.assertTrue(launcher.DEFAULTS["check_updates"])
+        self.assertFalse(launcher.normalise({"check_updates": False})["check_updates"])
+
+
+class NvidiaCacheNoteTests(unittest.TestCase):
+    def test_the_note_names_the_setting_and_where_it_is(self):
+        note = launcher.NVIDIA_CACHE_NOTE
+        for words in ("Shader Cache Size", "Unlimited", "Global Settings", "not per program"):
+            self.assertIn(words, note)
 
 
 if __name__ == "__main__":

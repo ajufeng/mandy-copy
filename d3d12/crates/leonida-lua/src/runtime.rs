@@ -250,8 +250,9 @@ impl Runtime {
     }
 
     fn run_script(&mut self, idx: usize, folder: &Path, script: &str) -> Result<(), String> {
-        let rel = manifest::safe_relative(script)?;
-        let path = folder.join(rel);
+        // The script is a file of the mod's own folder: a link that leads out
+        // of it is refused, like the files the mod reads.
+        let path = manifest::inside(folder, script)?;
         let len = std::fs::metadata(&path)
             .map_err(|e| format!("cannot read {script}: {e}"))?
             .len();

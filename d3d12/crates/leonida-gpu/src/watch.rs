@@ -5189,10 +5189,12 @@ mod tests {
             assert!(!g.protected.contains(at / BLOCK) && !g.clean.contains(at / BLOCK));
         }
         assert!(!published(at, at + BLOCK));
-        // SAFETY: our view.
-        unsafe { UnmapViewOfFile(view) };
+        // End the remapping window before returning `at` to Windows so another
+        // thread cannot reuse the address while `g.changing` still leaves its block alone.
         drop(changing);
         assert!(!guards().left_alone(at / BLOCK));
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(view) };
     }
 
     /// Memory at an address where blocks were guarded or absent is not
@@ -5628,7 +5630,7 @@ mod tests {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
         for &view in views {
-            title_memory_remapped(view, bytes);
+            title_memory_unmapping(view, bytes);
             // SAFETY: a view of the section mapped by `two_views`.
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
@@ -6444,8 +6446,8 @@ mod many_askers_tests {
                         {
                             let _changing = super::title_memory_remapping();
                             super::title_memory_unmapping(one, PAGE);
-                            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: one as *mut _ }) };
                         }
+                        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: one as *mut _ }) };
                         last = [last[asked]; VIEWS];
                     }
                 });

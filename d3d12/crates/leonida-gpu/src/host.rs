@@ -3585,6 +3585,90 @@ impl CardPlan {
     }
 }
 
+/// Whether the compare of a submission sent ahead is recorded by the sender thread
+/// (`LEONIDA_COMPARE_ON_SENDER=1`, off by default; only where submissions are sent ahead by the sender
+/// thread, [`Host::send_late`], which sends the compare anyway; A/B-able in one run with
+/// `LEONIDA_AB=<s>,LEONIDA_COMPARE_ON_SENDER`).
+/// The submitting thread is the frame's wall: recording the compare took it 0.87 ms a frame in the
+/// world (timeline at 420 s, Series S, RTX 4070 Laptop, 2026-12-02), and the sender worked 2.5 to
+/// 3 ms of a 35 ms frame. What the compare reads is settled on the submitting thread as before
+/// (its ranges, their places in the flags, the passes); only the list's recording moves.
+fn compare_on_sender() -> bool {
+    crate::asked!("LEONIDA_COMPARE_ON_SENDER")
+}
+
+/// The compare of a submission sent ahead, left for the sender to record right before it sends
+/// the submission's lists ([`compare_on_sender`], [`Host::send_published`]). Its list came from
+/// [`CardWork::check`] and goes back there with the plan ([`Host::card_done`]), after the
+/// submission has run; the copies its passes name are held by the plan ([`CardPlan::ranges`]).
+/// (Its own timestamps, `ownstamps`, are not taken.)
+struct PendingCompare {
+    list: Prelude,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    differs: u64,
+    passes: Vec<ComparePass>,
+}
+
+/// The compare's commands, between its list's reset and its close, for both paths: on the submitting thread
+/// ([`Host::card_before`]) and on the sender ([`PendingCompare::record`]).
+///
+/// # Safety
+/// `list` is open for recording; the buffers the passes and `differs` name are alive until it has run.
+unsafe fn record_compare_passes(
+    list: &ID3D12GraphicsCommandList,
+    root: &ID3D12RootSignature,
+    pso: &ID3D12PipelineState,
+    differs: u64,
+    passes: &[ComparePass],
+) {
+    // SAFETY: as the function's contract says.
+    unsafe {
+        // What the submission's shaders wrote, first.
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        }]);
+        list.SetComputeRootSignature(root);
+        list.SetPipelineState(pso);
+        list.SetComputeRootUnorderedAccessView(3, differs);
+        for pass in passes {
+            list.SetComputeRootShaderResourceView(1, pass.buffer);
+            list.SetComputeRootUnorderedAccessView(2, pass.hashes);
+            card_pass(list, &pass.span, pass.size, pass.at, pass.mode);
+            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl PendingCompare {
+    /// Records the compare as [`Host::card_before`] does on the submitting thread.
+    fn record(self) -> ID3D12CommandList {
+        let (allocator, list) = &self.list;
+        // SAFETY: the list's last run finished (it came back to the pool after its submission
+        // was waited for); the copies are alive (held by the plan until its submission has run);
+        // the compare's own root signature and pipeline.
+        let recorded = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
+                allocator.Reset()?;
+                list.Reset(allocator, None)?;
+                record_compare_passes(list, &self.root, &self.pso, self.differs, &self.passes);
+                list.Close()?;
+                list.cast()
+            })()
+        };
+        match recorded {
+            Ok(list) => list,
+            Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded on the sender ({e})")),
+        }
+    }
+}
+
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     ranges: Vec<CardRange>,
@@ -3605,6 +3689,8 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// With [`ownstamps`]: the stamps of its lists, read when it has run.
     stamps: Vec<ownstamps::Stamp>,
+    /// With [`compare_on_sender`]: the compare, for the sender to record.
+    pending: Option<PendingCompare>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4197,6 +4283,8 @@ struct Handoff {
     firsts: Vec<usize>,
     parts: Vec<usize>,
     compare_at: Option<usize>,
+    /// With [`compare_on_sender`]: the compare, recorded by the sender and sent last.
+    compare: Option<PendingCompare>,
     fence: u64,
     gated: u64,
     heaps_on: bool,
@@ -6508,6 +6596,7 @@ impl Host {
         picked: &crate::picked::Ranges,
         flown: bool,
         cross: &[&cross::Copy],
+        defer_compare: bool,
     ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
@@ -6718,6 +6807,7 @@ impl Host {
             looks,
             sends: own.map(send::Own::memory),
             stamps,
+            pending: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -6780,6 +6870,41 @@ impl Host {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
+            if defer_compare {
+                // The passes as below, settled here; the sender records them.
+                let passes: Vec<ComparePass> = plan
+                    .ranges
+                    .iter()
+                    .filter(|r| r.compared)
+                    .filter_map(|r| {
+                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                            return None;
+                        };
+                        // SAFETY: plain queries of live buffers.
+                        let (buffer, hashes) = unsafe { (r.shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress()) };
+                        Some(ComparePass {
+                            buffer,
+                            hashes,
+                            size: size as u32,
+                            span: r.span,
+                            at: r.at,
+                            mode: if flown && !r.picked { 2 } else { 1 },
+                        })
+                    })
+                    .collect();
+                // SAFETY: a plain query of a live buffer.
+                let differs = unsafe { work.differs.0.GetGPUVirtualAddress() };
+                plan.pending = Some(PendingCompare {
+                    list: check.clone(),
+                    root: work.root.clone(),
+                    pso: work.pso.clone(),
+                    differs,
+                    passes: joined_compares(passes.into_iter(), compare_join()),
+                });
+                plan.lists.push((true, check));
+                work.out += 1;
+                return Some(plan);
+            }
             let (allocator, list) = &check;
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
@@ -6790,19 +6915,6 @@ impl Host {
                     list.Reset(allocator, None)?;
                     let stamp = ownstamps::begin(self, list, ownstamps::Kind::Compare);
                     plan.stamps.extend(stamp);
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     let passes = plan.ranges.iter().filter(|r| r.compared).filter_map(|r| {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             return None;
@@ -6818,12 +6930,8 @@ impl Host {
                             mode: if flown && !r.picked { 2 } else { 1 },
                         })
                     });
-                    for pass in joined_compares(passes, compare_join()) {
-                        list.SetComputeRootShaderResourceView(1, pass.buffer);
-                        list.SetComputeRootUnorderedAccessView(2, pass.hashes);
-                        card_pass(list, &pass.span, pass.size, pass.at, pass.mode);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
+                    let passes = joined_compares(passes, compare_join());
+                    record_compare_passes(list, &work.root, &work.pso, work.differs.0.GetGPUVirtualAddress(), &passes);
                     ownstamps::end(self, list, stamp);
                     list.Close()?;
                     list.cast()
@@ -7588,6 +7696,14 @@ impl Host {
         drop(h.heaps);
         crate::port_journal::heaps_waited(waited.elapsed().as_nanos() as u64, h.heaps_on);
         crate::descriptor::make_waiting();
+        // The compare left to this thread ([`compare_on_sender`]): after the lists, as on the
+        // submitting thread (before the timing lists are put around them).
+        if let Some(pending) = h.compare.take() {
+            let _recording = crate::timeline::span("copies in the card's memory: the compare list, on the sender");
+            let list = pending.record();
+            h.compare_at = Some(h.lists.len());
+            h.lists.push(Some(list));
+        }
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
         #[cfg(feature = "diagnostics")]
@@ -8368,7 +8484,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown, &crossing);
+        let mut card = self.card_before(&declared, &picked, flown, &crossing, overlap && compare_on_sender());
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -8393,8 +8509,9 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().readback_ranges());
             }
             let writes = runs.iter().flat_map(|list| list.deferred().writes.clone()).collect();
+            let compare = card.as_mut().and_then(|c| c.pending.take());
             let handoff = Handoff {
-                lists, firsts, parts, compare_at, gated, heaps_on, heaps: heaps_synced, fence: *submitted,
+                lists, firsts, parts, compare_at, compare, gated, heaps_on, heaps: heaps_synced, fence: *submitted,
             };
             let sent = Sent { number: this_submission, card, back, own, texture_back_ranges, writes,
                 handoff: Some(Box::new(handoff)) };
