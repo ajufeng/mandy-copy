@@ -296,6 +296,16 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
+    // Measured 2026-12-02: a reservation of the hook's that starts uncommitted
+    // is named for the GPU side's guards as a hole of ours: the kernel's
+    // asking (`uncommitted_end`) answers under Wine, but the placeholder
+    // *bit* of it answers nothing, so the heap's thousands of hole blocks
+    // were re-asked `VirtualQuery` after `VirtualQuery` every frame. Pages
+    // come to be in it only by the hook's own views and commits, which
+    // unname the blocks as they go (`title_memory_remapped` and friends).
+    if !at.is_null() && kind & MEM_COMMIT == 0 {
+        leonida_gpu::title_memory_placeholder(at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
@@ -1993,6 +2003,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             }
             None if op.had && done => {
                 physical.holes.insert(op.at, PAGE);
+                // (A block of the hook's reservation, placeholder again:
+                // named again. measured 2026-12-02.)
+                leonida_gpu::title_memory_placeholder(op.at, PAGE);
             }
             _ => ok &= done,
         }
@@ -2348,6 +2361,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         });
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
+            // (A placeholder of the hook's again: named again, as at the
+            // reservation. measured 2026-12-02.)
+            leonida_gpu::title_memory_placeholder(at, size);
         }
         if at < base {
             map(physical, at, base - at, slice.clone());
@@ -3558,7 +3574,7 @@ mod tests {
     /// touching spans as they go" rewrite of [`views_of`] passed its own
     /// joined-equivalence test, was gate-green, and still corrupted roads
     /// and traffic in the FIRST play window that carried it (operator
-    /// bisect, note 0016). Joined-equivalence was the wrong assertion; the
+    /// bisect of 2026-12-01). Joined-equivalence was the wrong assertion; the
     /// cheap assertion this one is catches the rewrite cold, on order,
     /// dedup and join at once.
     #[test]

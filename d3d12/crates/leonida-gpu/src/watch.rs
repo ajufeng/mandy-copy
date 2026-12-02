@@ -1775,6 +1775,13 @@ impl Bits {
             .is_some_and(|piece| piece[word % Bits::WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
     }
 
+    /// Whether that one block is set.
+    fn has(&self, block: usize) -> bool {
+        let word = block / 64;
+        self.piece(word)
+            .is_some_and(|piece| piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::SeqCst) >> (block % 64) & 1 != 0)
+    }
+
     /// Those set of `[first, last)`, in order (`last` at most the address
     /// space's end).
     fn set_in(&self, first: usize, last: usize) -> impl Iterator<Item = usize> + '_ {
@@ -2085,10 +2092,31 @@ fn known_holes() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
 }
 
+/// Blocks of reservations our own hook made without committing them
+/// ([`title_memory_placeholder`]): the kernel's class 7 answers nothing
+/// under Wine, and the title's placeholder heap is then re-asked thousands
+/// of times a frame (note 0016 CA103, on CA102's pricing of the asking).
+static PLACEHOLDERS: Bits = Bits::new();
+
+/// Whether our hook made `block` part of a reservation that stays
+/// uncommitted until the hook maps a view or commits in it: what the
+/// notices of [`title_memory_allocated`] and friends forget again.
+fn hook_named(block: usize) -> bool {
+    PLACEHOLDERS.has(block)
+}
+
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
-/// ordinary commit cannot do.
+/// ordinary commit cannot do — what the kernel says, or what our own hook
+/// knows ([`PLACEHOLDERS`]: the kernel says nothing under Wine).
 fn placeholder(block: usize) -> bool {
+    hook_named(block) || kernel_placeholder(block)
+}
+
+/// What the kernel itself says of `block` (ntdll class 7), without the
+/// hook's word: nothing at all under Wine, which is why [`placeholder`]
+/// asks the hook too.
+fn kernel_placeholder(block: usize) -> bool {
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2130,6 +2158,22 @@ fn placeholder(block: usize) -> bool {
     status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
 }
 
+/// The runtime reserved `[at, at + len)` without committing it (`xmem`'s
+/// `XMemVirtualAlloc`, and the views it unmapped back to placeholders):
+/// every uncommitted block of it is a hole we made and can name ourselves,
+/// where the kernel's class 7 will not answer (Wine, note 0016 CA103). The
+/// notices of [`title_memory_allocated`] and friends forget the name again
+/// where memory comes and goes; splitting and joining placeholders keeps
+/// every block's bit truthful ([`Bits`], one per block).
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    for block in at / BLOCK..at.saturating_add(len).div_ceil(BLOCK) {
+        PLACEHOLDERS.set(block);
+    }
+}
+
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
@@ -2141,6 +2185,10 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     for block in blocks {
         g.held.remove(block);
         PUBLISHED.clear(block);
+    }
+    // (Committed now: no longer a hole of our reservations, named or not.)
+    for block in PLACEHOLDERS.set_in(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK)) {
+        PLACEHOLDERS.clear(block);
     }
 }
 
@@ -2224,13 +2272,13 @@ fn published(start: usize, end: usize) -> bool {
 /// `VirtualQuery` ns, while `hole_questions` stays their sum (R-N0, note
 /// 0016 CA102: which of the two pays the tail's ~13 k questions a frame).
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 30] = [const { std::sync::atomic::AtomicU64::new(0) }; 30];
+static ASKS: [std::sync::atomic::AtomicU64; 31] = [const { std::sync::atomic::AtomicU64::new(0) }; 31];
 /// What of [`ASKS`] the frame line took.
 #[cfg(feature = "diagnostics")]
-static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 30] = [const { std::sync::atomic::AtomicU64::new(0) }; 30];
+static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 31] = [const { std::sync::atomic::AtomicU64::new(0) }; 31];
 /// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
 #[cfg(feature = "diagnostics")]
-pub(crate) const ASK_NAMES: [&str; 30] = [
+pub(crate) const ASK_NAMES: [&str; 31] = [
     "kernel_asks",
     "kernel_kib",
     "ranges_by_bits",
@@ -2261,6 +2309,7 @@ pub(crate) const ASK_NAMES: [&str; 30] = [
     "fallback_questions",
     "walk_ns",
     "fallback_ns",
+    "hook_named_holes",
 ];
 
 #[cfg(feature = "diagnostics")]
@@ -2270,13 +2319,13 @@ pub(crate) fn tally(what: usize, n: u64) {
 
 /// [`ASKS`] since the last take.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 30] {
+pub(crate) fn asks() -> [u64; 31] {
     crate::ab::take(&ASKS, &ASKS_TAKEN)
 }
 
 /// [`ASKS`] since the start.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn ask_totals() -> [u64; 30] {
+pub(crate) fn ask_totals() -> [u64; 31] {
     crate::ab::load(&ASKS)
 }
 
@@ -3479,6 +3528,13 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             g.absent.insert(block);
             if known_holes() && placeholder(block) {
                 g.held.insert(block);
+                // Note 0016 CA103: of the holes the walk will now leave
+                // alone, how many the hook's own word named — the payoff
+                // population, read beside ASKS[9]/[26] in a counters window.
+                #[cfg(feature = "diagnostics")]
+                if hook_named(block) {
+                    tally(30, 1);
+                }
             }
         }
     }
@@ -4390,6 +4446,14 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     let mut g = guards();
     let first = at / BLOCK;
+    // (Gone back to the kernel's: our reservations' names go with it, even
+    // where nothing was noted to forget; a reservation made again is named
+    // again.)
+    if len != 0 {
+        for block in PLACEHOLDERS.set_in(first, at.saturating_add(len).div_ceil(BLOCK)) {
+            PLACEHOLDERS.clear(block);
+        }
+    }
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
@@ -4477,6 +4541,11 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     let aliased: Vec<usize> = g.aliased.range(range).collect();
     for block in aliased {
         g.aliased.remove(block);
+    }
+    // (What the runtime is changing or taking away stops being a hole of
+    // ours: the hook names it again only where it puts a placeholder back.)
+    for block in PLACEHOLDERS.set_in(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK)) {
+        PLACEHOLDERS.clear(block);
     }
     g
 }
@@ -5099,6 +5168,228 @@ mod tests {
         // views and the placeholder stay, as they do in the tests above: this
         // process is leaving anyway.
         title_memory_unmapping(p, BLOCKS * BLOCK);
+        // SAFETY: views of our own.
+        unsafe {
+            for (from, _) in VIEWS {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: (p + from * BLOCK) as *mut _ });
+            }
+        }
+    }
+
+    /// Note 0016 CA103's payoff pin (lever N4): holes of reservations our own
+    /// hook made are named by the hook's word ([`title_memory_placeholder`]),
+    /// which is the answer the kernel's class 7 will not give under Wine — so
+    /// a refresh asks about them once, by the fallback, and never again. The
+    /// shape is [`a_refresh_asks_about_a_hole_once_a_pass_and_about_a_clean_run_not_at_all`]'s
+    /// with the hook's word added: without it every pass re-asks the two holes
+    /// and this fails. The child runs alone; the rotation's warning must stay
+    /// silent there — the one hook-made hole filled with nobody telling would
+    /// convict the hook's word itself (the A2 axis).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_hook_names_its_own_holes_and_they_are_asked_about_once() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::tests::the_ask_budget_of_hook_named_holes",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("the hook's ask budget's child starts");
+        let (log, err) = (
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(log.contains("hook ask budget"), "the child asked about nothing:\n{log}\n{err}");
+        assert!(
+            !err.contains("filled with nobody telling"),
+            "the rotation convicted a hole of the hook's own word of a fill with nobody telling:\n{log}\n{err}"
+        );
+        for line in log.lines().filter(|l| l.contains("hook ask budget")) {
+            println!("{line}");
+        }
+        assert!(out.status.success(), "the hook's ask budget moved:\n{log}\n{err}");
+    }
+
+    /// The child of [`the_hook_names_its_own_holes_and_they_are_asked_about_once`],
+    /// alone in its process so that `ASKS` counts only its own asking. The
+    /// same eight blocks, two holes and three views — but the placeholder is
+    /// named by the hook as [`crate::modules::xmem`] names its reservations
+    /// ([`title_memory_placeholder`]), and the kernel is asked nothing that
+    /// the hook can answer: the first refresh pays for the two hole runs once
+    /// ([`title_memory_placeholder`]'s blocks seated `held` by the fallback),
+    /// three passes ask nothing, the rotation looks at at most a hundredth of
+    /// the held holes and forgets none of the hook's, and where the runtime
+    /// says memory came the name goes and the asking comes back.
+    #[cfg(feature = "diagnostics")]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: bash fork/dev/rusttest.sh leonida-gpu the_ask_budget_of_hook_named_holes"]
+    #[test]
+    fn the_ask_budget_of_hook_named_holes() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+            PAGE_NOACCESS, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc2, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const BLOCKS: usize = 8;
+        // Blocks 2 and 6 stay holes: two runs of them, not eight blocks.
+        const VIEWS: [(usize, usize); 3] = [(0, 2), (3, 6), (7, BLOCKS)];
+        let asked = |what: usize| ASKS[what].load(Relaxed);
+        // SAFETY (all of it): address space of our own, made the way
+        // `crate::modules::xmem` makes it: a placeholder, split at the holes,
+        // with a section of our own mapped in place of each run.
+        let p = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                BLOCKS * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            for hole in [2, 6] {
+                assert_ne!(
+                    VirtualFree(
+                        (p + hole * BLOCK) as *mut _,
+                        BLOCK,
+                        MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER
+                    ),
+                    0
+                );
+            }
+            for (from, to) in VIEWS {
+                let section = CreateFileMappingW(
+                    -1isize as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    ((to - from) * BLOCK) as u32,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let got = MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (p + from * BLOCK) as *const _,
+                    0,
+                    (to - from) * BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0
+                );
+                assert_eq!(got.Value as usize, p + from * BLOCK);
+            }
+            p
+        };
+        // The hook's word, said as the reservation was made: the whole of it,
+        // holes and views alike — the notices of `title_memory_remapped` and
+        // friends unname the blocks that came to have pages, exactly as
+        // `crate::modules::xmem`'s views do live.
+        title_memory_placeholder(p, BLOCKS * BLOCK);
+        let (b2, b6) = (p / BLOCK + 2, p / BLOCK + 6);
+        // The hook names both holes whatever the kernel says; the kernel's
+        // word is asked on its own here (registry-blind) so this child cannot
+        // fulfil its own probe.
+        let named_hook = u64::from(hook_named(b2) && hook_named(b6));
+        let named_kernel = u64::from(kernel_placeholder(b2) && kernel_placeholder(b6));
+        assert_eq!(named_hook, 1, "the hook did not name its own reservation");
+        println!(
+            "hook ask budget: the hook names the two holes, the kernel {} them, so a refresh asks about them once and never again",
+            if named_kernel == 1 { "names" } else { "does not name" }
+        );
+        // The first refresh still pays once per hole run (the site law of CA102:
+        // a range's first touch is the fallback's), and seats the holes held.
+        let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
+        let (walk0, fall0, named0) = (asked(26), asked(27), asked(30));
+        let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
+        assert_eq!(
+            written,
+            (p / BLOCK..p / BLOCK + BLOCKS).collect::<Vec<_>>(),
+            "the first refresh reports the whole range to its caller, holes and all"
+        );
+        assert_eq!(
+            (asked(13) - range0, asked(9) - hole0, asked(14) - end0, asked(3) - bits0),
+            (1, 2, 2, 0),
+            "the first refresh: one question about the range, one about each hole run"
+        );
+        assert_eq!(
+            (asked(26) - walk0, asked(27) - fall0),
+            (0, 2),
+            "R-N4a: a range the guards do not know yet is asked about by the protection fallback"
+        );
+        assert_eq!(asked(30) - named0, 2, "the two hole blocks were seated by the hook's word");
+        {
+            let g = guards();
+            assert!(
+                [b2, b6].iter().all(|b| g.absent.contains(*b) && g.held.contains(*b)),
+                "a hole the hook named was not held"
+            );
+        }
+        // Never again: the guards' walk leaves the held blocks alone, whatever
+        // the kernel would have said. Without the hook's word this is where
+        // the child turns red: `again` would be two questions a pass.
+        for pass in 1..=3 {
+            let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
+            let (walk0, fall0) = (asked(26), asked(27));
+            assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(Vec::new()), "refresh {pass} found work");
+            assert_eq!(
+                (asked(13) - range0, asked(9) - hole0, asked(14) - end0, asked(3) - bits0),
+                (0, 0, 0, 0),
+                "refresh {pass} over a hole the hook itself named"
+            );
+            assert_eq!(
+                (asked(26) - walk0, asked(27) - fall0),
+                (0, 0),
+                "R-N4a payoff: a hole named by the hook is asked about never again"
+            );
+        }
+        // The rotation: at most a hundredth of the held holes looked at, and
+        // none of the hook's forgotten — under Wine the kernel still says the
+        // holes are holes, and the warning stays silent (the parent reads it).
+        let (end0, held) = (asked(14), guards().held.len());
+        look_at_holes();
+        let looked = asked(14) - end0;
+        assert!(looked <= (held / 100 + 1) as u64, "the rotation looked at {looked} of {held} held holes");
+        {
+            let g = guards();
+            assert!(
+                g.held.contains(b2) && g.held.contains(b6),
+                "the rotation forgot a hole of the hook's own word"
+            );
+        }
+        // Where the runtime says memory came, the name goes: block 2 is asked
+        // about again from the next refresh, block 6 never.
+        title_memory_allocated(p + 2 * BLOCK, BLOCK);
+        assert!(!hook_named(b2), "the runtime's word did not unname the hook's block");
+        for pass in 4..=5 {
+            let (hole0, end0) = (asked(9), asked(14));
+            let (walk0, fall0) = (asked(26), asked(27));
+            guard(p, p + BLOCKS * BLOCK);
+            assert_eq!(
+                (asked(9) - hole0, asked(14) - end0),
+                (1, 1),
+                "refresh {pass}: the unnamed hole is asked about, the hook's named one is not"
+            );
+            assert_eq!(
+                (asked(26) - walk0, asked(27) - fall0),
+                (1, 0),
+                "refresh {pass}: the re-ask of the unnamed hole came from the guards' walk, never the fallback"
+            );
+        }
+        // The runtime's word before memory goes (the guards forget it). The
+        // views and the placeholder stay, as they do in the tests above: this
+        // process is leaving anyway.
+        title_memory_unmapping(p, BLOCKS * BLOCK);
+        assert!(
+            !hook_named(b6) && !hook_named(p / BLOCK),
+            "unmapping left the hook's name over its whole reservation"
+        );
         // SAFETY: views of our own.
         unsafe {
             for (from, _) in VIEWS {

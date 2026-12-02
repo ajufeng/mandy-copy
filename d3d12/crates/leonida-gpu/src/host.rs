@@ -11387,7 +11387,8 @@ fn split_line(frames: f64) {
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes ({:.0} by the guards' walk in {:.1} ms, \
-         {:.0} by the protection fallback in {:.1} ms); view ranges: {:.0} answered by their \
+         {:.0} by the protection fallback in {:.1} ms; {:.0} holes the guards were told of by our own hook); \
+         view ranges: {:.0} answered by their \
          bits, {:.0} by the guards whole, {:.0} block by block; {:.0} blocks made read-only \
          ({:.0} run protections over them, {:.0} runs of them falling back to one protection \
          a block; {:.0} protections of other views of the same pages in {:.1} ms), \
@@ -11407,6 +11408,7 @@ fn split_line(frames: f64) {
         a[28] / 1e6,
         a[27],
         a[29] / 1e6,
+        a[30],
         a[2],
         a[3],
         a[4],
