@@ -50,12 +50,10 @@
 # -Build           target\diag (the default, the build all measurements are of) or target\release
 # -DlssDir         the folder with nvngx_dlss.dll, if not nvidia-sdk\DLSS\lib\Windows_x86_64\rel
 # -StreamlineDir   the folder with sl.interposer.dll (frame generation), if not nvidia-sdk\Streamline\bin\x64
-# -NoPrecompile    start at once. By default every shader of the title is translated into the cache and the
-#                  pipelines earlier runs drew with are made before the title starts (minutes the first time
-#                  and after a change of the layer, seconds otherwise), so that the world does not come up
-#                  half drawn or stall while they are made.
-# -PrecompileAll   every pipeline the title has created in earlier runs, not only those drawn with (as foxhound's
-#                  launcher): fewer stalls in new places; an hour or more and gigabytes the first time.
+# -NoPrecompile    skip shader translation and pipeline warming before starting
+# -PrecompileUsed  translate all shaders and warm only the pipelines earlier runs drew with
+# -PrecompileAll   translate all shaders and warm every pipeline recorded in earlier runs (the default).
+#                  The first full warm-up can take an hour or more and use gigabytes of driver cache.
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM, which needs resizable BAR (by default
@@ -101,7 +99,8 @@ param(
     # own (scripts\play-d3d12.ps1's Series X default): they win over the F1 menu's saved values. Unset: this start's.
     [string[]]$Typed,
     # Set by the F1 menu's SAVE AND RESTART: the switches are the last start's again, so the menu's values win.
-    [switch]$MenuRestart
+    [switch]$MenuRestart,
+    [switch]$PrecompileUsed
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
@@ -731,10 +730,12 @@ $settings.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
+$precompileUsedOnly = if ($PSBoundParameters.ContainsKey('PrecompileAll')) { -not $PrecompileAll } else { $PrecompileUsed }
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'HardwareRT', 'FsrFrameGen', 'NoPrecompile', 'PrecompileAll', 'Log', 'Capture', 'Fullscreen') {
+foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'HardwareRT', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
+if ($precompileUsedOnly) { $again += '-PrecompileUsed' }
 foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
@@ -878,8 +879,7 @@ if (-not $env:LEONIDA_CACHE_DIR -and -not ((Test-Path $toml) -and (Select-String
 # Leonida: shaders and pipelines are made before the title starts, not while it plays (as Hookshot's release
 # builds do). Every shader of the title's shader archive is translated into the cache with the settings of this
 # start: once per change of the translator or of a setting a translation depends on; a later start finds them all
-# there. Then the host pipelines earlier runs drew with are made in processes of their own, so that the driver's
-# cache on disk has them: after a change of the layer or of the driver, and for places first seen in the last run.
+# there. Then the recorded host pipelines are made in processes of their own to populate the driver's disk cache.
 if (-not $NoPrecompile) {
     $archive = Join-Path (Split-Path $Exe) 'shaders.rpf'
     $from = if (Test-Path $archive) { $archive } else { Split-Path $Exe }
@@ -892,7 +892,6 @@ if (-not $NoPrecompile) {
         Write-Host 'Precompiling shaders (minutes the first time, seconds after; -NoPrecompile skips it) ...'
         & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate' } |
             ForEach-Object { Write-Host "  $_" }
-        Write-Host 'Precompiling the pipelines earlier runs drew with ...'
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each
         # (4 GB unless raised). A full one keeps nothing new: every start then compiles in the game again, at a
         # frame every few seconds and with draws missing (2026-11-27, twice in a day of translator changes).
@@ -913,16 +912,15 @@ if (-not $NoPrecompile) {
         }
         $pipelineDir = if ($cacheRoot) { Join-Path $cacheRoot 'pipelines' } else { $null }
         $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
-        # Leonida: -PrecompileAll makes every pipeline the title has created in any earlier run
-        # (known-pipelines.bin), as foxhound's launcher does, not only those drawn with: places and effects not yet
-        # drawn in then find theirs in the driver's cache instead of compiling while the game waits. Those never drawn
-        # with go into the driver's cache only, not the pipeline library (warm.rs). Some 88,000 against 4,000: an hour
-        # or more the first time, and more than the driver's default 4 GB cache (the warning below).
+        # Pipelines recorded in known-pipelines.bin that have yet to be drawn go into the driver's cache only.
         $warmArgs = @('warm')
-        if (-not $PrecompileAll) { $warmArgs += '--used' }
-        else {
-            Write-Host '  -PrecompileAll: every pipeline the title has created, into the driver''s cache. An hour or more the'
-            Write-Host '  first time; set NVIDIA''s Shader Cache Size to Unlimited, or what does not fit is compiled in the game.'
+        if ($precompileUsedOnly) {
+            $warmArgs += '--used'
+            Write-Host 'Precompiling the pipelines earlier runs drew with ...'
+        } else {
+            Write-Host 'Precompiling every pipeline recorded in earlier runs ...'
+            Write-Host '  The first full warm-up can take an hour or more. On NVIDIA, set Shader Cache Size to Unlimited.'
+            Write-Host '  Parallel compilers can use several GB of system RAM. Use -PrecompileUsed for a smaller warm-up.'
         }
         $gone = @()
         if ($dxNoted -and (Test-Path $dxNoted)) {

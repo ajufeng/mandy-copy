@@ -36,10 +36,10 @@
 # -RayTracing    the title's real ray tracing (slower; shaders build for minutes the first time)
 # -HardwareRT   a trial: the title's rays on the card's ray-tracing cores (DXR 1.1), in place of -RayTracing
 # -Capture       F9 in the game saves that frame and the pictures it drew
-# -NoPrecompile  start at once: by default every shader is translated and the pipelines earlier runs drew with are
-#                made before the title starts (minutes the first time, seconds after)
-# -PrecompileAll every pipeline the title has created in earlier runs, not only those drawn with (as foxhound):
-#                fewer stalls in new places; an hour or more and gigabytes the first time
+# -NoPrecompile  skip shader translation and pipeline warming before starting
+# -PrecompileUsed translate all shaders and warm only the pipelines earlier runs drew with
+# -PrecompileAll translate all shaders and warm every pipeline recorded in earlier runs (the default).
+#                The first full warm-up can take an hour or more and use gigabytes of driver cache.
 # -Log           the runtime's log goes to a file under %LOCALAPPDATA%\Leonida\logs
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
 # -PcGlyphs      a folder of your own pictures for the keyboard-and-mouse button prompts instead of the built-in key
@@ -80,7 +80,8 @@ param(
     [string]$PcGlyphs = '',
     # Launcher.bat: the switches of this start whose value changed since its last PLAY, comma-separated (`none`).
     # Only those count as typed for the F1 menu: the launcher passes every option at every start.
-    [string]$Chosen
+    [string]$Chosen,
+    [switch]$PrecompileUsed
 )
 
 $ErrorActionPreference = "Stop"
@@ -113,9 +114,10 @@ if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
-foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'HardwareRT', 'Capture', 'NoPrecompile', 'PrecompileAll', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
+foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'HardwareRT', 'Capture', 'NoPrecompile', 'PrecompileUsed', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }
+if ($PSBoundParameters.ContainsKey('PrecompileAll')) { $launch.PrecompileAll = $PrecompileAll }
 if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Lowest) { $launch.Lowest = $Lowest }
 if ($Adapter) { $launch.Adapter = $Adapter }
