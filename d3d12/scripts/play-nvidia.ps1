@@ -382,14 +382,20 @@ $settings = @{
     LEONIDA_SECTION_MB = '16'
 }
 # The card's own memory, from its driver's key (HardwareInformation.qwMemorySize, 64-bit; Win32_VideoController's
-# AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown.
+# AdapterRAM stops at 4 GB): with -Adapter, the largest of the cards whose name it is part of (as the runtime picks
+# them, any case), else, or if it names none, the largest adapter's; 0 when unknown. (The largest alone left a PC with
+# an 8 GB card picked beside a 16 GB one with the 16 GB card's limits, ecox982745 on #3035.)
 $vram = 0
 try {
+    $named = [uint64]0
     Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction Stop |
         ForEach-Object {
-            $q = (Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
+            $key = Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize', 'DriverDesc' -ErrorAction SilentlyContinue
+            $q = $key.'HardwareInformation.qwMemorySize'
             if ($q -and [uint64]$q -gt $vram) { $vram = [uint64]$q }
+            if ($q -and $Adapter -and "$($key.DriverDesc)" -like "*$Adapter*" -and [uint64]$q -gt $named) { $named = [uint64]$q }
         }
+    if ($named -gt 0) { $vram = $named }
 } catch { }
 # Under 6 GB of it (a 4 GB card) the limits above, measured on large cards, are more than the card has: 1536 MiB of
 # buffer copies and 3 GB of windows on a 3.2 GB budget put 5.5 GB on the card, which the system pages out

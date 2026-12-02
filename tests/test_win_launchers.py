@@ -163,21 +163,33 @@ function Get-CimInstance {
     throw "Unexpected CIM query: $ClassName"
 }
 function Get-ChildItem {
-    if ("$args" -like '*{4d36e968-e325-11ce-bfc1-08002be10318}*') { return [pscustomobject]@{ PSPath = 'fake-card' } }
+    if ("$args" -like '*{4d36e968-e325-11ce-bfc1-08002be10318}*') {
+        # One card, or with TEST_OTHER_VRAM_MB a second, larger one beside it.
+        $cards = @([pscustomobject]@{ PSPath = 'fake-card' })
+        if ($env:TEST_OTHER_VRAM_MB) { $cards += [pscustomobject]@{ PSPath = 'fake-other' } }
+        return $cards
+    }
     Microsoft.PowerShell.Management\Get-ChildItem @args
 }
 function Get-ItemProperty {
     param($Path, $Name)
-    if ($Path -eq 'fake-card') { return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$env:TEST_VRAM_MB * 1MB } }
+    if ($Path -eq 'fake-card') {
+        return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$env:TEST_VRAM_MB * 1MB; DriverDesc = 'NVIDIA GeForce RTX 5060' }
+    }
+    if ($Path -eq 'fake-other') {
+        return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$env:TEST_OTHER_VRAM_MB * 1MB; DriverDesc = 'NVIDIA GeForce RTX 4080' }
+    }
     Microsoft.PowerShell.Management\Get-ItemProperty @PSBoundParameters
 }
 $typed = @{}
 if ($env:TEST_BAR) { $typed.WindowsBarMB = [int]$env:TEST_BAR }
+if ($env:TEST_ADAPTER) { $typed.Adapter = $env:TEST_ADAPTER }
 & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoPrecompile @typed
 """
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
             env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable))
-            # (RAM MiB, VRAM MiB, typed cap, the cap set): as reported, a little under what was sold.
+            # (RAM MiB, VRAM MiB, typed cap, the cap set): as reported, a little under what was sold. With a second
+            # card of 16 GB: (RAM, VRAM, typed cap, -Adapter, the cap set) below.
             cases = [
                 (16_062, 10_240, "", "3072"),   # a 16 GB PC: its memory runs out first
                 (32_606, 10_240, "", None),     # a 32 GB PC, a 10 GB card: the card's memory is the textures'
@@ -189,11 +201,20 @@ if ($env:TEST_BAR) { $typed.WindowsBarMB = [int]$env:TEST_BAR }
                 (65_200, 16_376, "", None),     # 48 GB and more: never
                 (32_606, 10_240, "3072", "3072"),  # typed: it wins
             ]
-            for ram, vram, typed, cap in cases:
-                with self.subTest(ram=ram, vram=vram, typed=typed):
+            two_cards = [
+                (32_606, 8_188, "", "5060", None),     # the 8 GB card picked beside a 16 GB one: its own memory
+                (32_606, 8_188, "", "rtx 4080", "3072"),  # the 16 GB one picked
+                (32_606, 8_188, "", "", "3072"),       # none picked: the largest, as the runtime's own pick
+                (32_606, 8_188, "", "9999", "3072"),   # a name that is none of them: the largest
+            ]
+            runs = [(ram, vram, typed, "", cap, "") for ram, vram, typed, cap in cases]
+            runs += [(ram, vram, typed, adapter, cap, "16376") for ram, vram, typed, adapter, cap in two_cards]
+            for ram, vram, typed, adapter, cap, other in runs:
+                with self.subTest(ram=ram, vram=vram, typed=typed, adapter=adapter, other=other):
                     result = subprocess.run(
                         [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
-                        env={**env, "TEST_RAM_MB": str(ram), "TEST_VRAM_MB": str(vram), "TEST_BAR": typed},
+                        env={**env, "TEST_RAM_MB": str(ram), "TEST_VRAM_MB": str(vram), "TEST_BAR": typed,
+                             "TEST_ADAPTER": adapter, "TEST_OTHER_VRAM_MB": other},
                         check=True,
                         capture_output=True,
                         encoding="utf-8",
@@ -207,7 +228,9 @@ if ($env:TEST_BAR) { $typed.WindowsBarMB = [int]$env:TEST_BAR }
                         result.stdout.count(text)
                         for text in ("title memory windows in the card's memory", "title memory windows stay in the PC's")
                     )
-                    self.assertEqual(said, 0 if typed or ram >= 48_000 or vram < 6_144 else 1, result.stdout)
+                    # (Every card picked in the two-card runs has 8 GB or more.)
+                    small = not other and vram < 6_144
+                    self.assertEqual(said, 0 if typed or ram >= 48_000 or small else 1, result.stdout)
 
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")
