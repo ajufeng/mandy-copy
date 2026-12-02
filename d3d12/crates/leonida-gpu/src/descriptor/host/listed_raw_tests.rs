@@ -27,7 +27,10 @@ void main() {
 fn listed_off_alignment_raw_twin_readback() {
     const SIZE: u64 = 4096;
     const POISON: u32 = 0xfeed_face;
-    let host = host().expect("an active D3D12 device");
+    let Some(host) = host() else {
+        println!("no D3D12 device here: the probe does not apply");
+        return;
+    };
     let heap = HostHeap::new(false, 4).expect("a host view heap");
     let first = heap.dynamic(6).expect("six visible descriptor slots");
     // The `ignore` above says it needs a host that makes raw twins; a host
