@@ -382,9 +382,11 @@ $settings = @{
     LEONIDA_SECTION_MB = '16'
 }
 # The card's own memory, from its driver's key (HardwareInformation.qwMemorySize, 64-bit; Win32_VideoController's
-# AdapterRAM stops at 4 GB): with -Adapter, the largest of the cards whose name it is part of (as the runtime picks
-# them, any case), else, or if it names none, the largest adapter's; 0 when unknown. (The largest alone left a PC with
-# an 8 GB card picked beside a 16 GB one with the 16 GB card's limits, ecox982745 on #3035.)
+# AdapterRAM stops at 4 GB): with -Adapter, the card whose name it is part of (as the runtime matches it, any case);
+# if it is part of several, the smallest of them: the runtime takes the first in Windows' order, which the driver keys
+# do not tell, and the smallest is the one the rules below must not miss (merzleckeier on #3035). Else, or if it names
+# none, the largest adapter's; 0 when unknown. (The largest alone left a PC with an 8 GB card picked beside a 16 GB
+# one with the 16 GB card's limits, ecox982745 on #3035.)
 $vram = 0
 try {
     $named = [uint64]0
@@ -397,7 +399,7 @@ try {
             # (Plain text, as the runtime's: no wildcards. `#N`, the runtime's N-th card, has no place here:
             # the driver keys are not in its order, so it gets the largest.)
             if ($q -and $want -and "$($key.DriverDesc)".IndexOf($want, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
-                [uint64]$q -gt $named) { $named = [uint64]$q }
+                ($named -eq 0 -or [uint64]$q -lt $named)) { $named = [uint64]$q }
         }
     if ($named -gt 0) { $vram = $named }
 } catch { }

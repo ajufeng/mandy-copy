@@ -204,6 +204,7 @@ if ($env:TEST_ADAPTER) { $typed.Adapter = $env:TEST_ADAPTER }
             two_cards = [
                 (32_606, 8_188, "", "5060", None),     # the 8 GB card picked beside a 16 GB one: its own memory
                 (32_606, 8_188, "", "rtx 4080", "3072"),  # the 16 GB one picked
+                (32_606, 8_188, "", "nvidia", None),   # part of both names: the smaller card, which the rule protects
                 (32_606, 8_188, "", "", "3072"),       # none picked: the largest, as the runtime's own pick
                 (32_606, 8_188, "", "9999", "3072"),   # a name that is none of them: the largest
                 (32_606, 8_188, "", "[x", "3072"),     # not a pattern: matches none, no error
