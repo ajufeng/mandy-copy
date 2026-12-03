@@ -6,6 +6,7 @@ or unimportable file always makes it exit 1 with that file named, in parallel an
 import contextlib
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -556,6 +557,61 @@ class RunnerTest(unittest.TestCase):
             self.assertIn("interrupted", stderr)
             self.assertNotIn("5 files,", stdout)
             self.assertEqual(len(os.listdir(marker_dir)), 2)
+
+
+class ShardTest(unittest.TestCase):
+    """--shard K/N: the N slices cover the suite exactly once, whole packages stay together, bad specs are refused."""
+
+    FILES = {"helper.py": "X = 1\n", **{f"test_{n}.py": PASS + "#" * (50 * i) for i, n in enumerate("abcdefg")},
+             "pkg/__init__.py": "", "pkg/test_inner.py": PASS.replace("import helper\n", "").replace(
+                 "helper.X, 1", "1, 1")}
+
+    def test_slices_cover_every_module_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite(tmp, self.FILES)
+            everything = r.test_modules(tmp)
+            for count in (1, 2, 3, 4):
+                slices = [r.shard_modules(tmp, everything, k, count) for k in range(count)]
+                self.assertEqual(sorted(sum(slices, [])), sorted(everything), count)
+                self.assertTrue(all(slices), count)
+
+    def test_a_package_is_never_split(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite(tmp, self.FILES)
+            everything = r.test_modules(tmp)
+            homes = {k for k in range(3) for m in r.shard_modules(tmp, everything, k, 3) if m.startswith("pkg.")}
+            self.assertEqual(len(homes), 1)
+
+    def test_the_shards_of_a_cli_run_add_up_to_the_whole_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite(tmp, self.FILES)
+            whole = cli(tmp, "-j", "2")
+            self.assertEqual(whole.returncode, 0, whole.stdout + whole.stderr)
+            self.assertIn("9 files, 16 tests, 0 files failed", whole.stdout)
+            files = tests = 0
+            for k in range(3):
+                part = cli(tmp, "-j", "2", "--shard", f"{k}/3")
+                self.assertEqual(part.returncode, 0, part.stdout + part.stderr)
+                m = re.search(r"^(\d+) files, (\d+) tests, 0 files failed", part.stdout, re.M)
+                self.assertTrue(m, part.stdout)
+                files, tests = files + int(m.group(1)), tests + int(m.group(2))
+            self.assertEqual((files, tests), (9, 16))
+
+    def test_a_failing_file_fails_only_its_own_shard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite(tmp, {"helper.py": "X = 1\n", "test_pass.py": PASS, "test_fail.py": FAIL + "#" * 500})
+            codes = [cli(tmp, "-j", "2", "--shard", f"{k}/2").returncode for k in range(2)]
+            self.assertEqual(sorted(codes), [0, 1])
+
+    def test_bad_specs_and_serial_shards_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            suite(tmp, self.FILES)
+            for spec in ("3/3", "-1/3", "0/0", "a/b", "1"):
+                with self.subTest(spec=spec):
+                    self.assertEqual(cli(tmp, "-j", "2", f"--shard={spec}").returncode, 2)
+            serial = cli(tmp, "-j", "1", "--shard", "0/2")
+            self.assertEqual(serial.returncode, 2)
+            self.assertIn("--shard needs -j", serial.stderr)
 
 
 if __name__ == "__main__":

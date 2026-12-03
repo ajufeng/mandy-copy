@@ -5,6 +5,7 @@ r"""Run the translator regression suite (tests/semantic) one process per test fi
     python -I scripts/run_semantic_tests.py tests/semantic -j 4     # four at a time
     python -I scripts/run_semantic_tests.py tests/semantic -v       # also print the output of the files that pass
     python -I scripts/run_semantic_tests.py tests/semantic --timeout 300  # optional subprocess time limit
+    python -I scripts/run_semantic_tests.py tests/semantic --shard 1/4  # the second of four CI slices
 
 `-p` / `--pattern` selects test filenames using unittest discover's glob syntax (default `test*.py`). Quote the
 pattern so the shell does not expand it. Only Python module filenames are selected, including inside packages;
@@ -14,6 +15,11 @@ error in serial and parallel runs.
 
 It runs the files `python -m unittest discover -s tests/semantic` finds (`test*.py` by default, and packages below it), each in its own process from that folder, so a file sees the same import path as under discover. A package's
 `load_tests` hook receives the discovery pattern and controls which tests run in that package's worker.
+
+`--shard K/N` (0-based K, parallel runs only) keeps one slice of the files so N CI jobs cover the suite exactly once
+between them. The unit of a slice is a top-level module or a whole top-level package (a package's initializer decides
+whether its modules run on their own, so they cannot be split). Units go to the lightest slice, largest file size
+first, so the slices come out about even and the assignment depends only on the file names and sizes.
 
 The files can run side by side because each one writes only into its own temporary folder; a new test must do the same. With -j 1,
 or on a single core, it runs that discover command itself. Prints the output of every failing file, headed by its
@@ -210,6 +216,31 @@ def test_modules(directory, pattern="test*.py"):
     return names
 
 
+def shard_spec(value):
+    try:
+        index, count = (int(part) for part in value.split("/"))
+    except ValueError:
+        raise argparse.ArgumentTypeError("shard must be K/N, two integers") from None
+    if count < 1 or not 0 <= index < count:
+        raise argparse.ArgumentTypeError("shard must be K/N with 0 <= K < N")
+    return index, count
+
+
+def shard_modules(directory, modules, index, count):
+    """The modules of slice `index` of `count`: whole top-level units, largest first onto the lightest slice."""
+    units = {}
+    for module in modules:
+        units.setdefault(module.split(".")[0], []).append(module)
+    weight = {top: sum(os.path.getsize(module_path(directory, m)) for m in mods) for top, mods in units.items()}
+    loads, chosen = [0] * count, set()
+    for top in sorted(units, key=lambda t: (-weight[t], t)):
+        slot = loads.index(min(loads))
+        loads[slot] += weight[top]
+        if slot == index:
+            chosen.update(units[top])
+    return [m for m in modules if m in chosen]
+
+
 def positive_seconds(value):
     seconds = float(value)
     if not math.isfinite(seconds) or not 0 < seconds <= MAX_TIMEOUT_SECONDS:
@@ -336,12 +367,22 @@ def main(argv=None):
     ap.add_argument("--timeout", type=positive_seconds, default=None, metavar="SECONDS",
                     help=f"positive finite time limit up to {MAX_TIMEOUT_SECONDS} seconds (24 hours) per module "
                          "subprocess, or for the whole discover subprocess with -j 1 (default: no limit)")
+    ap.add_argument("--shard", type=shard_spec, default=(0, 1), metavar="K/N",
+                    help="run only slice K of N (default: 0/1, all); needs -j greater than 1 when N is above 1")
     a = ap.parse_args(argv)
     directory = os.path.abspath(a.directory)
     modules = test_modules(directory, a.pattern)
     if not modules:
         print(f"no {a.pattern} files in {directory}")
         return 1
+    index, count = a.shard
+    if count > 1:
+        if a.jobs <= 1:
+            ap.error("--shard needs -j greater than 1 (-j 1 runs unittest discover itself)")
+        modules = shard_modules(directory, modules, index, count)
+        if not modules:
+            print(f"shard {index}/{count} of {directory} holds no files")
+            return 1
     if a.jobs <= 1:
         return run_discover(directory, a.pattern, a.verbose, a.timeout)
     # Largest files first: they tend to run longest, and one started last would set the wall time alone.
