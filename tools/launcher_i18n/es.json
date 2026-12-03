@@ -330,7 +330,7 @@
   "The shader cache is already empty.": "La caché de shaders ya está vacía.",
   "The shader cache could not be deleted: {error}": "No se pudo borrar la caché de shaders: {error}",
   "Shader cache deleted. The next start makes it again, which takes a while.": "Caché de shaders borrada. El próximo inicio la vuelve a crear, lo que tarda un rato.",
-  "This deletes {path} ({size}): the shaders and pipelines made so far. The next start makes them again, which takes a while (longer with Precompile every pipeline).\n\nYour saves are not touched.\n\nContinue?": "Esto borra {path} ({size}): los shaders y pipelines ya hechos. El próximo inicio los vuelve a crear, lo que tarda un rato (más con «Precompilar todas las pipelines»).\n\nTus partidas no se tocan.\n\n¿Continuar?",
+  "This deletes the content of {path} ({size}): the shaders and pipelines made so far. The list of pipelines earlier runs created is kept, so the next start makes them again, which takes a while (longer with Precompile every pipeline).\n\nYour saves are not touched.\n\nContinue?": "Esto borra el contenido de {path} ({size}): los shaders y pipelines ya hechos. La lista de pipelines que crearon los inicios anteriores se conserva, así que el próximo inicio los vuelve a crear, lo que tarda un rato (más con «Precompilar todas las pipelines»).\n\nTus partidas no se tocan.\n\n¿Continuar?",
   "A bind replaces every default of its key there: R set to Nothing frees R. F1, F3, F4, F8, F9, Alt and Caps Lock are the runtime's own.": "Un atajo sustituye todas las funciones por defecto de su tecla ahí: R en Nada libera R. F1, F3, F4, F8, F9, Alt y Bloq Mayús son del runtime.",
   "Add bind": "Añadir atajo",
   "Both": "Ambos",

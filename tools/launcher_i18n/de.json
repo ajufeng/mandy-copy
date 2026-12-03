@@ -330,7 +330,7 @@
   "The shader cache is already empty.": "Der Shader-Cache ist schon leer.",
   "The shader cache could not be deleted: {error}": "Der Shader-Cache konnte nicht gelöscht werden: {error}",
   "Shader cache deleted. The next start makes it again, which takes a while.": "Shader-Cache gelöscht. Der nächste Start erstellt ihn neu, das dauert eine Weile.",
-  "This deletes {path} ({size}): the shaders and pipelines made so far. The next start makes them again, which takes a while (longer with Precompile every pipeline).\n\nYour saves are not touched.\n\nContinue?": "Das löscht {path} ({size}): die bisher erstellten Shader und Pipelines. Der nächste Start erstellt sie neu, das dauert eine Weile (länger mit „Jede Pipeline vorkompilieren“).\n\nDeine Spielstände bleiben unberührt.\n\nFortfahren?",
+  "This deletes the content of {path} ({size}): the shaders and pipelines made so far. The list of pipelines earlier runs created is kept, so the next start makes them again, which takes a while (longer with Precompile every pipeline).\n\nYour saves are not touched.\n\nContinue?": "Das löscht den Inhalt von {path} ({size}): die bisher erstellten Shader und Pipelines. Die Liste der Pipelines, die frühere Starts angelegt haben, bleibt erhalten, damit der nächste Start sie neu erstellt; das dauert eine Weile (länger mit „Jede Pipeline vorkompilieren“).\n\nDeine Spielstände bleiben unberührt.\n\nFortfahren?",
   "A bind replaces every default of its key there: R set to Nothing frees R. F1, F3, F4, F8, F9, Alt and Caps Lock are the runtime's own.": "Eine Belegung ersetzt dort alle Standardfunktionen ihrer Taste: R auf Nichts gibt R frei. F1, F3, F4, F8, F9, Alt und Feststelltaste gehören der Laufzeit.",
   "Add bind": "Belegung hinzufügen",
   "Both": "Beides",

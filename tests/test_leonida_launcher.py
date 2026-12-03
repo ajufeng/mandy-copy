@@ -651,6 +651,51 @@ class ClearShaderCacheTests(unittest.TestCase):
             self.assertTrue(done)
             self.assertIn("already empty", message)
 
+    def test_the_record_of_earlier_runs_pipelines_is_kept(self):
+        """LAUNCHER-CLEAR-CACHE-REBUILD: <cache>/pipelines holds what `leonida warm` (play-nvidia.ps1's precompile)
+        reads to know which pipelines to make. Deleted with the rest, the next start found none to make and every
+        pipeline was compiled in the game; kept, the compiled ones and the notes of what was made go, so all are
+        made again."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make(tmp)
+            pipelines = os.path.join(tmp, "cache-2", "pipelines")
+            os.makedirs(pipelines)
+            names = list(launcher.KEPT_RECORD) + ["host-pipelines.bin", "warm-done.txt", "warm-bad.txt",
+                                                  "library-done.txt", "driver-cache-files.txt"]
+            for name in names:
+                with open(os.path.join(pipelines, name), "wb") as f:
+                    f.write(b"y" * 100)
+            os.chmod(os.path.join(pipelines, "warm-done.txt"), 0o444)
+            settings = launcher.normalise({"data_dir": tmp})
+            cache = launcher.shader_cache_dir(settings, windows=True)
+            entries = launcher.shader_cache_entries(cache)
+            self.assertEqual(launcher.entries_size(entries), 2000 + 5 * 100)
+            done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+            self.assertTrue(done, message)
+            self.assertEqual(sorted(os.listdir(cache)), ["pipelines"])
+            self.assertEqual(sorted(os.listdir(pipelines)), sorted(launcher.KEPT_RECORD))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "data", "7952987A", "saves", "x", "0")))
+            # Only the record left: nothing more to clear.
+            self.assertEqual(launcher.shader_cache_entries(cache), [])
+            done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+            self.assertTrue(done)
+            self.assertIn("already empty", message)
+            self.assertEqual(sorted(os.listdir(pipelines)), sorted(launcher.KEPT_RECORD))
+
+    def test_the_kept_names_are_the_runtimes(self):
+        """KEPT_RECORD names the files leonida-gpu writes the record in and `leonida warm` reads it from."""
+        gpu = Path(launcher.REPO) / "d3d12" / "crates" / "leonida-gpu" / "src" / "pipeline"
+        known = (gpu / "known.rs").read_text(encoding="utf-8")
+        library = (gpu / "library.rs").read_text(encoding="utf-8")
+        warm = (Path(launcher.REPO) / "d3d12" / "apps" / "leonida" / "src" / "warm.rs").read_text(encoding="utf-8")
+        self.assertIn('const PIPELINES: &str = "known-pipelines.bin";', known)
+        self.assertIn('const SHADERS: &str = "known-shaders.bin";', known)
+        self.assertIn('const EARLY_FILE: &str = "early-pipelines.txt";', library)
+        self.assertIn('.with_file_name("pipelines")', warm)
+        self.assertIn('dir.join("warm-done.txt")', warm)
+        self.assertNotIn("warm-done.txt", launcher.KEPT_RECORD)
+        self.assertNotIn("host-pipelines.bin", launcher.KEPT_RECORD)
+
     def test_refused_while_the_game_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.make(tmp)

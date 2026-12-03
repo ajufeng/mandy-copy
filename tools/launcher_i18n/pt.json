@@ -330,7 +330,7 @@
   "The shader cache is already empty.": "O cache de shaders já está vazio.",
   "The shader cache could not be deleted: {error}": "Não foi possível apagar o cache de shaders: {error}",
   "Shader cache deleted. The next start makes it again, which takes a while.": "Cache de shaders apagado. O próximo início o refaz, o que leva um tempo.",
-  "This deletes {path} ({size}): the shaders and pipelines made so far. The next start makes them again, which takes a while (longer with Precompile every pipeline).\n\nYour saves are not touched.\n\nContinue?": "Isto apaga {path} ({size}): os shaders e pipelines já feitos. O próximo início os refaz, o que leva um tempo (mais com «Pré-compilar todas as pipelines»).\n\nSeus saves não são tocados.\n\nContinuar?",
+  "This deletes the content of {path} ({size}): the shaders and pipelines made so far. The list of pipelines earlier runs created is kept, so the next start makes them again, which takes a while (longer with Precompile every pipeline).\n\nYour saves are not touched.\n\nContinue?": "Isto apaga o conteúdo de {path} ({size}): os shaders e pipelines já feitos. A lista de pipelines que os inícios anteriores criaram é mantida, então o próximo início os refaz, o que leva um tempo (mais com «Pré-compilar todas as pipelines»).\n\nSeus saves não são tocados.\n\nContinuar?",
   "A bind replaces every default of its key there: R set to Nothing frees R. F1, F3, F4, F8, F9, Alt and Caps Lock are the runtime's own.": "Um atalho substitui todas as funções padrão da sua tecla ali: R em Nada libera R. F1, F3, F4, F8, F9, Alt e Caps Lock são do runtime.",
   "Add bind": "Adicionar atalho",
   "Both": "Ambos",

@@ -1858,21 +1858,77 @@ def cache_dir_problem(path: str, settings: dict, windows: bool = WINDOWS, enviro
     return None
 
 
+# What earlier runs recorded in <cache>/pipelines, which Clear shader cache keeps: every pipeline the title created
+# (leonida-gpu pipeline/known.rs, LEONIDA_PIPELINE_BOOK=1 from play-nvidia.ps1) and those it drew with (library.rs,
+# EARLY_FILE). `leonida warm` (play-nvidia.ps1's precompile) reads them to know what to make; deleted, it finds no
+# pipeline to make and every one is compiled in the game again, as the title meets it.
+KEPT_RECORD = ("known-pipelines.bin", "known-shaders.bin", "early-pipelines.txt")
+
+
+def shader_cache_entries(path: str) -> list[str]:
+    """What Clear shader cache deletes in the cache `path`: everything (translated shaders, the pipeline library, the
+    precompile's notes, the title's prepared images), the record of earlier runs' pipelines (KEPT_RECORD) excepted."""
+    found = []
+    try:
+        names = sorted(os.listdir(path))
+    except OSError:
+        return found
+    for name in names:
+        full = os.path.join(path, name)
+        if name == "pipelines" and os.path.isdir(full) and not os.path.islink(full):
+            try:
+                found += [os.path.join(full, n) for n in sorted(os.listdir(full)) if n not in KEPT_RECORD]
+            except OSError:
+                found.append(full)
+        else:
+            found.append(full)
+    return found
+
+
+def entries_size(entries: list[str]) -> int:
+    """The bytes of `entries` (files or folders; links not followed)."""
+    total = 0
+    for entry in entries:
+        if os.path.isdir(entry) and not os.path.islink(entry):
+            total += folder_size(entry)
+        else:
+            try:
+                total += os.lstat(entry).st_size
+            except OSError:
+                pass
+    return total
+
+
 def clear_shader_cache(settings: dict, running=None, windows: bool = WINDOWS) -> tuple[bool, str]:
-    """Tools > Clear shader cache: deletes the data folder's cache-2 (shader_cache_dir), nothing else, the saves in
-    <data>/data included; the next start makes it again. Refused while the game runs. (done, message)."""
+    """Tools > Clear shader cache: deletes what the data folder's cache-2 (shader_cache_dir) holds, nothing else, the
+    saves in <data>/data included, and keeps the record of the pipelines earlier runs created (KEPT_RECORD): without
+    it the next start's precompile has none to make again. Refused while the game runs. (done, message)."""
     if (running or game_running)():
         return False, t("Close the game first: its cache is in use.")
     path = shader_cache_dir(settings, windows=windows)
     problem = cache_dir_problem(path, settings, windows=windows)
     if problem:
         return False, problem
-    if not os.path.isdir(path):
+    entries = shader_cache_entries(path) if os.path.isdir(path) else []
+    if not entries:
         return True, t("The shader cache is already empty.")
     try:
-        _remove_tree(path)
+        for entry in entries:
+            if os.path.isdir(entry) and not os.path.islink(entry):
+                _remove_tree(entry)
+            else:
+                try:
+                    os.remove(entry)
+                except PermissionError:   # read-only, as some cache files are
+                    os.chmod(entry, stat.S_IWRITE)
+                    os.remove(entry)
     except OSError as exc:
         return False, t("The shader cache could not be deleted: {error}", error=exc)
+    for folder in (os.path.join(path, "pipelines"), path):   # gone when nothing was kept, as before
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
     return True, t("Shader cache deleted. The next start makes it again, which takes a while.")
 
 
@@ -4965,13 +5021,15 @@ def run_gui() -> int:
             if problem:
                 messagebox.showwarning(t("Clear shader cache"), problem)
                 return
-            if not os.path.isdir(path):
+            entries = shader_cache_entries(path) if os.path.isdir(path) else []
+            if not entries:
                 messagebox.showinfo(t("Clear shader cache"), t("The shader cache is already empty."))
                 return
             if not messagebox.askokcancel(t("Clear shader cache"), t(
-                    "This deletes {path} ({size}): the shaders and pipelines made so far. The next start makes them "
-                    "again, which takes a while (longer with Precompile every pipeline).\n\nYour saves are not "
-                    "touched.\n\nContinue?", path=path, size=size_text(folder_size(path))), icon="warning"):
+                    "This deletes the content of {path} ({size}): the shaders and pipelines made so far. The list of "
+                    "pipelines earlier runs created is kept, so the next start makes them again, which takes a while "
+                    "(longer with Precompile every pipeline).\n\nYour saves are not touched.\n\nContinue?",
+                    path=path, size=size_text(entries_size(entries))), icon="warning"):
                 return
             # The game may have been started (here or elsewhere) while the dialog was open: asked again now.
             done, message = clear_shader_cache(self.settings,
