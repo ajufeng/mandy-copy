@@ -57,26 +57,67 @@ pub(super) fn legacy_runs(runs: &[Run], batched: bool) -> &[Run] {
     if batched { runs.get(1..).unwrap_or_default() } else { runs }
 }
 
-fn batch_size<K: Eq + std::hash::Hash>(
+const INLINE_REGIONS: usize = 16;
+
+struct Batch<'a, K> {
+    dests: &'a [K],
+    to: &'a [u64],
+    sources: &'a [K],
+    from: &'a [u64],
+    sizes: &'a [u64],
+}
+
+fn valid_run((to, from, size): Run) -> bool {
+    size != 0 && to.checked_add(size).is_some() && from.checked_add(size as u64).is_some()
+}
+
+fn with_batch<K: std::marker::Copy + Eq + std::hash::Hash>(
     source: K,
     firsts: impl Iterator<Item = (K, Run)> + Clone,
-) -> Option<u32> {
-    // For small uploads the extra barrier and packing cost would buy only
-    // one or two fewer copy commands. A single heavily fragmented buffer
-    // keeps its original path without allocating batch storage.
-    let count = u32::try_from(firsts.clone().count()).ok()?;
-    if count < 4 {
-        return None;
+    submit: impl FnOnce(Batch<'_, K>) -> bool,
+) -> bool {
+    let count = firsts.clone().count();
+    // Below four, a native copy plus a flush buys only one or two calls.
+    if !(4..=u32::MAX as usize).contains(&count) {
+        return false;
     }
-    let mut seen = HashSet::with_capacity(count as usize);
-    for (dest, (offset, at, size)) in firsts {
-        if dest == source || !seen.insert(dest) || size == 0
-            || offset.checked_add(size).is_none() || at.checked_add(size as u64).is_none()
-        {
-            return None;
+    if count <= INLINE_REGIONS {
+        let mut dests = [source; INLINE_REGIONS];
+        let sources = [source; INLINE_REGIONS];
+        let mut to = [0; INLINE_REGIONS];
+        let mut from = [0; INLINE_REGIONS];
+        let mut sizes = [0; INLINE_REGIONS];
+        for (i, (dest, run)) in firsts.enumerate() {
+            if dest == source || !valid_run(run) || dests[..i].contains(&dest) {
+                return false;
+            }
+            dests[i] = dest;
+            to[i] = run.0 as u64;
+            from[i] = run.1;
+            sizes[i] = run.2 as u64;
         }
+        return submit(Batch {
+            dests: &dests[..count], to: &to[..count], sources: &sources[..count],
+            from: &from[..count], sizes: &sizes[..count],
+        });
     }
-    Some(count)
+    // Keep duplicate checks linear for large batches.
+    let mut seen = HashSet::with_capacity(count);
+    let mut dests = Vec::with_capacity(count);
+    let mut to = Vec::with_capacity(count);
+    let sources = vec![source; count];
+    let mut from = Vec::with_capacity(count);
+    let mut sizes = Vec::with_capacity(count);
+    for (dest, run) in firsts {
+        if dest == source || !valid_run(run) || !seen.insert(dest) {
+            return false;
+        }
+        dests.push(dest);
+        to.push(run.0 as u64);
+        from.push(run.1);
+        sizes.push(run.2 as u64);
+    }
+    submit(Batch { dests: &dests, to: &to, sources: &sources, from: &from, sizes: &sizes })
 }
 
 /// Records and flushes the first range for every nonempty group, or returns
@@ -90,10 +131,11 @@ pub(super) unsafe fn record<'a>(
     groups: impl Iterator<Item = (&'a ID3D12Resource, &'a [Run])> + Clone,
 ) -> bool {
     let firsts = heads(groups.map(|(dest, runs)| (dest.as_raw(), runs)));
-    let Some(count) = batch_size(source.as_raw(), firsts.clone()) else {
-        return false;
-    };
+    with_batch(source.as_raw(), firsts, |batch| unsafe { record_batch(list, batch) })
+}
 
+unsafe fn record_batch(list: &ID3D12GraphicsCommandList, batch: Batch<'_, *mut c_void>) -> bool {
+    let count = batch.dests.len() as u32;
     let mut raw = std::ptr::null_mut();
     // SAFETY: QueryInterface returns an owned List12 pointer. List7 is one
     // of its base interfaces and owns/releases that reference. Keep the exact
@@ -103,17 +145,6 @@ pub(super) unsafe fn record<'a>(
     }
     let inherited = unsafe { ID3D12GraphicsCommandList7::from_raw(raw) };
     let vtable = unsafe { &**raw.cast::<*const List12Prefix>() };
-    let mut dests = Vec::with_capacity(count as usize);
-    let mut to = Vec::with_capacity(count as usize);
-    let sources = vec![source.as_raw(); count as usize];
-    let mut from = Vec::with_capacity(count as usize);
-    let mut sizes = Vec::with_capacity(count as usize);
-    for (dest, (offset, at, size)) in firsts {
-        dests.push(dest);
-        to.push(offset as u64);
-        from.push(at);
-        sizes.push(size as u64);
-    }
     // Finish and flush the async writes before the legacy scatter/hash
     // transitions. Buffers have no layout and can now enter legacy use as
     // COMMON (Enhanced Barriers spec, Interop with legacy ResourceBarrier).
@@ -131,7 +162,9 @@ pub(super) unsafe fn record<'a>(
     // SAFETY: native capability is required by both callers; all arrays
     // have count entries and their backing storage lives through the call.
     unsafe {
-        (vtable.copy_buffer_regions)(raw, count, dests.as_ptr(), to.as_ptr(), sources.as_ptr(), from.as_ptr(), sizes.as_ptr());
+        (vtable.copy_buffer_regions)(
+            raw, count, batch.dests.as_ptr(), batch.to.as_ptr(), batch.sources.as_ptr(), batch.from.as_ptr(), batch.sizes.as_ptr(),
+        );
         inherited.Barrier(&[barrier]);
     }
     static FIRST: std::sync::Once = std::sync::Once::new();
@@ -148,16 +181,39 @@ mod tests {
         let runs = [(2, 8, 8), (5, 0, 3), (16, 7, 1)];
         let groups = [(1, &runs[..]), (2, &runs[..1]), (3, &runs[..1]), (4, &runs[..1]), (5, &[][..])];
         let firsts = heads(groups.into_iter());
-        assert_eq!(batch_size(0, firsts.clone()), Some(4));
+        assert!(with_batch(0, firsts.clone(), |batch| batch.dests == [1, 2, 3, 4]));
         assert!(firsts.clone().all(|(_, run)| run == runs[0]));
         assert_eq!(legacy_runs(&runs, true), &runs[1..]);
         assert_eq!(legacy_runs(&runs, false), &runs);
         assert!(legacy_runs(&[], true).is_empty());
-        assert_eq!(batch_size(0, heads([(1, &runs[..])].into_iter())), None);
-        assert_eq!(batch_size(1, firsts.clone()), None, "source is also a destination");
-        assert_eq!(batch_size(0, firsts.clone().chain([(2, runs[0])])), None, "duplicate destination group");
-        for bad in [(1, 0, 0), (usize::MAX, 0, 1), (0, u64::MAX, 1)] {
-            assert_eq!(batch_size(0, firsts.clone().chain([(6, bad)])), None);
+        assert!(!with_batch(0, heads([(1, &runs[..])].into_iter()), |_| panic!("too few regions")));
+    }
+
+    #[test]
+    fn upload_regions_pack_the_same_arrays_on_stack_and_heap() {
+        for count in [4, 6, INLINE_REGIONS, INLINE_REGIONS + 1, 257] {
+            let runs = (1..=count).map(|i| (i, (i * 17, (i * 9) as u64, i * 13)));
+            assert!(with_batch(0, runs.clone(), |batch| {
+                for len in [batch.dests.len(), batch.to.len(), batch.sources.len(), batch.from.len(), batch.sizes.len()] {
+                    assert_eq!(len, count);
+                }
+                for (index, (dest, (to, from, size))) in runs.enumerate() {
+                    assert_eq!((batch.dests[index], batch.to[index], batch.sources[index], batch.from[index], batch.sizes[index]),
+                               (dest, to as u64, 0, from, size as u64));
+                }
+                true
+            }));
+        }
+    }
+
+    #[test]
+    fn upload_regions_reject_invalid_small_and_large_batches_before_submission() {
+        for count in [4, INLINE_REGIONS, INLINE_REGIONS + 1] {
+            let good = (1..count).map(|dest| (dest, (0, 0, 1)));
+            for last in [(0, (0, 0, 1)), (1, (0, 0, 1)), (count, (1, 0, 0)),
+                         (count, (usize::MAX, 0, 1)), (count, (0, u64::MAX, 1))] {
+                assert!(!with_batch(0, good.clone().chain([last]), |_| panic!("invalid batch was submitted")));
+            }
         }
     }
 

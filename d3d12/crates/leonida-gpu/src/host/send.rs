@@ -257,55 +257,121 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+struct ScatterChunk<'a> {
+    source: usize,
+    ranges: &'a [(usize, usize)],
+    offset: u64,
+}
+
+/// Place the long copies first and the offset/value pairs after them. Count each chunk's
+/// words while classifying its ranges so that scheduling the workers doesn't rescan them.
+fn plan_copy<'a>(
+    source: usize,
+    ranges: &'a [(usize, usize)],
+    cursor: &mut u64,
+    work: &mut Vec<ScatterChunk<'a>>,
+) -> Copy {
+    let mut runs = Vec::new();
+    let mut words = 0usize;
+    let first_chunk = work.len();
+    for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+        let first_word = words;
+        for &(start, end) in chunk {
+            let len = end - start;
+            if short(start, len) {
+                words += len / 4;
+            } else {
+                runs.push((start, *cursor, len));
+                *cursor += (len as u64).next_multiple_of(16);
+            }
+        }
+        if words != first_word {
+            work.push(ScatterChunk { source, ranges: chunk, offset: first_word as u64 * 8 });
+        }
+    }
+    let pairs_at = *cursor;
+    for chunk in &mut work[first_chunk..] {
+        chunk.offset += pairs_at;
+    }
+    *cursor += (words as u64 * 8).next_multiple_of(16);
+    Copy { runs, pairs: (pairs_at, words as u32) }
+}
+
+#[test]
+fn upload_plan_preserves_copy_order_padding_and_scatter_offsets() {
+    let mut mixed: Vec<_> = (0..RUNS_AT_A_TIME * 3 + 1)
+        .map(|i| {
+            let start = i * 512;
+            // A whole chunk without scatter work between two mixed chunks.
+            let len = if i / RUNS_AT_A_TIME == 1 { 257 } else { [4, 256, 260, 7][i % 4] };
+            (start, start + len)
+        })
+        .collect();
+    mixed.extend([(3, 7), (0, 0)]);
+    let tail = [(12, 16), (16, 20), (27, 32)];
+    let groups: [&[(usize, usize)]; 4] = [&[], &mixed, &[], &tail];
+    let mut cursor = 0;
+    let mut work = Vec::new();
+    let mut expected_end = 0;
+    let mut expected_work = Vec::new();
+    for (source, ranges) in groups.into_iter().enumerate() {
+        let copy = plan_copy(source, ranges, &mut cursor, &mut work);
+        let mut expected_runs = Vec::new();
+        for &(start, end) in ranges {
+            let len = end - start;
+            if !short(start, len) {
+                expected_runs.push((start, expected_end, len));
+                expected_end += (len as u64).next_multiple_of(16);
+            }
+        }
+        assert_eq!(copy.runs, expected_runs);
+        let pairs_at = expected_end;
+        for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+            let words: usize = chunk.iter().filter(|&&(a, b)| short(a, b - a)).map(|&(a, b)| (b - a) / 4).sum();
+            if words != 0 {
+                expected_work.push((source, chunk, expected_end));
+                expected_end += words as u64 * 8;
+            }
+        }
+        assert_eq!(copy.pairs, (pairs_at, ((expected_end - pairs_at) / 8) as u32));
+        expected_end = expected_end.next_multiple_of(16);
+        assert_eq!(cursor, expected_end);
+    }
+    assert!(work.iter().map(|job| (job.source, job.ranges, job.offset)).eq(expected_work));
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
+    let mut work = Vec::new();
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
-            runs.push((a, at, b - a));
-            at += ((b - a) as u64).next_multiple_of(16);
-        }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+    for (shadow, ranges) in dirty {
+        copies.push(plan_copy(shadow.card_data() as usize, ranges, &mut at, &mut work));
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
-            }
-        }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+        let chunk = &work[i];
+        let mut to = (memory.data + chunk.offset as usize) as *mut [u32; 2];
+        for &(a, b) in chunk.ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
                 // ranges) and inside the memory, which has room for every
                 // pair, a piece of work's behind the last one's.
                 unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
+                    let word = ((chunk.source + offset) as *const u32).read_unaligned();
                     to.write([offset as u32, word]);
                     to = to.add(1);
                 }
