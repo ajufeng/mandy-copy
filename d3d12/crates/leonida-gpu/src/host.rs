@@ -1055,6 +1055,21 @@ fn submitting_phase(phase: u64, in_air: u64) -> String {
     }
 }
 
+/// The DXGI name of a removal reason (`GetDeviceRemovedReason`) and who it blames, whatever the
+/// language of Windows: the system's own text of an error is in the player's language (Turkish,
+/// Spanish and German reports of 0x887A0005 came with texts a triage cannot search), and the
+/// reasons differ in what they say went wrong. The values are `winerror.h`'s (`DXGI_ERROR_*`).
+pub(crate) fn removal_reason_name(code: i32) -> &'static str {
+    match code as u32 {
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED: the driver or the system took the adapter away (a driver update, a power or bus event, a driver that stopped); a timeout is DEVICE_HUNG",
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG: the card did not finish in time (a timeout) on commands that may be ill-formed",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET: the driver reset the card after a command that may be ill-formed",
+        0x887A_0020 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR: the driver met an error of its own and removed the device",
+        0x887A_0001 => "DXGI_ERROR_INVALID_CALL: the driver refused a call of ours",
+        _ => "a reason this build does not name",
+    }
+}
+
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
 pub(crate) fn log_removal_context() {
@@ -1063,6 +1078,12 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("when the host device went: {}", removal_context());
+    // What the system counted of the card's memory at that moment (best effort: the adapter may
+    // not answer once its device is gone). The reports of 0x887A0005 on 8 and 12 GB cards ask
+    // whether the card was over its budget.
+    if let Some(host) = host() {
+        host.log_video_memory("when the host device went");
+    }
     if dred_any() {
         let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
         tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
@@ -1390,7 +1411,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            text.push_str(&format!("; device removed: {e}"));
+            text.push_str(&format!("; device removed: {e} [{}]", removal_reason_name(e.code().0)));
             log_removal_context();
         }
         match host.log_messages() {
@@ -1666,6 +1687,20 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// A removal reason is told by name in every language of Windows: the five DXGI ones, and any other
+    /// code is said not to be named instead of being given the name of another.
+    #[test]
+    fn a_removal_reason_is_named() {
+        let name = |code: u32| super::removal_reason_name(code as i32);
+        assert!(name(0x887A_0005).starts_with("DXGI_ERROR_DEVICE_REMOVED"));
+        assert!(name(0x887A_0006).starts_with("DXGI_ERROR_DEVICE_HUNG"));
+        assert!(name(0x887A_0007).starts_with("DXGI_ERROR_DEVICE_RESET"));
+        assert!(name(0x887A_0020).starts_with("DXGI_ERROR_DRIVER_INTERNAL_ERROR"));
+        assert!(name(0x887A_0001).starts_with("DXGI_ERROR_INVALID_CALL"));
+        assert!(name(0x8007_000E).starts_with("a reason this build does not name"));
+        assert!(name(0).starts_with("a reason this build does not name"));
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
