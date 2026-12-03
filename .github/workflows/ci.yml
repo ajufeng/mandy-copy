@@ -188,14 +188,40 @@ jobs:
       - name: Test rpf9dump diagnostics
         run: dotnet run --project tests/Rpf9DumpDiagnostics/Rpf9DumpDiagnostics.csproj -c Release
 
-  # Consolidated Linux job: viewer streaming tests, pytest translator/numpy tests, and the Linux standard-library
-  # test loop (with SPIRV-Tools, LLVM 21, and numpy installed so spirv-val checks, numpy paths, and POSIX-only
-  # tests that skip on Windows run here).
+  # `linux-python-and-viewer` is a required status check, so it keeps its name and is the gate over the Linux shards.
+  # One job took 223 to 365 s for the standard-library loop and 56 to 92 s for pytest, plus about 40 s of installs
+  # (runs 47129160272 to 47136409982). Each shard installs the tools, runs every third pytest file and every third
+  # loop file, and shard 0 also runs the viewer streaming tests.
   linux-python-and-viewer:
+    needs: [change-scope, linux-shards]
+    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every Linux shard to pass
+        env:
+          # change-scope is skipped outside pull requests, so only the shards are judged (a skipped or cancelled
+          # shard is not a pass).
+          RESULTS: ${{ needs.linux-shards.result }}
+        run: |
+          echo "needs: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::a job linux-python-and-viewer depends on ended as $r"; exit 1; }
+          done
+
+  # The Linux test jobs, one of three slices each: viewer streaming tests (slice 0 only), pytest translator/numpy
+  # tests, and the Linux standard-library test loop (with SPIRV-Tools, LLVM 21, and numpy installed so spirv-val
+  # checks, numpy paths, and POSIX-only tests that skip on Windows run here). Every sorted test file lands in
+  # exactly one slice.
+  linux-shards:
     needs: change-scope
     if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -209,6 +235,7 @@ jobs:
         with:
           node-version: "24"
       - name: Viewer chunk streaming (synthetic, no browser or game data)
+        if: ${{ matrix.shard == 0 }}
         run: node --test tests/test_*.cjs
       - name: Install llvm-mc (LLVM 21), SPIRV-Tools and Python test dependencies
         shell: bash
@@ -230,31 +257,68 @@ jobs:
           grep -q 'amdgcn' <<< "$version_out"
       - name: Translator tests
         shell: bash
+        env:
+          # K/N: this job runs every N-th selected file; the three shards cover the list exactly once.
+          LINUX_SHARD: ${{ matrix.shard }}/3
         run: |
+          IFS=/ read -r shard_index shard_count <<< "${LINUX_SHARD:-0/1}"
           pytest_files=()
+          n=0
           while IFS= read -r t; do
             if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
-              pytest_files+=("$t")
+              entry="$t"
             elif [[ "$t" == tests/test_tex_headers.py ]]; then
-              pytest_files+=("$t::TestTextureDescriptorParsing::test_stdlib_qword_scanner_edge_cases_and_parity")
+              entry="$t::TestTextureDescriptorParsing::test_stdlib_qword_scanner_edge_cases_and_parity"
+            else
+              continue
             fi
+            if [ $((n % shard_count)) -eq "$shard_index" ]; then
+              pytest_files+=("$entry")
+            fi
+            n=$((n + 1))
           done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort)
           python -m pytest "${pytest_files[@]}" -q
       - name: Tests (standard library only, Linux)
         shell: bash
+        env:
+          # K/N: every N-th file of the sorted list; the three shards cover it exactly once.
+          LINUX_SHARD: ${{ matrix.shard }}/3
         run: |
           while IFS= read -r t; do
             if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
               continue
             fi
             printf '%s\n' "$t"
-          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8
+          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8 --shard "${LINUX_SHARD:-0/1}"
 
+  # `semantic-tests` is a required status check, so it keeps its name and is the gate over the shards below. The
+  # suite took 254 to 416 s in one job (runs 47131878072 to 47136409982), mostly the files run side by side on
+  # 4 cores; four slices now run at once.
   semantic-tests:
+    needs: [change-scope, semantic-shards]
+    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every semantic shard to pass
+        env:
+          # change-scope is skipped outside pull requests, so only the shards are judged.
+          RESULTS: ${{ needs.semantic-shards.result }}
+        run: |
+          echo "needs: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::a job semantic-tests depends on ended as $r"; exit 1; }
+          done
+
+  semantic-shards:
     needs: change-scope
     if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -276,4 +340,6 @@ jobs:
       - name: Translator semantic tests
         env:
           LEONIDA_REQUIRE_SPIRV_TOOLS: "1"
-        run: python -I scripts/run_semantic_tests.py tests/semantic -v
+          # K/N: one slice of the suite; the four shards cover it exactly once.
+          SEMANTIC_SHARD: ${{ matrix.shard }}/4
+        run: python -I scripts/run_semantic_tests.py tests/semantic -v --shard "$SEMANTIC_SHARD"

@@ -364,12 +364,60 @@ def defines_a_test(source, require_test_case=False):
     return False
 
 
-def semantic_job_text(workflow):
-    """The `semantic-tests:` job of the workflow, up to the next job."""
-    match = re.search(r"^  semantic-tests:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow, re.M | re.S)
+def job_text(workflow, name):
+    """The job called `name` in the workflow, up to the next job."""
+    match = re.search(rf"^  {re.escape(name)}:\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", workflow, re.M | re.S)
     if not match:
-        raise AssertionError("ci.yml no longer has a `semantic-tests:` job; update tests/test_ci_registration.py")
+        raise AssertionError(f"ci.yml no longer has a `{name}:` job; update tests/test_ci_registration.py")
     return match.group(1)
+
+
+def semantic_job_text(workflow):
+    """The job that runs the semantic suite: `semantic-shards` (the required `semantic-tests` check only gates it)."""
+    return job_text(workflow, "semantic-shards")
+
+
+# (shard job, environment variable holding K/N, required check that gates it, every shard job that gate waits for)
+SHARDED_JOBS = (
+    ("check-stdlib", "STDLIB_SHARD", "check", ("check-stdlib", "check-dotnet")),
+    ("linux-shards", "LINUX_SHARD", "linux-python-and-viewer", ("linux-shards",)),
+    ("semantic-shards", "SEMANTIC_SHARD", "semantic-tests", ("semantic-shards",)),
+)
+
+
+def shard_problems(workflow, job, variable, gate, gated_jobs):
+    """Why `job`'s shards and `gate` cannot be trusted, as a list: the matrix and the N in K/N must agree, and the gate
+    must keep the required check's name, wait for every job, run even when one failed, and fail on anything but success."""
+    problems = []
+    text = job_text(workflow, job)
+    matrix = re.search(r"^\s+shard:\s*\[([^\]]*)\]", text, re.M)
+    values = [v.strip() for v in matrix.group(1).split(",")] if matrix else []
+    if values != [str(i) for i in range(len(values))] or len(values) < 2:
+        problems.append(f"{job}: matrix shard must list 0..N-1 (N >= 2), found {values}")
+    spelled = re.findall(rf"^\s+{variable}:\s*\$\{{\{{\s*matrix\.shard\s*\}}\}}/(\d+)\s*$", text, re.M)
+    if not spelled:
+        problems.append(f"{job}: no `{variable}: ${{{{ matrix.shard }}}}/N`")
+    if any(int(n) != len(values) for n in spelled):
+        problems.append(f"{job}: {variable} says /{spelled} but the matrix has {len(values)} shards")
+    if re.search(r"fail-fast:\s*false", text) is None:
+        problems.append(f"{job}: fail-fast must be false, so every shard reports")
+    gate_text = job_text(workflow, gate)
+    needs = re.search(r"^    needs:\s*\[([^\]]*)\]", gate_text, re.M)
+    waited = {v.strip() for v in needs.group(1).split(",")} if needs else set()
+    if not ({"change-scope", *gated_jobs} <= waited):
+        problems.append(f"{gate}: needs {sorted(waited)}, expected change-scope and {list(gated_jobs)}")
+    gate_if = re.search(r"^    if:(.*)$", gate_text, re.M)
+    if not gate_if or "!cancelled()" not in gate_if.group(1) or "docs-only != 'true'" not in gate_if.group(1):
+        problems.append(f"{gate}: `if` must be `!cancelled() && ...docs-only != 'true'`")
+    judged = re.search(r"^\s+RESULTS:(.*)$", gate_text, re.M)
+    for name in gated_jobs:
+        if not judged or f"needs.{name}.result" not in judged.group(1):
+            problems.append(f"{gate}: RESULTS does not include needs.{name}.result")
+    if "change-scope" in (judged.group(1) if judged else ""):
+        problems.append(f"{gate}: RESULTS must not judge change-scope (skipped outside pull requests)")
+    if '[ "$r" = success ]' not in gate_text:
+        problems.append(f"{gate}: must fail on every result but success")
+    return problems
 
 
 def spirv_gated_semantic_files(root, files):
@@ -759,6 +807,50 @@ class RepositoryRegistrationTest(unittest.TestCase):
             self.assertIn("Ran 2 tests", result.stderr)
 
 
+class ShardedJobsTest(unittest.TestCase):
+    """The sharded jobs keep the required check names as gates, and N in K/N always matches the matrix."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.workflow = read(ROOT, WORKFLOW)
+
+    def test_every_sharded_job_is_consistent_with_its_gate(self):
+        for job, variable, gate, gated in SHARDED_JOBS:
+            with self.subTest(job=job):
+                self.assertEqual(shard_problems(self.workflow, job, variable, gate, gated), [])
+
+    def test_the_required_check_names_exist_as_jobs(self):
+        names = re.findall(r"^  ([A-Za-z0-9_-]+):\n", self.workflow, re.M)
+        # `no-game-data` is a job of its own workflow (tests/test_no_game_data_workflow.py).
+        for required in ("check", "change-scope", "linux-python-and-viewer", "semantic-tests"):
+            self.assertIn(required, names)
+        for _, _, gate, _ in SHARDED_JOBS:
+            self.assertIn(gate, names)
+
+    def test_a_mismatched_shard_count_is_flagged(self):
+        for job, variable, gate, gated in SHARDED_JOBS:
+            with self.subTest(job=job):
+                broken = re.sub(rf"({variable}: \$\{{\{{ matrix\.shard \}}\}}/)\d+", r"\g<1>7", self.workflow)
+                self.assertNotEqual(broken, self.workflow)
+                self.assertTrue(any("matrix has" in p for p in shard_problems(broken, job, variable, gate, gated)))
+
+    def test_a_gate_that_ignores_a_shard_result_is_flagged(self):
+        for job, variable, gate, gated in SHARDED_JOBS:
+            with self.subTest(gate=gate):
+                gate_text = job_text(self.workflow, gate)
+                broken = self.workflow.replace(gate_text, gate_text.replace(f"needs.{job}.result", "needs.change-scope.result"))
+                self.assertNotEqual(broken, self.workflow)
+                self.assertTrue(shard_problems(broken, job, variable, gate, gated))
+
+    def test_a_gate_that_stops_running_after_a_failed_shard_is_flagged(self):
+        for job, variable, gate, gated in SHARDED_JOBS:
+            with self.subTest(gate=gate):
+                gate_text = job_text(self.workflow, gate)
+                broken = self.workflow.replace(gate_text, gate_text.replace("!cancelled() && ", "", 1))
+                self.assertNotEqual(broken, self.workflow)
+                self.assertTrue(shard_problems(broken, job, variable, gate, gated))
+
+
 class StdlibLoopTest(unittest.TestCase):
     """The check job's loop runs every file and then fails, so one failure cannot hide the files after it."""
 
@@ -801,7 +893,8 @@ class StdlibLoopTest(unittest.TestCase):
             os.chmod(shim, 0o755)
             env = dict(os.environ, PYTEST_FILE_MARKERS=markers, PATH=bindir + os.pathsep + os.environ.get("PATH", ""))
             # This checks the whole loop: the job's own shard (check-stdlib sets STDLIB_SHARD) must not cut this list.
-            env.pop("STDLIB_SHARD", None)
+            for name in [n for n in env if n.endswith("_SHARD")]:
+                del env[name]
             # GitHub runs `shell: bash` as `bash --noprofile --norc -eo pipefail {0}`.
             result = subprocess.run([git_bash(), "--noprofile", "--norc", "-eo", "pipefail", "step.sh"], cwd=tmp,
                                     env=env, capture_output=True, text=True, timeout=120)
