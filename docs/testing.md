@@ -152,8 +152,11 @@ python -I scripts/red_green.py <pull request number>
   `git worktree remove --force <folder>/tree` and delete the folder, or delete the folder and run `git worktree prune`.
 - It prints the tests that go from red to green, those that pass on red and fail on green, those that fail on both
   (failing on `main` too), and those found on one side only. The verdict is one of: `red then green` (exit 0),
-  `no red`, `red does not build`, `green fails`, `red not constructible`, `green not constructible`, `no tests ran`,
-  `compiler crashed` (exit 1). `--json` prints all of it.
+  `no red`, `red does not build`, `red test run failed`, `green fails`, `red not constructible`,
+  `green not constructible`, `no tests ran`, `compiler crashed` (exit 1). `--json` prints all of it.
+- If Cargo reports that a test target failed without a result summary, the checker prints Cargo's rerun command
+  for that target (`test_run_errors` in JSON). The verdict is `red test run failed` if this happens on red, or
+  `green fails` on green.
 - A crashed compiler is not a build error: rustc or a build script ending with a Windows crash status (such as
   0xC0000005, an access violation), an internal compiler error, or a failed allocation. That side builds again once,
   and the report says so; a second crash gives `compiler crashed`. Run it again later, or on another machine.
@@ -163,7 +166,8 @@ python -I scripts/red_green.py <pull request number>
   fix. After the green side, it undoes each hunk of the pull request's code alone (Rust and Python files it changes,
   outside the tests and `#[cfg(test)]` code) and runs the tests again. A hunk is `caught` when a test that went red
   then green fails, `not caught` when they all still pass, `does not build` when those tests no longer run,
-  `compiler crashed` when the compiler crashed twice, or `does not apply` when `main` moved those lines since. Each
+  `test run failed` when a Rust test target exits before reporting results, `compiler crashed` when the compiler
+  crashed twice, or `does not apply` when `main` moved those lines since. Each
   mutation starts from the green tree, reset and cleaned, so what a test writes into the tree changes no other. It
   tries at most `--mutate-max` hunks (10) and lists the others as `not tried, past --mutate-max`
   (`mutations_skipped` in `--json`). A `not caught` hunk is code no new test looks at; it does not change the
@@ -172,7 +176,8 @@ python -I scripts/red_green.py <pull request number>
   The report lists them (`not mutated, added by the pull request`), so a fix whose code sits in a new file is not
   read as covered. When no hunk is undone, the report says why: `nothing to undo` when the pull request changes no
   Rust or Python code outside its tests (a test-only one, whose `no red` then says nothing against its test), or
-  `not run` when no test went red then green. `--json` has these in `mutations_not_run` and `added_not_mutated`.
+  `not run` when a Rust test target failed to complete on red or green, or when no test went red then green.
+  `--json` has these in `mutations_not_run` and `added_not_mutated`.
 - Each command of a mutated run (`cargo test`, one Python test file) is stopped with the processes it started after
   `--mutate-timeout` seconds (600). The hunk is then `caught by timeout` when a test was running (the undone code
   made it hang), or `timed out building` when cargo had not started a test yet, which says nothing about the tests

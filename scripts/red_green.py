@@ -401,6 +401,7 @@ def conflicts(tree: Path) -> list[str]:
 UNIT = re.compile(r"^\s*(?:Running\s.*?([\w-]+?)-[0-9a-f]{16}(?:\.exe)?\)|Doc-tests\s+(\S+))\s*$")
 CARGO_TEST = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)\b")
 CARGO_ERROR = re.compile(r"^error(?:\[E\d+\])?: ")
+CARGO_TARGET_ERROR = ("error: test failed, to rerun pass ", "error: doctest failed, to rerun pass ")
 
 
 def crates_of(tree: Path, paths: list[str]) -> list[str]:
@@ -428,38 +429,59 @@ COMPILER_CRASH = re.compile(
 def cargo_once(tree: Path, crates: list[str], cargo: str, target: Path, timeout: float | None) -> dict:
     cmd = [sys.executable, cargo] if cargo.endswith(".py") else [cargo]
     cmd += ["test", "--locked", "--no-fail-fast"] + [a for c in crates for a in ("-p", c)]
-    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    # The parser needs Cargo's target headings and uncolored diagnostics.
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target), CARGO_TERM_COLOR="never",
+               CARGO_TERM_QUIET="false", CARGO_TERM_VERBOSE="false")
     code, out = run_output(cmd, tree / "d3d12", env, timeout)
     tests, unit, error, ran = {}, "?", None, False
+    target_finished = False
+    target_error = None
+    test_run_errors = []
     for line in out.splitlines():
         m = UNIT.match(line)
         if m:
+            if target_error:
+                test_run_errors.append(target_error)
             unit, ran = m.group(1) or "doc:" + m.group(2), True
+            target_finished = False
+            target_error = None
             continue
+        if line.startswith("test result: "):
+            target_finished = True
+            target_error = None
+        elif ran and not target_finished and line.startswith(CARGO_TARGET_ERROR):
+            # Keep the error only if this target never prints a summary. Failed tests can print this text too.
+            target_error = line.removeprefix("error: ")
         m = CARGO_TEST.match(line)
         if m:
             tests[f"{unit}::{m.group(1)}"] = {"ok": "ok", "FAILED": "failed", "ignored": "ignored"}[m.group(2)]
         elif error is None and CARGO_ERROR.match(line):
             error = line.strip()
-    no_build = code is not None and code != 0 and not tests
+    if target_error:
+        test_run_errors.append(target_error)
+    if code == 0:
+        test_run_errors.clear()
+    no_build = code is not None and code != 0 and not tests and not test_run_errors
     crash = COMPILER_CRASH.search(out) if no_build else None
     # Stopped by the timeout: while building (no test binary had started) or while running the tests.
     timed_out = None if code is not None else "running" if ran else "building"
     return {"tests": tests, "no_build": (error or f"cargo exit {code}") if no_build and not crash else None,
+            "test_run_errors": test_run_errors,
             "crash": next(g for g in crash.groups() if g) if crash else None, "timed_out": timed_out}
 
 
 def cargo_tests(tree: Path, crates: list[str], cargo: str, target: Path, timeout: float | None) -> dict:
     first = cargo_once(tree, crates, cargo, target, timeout)
-    if not first["crash"]:
-        return {"tests": first["tests"], "no_build": first["no_build"], "timed_out": first["timed_out"]}
-    print(f"red_green: the compiler crashed ({first['crash']}), running again", file=sys.stderr)
+    crash = first.pop("crash")
+    if not crash:
+        return first
+    print(f"red_green: the compiler crashed ({crash}), running again", file=sys.stderr)
     again = cargo_once(tree, crates, cargo, target, timeout)
-    result = {"tests": again["tests"], "no_build": again["no_build"], "rerun_after": first["crash"],
-              "timed_out": again["timed_out"]}
-    if again["crash"]:
-        result["compiler_crashed"] = again["crash"]
-    return result
+    repeated = again.pop("crash")
+    again["rerun_after"] = crash
+    if repeated:
+        again["compiler_crashed"] = repeated
+    return again
 
 
 PY_TEST = re.compile(r"^(\w+) \(([\w.]+)\)(?:\n[^\n]*?)? \.\.\. (ok|FAIL|ERROR|skipped|expected failure|unexpected success)",
@@ -522,12 +544,14 @@ def side(tree: Path, crates: list[str], py_files: list[str], cargo: str, target:
     mutated runs), a command that runs past it is stopped and `timed_out` says when: "building" (cargo, before any
     test binary ran) or "running"."""
     py_files = [f for f in py_files if (tree / f).is_file()]
-    result = {"tests": {}, "no_build": [], "compiler_crashed": None, "rerun_after": None, "timed_out": None}
+    result = {"tests": {}, "no_build": [], "test_run_errors": [],
+              "compiler_crashed": None, "rerun_after": None, "timed_out": None}
     for part in ([cargo_tests(tree, crates, cargo, target, timeout)] if crates else []) + \
                 ([python_tests(tree, py_files, timeout)] if py_files else []):
         result["tests"].update(part["tests"])
         if part["no_build"]:
             result["no_build"].append(part["no_build"])
+        result["test_run_errors"].extend(part.get("test_run_errors", ()))
         for key in ("compiler_crashed", "rerun_after"):
             result[key] = result[key] or part.get(key)
         if part.get("timed_out") and result["timed_out"] != "running":  # a test stopped running outweighs a build
@@ -567,10 +591,12 @@ def verdict(red_why: str | None, green_why: str | None, red: dict | None, green:
     if any(s and s.get("compiler_crashed") for s in (red, green)):
         return "compiler crashed"
     green_failed = rows["regressions"] or any(r.endswith("(failed)") for r in rows["only_on_green"])
-    if green and green["no_build"] or green_failed:
+    if green and (green["no_build"] or green.get("test_run_errors")) or green_failed:
         return "green fails"
     if red_why:
         return "red not constructible"
+    if red and red.get("test_run_errors"):
+        return "red test run failed"
     if not (red and red["tests"]) and not (green and green["tests"]):
         return "no tests ran"
     if rows["red_to_green"]:
@@ -590,6 +616,8 @@ def report(r: dict) -> str:
         s = r[name]
         if s and s["no_build"]:
             out.append(f"{name} does not build: " + "; ".join(s["no_build"]))
+        if s and s.get("test_run_errors"):
+            out.extend(f"{name} test target did not complete: {error}" for error in s["test_run_errors"])
         if s and s.get("compiler_crashed"):
             out.append(f"{name}: the compiler crashed twice ({s['compiler_crashed']})")
         elif s and s.get("rerun_after"):
@@ -730,6 +758,8 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
         hunks, added, mutations = code_hunks(repo, merge_base, head), code_files(repo, merge_base, head, "A"), []
         if green is None:
             not_run = "not run: there is no green side"
+        elif green["test_run_errors"] or (red and red["test_run_errors"]):
+            not_run = "not run: a Rust test target did not complete"
         elif not hunks:
             not_run = ("nothing to undo in the files it modifies: its code changes are in files it adds" if added else
                        "nothing to undo: the diff changes no Rust or Python code outside its tests")
@@ -805,6 +835,8 @@ def mutate(tree: Path, green: str, hunks: list[tuple[str, int, str]], targets: l
             entry["result"] = "compiler crashed"
         elif any(s["tests"].get(t) == "failed" for t in targets):
             entry["result"] = "caught"
+        elif s.get("test_run_errors") and not s["timed_out"]:
+            entry["result"] = "test run failed"
         elif s["timed_out"] == "building":  # no answer: the build was too slow, or the undone code made it hang
             entry["result"] = "timed out building"
         elif s["timed_out"]:

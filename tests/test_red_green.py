@@ -82,6 +82,29 @@ def hang_stub(repo, where):
     return path
 
 
+def exiting_test_target_stub(repo, condition, doctest=False):
+    """Run the usual stub target, then let a second target fail without a result line."""
+    heading = ("   Doc-tests second" if doctest
+               else "     Running unittests src/lib.rs (target/debug/deps/second-0123456789abcdef.exe)")
+    target = "doctest" if doctest else "test"
+    flag = "--doc" if doctest else "--lib"
+    tail = f'''
+if failed:
+    print("error: test failed, to rerun pass `diagnostic printed by the test`")
+print("test result: FAILED." if failed else "test result: ok.")
+if failed:
+    print("error: test failed, to rerun pass `-p foo --lib`")
+if {condition}:
+    print({heading!r})
+    print("error: {target} failed, to rerun pass `-p second {flag}`")
+    sys.exit(101)
+'''
+    path = Path(repo.tmp.name) / "cargo_exiting_target.py"
+    path.write_text(STUB_CARGO.replace("sys.exit(101 if failed else 0)", tail + "sys.exit(101 if failed else 0)"),
+                    encoding="utf-8", newline="\n")
+    return str(path)
+
+
 class Repo:
     def crash_stub(self, mode):
         path = os.path.join(self.tmp.name, f"cargo_crash_{mode}.py")
@@ -187,6 +210,23 @@ class Sides(unittest.TestCase):
         code, r, _ = repo.run()
         self.assertEqual(r["verdict"], "green fails")
         self.assertEqual(r["rows"]["regressions"], ["foo::tests::value_is_one"])
+
+    def test_a_cargo_target_that_exits_early_cancels_the_sides_verdict(self):
+        repo = crate_repo(self)
+        repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": LIB.replace("    1\n", "    2\n")
+                             .replace("super::value(), 1", "super::value(), 2")})
+        for side, value, doctest, verdict in (("green", "2", False, "green fails"),
+                                              ("red", "1", True, "red test run failed")):
+            with self.subTest(side=side):
+                stub = exiting_test_target_stub(repo, f"fns['value'] == {value!r}", doctest)
+                code, r, _ = repo.run("--cargo", stub)
+                self.assertEqual((code, r["verdict"]), (1, verdict), r)
+                self.assertEqual(r["rows"]["red_to_green"], ["foo::tests::value_is_one"])
+                self.assertEqual(r[side]["no_build"], [])
+                self.assertEqual(len(r[side]["test_run_errors"]), 1)
+                self.assertIn("-p second", r[side]["test_run_errors"][0])
+                self.assertEqual(r["red" if side == "green" else "green"]["test_run_errors"], [])
+                self.assertIn(f"{side} test target did not complete", rg.report(r))
 
     def test_a_test_that_needs_new_code_to_build_is_said_so(self):
         repo = crate_repo(self)
@@ -416,6 +456,19 @@ class Mutation(unittest.TestCase):
         for where, result in (("test", "caught by timeout"), ("build", "timed out building")):
             _code, r, _ = repo.run("--mutate", "--mutate-timeout", "5", "--cargo", hang_stub(repo, where))
             self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught"), (17, result)], where)
+
+    def test_a_mutation_that_interrupts_another_test_target_reports_it(self):
+        repo = Repo(self)
+        repo.commit("base", {"d3d12/crates/foo/Cargo.toml": '[package]\nname = "foo"\n',
+                             "d3d12/crates/foo/src/lib.rs": self.BASE})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": self.BASE.replace("    1\n", "    2\n")
+                             .replace("    5\n", "    6\n")
+                             .replace("super::value(), 1", "super::value(), 2")})
+        stub = exiting_test_target_stub(repo, "fns['value'] == '2' and fns['spare'] == '5'")
+        code, r, _ = repo.run("--mutate", "--cargo", stub)
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught"), (17, "test run failed")])
 
     def test_a_test_stopped_running_outweighs_a_build_stopped(self):
         # Undone alone, the second hunk makes cargo hang in its build and a Python test hang while running: the hunk
