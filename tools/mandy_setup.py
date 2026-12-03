@@ -64,6 +64,27 @@ WARN = "#d9a441"
 DANGER = "#ec5a5f"
 FONT = "Segoe UI"
 FONT_BOLD = "Segoe UI Semibold"
+EDGE = "#46425a"
+PILL_W, PILL_H = 250, 60                # the launcher's PLAY pill (draw_button): 250 x 60, Segoe UI 16 bold
+WIDTH = 620                             # the window's width; its height follows what it shows
+
+
+def dark_title_bar(root) -> bool:
+    """Windows' dark title bar on a Tk window (DWMWA_USE_IMMERSIVE_DARK_MODE: 20, 19 before Windows 10 20H1).
+    The launcher does not do this yet; True when Windows took it."""
+    if not WINDOWS:
+        return False
+    try:
+        import ctypes
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        on = ctypes.c_int(1)
+        for attribute in (20, 19):
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(on), ctypes.sizeof(on)) == 0:
+                return True
+    except (OSError, AttributeError):
+        pass
+    return False
 
 
 def blend(a: str, b: str, f: float) -> str:
@@ -531,6 +552,7 @@ class Window:
         self.root.configure(bg=BG)
         self.root.resizable(False, False)
         self.scale = self.root.winfo_fpixels("1i") / 96.0
+        dark_title_bar(self.root)
         ico = os.path.join(BUNDLE, "mandy.ico")
         png = os.path.join(BUNDLE, "mandy.png") if os.path.exists(os.path.join(BUNDLE, "mandy.png")) \
             else os.path.join(REPO, "assets", "mandy.png")
@@ -551,8 +573,10 @@ class Window:
     # -- widgets in the launcher's look
 
     def label(self, parent, text, fg=TEXT, size=10, bold=False, bg=None, **kw):
-        return self.tk.Label(parent, text=text, fg=fg, bg=bg or parent["bg"], anchor="w", justify="left",
-                             font=(FONT_BOLD if bold else FONT, size), **kw)
+        kw.setdefault("anchor", "w")
+        kw.setdefault("justify", "left")
+        return self.tk.Label(parent, text=text, fg=fg, bg=bg or parent["bg"], font=(FONT_BOLD if bold else FONT, size),
+                             **kw)
 
     def secondary(self, parent, text, command):
         b = self.tk.Label(parent, text=text, bg=RAISED, fg=TEXT, font=(FONT, 9), padx=self.px(12), pady=self.px(5),
@@ -562,10 +586,12 @@ class Window:
         b.bind("<Leave>", lambda _e: b.configure(bg=RAISED))
         return b
 
-    def pill(self, parent, text, command, width=240):
-        """The launcher's PLAY pill: one-pixel vertical lines from violet to pink, cut to round ends."""
+    def pill(self, parent, text, command):
+        """The launcher's PLAY pill (draw_button): 250 x 60, one-pixel vertical lines from violet to pink cut to
+        round ends, its label in capitals after a play mark."""
         tk = self.tk
-        w, h = self.px(width), self.px(52)
+        text = "\u25b6  " + text.upper()
+        w, h = self.px(PILL_W), self.px(PILL_H)
         canvas = tk.Canvas(parent, width=w, height=h + self.px(4), bg=parent["bg"], highlightthickness=0,
                            cursor="hand2")
         lines, r = [], h / 2
@@ -578,7 +604,7 @@ class Window:
             else:
                 dy = 0
             lines.append(canvas.create_line(i, self.px(2) + dy, i, self.px(2) + h - dy))
-        canvas.create_text(w / 2, self.px(2) + h / 2, text=text, fill="#ffffff", font=(FONT_BOLD, 13))
+        canvas.create_text(w // 2, self.px(2) + h // 2, text=text, fill="#ffffff", font=(FONT, 16, "bold"))
         state = {"hover": False, "enabled": True}
 
         def paint():
@@ -602,41 +628,74 @@ class Window:
         return canvas
 
     def dot(self, parent, colour):
-        c = self.tk.Canvas(parent, width=self.px(10), height=self.px(10), bg=parent["bg"], highlightthickness=0)
-        c.item = c.create_oval(1, 1, self.px(9), self.px(9), fill=colour, outline="")
+        """The state of a row: the only place its colour shows (green done, violet now, grey waiting, red failed)."""
+        c = self.tk.Canvas(parent, width=self.px(8), height=self.px(8), bg=parent["bg"], highlightthickness=0)
+        c.item = c.create_oval(0, 0, self.px(8), self.px(8), fill=colour, outline="")
         return c
+
+    def status(self, parent, text=""):
+        """A row's state in words, one style for all: muted, right-aligned."""
+        return self.label(parent, text, fg=MUTED, size=9, anchor="e", justify="right")
 
     def panel(self, parent, title):
         tk, px = self.tk, self.px
-        outer = tk.Frame(parent, bg=LINE, padx=1, pady=1)
-        outer.pack(fill="x", pady=(0, px(14)))
-        inner = tk.Frame(outer, bg=PANEL, padx=px(16), pady=px(12))
+        # The launcher's card: PANEL with a one-pixel LINE border, square corners, 16 px inside.
+        outer = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
+        outer.pack(fill="x", pady=(0, px(16)))
+        inner = tk.Frame(outer, bg=PANEL, padx=px(16), pady=px(16))
         inner.pack(fill="x")
         self.label(inner, title, size=10, bold=True).pack(anchor="w", pady=(0, px(8)))
         return inner
+
+    def fit(self):
+        """The window's height follows what it shows (no empty band under the last line)."""
+        self.root.update_idletasks()
+        self.root.geometry("")
 
     def clear_body(self):
         for child in self.body.winfo_children():
             child.destroy()
 
-    def header(self, title: str, subtitle: str, size=(620, 640)):
+    def header(self, title: str, subtitle: str):
         tk, px = self.tk, self.px
-        self.root.geometry("%dx%d" % (px(size[0]), px(size[1])))
-        head = tk.Frame(self.root, bg=BG, padx=px(28), pady=px(22))
+        self.root.minsize(px(WIDTH), 1)
+        self.root.maxsize(px(WIDTH), 10000)
+        head = tk.Frame(self.root, bg=BG, padx=px(28), pady=px(24))
         head.pack(fill="x")
         if self.logo is not None:
-            tk.Label(head, image=self.logo, bg=BG).pack(side="left", padx=(0, px(14)))
+            # Square corners, as the launcher's cards (radius 0).
+            tk.Label(head, image=self.logo, bg=BG, bd=0).pack(side="left", padx=(0, px(16)))
         titles = tk.Frame(head, bg=BG)
         titles.pack(side="left", fill="x")
         self.label(titles, title, size=18, bold=True).pack(anchor="w")
         self.label(titles, subtitle, fg=MUTED, size=9).pack(anchor="w")
-        self.body = tk.Frame(self.root, bg=BG, padx=px(28))
-        self.body.pack(fill="both", expand=True)
+        self.body = tk.Frame(self.root, bg=BG, padx=px(28), pady=0)
+        self.body.pack(fill="both", expand=True, pady=(0, px(24)))
 
     def check(self, parent, text, variable):
-        return self.tk.Checkbutton(parent, text=text, variable=variable, bg=parent["bg"], fg=TEXT, selectcolor=PANEL2,
-                                   activebackground=parent["bg"], activeforeground=TEXT, font=(FONT, 10),
-                                   anchor="w", highlightthickness=0, bd=0)
+        """A check box drawn like the launcher's controls: a 16 px square, violet with a white tick when on."""
+        tk, px = self.tk, self.px
+        row = tk.Frame(parent, bg=parent["bg"], cursor="hand2")
+        size = px(16)
+        box = tk.Canvas(row, width=size, height=size, bg=parent["bg"], highlightthickness=0, cursor="hand2")
+        box.pack(side="left", padx=(0, px(8)))
+        label = self.label(row, text, size=10, cursor="hand2")
+        label.pack(side="left")
+
+        def draw(*_):
+            box.delete("all")
+            if variable.get():
+                box.create_rectangle(0, 0, size - 1, size - 1, fill=VIOLET, outline=VIOLET)
+                box.create_line(size * 0.22, size * 0.52, size * 0.42, size * 0.72, size * 0.78, size * 0.30,
+                                fill="#ffffff", width=max(2, px(2)), capstyle="round", joinstyle="round")
+            else:
+                box.create_rectangle(0, 0, size - 1, size - 1, fill=PANEL2, outline=EDGE)
+
+        for widget in (row, box, label):
+            widget.bind("<Button-1>", lambda _e: variable.set(not variable.get()))
+        variable.trace_add("write", draw)
+        draw()
+        return row
 
     def run(self) -> int:
         self.root.mainloop()
@@ -668,7 +727,7 @@ class SetupWindow(Window):
         row.pack(fill="x")
         self.label(row, "", fg=MUTED, size=9, textvariable=self.install_dir).pack(side="left", fill="x", expand=True)
         self.secondary(row, t("Change"), self.choose_folder).pack(side="right")
-        self.check(where, t("Desktop shortcut"), self.desktop).pack(anchor="w", pady=(px(10), 0))
+        self.check(where, t("Desktop shortcut"), self.desktop).pack(anchor="w", pady=(px(12), 0))
 
         deps = self.panel(self.body, t("What this PC needs"))
         self.label(deps, t("Mandy builds its runtime on your PC: it needs these tools once."), fg=MUTED, size=9
@@ -676,11 +735,11 @@ class SetupWindow(Window):
         for dep in DEPENDENCIES:
             have = self.found.get(dep.key)
             line = tk.Frame(deps, bg=PANEL)
-            line.pack(fill="x", pady=px(3))
-            self.dot(line, OK if have else VIOLET).pack(side="left", padx=(0, px(10)), anchor="n", pady=px(5))
+            line.pack(fill="x", pady=px(4))
+            self.dot(line, OK if have else VIOLET).pack(side="left", padx=(0, px(12)), anchor="n", pady=px(8))
             status = t("Installed") if have else t("Will be installed (about {size})", size=self.size_text(
                 dep.size_mb))
-            self.label(line, status, fg=OK if have else MUTED, size=9).pack(side="right", anchor="n")
+            self.status(line, status).pack(side="right", anchor="n", pady=(px(4), 0))
             names = tk.Frame(line, bg=PANEL)
             names.pack(side="left", fill="x", expand=True)
             self.label(names, dep.name, size=10).pack(anchor="w")
@@ -695,10 +754,11 @@ class SetupWindow(Window):
                    wraplength=px(520)).pack(anchor="w", pady=(px(8), 0))
 
         bottom = tk.Frame(self.body, bg=BG)
-        bottom.pack(fill="x", pady=(px(6), 0))
-        self.pill(bottom, "\u25b6  " + t("Install"), self.start).pack()
+        bottom.pack(fill="x", pady=(px(8), 0))
+        self.pill(bottom, t("Install"), self.start).pack()
         self.label(bottom, t("Not code-signed: if Windows warns, choose More info, then Run anyway."), fg=FAINT,
                    size=8).pack(pady=(px(8), 0))
+        self.fit()
 
     @staticmethod
     def size_text(mb: int) -> str:
@@ -724,19 +784,20 @@ class SetupWindow(Window):
         self.rows = {}
         for key, text in self.steps:
             line = tk.Frame(box, bg=PANEL)
-            line.pack(fill="x", pady=px(3))
+            line.pack(fill="x", pady=px(4))
             d = self.dot(line, FAINT)
-            d.pack(side="left", padx=(0, px(10)))
+            d.pack(side="left", padx=(0, px(12)))
             self.label(line, text, size=10).pack(side="left")
-            state = self.label(line, t("Waiting"), fg=FAINT, size=9)
+            state = self.status(line, t("Waiting"))
             state.pack(side="right")
             self.rows[key] = (d, state)
         style = self.ttk.Style(self.root)
         style.theme_use("clam")
+        # One tone: the accent on the surface step, no bevel.
         style.configure("Mandy.Horizontal.TProgressbar", troughcolor=PANEL2, background=VIOLET, bordercolor=PANEL2,
-                        lightcolor=VIOLET, darkcolor=PINK)
+                        lightcolor=VIOLET, darkcolor=VIOLET, thickness=px(8))
         self.bar = self.ttk.Progressbar(box, style="Mandy.Horizontal.TProgressbar", maximum=len(self.steps))
-        self.bar.pack(fill="x", pady=(px(12), 0))
+        self.bar.pack(fill="x", pady=(px(16), 0))
         self.detail = self.label(box, "", fg=MUTED, size=9, wraplength=px(520))
         self.detail.pack(anchor="w", pady=(px(8), 0))
         self.log_shown = tk.BooleanVar(value=False)
@@ -745,6 +806,7 @@ class SetupWindow(Window):
         self.log_toggle.bind("<Button-1>", lambda _e: self.toggle_log())
         self.log = tk.Text(self.body, height=8, bg="#110f1a", fg=MUTED, relief="flat", font=("Consolas", 8),
                            highlightthickness=1, highlightbackground=LINE, wrap="none")
+        self.fit()
         self.failed = []
         threading.Thread(target=self.work, daemon=True).start()
         self.root.after(50, self.pump)
@@ -757,6 +819,7 @@ class SetupWindow(Window):
             self.log.pack(fill="both", expand=True, pady=(self.px(4), 0))
             self.log_toggle.configure(text="\u25be " + t("Hide details"))
         self.log_shown.set(not self.log_shown.get())
+        self.fit()
 
     def post(self, kind, key="", text=""):
         self.events.put((kind, key, text))
@@ -812,23 +875,24 @@ class SetupWindow(Window):
         row = self.rows.get(key)
         if kind == "start" and row:
             row[0].itemconfigure(row[0].item, fill=VIOLET)
-            row[1].configure(text=t("Working"), fg=TEXT)
+            row[1].configure(text=t("Working"))
         elif kind == "log":
             self.log.insert("end", text + "\n")
             self.log.see("end")
         elif kind == "done" and row:
             row[0].itemconfigure(row[0].item, fill=OK)
-            row[1].configure(text=t("Done") + (" (" + text + ")" if text else ""), fg=OK)
+            row[1].configure(text=t("Done") + (" (" + text + ")" if text else ""))
             self.advance()
         elif kind == "failed" and row:
             row[0].itemconfigure(row[0].item, fill=DANGER)
-            row[1].configure(text=t("Not installed"), fg=DANGER)
+            row[1].configure(text=t("Not installed"))
             self.failed.append(text)
             self.detail.configure(text=text, fg=DANGER)
             self.advance()
         elif kind == "fatal":
             self.detail.configure(text=text, fg=DANGER)
             self.secondary(self.body, t("Close"), self.root.destroy).pack(pady=(self.px(12), 0))
+            self.fit()
         elif kind == "finished":
             self.finish()
 
@@ -845,8 +909,9 @@ class SetupWindow(Window):
             self.detail.configure(text=t("Mandy is installed."), fg=OK)
         end = self.tk.Frame(self.body, bg=BG)
         end.pack(fill="x", pady=(px(12), 0))
-        self.pill(end, "\u25b6  " + t("Launch Mandy"), self.launch).pack(side="left")
+        self.pill(end, t("Launch Mandy"), self.launch).pack(side="left")
         self.secondary(end, t("Close"), self.root.destroy).pack(side="left", padx=(px(16), 0))
+        self.fit()
 
     def launch(self):
         exe = os.path.join(self.install_dir.get(), "Mandy.exe")
@@ -868,7 +933,7 @@ class UninstallWindow(Window):
         super().__init__(t("Uninstall Mandy"), preview)
         self.install_dir = install_dir
         self.delete_data = self.tk.BooleanVar(value=False)
-        self.header(t("Uninstall Mandy"), t("Removes Mandy from this PC."), size=(620, 520))
+        self.header(t("Uninstall Mandy"), t("Removes Mandy from this PC."))
         self.show_choices()
 
     def show_choices(self):
@@ -880,18 +945,20 @@ class UninstallWindow(Window):
                                                                                                pady=(px(2), 0))
         mine = self.panel(self.body, t("Your Mandy folder"))
         self.check(mine, t("Also delete my Mandy folder (repo, settings)"), self.delete_data).pack(anchor="w")
-        self.label(mine, user_data_dir(), fg=FAINT, size=8).pack(anchor="w", padx=(px(22), 0))
-        self.label(self.body, t("Your game is never touched."), fg=OK, size=9).pack(anchor="w", pady=(0, px(14)))
+        self.label(mine, user_data_dir(), fg=FAINT, size=8).pack(anchor="w", padx=(px(24), 0), pady=(px(4), 0))
+        self.label(self.body, t("Your game is never touched."), fg=MUTED, size=9).pack(anchor="w", pady=(0, px(16)))
         buttons = tk.Frame(self.body, bg=BG)
         buttons.pack(fill="x")
-        self.pill(buttons, t("Uninstall"), self.start, width=220).pack(side="left")
+        self.pill(buttons, t("Uninstall"), self.start).pack(side="left")
         self.secondary(buttons, t("Cancel"), self.root.destroy).pack(side="left", padx=(px(16), 0))
+        self.fit()
 
     def start(self):
         self.clear_body()
         box = self.panel(self.body, t("Uninstalling"))
-        self.status = self.label(box, t("Working"), fg=TEXT, size=10)
-        self.status.pack(anchor="w")
+        self.state = self.label(box, t("Working"), fg=TEXT, size=10)
+        self.state.pack(anchor="w")
+        self.fit()
         threading.Thread(target=self.work, args=(self.delete_data.get(),), daemon=True).start()
         self.root.after(50, self.pump)
 
@@ -916,11 +983,12 @@ class UninstallWindow(Window):
             return
         px = self.px
         if left:
-            self.status.configure(text=t("Mandy is removed, but these could not be deleted:\n{paths}",
-                                         paths="\n".join(left)), fg=WARN, wraplength=px(520))
+            self.state.configure(text=t("Mandy is removed, but these could not be deleted:\n{paths}",
+                                        paths="\n".join(left)), fg=WARN, wraplength=px(520))
         else:
-            self.status.configure(text=t("Mandy is removed."), fg=OK)
-        self.pill(self.body, t("Close"), self.root.destroy, width=200).pack(anchor="w", pady=(px(4), 0))
+            self.state.configure(text=t("Mandy is removed."), fg=OK)
+        self.pill(self.body, t("Close"), self.root.destroy).pack(anchor="w")
+        self.fit()
 
 
 if __name__ == "__main__":
