@@ -1007,6 +1007,37 @@ fn write_file_replaces_hard_link_without_changing_outside_file() {
 }
 
 #[test]
+fn read_file_refuses_hard_link_to_a_file_outside_the_folder() {
+    let dir = folder(&[(
+        "a",
+        JSON,
+        r#"
+        local l = leonida.log
+        l("hard", leonida.read_file("h.txt"))
+        l("nested", leonida.read_file("sub/h2.txt"))
+        l("plain", leonida.read_file("plain.txt"))
+    "#,
+    )]);
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "SECRET").unwrap();
+    let at = dir.path().join("a");
+    std::fs::hard_link(&outside, at.join("h.txt")).unwrap();
+    std::fs::create_dir_all(at.join("sub")).unwrap();
+    std::fs::hard_link(&outside, at.join("sub/h2.txt")).unwrap();
+    std::fs::write(at.join("plain.txt"), "OK").unwrap();
+
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+
+    let log = fake.of("a");
+    assert!(log[0].starts_with("hard nil"), "{log:?}");
+    assert!(log[1].starts_with("nested nil"), "{log:?}");
+    assert_eq!(log[2], "plain OK", "{log:?}");
+    assert!(!log.iter().any(|l| l.contains("SECRET")), "{log:?}");
+}
+
+#[test]
 fn require_loads_the_mods_own_modules_once() {
     let dir = folder(&[(
         "a",

@@ -491,12 +491,44 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
 }
 
 fn read_file(root: &Path, name: &str) -> std::result::Result<Vec<u8>, String> {
+    use std::io::Read;
     let path = manifest::inside(root, name)?;
-    let meta = std::fs::metadata(&path).map_err(|e| format!("{name}: {e}"))?;
+    let mut file = std::fs::File::open(&path).map_err(|e| format!("{name}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{name}: {e}"))?;
     if !meta.is_file() || meta.len() > MAX_READ {
         return Err(format!("{name} is not a file of at most {MAX_READ} bytes"));
     }
-    std::fs::read(&path).map_err(|e| format!("{name}: {e}"))
+    // A hard link is another name for a file that may live outside the mod's
+    // folder, and `inside()` cannot see it: refuse it (`write_file` replaces it).
+    if link_count(&file).map_err(|e| format!("{name}: {e}"))? > 1 {
+        return Err(format!("{name} is a hard link and cannot be read by a mod"));
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut data)
+        .map_err(|e| format!("{name}: {e}"))?;
+    Ok(data)
+}
+
+/// How many directory entries name the file `file` is open on.
+#[cfg(unix)]
+fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+
+#[cfg(windows)]
+fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: the handle stays open for the lifetime of `file`, and `info` is
+    // a plain-data out parameter.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(u64::from(info.nNumberOfLinks))
 }
 
 fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), String> {
