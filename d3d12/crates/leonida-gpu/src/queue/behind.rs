@@ -533,7 +533,6 @@ impl Work for Job {
     fn settle(ask: &Ask) {
         match ask {
             Ask::Lists(recordings) => recordings.iter().for_each(|r| r.wait()),
-            &Ask::Alias(number) => alias_wait(number),
             _ => {}
         }
     }
@@ -575,8 +574,9 @@ impl Work for Job {
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
             &Ask::Alias(number) => {
-                // The first of its queue: what was before it is done.
-                alias_release(number);
+                // The first of its queue: what was before it is done, so this mapping (and no
+                // other) is let go.
+                alias_release(number, false);
                 ALIAS_DONE.load(Relaxed) >= number
             }
         }
@@ -875,14 +875,15 @@ pub(super) fn wake() {
 /// Page mappings to be done: their number and the work (`leonida-hle` made it, with the pages it
 /// maps already looked up).
 type AliasWork = Box<dyn FnOnce() -> bool + Send>;
-/// The mappings asked for and not done, in the title's order; whether the thread that maps is
-/// running; and the number up to which the line has let them go ([`alias_release`]).
+/// The mappings asked for and not done, in the title's order, each with whether the line let it go
+/// ([`alias_release`]); whether the thread that maps is running; and the number up to which a
+/// present forced them (a queue that stood at a wait is not kept across frames).
 struct AliasLine {
-    work: VecDeque<(u64, AliasWork)>,
+    work: VecDeque<(u64, bool, AliasWork)>,
     worker: bool,
-    released: u64,
+    forced: u64,
 }
-static ALIAS: Mutex<AliasLine> = Mutex::new(AliasLine { work: VecDeque::new(), worker: false, released: 0 });
+static ALIAS: Mutex<AliasLine> = Mutex::new(AliasLine { work: VecDeque::new(), worker: false, forced: 0 });
 static ALIAS_MORE: Condvar = Condvar::new();
 /// How many were asked for, and how many are done.
 static ALIAS_SENT: AtomicU64 = AtomicU64::new(0);
@@ -895,7 +896,8 @@ static ALIAS_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// ([`super::alias_behind`]): `work` waits for the queue's line to reach its entry, which every
 /// submission and present of the title afterwards stands behind until the mappings are done.
 /// Those before it in its queue run first, as on the console's queue: the mapping is not let go
-/// ([`alias_release`]) until its entry is the first of the queue.
+/// ([`alias_release`]) until its entry is the first of the queue. They are done in the order
+/// asked, so one that is let go stands behind older ones of other queues not let go yet.
 pub(super) fn alias_later(queue: This, work: AliasWork) {
     let number = alias_queue(work);
     LANE.push(queue as usize, [Job::Alias(number)]);
@@ -909,15 +911,20 @@ fn alias_queue(work: AliasWork) -> u64 {
         line.worker = std::thread::Builder::new().name("leonida-alias".into()).spawn(alias_worker).is_ok();
     }
     let number = ALIAS_SENT.fetch_add(1, Relaxed) + 1;
-    line.work.push_back((number, work));
+    line.work.push_back((number, false, work));
     number
 }
 
-/// Lets the mappings up to `number` go: what its queue had before it is done or not in the way.
-/// They are done in the order asked, so those of other queues asked before it go with it.
-fn alias_release(number: u64) {
+/// Lets the mapping `number` go: its queue stands at its entry, and what the queue had before it
+/// is done. With `through`, the older ones too (the line goes on regardless: a present forced it).
+/// Older ones of other queues that are not let go are not: they stand at something of their own.
+fn alias_release(number: u64, through: bool) {
     let mut line = ALIAS.lock().unwrap_or_else(|e| e.into_inner());
-    line.released = line.released.max(number);
+    if through {
+        line.forced = line.forced.max(number);
+    } else if let Ok(at) = line.work.binary_search_by_key(&number, |w| w.0) {
+        line.work[at].1 = true;
+    }
     if line.worker {
         drop(line);
         ALIAS_MORE.notify_one();
@@ -929,12 +936,12 @@ fn alias_release(number: u64) {
     }
 }
 
-/// The oldest mapping that has been let go. With `wait`, stands until there is one.
+/// The oldest mapping, if it has been let go. With `wait`, stands until it has.
 fn alias_next(wait: bool) -> Option<(u64, AliasWork)> {
     let mut line = ALIAS.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if line.work.front().is_some_and(|(number, _)| *number <= line.released) {
-            return line.work.pop_front();
+        if line.work.front().is_some_and(|(number, let_go, _)| *let_go || *number <= line.forced) {
+            return line.work.pop_front().map(|(number, _, work)| (number, work));
         }
         if !wait {
             return None;
@@ -967,9 +974,10 @@ fn alias_worker() {
     }
 }
 
-/// Until the mappings numbered `number` are done (they are let go first).
+/// Until the mappings numbered `number` are done, those before it let go first (the line met its
+/// entry, which is then done already, or a present forced it).
 fn alias_wait(number: u64) {
-    alias_release(number);
+    alias_release(number, true);
     if ALIAS_DONE.load(Relaxed) >= number {
         return;
     }
@@ -1431,11 +1439,26 @@ mod tests {
         }
     }
 
+    /// Waits (with a limit) until `done` holds, looking at the line meanwhile: the mapping runs on
+    /// its own thread, which wakes the global line, not this one.
+    fn look_until(lane: &Lane<Job>, limit: u64, done: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < Duration::from_secs(10), "the mapping was never done");
+            lane.look(limit);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The mappings share the process's line: the tests of them take turns.
+    static ALIAS_TESTS: Mutex<()> = Mutex::new(());
+
     /// A page mapping done behind the title's call is not let go while a submission before it in
     /// its queue stands at a wait: that one reads title memory when it runs, and is to see the
     /// pages it was recorded against.
     #[test]
     fn a_mapping_waits_for_what_its_queue_had_before_it() {
+        let _turn = ALIAS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let lane: Lane<Job> = Lane::new();
         let f = fence();
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1450,10 +1473,39 @@ mod tests {
         let limit = lane.lock().next;
         lane.look(limit);
         std::thread::sleep(Duration::from_millis(50));
+        lane.look(limit);
         assert!(!ran.load(Relaxed), "mapped while the queue stood at its wait");
         crate::fence::set(f as This, 1);
+        look_until(&lane, limit, || ran.load(Relaxed) && ALIAS_DONE.load(Relaxed) >= number);
+    }
+
+    /// A mapping at the head of its queue does not let go an older one of another queue that still
+    /// stands behind a wait: that one is let go when its own queue reaches it, and they are done in
+    /// the order asked.
+    #[test]
+    fn a_mapping_does_not_let_go_an_older_one_of_another_queue() {
+        let _turn = ALIAS_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let lane: Lane<Job> = Lane::new();
+        let f = fence();
+        let order: Arc<Mutex<Vec<u32>>> = Default::default();
+        let mapping = |id: u32| -> u64 {
+            let order = order.clone();
+            alias_queue(Box::new(move || {
+                order.lock().unwrap().push(id);
+                true
+            }))
+        };
+        let (older, newer) = (mapping(2), mapping(3));
+        // Queue 2 stands at a wait before the older mapping; queue 1's newer one is its first entry.
+        lane.push(2, [Job::Wait(f, 1), Job::Alias(older)]);
+        lane.push(1, [Job::Alias(newer)]);
+        let limit = lane.lock().next;
         lane.look(limit);
-        assert!(ran.load(Relaxed), "the mapping is done once its queue reaches it");
-        assert!(ALIAS_DONE.load(Relaxed) >= number);
+        std::thread::sleep(Duration::from_millis(50));
+        lane.look(limit);
+        assert!(order.lock().unwrap().is_empty(), "a mapping ran ahead of the older one standing at a wait");
+        crate::fence::set(f as This, 1);
+        look_until(&lane, limit, || ALIAS_DONE.load(Relaxed) >= newer);
+        assert_eq!(*order.lock().unwrap(), [2, 3]);
     }
 }
