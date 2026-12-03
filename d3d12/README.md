@@ -65,6 +65,7 @@ measurements and what is still wrong in the picture are in the [top-level README
 | No trainer menu | `LEONIDA_MENU` (on; 0 off): F4 (or RB + d-pad Left) opens an in-game menu beside the F1 settings and the F3 panel; arrows or numpad 8/2/4/6 move, Enter or 5 selects, Backspace or 0 goes back; `LEONIDA_MENU_OPEN=1` starts it open. DLSS sharpness, the frame-rate cap and the FPS panel (the renderer's own settings, shared with the F1 menu), screenshots, frame recording and the title's clock rate work; script features (god mode, vehicles, weather, ...) wait for the title's natives. Built and unit-tested, not yet tried in the running title (`docs/mod-menu.md`) | `crates/leonida-menu`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; the classic single-player trainer layout, no code or art from one |
 | No Lua mods | `LEONIDA_LUA` (on; 0 off, no thread): Lua 5.4 mods in `mods\<name>\` (`mod.json` with `"script": "main.lua"`, `LEONIDA_MODS` names the folder) run in a sandbox on a thread of their own, with the `leonida` API (version 1): frame, key and menu events, an overlay, the live settings (frame cap, DLSS sharpness, panel), pages in the F4 menu under Mods (and Reload Lua mods), keys held for the title, and checked reads, writes and pattern scans of the title's memory; a failing mod is switched off alone. `mods\example_lua` ships disabled. Not the title's own script functions (god mode, vehicles, weather: none can be called). Built and unit-tested, not yet tried in the running title (`docs/lua-modding.md`) | `crates/leonida-lua`, `crates/leonida-menu/src/{overlay,mods}.rs`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; Lua 5.4 through the `mlua` crate (MIT) |
 | No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, or FSR 3 FRAME GEN in the F1 menu from the next start, off and on again while it runs) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
+| Exits while loading or entering the world when Windows committed memory hits its limit (32 GB RAM without paging, or 48 GB RAM on Series X with Windows' ~5 GB automatic page file), or black cutscenes under 8 GB VRAM pressure | [docs/windows-memory.md](docs/windows-memory.md): checking Windows' committed-memory counter and Event Viewer event 2004 (`Resource-Exhaustion-Detector`), enabling paging (`Win32_PageFileUsage`) or setting a fixed 32 GB page file on 48 GB hosts so the `residency.rs` commit throttle stays in charge above the ~58.8 GB Series X commit, and a measured Series S starting profile for 8 GB GPUs (`LEONIDA_FPS_CAP`, `LEONIDA_PIPELINE_WORKERS`, `LEONIDA_CARD_ROOM_FOR_TARGETS_MB`, `LEONIDA_THIN`, `LEONIDA_JOIN_PARTS`) | [docs/windows-memory.md](docs/windows-memory.md), `crates/leonida-gpu/src/residency.rs` | mattiolocoding, trustno1-coder/VIctory-NVIDIA `f8eab8b0`, `19cc6f0c`, `7448ece3`, `1db4ceac`; Series X page-file measurements from [#3109](https://github.com/ProjectLeonida/mandy/issues/3109) (AquariusD0312) |
 
 
 ## Shaders and pipelines are made before the title starts
@@ -347,12 +348,12 @@ still reaches.
 - **DLSS frame generation** (NVIDIA Streamline), 2x to 6x, from the menu. The
   amount changes while playing. Frames are only generated while the game's
   window has the focus.
-- **Frame rate cap**: the title asks for 30 frames a second on its own; the
-  loader's frame-rate patch, always on, makes that 60
-  ([docs/vi_patch.md](../docs/vi_patch.md)), and the menu's FRAME RATE CAP
-  changes it (30, 60, 120 or none).
+- **Frame rate cap** lets you choose the title's 60 FPS interval, 30, 60,
+  120 or `NONE` in F1. On 1.0.2.1 the runtime handles pacing and the game
+  and camera clocks use the measured frame duration.
+  [Frame timing details](../docs/vi_patch.md#uncapped-rendering-and-simulation-time)
 - **Game patches after VI-Patch** ([docs/vi_patch.md](../docs/vi_patch.md)):
-  60 frames a second always; no vignette by `LEONIDA_VIPATCH_NO_VIGNETTE=1`
+  60 FPS title-requested interval, and no vignette by `LEONIDA_VIPATCH_NO_VIGNETTE=1`
   or the menu.
 - **Real ray tracing**, off by default: `-RayTracing` or the menu. On this
   renderer the title's structure builder runs on NVIDIA (53 programs), and
@@ -490,8 +491,9 @@ stops it reading and leaves the switch to Caps Lock.
 
 Not bound, because it is not known yet which controller button does it in this game: V (camera), G (grenade), the
 number keys and the mouse wheel (weapons), aiming from a vehicle. A controller keeps working beside the keyboard at
-all times. `LEONIDA_KBM=classic` (with `-More @{LEONIDA_KBM='classic'}`) brings back the keys of before; the
-details, the mouse settings and the other switches are in [docs/gameinput.md](../docs/gameinput.md).
+all times. `LEONIDA_KBM=classic` (with `-More @{LEONIDA_KBM='classic'}`) brings back the keys of before, and
+`LEONIDA_KBM_BINDS` moves keys of your own (`-More @{LEONIDA_KBM_BINDS='both:R=none;both:G=Square'}` puts Square, the
+reload, on G); the details, the mouse settings and the other switches are in [docs/gameinput.md](../docs/gameinput.md).
 
 ### Picking a resolution
 
@@ -569,6 +571,11 @@ What to expect:
   `-WindowsBarMB 0` disables it, and `-More @{LEONIDA_WINDOWS_BAR_MB='...'}`
   takes precedence.
 
+If the menu works but loading a scene or entering the world closes the game, see
+the [Windows memory troubleshooting guide](docs/windows-memory.md). It covers
+committed-memory and page-file sizing on 32 GB and 48 GB RAM systems (including
+the ~58.8 GB Series X commit target) as well as 8 GB VRAM GPUs.
+
 ### More than one card, and other cards
 
 On a PC with two cards, `-Adapter` picks one by part of its name or its index
@@ -632,6 +639,9 @@ commits taken from elsewhere name the commit and its author.
   marked constant buffer slots.
 - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
   cube gradients, sparse textures.
+- **mattiolocoding** (through **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**):
+  the Windows committed-memory and 8 GB GPU troubleshooting guide
+  ([docs/windows-memory.md](docs/windows-memory.md)).
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
   the ambient light idea, pipeline workers, and work by romainhedouin.
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
