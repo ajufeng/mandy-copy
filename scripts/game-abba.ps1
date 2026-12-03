@@ -159,6 +159,12 @@ if (-not $DryRun) {
         if (-not (Test-Path -LiteralPath (Join-Path $checkout 'scripts\game-gate.ps1') -PathType Leaf)) {
             throw "no scripts\game-gate.ps1 in $checkout`: each arm runs its own checkout's gate"
         }
+        # The memory stops came to the gate on 2026-12-01: an older checkout's gate would refuse the first run of its
+        # arm, after the other arm's warm-up, with an error that does not say why.
+        $gateText = Get-Content -LiteralPath (Join-Path $checkout 'scripts\game-gate.ps1') -Raw
+        foreach ($stop in $memoryStops.Keys) {
+            if ($gateText -notmatch "\`$$stop\b") { throw "the gate in $checkout has no -$stop`: a checkout older than its memory stops" }
+        }
     }
     # The run folders' names repeat from one run to the next: a folder kept from an earlier run would keep its
     # ab-excluded.txt (a good run left out) and its data copy, and an old comparison would pass for this one's. So

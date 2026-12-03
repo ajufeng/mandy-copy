@@ -149,6 +149,18 @@ class DryRun(unittest.TestCase):
         self.assertEqual(len(then), 1)
         self.assertEqual(re.findall(r" ([AB]):", then[0]), list("ABBAABBA"))
 
+    def test_the_plan_shows_the_memory_stops_given(self):
+        code, out, err = self.run_script("-Data", os.path.join(self.dir, "data"), "-MoreA", "LEONIDA_X=0",
+                                         "-MoreB", "LEONIDA_X=1", "-StopPrivateMB", "25000",
+                                         "-StopOverBudgetSeconds", "0")
+        self.assertEqual(code, 0, err)
+        for _, _, _, command in self.slots(out):
+            self.assertTrue(command.endswith(" -StopPrivateMB 25000 -StopOverBudgetSeconds 0"), command)
+        code, out, err = self.run_script("-Data", os.path.join(self.dir, "data"), "-MoreA", "LEONIDA_X=0",
+                                         "-MoreB", "LEONIDA_X=1")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("-Stop", out)
+
     def test_two_builds_run_their_own_gate_and_data(self):
         a, b = os.path.join(self.dir, "a"), os.path.join(self.dir, "b")
         os.makedirs(os.path.join(a, "scripts"))
@@ -355,7 +367,7 @@ class StubGate(unittest.TestCase):
     def test_the_memory_stops_given_go_to_every_gate_run(self):
         # On a 16 GB PC the gate's default private-bytes cap is under what the title holds: without these the measured
         # runs fail their gate and there is never a comparison. Given here, each gate run of both arms gets them, a
-        # negative value too (the gate's "work it out"), and the record keeps them.
+        # negative -StopCommitLeftMB too (the gate's "work it out"), and the record keeps them as given.
         stops = {"-StopPrivateMB": "25000", "-StopCommitLeftMB": "-1", "-StopOverBudgetSeconds": "0"}
         r, made = self.run_abba("first", opts=stops)
         self.assert_compared(r)
@@ -445,6 +457,23 @@ class StubGate(unittest.TestCase):
             self.assertEqual(made, [], message)
             self.assertEqual(sorted(os.listdir(os.path.join(self.out, "runs"))), before, message)
             self.assertEqual(self.read_json("comparison.json")["verdict"], "B slower", message)
+
+    def test_a_gate_without_the_memory_stops_given_is_refused_before_any_run(self):
+        # A checkout older than the gate's memory stops: refused up front, not at its arm's first run.
+        r, _made = self.run_abba("first")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        before = sorted(os.listdir(os.path.join(self.out, "runs")))
+        with open(self.gate, encoding="utf-8") as f:
+            gate = f.read()
+        write(self.gate, gate.replace(", [int]$StopOverBudgetSeconds", ""))
+        r, made = self.run_abba("refused", opts={"-StopPrivateMB": "25000", "-StopOverBudgetSeconds": "0"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("has no -StopOverBudgetSeconds", unwrapped(r.stderr))
+        self.assertEqual(made, [])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.out, "runs"))), before)
+        # Stops it has are fine.
+        r, made = self.run_abba("first", opts={"-StopPrivateMB": "25000"})
+        self.assert_compared(r)
 
     def test_a_cut_summary_is_left_out_and_its_slot_runs_again(self):
         # A gate stopped while writing summary.json: the comparator cannot read it, so the run is left out and retried.
