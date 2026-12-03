@@ -106,6 +106,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             crate::hooks::OUTPUT_ENV
         );
     }
+    // SAFETY: just mapped, and no title code has run.
+    let timing = unsafe { crate::hooks::measured_frame_timing(loaded.base(), &prepared.original_hash) };
+    if timing > 0 {
+        tracing::info!(places = timing, "frame pacing and measured simulation steps");
+    }
     // Leonida: the longest step the title's game time takes a frame (`LEONIDA_SIM_MAX_STEP_MS`), so that frames
     // under 15 a second do not run in slow motion.
     // SAFETY: just mapped, and no title code has run.

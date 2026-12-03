@@ -36,10 +36,10 @@
 # -RayTracing    the title's real ray tracing (slower; shaders build for minutes the first time)
 # -HardwareRT   a trial: the title's rays on the card's ray-tracing cores (DXR 1.1), in place of -RayTracing
 # -Capture       F9 in the game saves that frame and the pictures it drew
-# -NoPrecompile  start at once: by default every shader is translated and the pipelines earlier runs drew with are
-#                made before the title starts (minutes the first time, seconds after)
-# -PrecompileAll every pipeline the title has created in earlier runs, not only those drawn with (as foxhound):
-#                fewer stalls in new places; an hour or more and gigabytes the first time
+# -NoPrecompile  skip shader translation and pipeline warming before starting
+# -PrecompileUsed translate all shaders and warm only the pipelines earlier runs drew with
+# -PrecompileAll translate all shaders and warm every pipeline recorded in earlier runs (the default).
+#                The first full warm-up can take an hour or more and use gigabytes of driver cache.
 # -Log           the runtime's log goes to a file under %LOCALAPPDATA%\Leonida\logs
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
 # -PcGlyphs      a folder of your own pictures for the keyboard-and-mouse button prompts instead of the built-in key
@@ -80,7 +80,12 @@ param(
     [string]$PcGlyphs = '',
     # Launcher.bat: the switches of this start whose value changed since its last PLAY, comma-separated (`none`).
     # Only those count as typed for the F1 menu: the launcher passes every option at every start.
-    [string]$Chosen
+    [string]$Chosen,
+    # Launcher.bat: the switches this card cannot run (an AMD or Intel card: NoDlss, NoFrameGen, SmoothMotion),
+    # comma-separated. play-nvidia.ps1 leaves the F1 menu's values for them out of this start only and keeps them in
+    # its file, for a later start on an NVIDIA card.
+    [string]$CardMask,
+    [switch]$PrecompileUsed
 )
 
 $ErrorActionPreference = "Stop"
@@ -113,9 +118,10 @@ if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
-foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'HardwareRT', 'Capture', 'NoPrecompile', 'PrecompileAll', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
+foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'HardwareRT', 'Capture', 'NoPrecompile', 'PrecompileUsed', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }
+if ($PSBoundParameters.ContainsKey('PrecompileAll')) { $launch.PrecompileAll = $PrecompileAll }
 if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Lowest) { $launch.Lowest = $Lowest }
 if ($Adapter) { $launch.Adapter = $Adapter }
@@ -129,4 +135,12 @@ $typedHere = if ($PSBoundParameters.ContainsKey('Chosen')) {
 $launch.Typed = @($typedHere | ForEach-Object {
     switch ($_) { 'SeriesS' { 'SeriesX' } 'SmoothMotion' { 'NoSmoothMotion' } default { $_ } }
 })
+if ($CardMask) {
+    $launch.CardMask = @($CardMask -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object {
+        switch ($_) { 'SmoothMotion' { 'NoSmoothMotion' } default { $_ } }
+    })
+}
+# A called script sets the global exit status. Start fresh for checks that return before launch.
+$global:LASTEXITCODE = 0
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch
+exit $global:LASTEXITCODE

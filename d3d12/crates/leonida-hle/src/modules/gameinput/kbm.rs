@@ -21,6 +21,14 @@
 //! `LEONIDA_KBM=classic` brings back the single table of before ([`super::fallback`]);
 //! `LEONIDA_KBM_DRIVE=on|off|auto` forces the driving table on or off (a test), `auto` being the default;
 //! `LEONIDA_KBM_SETTLE_MS` (400; 0..3000) is the pause after a change.
+//!
+//! `LEONIDA_KBM_BINDS` changes the keys without a rebuild: entries `scope:key=action` separated by `;`, the scope
+//! `foot`, `vehicle` or `both`, the key a letter, a digit or a name (`Space`, `LShift`, `Numpad8`, `F5`,
+//! `MouseLeft`, ...: [`key_named`]), the action a pad input (`A`, `RB`, `LT`, `DpadUp`, `LeftY+`, ...:
+//! [`action_named`]) or `none`. An entry replaces every default bind of its key in its scope (so `foot:R=none`
+//! unbinds R on foot only), several keys may give one action, and the hand-over rule above holds for the keys as
+//! bound. An entry that does not read, or names a key of the runtime's own ([`RESERVED`]: F1, F3, F4, F8, F9, Alt,
+//! Caps Lock), is skipped with a warning. Unset, the tables are the defaults below; `classic` ignores it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -39,6 +47,7 @@ const VK_LEFT: u8 = 0x25;
 const VK_UP: u8 = 0x26;
 const VK_RIGHT: u8 = 0x27;
 const VK_DOWN: u8 = 0x28;
+const VK_NUMPAD0: u8 = 0x60;
 const VK_NUMPAD4: u8 = 0x64;
 const VK_NUMPAD5: u8 = 0x65;
 const VK_NUMPAD6: u8 = 0x66;
@@ -220,42 +229,273 @@ const VEHICLE_ONLY: &[Bind] = &[
     (b'Q', To::Button(LEFT)),
 ];
 
-/// The two tables: what is shared, then what is the context's own.
-fn table(driving: bool) -> impl Iterator<Item = &'static Bind> {
-    SHARED.iter().chain(if driving { VEHICLE_ONLY } else { FOOT_ONLY })
+const VK_RSHIFT: u8 = 0xA1;
+const VK_RCONTROL: u8 = 0xA3;
+const VK_F1: u8 = 0x70;
+
+/// The keys `LEONIDA_KBM_BINDS` may not bind, and whose they are: the runtime reads them itself (the F1 settings
+/// menu, `leonida-gpu/src/host/menu.rs`; F3 its numbers panel, `host/panel.rs`; F4 the trainer menu,
+/// `leonida-menu/src/input.rs`; F8 the ped dump of `LEONIDA_PED_DUMP`, `apps/leonida/src/player_context.rs`; F9 the
+/// frame capture of `LEONIDA_CAPTURE`, `leonida-gpu/src/capture.rs`), Windows has the Alt keys ([`WITH_ALT`]), and
+/// Caps Lock is the switch to the driving table while the context is unknown.
+const RESERVED: [(u8, &str); 8] = [
+    (VK_F1, "F1 opens the settings menu"),
+    (VK_F1 + 2, "F3 shows the numbers panel"),
+    (VK_F1 + 3, "F4 opens the trainer menu"),
+    (VK_F1 + 7, "F8 is the ped dump of LEONIDA_PED_DUMP"),
+    (VK_F1 + 8, "F9 is the frame capture of LEONIDA_CAPTURE"),
+    (VK_LMENU, "Alt is Windows' (Alt+Tab, Alt+Enter)"),
+    (VK_RMENU, "Alt is Windows' (Alt+Tab, Alt+Enter)"),
+    (VK_CAPITAL, "Caps Lock switches to the driving keys while the context is unknown"),
+];
+
+/// The virtual key of a key's name in `LEONIDA_KBM_BINDS`, any case: a letter or a digit, `Space`, `Enter`, `Tab`,
+/// `Esc`, `Backspace`, `LShift`, `RShift`, `LCtrl`, `RCtrl`, `LAlt`, `RAlt`, `CapsLock`, `Up`, `Down`, `Left`,
+/// `Right`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Numpad0`..`Numpad9` (or `Num0`..`Num9`),
+/// `F1`..`F12`, `MouseLeft`, `MouseRight`. (Generic Shift, Ctrl and Alt are not: the host reports the left and
+/// right keys only.)
+fn key_named(name: &str) -> Option<u8> {
+    let name = name.to_ascii_lowercase();
+    if let &[c] = name.as_bytes()
+        && c.is_ascii_alphanumeric()
+    {
+        return Some(c.to_ascii_uppercase());
+    }
+    let number = |rest: &str| rest.parse::<u8>().ok().filter(|_| rest.bytes().all(|b| b.is_ascii_digit()));
+    if let Some(digit) = name.strip_prefix("numpad").or_else(|| name.strip_prefix("num")).and_then(number) {
+        return (digit <= 9).then(|| VK_NUMPAD0 + digit);
+    }
+    if let Some(n) = name.strip_prefix('f').and_then(number) {
+        return (1..=12).contains(&n).then(|| VK_F1 + n - 1);
+    }
+    Some(match name.as_str() {
+        "space" => VK_SPACE,
+        "enter" | "return" => VK_RETURN,
+        "tab" => VK_TAB,
+        "esc" | "escape" => VK_ESCAPE,
+        "backspace" => VK_BACK,
+        "lshift" => VK_LSHIFT,
+        "rshift" => VK_RSHIFT,
+        "lctrl" => VK_LCONTROL,
+        "rctrl" => VK_RCONTROL,
+        "lalt" => VK_LMENU,
+        "ralt" => VK_RMENU,
+        "capslock" => VK_CAPITAL,
+        "up" => VK_UP,
+        "down" => VK_DOWN,
+        "left" => VK_LEFT,
+        "right" => VK_RIGHT,
+        "pageup" => 0x21,
+        "pagedown" => 0x22,
+        "end" => 0x23,
+        "home" => 0x24,
+        "insert" => 0x2D,
+        "delete" => 0x2E,
+        "mouseleft" => VK_MOUSE_LEFT,
+        "mouseright" => VK_MOUSE_RIGHT,
+        _ => return None,
+    })
 }
 
-/// What `key` does in a table, in the table's order.
+/// The pad input of an action's name in `LEONIDA_KBM_BINDS`, any case: `A`, `B`, `X`, `Y` (or `Cross`, `Circle`,
+/// `Square`, `Triangle`), `LB`, `RB`, `LS`, `RS` (the stick clicks), `View`, `Menu`, `DpadUp`, `DpadDown`,
+/// `DpadLeft`, `DpadRight`, `LT`, `RT`, and a full push of a stick: `LeftX+` (right), `LeftX-`, `LeftY+` (up),
+/// `LeftY-`, `RightX+`, `RightX-`, `RightY+`, `RightY-`.
+fn action_named(name: &str) -> Option<To> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "a" | "cross" => To::Button(A),
+        "b" | "circle" => To::Button(B),
+        "x" | "square" => To::Button(X),
+        "y" | "triangle" => To::Button(Y),
+        "lb" => To::Button(LEFT_SHOULDER),
+        "rb" => To::Button(RIGHT_SHOULDER),
+        "ls" => To::Button(LEFT_STICK),
+        "rs" => To::Button(RIGHT_STICK),
+        "view" => To::Button(VIEW),
+        "menu" => To::Button(MENU),
+        "dpadup" => To::Button(UP),
+        "dpaddown" => To::Button(DOWN),
+        "dpadleft" => To::Button(LEFT),
+        "dpadright" => To::Button(RIGHT),
+        "lt" => To::LeftTrigger,
+        "rt" => To::RightTrigger,
+        "leftx+" => To::LeftX(1.0),
+        "leftx-" => To::LeftX(-1.0),
+        "lefty+" => To::LeftY(1.0),
+        "lefty-" => To::LeftY(-1.0),
+        "rightx+" => To::RightX(1.0),
+        "rightx-" => To::RightX(-1.0),
+        "righty+" => To::RightY(1.0),
+        "righty-" => To::RightY(-1.0),
+        _ => return None,
+    })
+}
+
+/// Which tables an entry of `LEONIDA_KBM_BINDS` is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Foot,
+    Vehicle,
+    Both,
+}
+
+impl Scope {
+    fn covers(self, driving: bool) -> bool {
+        match self {
+            Scope::Foot => !driving,
+            Scope::Vehicle => driving,
+            Scope::Both => true,
+        }
+    }
+}
+
+/// One entry of `LEONIDA_KBM_BINDS`: in `scope`, `key` gives `to` (`None`: nothing).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Entry {
+    scope: Scope,
+    key: u8,
+    to: Option<To>,
+}
+
+/// An entry, `scope:key=action`, or why it is no entry.
+fn entry(text: &str) -> Result<Entry, String> {
+    let (scope, rest) = text.split_once(':').ok_or("no scope (`foot:`, `vehicle:` or `both:`)")?;
+    let (key, action) = rest.split_once('=').ok_or("no `=action`")?;
+    let (scope, key, action) = (scope.trim(), key.trim(), action.trim());
+    let scope = match scope.to_ascii_lowercase().as_str() {
+        "foot" => Scope::Foot,
+        "vehicle" => Scope::Vehicle,
+        "both" => Scope::Both,
+        _ => return Err(format!("unknown scope `{scope}` (foot, vehicle or both)")),
+    };
+    let vk = key_named(key).ok_or_else(|| format!("unknown key `{key}`"))?;
+    if let Some((_, why)) = RESERVED.iter().find(|(k, _)| *k == vk) {
+        return Err(format!("`{key}` is the runtime's own key: {why}"));
+    }
+    let to = if action.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(action_named(action).ok_or_else(|| format!("unknown action `{action}`"))?)
+    };
+    Ok(Entry { scope, key: vk, to })
+}
+
+/// The two tables in use: each the shared keys then the context's own, with `LEONIDA_KBM_BINDS` applied.
+#[derive(Debug, PartialEq)]
+pub(super) struct Binds {
+    foot: Vec<Bind>,
+    vehicle: Vec<Bind>,
+}
+
+impl Binds {
+    /// The tables of the consts above.
+    fn defaults() -> Binds {
+        Binds {
+            foot: SHARED.iter().chain(FOOT_ONLY).copied().collect(),
+            vehicle: SHARED.iter().chain(VEHICLE_ONLY).copied().collect(),
+        }
+    }
+
+    /// The defaults with the entries of `spec` (the value of `LEONIDA_KBM_BINDS`), and one line for each entry
+    /// that was skipped, naming it.
+    fn parse(spec: Option<&str>) -> (Binds, Vec<String>) {
+        let mut entries = Vec::new();
+        let mut skipped = Vec::new();
+        for text in spec.unwrap_or_default().split(';').map(str::trim).filter(|t| !t.is_empty()) {
+            match entry(text) {
+                Ok(entry) => entries.push(entry),
+                Err(why) => skipped.push(format!("LEONIDA_KBM_BINDS: `{text}` skipped: {why}")),
+            }
+        }
+        let defaults = Binds::defaults();
+        let table = |driving: bool, default: Vec<Bind>| {
+            let ours: Vec<&Entry> = entries.iter().filter(|e| e.scope.covers(driving)).collect();
+            // A key an entry names loses every default bind in that table, then gets the entries' own.
+            let mut table: Vec<Bind> =
+                default.into_iter().filter(|(key, _)| ours.iter().all(|e| e.key != *key)).collect();
+            for bind in ours.iter().filter_map(|e| Some((e.key, e.to?))) {
+                if !table.contains(&bind) {
+                    table.push(bind);
+                }
+            }
+            table
+        };
+        let binds = Binds { foot: table(false, defaults.foot), vehicle: table(true, defaults.vehicle) };
+        (binds, skipped)
+    }
+
+    /// The tables of `LEONIDA_KBM_BINDS`, read and built once (with a warning for each entry skipped).
+    fn from_env() -> &'static Binds {
+        static BINDS: std::sync::LazyLock<Binds> = std::sync::LazyLock::new(|| {
+            let spec = std::env::var("LEONIDA_KBM_BINDS").ok();
+            let (binds, skipped) = Binds::parse(spec.as_deref());
+            for line in &skipped {
+                tracing::warn!("{line}");
+            }
+            if spec.is_some_and(|s| !s.trim().is_empty()) {
+                tracing::info!(
+                    "keyboard and mouse: LEONIDA_KBM_BINDS applied ({} skipped); on foot {} binds, in a vehicle {}",
+                    skipped.len(),
+                    binds.foot.len(),
+                    binds.vehicle.len()
+                );
+            }
+            binds
+        });
+        &BINDS
+    }
+
+    /// A table: on foot, or in a vehicle.
+    fn table(&self, driving: bool) -> &[Bind] {
+        if driving { &self.vehicle } else { &self.foot }
+    }
+
+    /// What `key` does in a table, in the table's order.
+    fn outputs(&self, driving: bool, key: u8) -> impl Iterator<Item = To> + '_ {
+        self.table(driving).iter().filter(move |(k, _)| *k == key).map(|(_, to)| *to)
+    }
+
+    /// Whether `key` is another pad input in a vehicle than on foot: the keys the hand-over rule is about. The
+    /// same inputs in another order (an entry of `both` appends to each table) are no change.
+    fn changes(&self, key: u8) -> bool {
+        let foot: Vec<To> = self.outputs(false, key).collect();
+        let vehicle: Vec<To> = self.outputs(true, key).collect();
+        foot.len() != vehicle.len() || foot.iter().any(|to| !vehicle.contains(to))
+    }
+
+    /// A key just pressed (`pressed`) that is the pad's Y in the driving table: it leaves the vehicle.
+    fn exit_pressed(&self, pressed: impl Fn(u8) -> bool) -> Option<u8> {
+        self.vehicle.iter().find(|&&(key, to)| to == To::Button(Y) && pressed(key)).map(|&(key, _)| key)
+    }
+
+    /// The pad of a table, with the keys `on` says are down.
+    fn pad(&self, driving: bool, on: impl Fn(u8) -> bool) -> PadState {
+        let mut pad = PadState::default();
+        for &(key, to) in self.table(driving) {
+            if !on(key) {
+                continue;
+            }
+            match to {
+                To::Button(bit) => pad.buttons |= bit,
+                To::LeftTrigger => pad.left_trigger = 1.0,
+                To::RightTrigger => pad.right_trigger = 1.0,
+                To::LeftX(push) => pad.left_x += push,
+                To::LeftY(push) => pad.left_y += push,
+                To::RightX(push) => pad.right_x += push,
+                To::RightY(push) => pad.right_y += push,
+            }
+        }
+        for axis in [&mut pad.left_x, &mut pad.left_y, &mut pad.right_x, &mut pad.right_y] {
+            *axis = axis.clamp(-1.0, 1.0);
+        }
+        pad
+    }
+}
+
+/// What `key` does in a table in use (`LEONIDA_KBM_BINDS` applied), in the table's order.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn outputs(driving: bool, key: u8) -> impl Iterator<Item = To> {
-    table(driving).filter(move |(k, _)| *k == key).map(|(_, to)| *to)
-}
-
-/// Whether `key` is another pad input in a vehicle than on foot: the keys the hand-over rule is about.
-fn changes(key: u8) -> bool {
-    !outputs(false, key).eq(outputs(true, key))
-}
-
-/// The pad of a table, with the keys `on` says are down.
-fn pad_of(driving: bool, on: impl Fn(u8) -> bool) -> PadState {
-    let mut pad = PadState::default();
-    for &(key, to) in table(driving) {
-        if !on(key) {
-            continue;
-        }
-        match to {
-            To::Button(bit) => pad.buttons |= bit,
-            To::LeftTrigger => pad.left_trigger = 1.0,
-            To::RightTrigger => pad.right_trigger = 1.0,
-            To::LeftX(push) => pad.left_x += push,
-            To::LeftY(push) => pad.left_y += push,
-            To::RightX(push) => pad.right_x += push,
-            To::RightY(push) => pad.right_y += push,
-        }
-    }
-    for axis in [&mut pad.left_x, &mut pad.left_y, &mut pad.right_x, &mut pad.right_y] {
-        *axis = axis.clamp(-1.0, 1.0);
-    }
-    pad
+    Binds::from_env().outputs(driving, key)
 }
 
 /// The button a scripted key (`LEONIDA_KEYS`) presses on a real pad: the on-foot table's, or with
@@ -374,11 +614,19 @@ impl Keys {
 #[derive(Debug)]
 pub(super) struct Kbm {
     config: Config,
+    /// The two tables (`LEONIDA_KBM_BINDS` applied).
+    binds: &'static Binds,
     /// The table in use.
     driving: bool,
-    /// Caps Lock's say while no context is measured: the driving table, until Caps Lock again or F (which leaves
-    /// the vehicle).
+    /// Caps Lock's say while no context is measured: the driving table, until Caps Lock again or a key that is the
+    /// pad's Y (enter and leave a vehicle) in the driving table, F unless remapped.
     by_hand: bool,
+    /// That key, held down while it leaves the vehicle by hand and is another input on foot: the driving table stays
+    /// until it is let go, so its Y reaches the title first.
+    leaving: Option<u8>,
+    /// Whether that key's Y reached the pad (not held back by the hand-over pause or a latch): only then does letting
+    /// it go switch to the on-foot table; a tap the pause swallowed leaves the player in the vehicle, driving.
+    leaving_sent: bool,
     /// The measured context as it counts (see [`UNKNOWN_AFTER`]).
     measured: PlayerContext,
     unknown_since: Option<u64>,
@@ -392,10 +640,20 @@ pub(super) struct Kbm {
 
 impl Kbm {
     pub(super) fn new(config: Config) -> Kbm {
+        // The classic layout has a table of its own: `LEONIDA_KBM_BINDS` is not even read then.
+        static DEFAULTS: std::sync::LazyLock<Binds> = std::sync::LazyLock::new(Binds::defaults);
+        let binds = if config.layout == Layout::Classic { &*DEFAULTS } else { Binds::from_env() };
+        Kbm::with_binds(config, binds)
+    }
+
+    fn with_binds(config: Config, binds: &'static Binds) -> Kbm {
         Kbm {
             config,
+            binds,
             driving: false,
             by_hand: false,
+            leaving: None,
+            leaving_sent: false,
             measured: PlayerContext::Unknown,
             unknown_since: None,
             down: Keys::default(),
@@ -424,23 +682,53 @@ impl Kbm {
                     // What is measured counts; driving by hand is for when nothing is, and starts anew then.
                     self.measured = measured;
                     self.by_hand = false;
+                    self.leaving = None;
+                    self.leaving_sent = false;
                 }
                 match self.measured {
                     PlayerContext::InVehicle => (true, "the player is in a vehicle"),
                     PlayerContext::OnFoot => (false, "the player is on foot"),
                     PlayerContext::Unknown if pressed(VK_CAPITAL) => {
                         self.by_hand = !self.by_hand;
+                        self.leaving = None;
+                        self.leaving_sent = false;
                         (self.by_hand, "Caps Lock")
                     }
-                    PlayerContext::Unknown if pressed(VK_ENTER_EXIT) && self.by_hand => {
-                        // Driving by hand, and the player leaves the vehicle: W must not stay the right trigger.
-                        self.by_hand = false;
-                        (false, "F leaves the vehicle; Caps Lock is the driving keys")
-                    }
-                    PlayerContext::Unknown => (self.by_hand, "what the player is in is not known"),
+                    PlayerContext::Unknown if self.by_hand => match self.leaving {
+                        // The key that leaves, another input on foot, let go: now the on-foot table, if its Y was
+                        // sent; a tap the hand-over pause swallowed left nobody, so driving goes on.
+                        Some(key) if !down.has(key) => {
+                            self.leaving = None;
+                            if std::mem::take(&mut self.leaving_sent) {
+                                self.by_hand = false;
+                                (false, "the key that leaves the vehicle was let go; Caps Lock is the driving keys")
+                            } else {
+                                (true, "the key that leaves the vehicle was let go before its Y was sent")
+                            }
+                        }
+                        Some(_) => (true, "leaving the vehicle"),
+                        // Driving by hand, and the player leaves the vehicle (the driving table's Y, F unless
+                        // remapped): W must not stay the right trigger. A key that is Y on foot too switches now;
+                        // one that is another input on foot keeps the driving table until let go, so its Y is sent.
+                        None => match self.binds.exit_pressed(pressed) {
+                            Some(key) if self.binds.changes(key) => {
+                                self.leaving = Some(key);
+                                self.leaving_sent = false;
+                                (true, "leaving the vehicle")
+                            }
+                            Some(_) => {
+                                self.by_hand = false;
+                                (false, "the key that leaves the vehicle; Caps Lock is the driving keys")
+                            }
+                            None => (true, "what the player is in is not known"),
+                        },
+                    },
+                    PlayerContext::Unknown => (false, "what the player is in is not known"),
                 }
             }
         };
+        let binds = self.binds;
+        let changes = |key: u8| binds.changes(key);
         if wanted != self.driving {
             self.driving = wanted;
             DRIVING.store(wanted, Ordering::Relaxed);
@@ -455,7 +743,14 @@ impl Kbm {
         self.down = down;
         let settling = now < self.settle_until;
         let latched = self.latched;
-        pad_of(self.driving, |key| down.has(key) && !latched.has(key) && !(settling && changes(key)))
+        let counts = |key: u8| down.has(key) && !latched.has(key) && !(settling && changes(key));
+        if let Some(key) = self.leaving
+            && self.driving
+            && counts(key)
+        {
+            self.leaving_sent = true;   // its Y is in this pad (the driving table's)
+        }
+        binds.pad(self.driving, counts)
     }
 
     /// The measured context, an unknown one only once it has been unknown for [`UNKNOWN_AFTER`].
@@ -482,6 +777,19 @@ mod tests {
     const FOOT: PlayerContext = PlayerContext::OnFoot;
     const CAR: PlayerContext = PlayerContext::InVehicle;
     const UNKNOWN: PlayerContext = PlayerContext::Unknown;
+
+    /// The tables in use (`LEONIDA_KBM_BINDS` applied, unset in a test run): what is shared, then the context's own.
+    fn table(driving: bool) -> impl Iterator<Item = &'static Bind> {
+        Binds::from_env().table(driving).iter()
+    }
+
+    fn changes(key: u8) -> bool {
+        Binds::from_env().changes(key)
+    }
+
+    fn pad_of(driving: bool, on: impl Fn(u8) -> bool) -> PadState {
+        Binds::from_env().pad(driving, on)
+    }
 
     fn keys(held: &[u8]) -> Vec<KeyState> {
         held.iter().map(|&vk| KeyState { virtual_key: vk, ..Default::default() }).collect()
@@ -875,5 +1183,280 @@ mod tests {
         assert_eq!(scripted_button(b'W'), None);
         assert_eq!(scripted_button(VK_MOUSE_LEFT), None);
         assert_eq!(scripted_button(b'V'), None);
+    }
+
+    /// The tables `spec` makes, kept for the rest of the run (a [`Kbm`] holds them by a static reference).
+    fn binds(spec: &str) -> &'static Binds {
+        let (binds, skipped) = Binds::parse(Some(spec));
+        assert!(skipped.is_empty(), "{skipped:?}");
+        Box::leak(Box::new(binds))
+    }
+
+    /// What `key` does in the consts themselves, as `table` read them before `LEONIDA_KBM_BINDS`.
+    fn const_outputs(driving: bool, key: u8) -> Vec<To> {
+        let own = if driving { VEHICLE_ONLY } else { FOOT_ONLY };
+        SHARED.iter().chain(own).filter(|(k, _)| *k == key).map(|(_, to)| *to).collect()
+    }
+
+    #[test]
+    fn unset_binds_are_the_default_tables() {
+        let consts = |driving: bool| -> Vec<Bind> {
+            SHARED.iter().chain(if driving { VEHICLE_ONLY } else { FOOT_ONLY }).copied().collect()
+        };
+        for spec in [None, Some(""), Some("  "), Some(" ; ;; ")] {
+            let (binds, skipped) = Binds::parse(spec);
+            assert!(skipped.is_empty(), "{spec:?}");
+            // The same binds in the same order, bind for bind.
+            assert_eq!(binds.foot, consts(false), "{spec:?}");
+            assert_eq!(binds.vehicle, consts(true), "{spec:?}");
+            assert_eq!(binds, Binds::defaults());
+            // And so every key gives what it gave, and changes with the table as it did (the old rule: the two
+            // sequences of outputs differ).
+            for key in 0..=u8::MAX {
+                for driving in [false, true] {
+                    assert_eq!(binds.outputs(driving, key).collect::<Vec<_>>(), const_outputs(driving, key));
+                }
+                assert_eq!(binds.changes(key), const_outputs(false, key) != const_outputs(true, key), "{key:#x}");
+            }
+        }
+        // The tables in use, in a test run without the variable, are those.
+        if std::env::var_os("LEONIDA_KBM_BINDS").is_none() {
+            assert_eq!(Binds::from_env(), &Binds::defaults());
+            assert!(table(false).eq(consts(false).iter()) && table(true).eq(consts(true).iter()));
+        }
+    }
+
+    #[test]
+    fn bind_entries_read() {
+        let ok = |text: &str| entry(text).unwrap_or_else(|why| panic!("`{text}`: {why}"));
+        let e = |scope, key, to| Entry { scope, key, to };
+        assert_eq!(ok("foot:G=RT"), e(Scope::Foot, b'G', Some(To::RightTrigger)));
+        // Any case, spaces around the parts.
+        assert_eq!(ok(" Vehicle : numpad7 = lefty+ "), e(Scope::Vehicle, 0x67, Some(To::LeftY(1.0))));
+        assert_eq!(ok("BOTH:g=square"), e(Scope::Both, b'G', Some(To::Button(X))));
+        assert_eq!(ok("both:7=DpadUp"), e(Scope::Both, b'7', Some(To::Button(UP))));
+        assert_eq!(ok("foot:Space=Cross"), e(Scope::Foot, VK_SPACE, Some(To::Button(A))));
+        assert_eq!(ok("foot:LShift=LS"), e(Scope::Foot, VK_LSHIFT, Some(To::Button(LEFT_STICK))));
+        assert_eq!(ok("foot:RCtrl=B"), e(Scope::Foot, VK_RCONTROL, Some(To::Button(B))));
+        assert_eq!(ok("vehicle:MouseRight=LT"), e(Scope::Vehicle, VK_MOUSE_RIGHT, Some(To::LeftTrigger)));
+        assert_eq!(ok("foot:MouseLeft=RT"), e(Scope::Foot, VK_MOUSE_LEFT, Some(To::RightTrigger)));
+        assert_eq!(ok("foot:F5=View"), e(Scope::Foot, 0x74, Some(To::Button(VIEW))));
+        assert_eq!(ok("foot:F12=Menu"), e(Scope::Foot, 0x7B, Some(To::Button(MENU))));
+        assert_eq!(ok("foot:F=Y"), e(Scope::Foot, b'F', Some(To::Button(Y))));
+        assert_eq!(ok("foot:Num0=RightX-"), e(Scope::Foot, VK_NUMPAD0, Some(To::RightX(-1.0))));
+        assert_eq!(ok("vehicle:Esc=Menu"), e(Scope::Vehicle, VK_ESCAPE, Some(To::Button(MENU))));
+        assert_eq!(ok("both:Enter=A"), e(Scope::Both, VK_RETURN, Some(To::Button(A))));
+        assert_eq!(ok("both:Backspace=B"), e(Scope::Both, VK_BACK, Some(To::Button(B))));
+        assert_eq!(ok("both:PageUp=RightY+"), e(Scope::Both, 0x21, Some(To::RightY(1.0))));
+        assert_eq!(ok("foot:Tab=none"), e(Scope::Foot, VK_TAB, None));
+        assert_eq!(ok("foot:Q=NONE"), e(Scope::Foot, b'Q', None));
+        let named = [("Up", VK_UP), ("Down", VK_DOWN), ("Left", VK_LEFT), ("Right", VK_RIGHT), ("Numpad9", 0x69)];
+        for (name, vk) in named {
+            assert_eq!(ok(&format!("foot:{name}=A")).key, vk, "{name}");
+        }
+        // What does not read, each with why.
+        for (text, why) in [
+            ("G=RT", "no scope"),
+            ("foot:G", "no `=action`"),
+            ("feet:G=RT", "unknown scope"),
+            ("foot:=RT", "unknown key"),
+            ("foot:GG=RT", "unknown key"),
+            ("foot:Shift=RT", "unknown key"),
+            ("foot:F13=RT", "unknown key"),
+            ("foot:F0=RT", "unknown key"),
+            ("foot:F+1=RT", "unknown key"),
+            ("foot:Numpad10=RT", "unknown key"),
+            // Out of range before any arithmetic: no u8 overflow (a panic with overflow checks).
+            ("foot:F144=RT", "unknown key"),
+            ("foot:F255=RT", "unknown key"),
+            ("foot:Numpad160=RT", "unknown key"),
+            ("foot:Num250=RT", "unknown key"),
+            ("foot:Numpad=RT", "unknown key"),
+            ("foot:G=", "unknown action"),
+            ("foot:G=Jump", "unknown action"),
+            ("foot:G=LeftX", "unknown action"),
+            ("foot:G=RT=LT", "unknown action"),
+            ("::==", "unknown scope"),
+        ] {
+            let got = entry(text).expect_err(text);
+            assert!(got.contains(why), "`{text}`: {got}");
+        }
+        // The runtime's own keys, bound or unbound.
+        for key in ["F1", "f3", "F4", "F8", "F9", "LAlt", "RAlt", "CapsLock"] {
+            for action in ["A", "none"] {
+                let text = format!("both:{key}={action}");
+                let got = entry(&text).expect_err(&text);
+                assert!(got.contains("the runtime's own key"), "`{text}`: {got}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_entry_is_skipped_by_name_and_the_others_count() {
+        let (binds, skipped) =
+            Binds::parse(Some("foot:G=RT; nonsense ;foot:F1=A;vehicle:G=Jump;both:T=Square;;foot:LAlt=none"));
+        assert_eq!(
+            skipped,
+            [
+                "LEONIDA_KBM_BINDS: `nonsense` skipped: no scope (`foot:`, `vehicle:` or `both:`)",
+                "LEONIDA_KBM_BINDS: `foot:F1=A` skipped: `F1` is the runtime's own key: F1 opens the settings menu",
+                "LEONIDA_KBM_BINDS: `vehicle:G=Jump` skipped: unknown action `Jump`",
+                "LEONIDA_KBM_BINDS: `foot:LAlt=none` skipped: `LAlt` is the runtime's own key: Alt is Windows' (Alt+Tab, Alt+Enter)",
+            ]
+        );
+        assert_eq!(binds.outputs(false, b'G').collect::<Vec<_>>(), [To::RightTrigger]);
+        assert_eq!(binds.outputs(true, b'G').count(), 0);
+        assert_eq!(binds.outputs(false, b'T').collect::<Vec<_>>(), [To::Button(X)]);
+        assert_eq!(binds.outputs(true, b'T').collect::<Vec<_>>(), [To::Button(X)]);
+        // Nothing else moved.
+        for key in (0..=u8::MAX).filter(|k| !b"GT".contains(k)) {
+            for driving in [false, true] {
+                assert_eq!(binds.outputs(driving, key).collect::<Vec<_>>(), const_outputs(driving, key));
+            }
+        }
+        // Whatever the text, no panic, and a reserved key is never in a table.
+        for spec in [":", "=", ";", "a:b=c", "foot:\u{e9}=A", "both:F9=RT;both:CapsLock=LT", "foot:G=RT=LT;;;:=:"] {
+            let (binds, _) = Binds::parse(Some(spec));
+            for (vk, _) in RESERVED {
+                assert!(binds.outputs(false, vk).chain(binds.outputs(true, vk)).next().is_none(), "{spec}");
+            }
+        }
+    }
+
+    #[test]
+    fn none_unbinds_a_key_in_its_scope_only() {
+        let b = binds("foot:R=none");
+        assert_eq!(b.pad(false, |k| k == b'R'), PadState::default());
+        assert_eq!(b.pad(true, |k| k == b'R'), button(X));
+        assert!(b.changes(b'R'));
+        let b = binds("vehicle:LShift=none");
+        assert_eq!(b.pad(false, |k| k == VK_LSHIFT), button(LEFT_STICK));
+        assert_eq!(b.pad(true, |k| k == VK_LSHIFT), PadState::default());
+        let b = binds("both:Q=none");
+        assert_eq!(b.pad(false, |k| k == b'Q'), PadState::default());
+        assert_eq!(b.pad(true, |k| k == b'Q'), PadState::default());
+        assert!(!b.changes(b'Q'));
+        // An entry that names a default bind again changes nothing.
+        let b = binds("foot:W=LeftY+;both:R=X");
+        assert_eq!(b.outputs(false, b'W').collect::<Vec<_>>(), [To::LeftY(1.0)]);
+        assert_eq!(b.outputs(true, b'W').collect::<Vec<_>>(), [To::RightTrigger]);
+        assert!(!b.changes(b'R'));
+    }
+
+    #[test]
+    fn several_keys_give_one_action_and_square_moves() {
+        // R stays Square (the pad's X) and G and T are Square too, on foot only.
+        let b = binds("foot:G=Square;foot:T=X");
+        for &key in b"RGT" {
+            assert_eq!(b.pad(false, |k| k == key), button(X), "{}", key as char);
+        }
+        assert_eq!(b.pad(false, |k| b"RGT".contains(&k)), button(X));
+        assert_eq!(b.pad(true, |k| k == b'G'), PadState::default());
+        // One key, several actions: both pressed at once.
+        let b = binds("foot:G=A;foot:G=LeftX+;foot:G=A");
+        assert_eq!(b.pad(false, |k| k == b'G'), PadState { buttons: A, left_x: 1.0, ..Default::default() });
+        assert_eq!(b.outputs(false, b'G').count(), 2);
+        // Square moved from R to G everywhere: R gives nothing, G is Square in both tables and carries over.
+        let b = binds("both:R=none;both:G=Square");
+        for driving in [false, true] {
+            assert_eq!(b.pad(driving, |k| k == b'R'), PadState::default());
+            assert_eq!(b.pad(driving, |k| k == b'G'), button(X));
+        }
+        assert!(!b.changes(b'G') && !b.changes(b'R'));
+    }
+
+    #[test]
+    fn the_hand_over_covers_remapped_keys() {
+        // R is Square in both tables by default and carries over a change of table...
+        let mut k = kbm();
+        k.pad(&keys(&[]), CAR, 0);
+        assert_eq!(k.pad(&keys(b"R"), CAR, 1000 * MS), button(X));
+        assert_eq!(k.pad(&keys(b"R"), FOOT, 1008 * MS), button(X));
+        // ...but bound to RB on foot only, it is another input there: held across the change it gives nothing, nor
+        // pressed during the pause, until it is let go and pressed again.
+        let b = binds("foot:R=RB");
+        assert!(b.changes(b'R'));
+        let mut k = Kbm::with_binds(Config::default(), b);
+        k.pad(&keys(&[]), CAR, 0);
+        assert_eq!(k.pad(&keys(b"R"), CAR, 1000 * MS), button(X));
+        for ms in [1008, 1200, 1400, 5000] {
+            assert_eq!(k.pad(&keys(b"R"), FOOT, ms * MS), PadState::default(), "{ms} ms");
+        }
+        k.pad(&keys(&[]), FOOT, 5008 * MS);
+        assert_eq!(k.pad(&keys(b"R"), FOOT, 5016 * MS), button(RIGHT_SHOULDER));
+        // A key made a trigger in both tables, another one in each: never a shot that becomes the accelerator.
+        let b = binds("foot:G=RT;vehicle:G=LT;foot:V=RT");
+        let mut k = Kbm::with_binds(Config::default(), b);
+        k.pad(&keys(&[]), FOOT, 0);
+        assert_eq!(k.pad(&keys(b"GV"), FOOT, 1000 * MS), PadState { right_trigger: 1.0, ..Default::default() });
+        for ms in [1008, 1399, 1400, 9000] {
+            let pad = k.pad(&keys(b"GV"), CAR, ms * MS);
+            assert_eq!(pad, PadState::default(), "{ms} ms");
+        }
+        k.pad(&keys(&[]), CAR, 9008 * MS);
+        assert_eq!(k.pad(&keys(b"GV"), CAR, 9016 * MS), PadState { left_trigger: 1.0, ..Default::default() });
+        // A key the same in both tables after the entries (`both:`) carries over as before.
+        let mut k = Kbm::with_binds(Config::default(), binds("both:T=RS"));
+        k.pad(&keys(&[]), FOOT, 0);
+        assert_eq!(k.pad(&keys(b"T"), FOOT, 1000 * MS), button(RIGHT_STICK));
+        assert_eq!(k.pad(&keys(b"T"), CAR, 1008 * MS), button(RIGHT_STICK));
+        // The classic layout does not see the entries.
+        let mut k = Kbm::with_binds(Config { layout: Layout::Classic, ..Config::default() }, binds("both:V=none"));
+        let held = keys(b"V");
+        assert_eq!(k.pad(&held, CAR, 0), super::super::fallback(&held));
+        assert_eq!(k.pad(&held, CAR, 0).right_trigger, 1.0);
+    }
+
+    /// Caps Lock's driving table (no context measured), then `held` pressed at 1 s: the pad then and whether the
+    /// driving table is still in use.
+    fn by_hand_press(k: &mut Kbm, held: &[u8]) -> (PadState, bool) {
+        k.pad(&keys(&[VK_CAPITAL]), UNKNOWN, 0);
+        k.pad(&keys(&[]), UNKNOWN, 8 * MS);
+        assert!(k.driving);
+        let pad = k.pad(&keys(held), UNKNOWN, 1000 * MS);
+        (pad, k.driving)
+    }
+
+    #[test]
+    fn leaving_a_vehicle_by_hand_follows_the_remap() {
+        // F remapped to RB in a vehicle: it is RB there and no longer leaves the driving table.
+        let mut k = Kbm::with_binds(Config::default(), binds("vehicle:F=RB"));
+        assert_eq!(by_hand_press(&mut k, b"F"), (button(RIGHT_SHOULDER), true));
+        // G made Y in both tables, F RB: G leaves at once (its Y sent), F stays RB.
+        let mut k = Kbm::with_binds(Config::default(), binds("both:F=RB;both:G=Y"));
+        assert_eq!(by_hand_press(&mut k, b"G"), (button(Y), false));
+        let mut k = Kbm::with_binds(Config::default(), binds("both:F=RB;both:G=Y"));
+        assert_eq!(by_hand_press(&mut k, b"F"), (button(RIGHT_SHOULDER), true));
+        // G Y in a vehicle only (RB on foot): the driving table stays while it is held, so the title gets its Y,
+        // and the on-foot table comes when it is let go; G then gives nothing until pressed again... it is let go.
+        let mut k = Kbm::with_binds(Config::default(), binds("vehicle:G=Y;foot:G=RB"));
+        assert_eq!(by_hand_press(&mut k, b"G"), (button(Y), true));
+        assert_eq!(k.pad(&keys(b"G"), UNKNOWN, 1100 * MS), button(Y));
+        assert!(k.driving);
+        k.pad(&keys(&[]), UNKNOWN, 1200 * MS);
+        assert!(!k.driving);
+        // On foot G is RB; W is the stick again, not the trigger.
+        assert_eq!(k.pad(&keys(b"W"), UNKNOWN, 2000 * MS), PadState { left_y: 1.0, ..Default::default() });
+        k.pad(&keys(&[]), UNKNOWN, 2008 * MS);
+        assert_eq!(k.pad(&keys(b"G"), UNKNOWN, 2016 * MS), button(RIGHT_SHOULDER));
+        // A tap of G inside the hand-over pause after Caps Lock (no Y sent): still driving after it is let go.
+        let mut k = Kbm::with_binds(Config::default(), binds("vehicle:G=Y;foot:G=RB"));
+        k.pad(&keys(&[VK_CAPITAL]), UNKNOWN, 0);
+        assert_eq!(k.pad(&keys(b"G"), UNKNOWN, 16 * MS), PadState::default());
+        assert!(k.driving);
+        k.pad(&keys(&[]), UNKNOWN, 24 * MS);
+        assert!(k.driving, "a swallowed tap leaves nobody");
+        assert_eq!(k.leaving, None);
+        // Held through the pause, its Y goes out and letting it go switches.
+        k.pad(&keys(b"G"), UNKNOWN, 100 * MS);
+        assert_eq!(k.pad(&keys(b"G"), UNKNOWN, 600 * MS), button(Y));
+        k.pad(&keys(&[]), UNKNOWN, 700 * MS);
+        assert!(!k.driving);
+        // Caps Lock while G is held to leave: Caps Lock's word counts, the leaving is dropped.
+        let mut k = Kbm::with_binds(Config::default(), binds("vehicle:G=Y;foot:G=RB"));
+        by_hand_press(&mut k, b"G");
+        k.pad(&keys(&[b'G', VK_CAPITAL]), UNKNOWN, 1100 * MS);
+        assert!(!k.driving);
+        assert_eq!(k.leaving, None);
     }
 }
