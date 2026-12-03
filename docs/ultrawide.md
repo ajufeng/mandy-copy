@@ -2,7 +2,7 @@
 
 ## Native Series X output in the Direct3D 12 runtime
 
-In the desktop launcher, check **Series X profile** to show **Aspect ratio (-AspectRatio)**. Choose
+In the desktop launcher's Picture settings, select **Series X** under **Profile** to show **Aspect ratio (-AspectRatio)**. Choose
 **Match monitor**, **16:9**, **21:9**, or **32:9**, then start or restart the game.
 Match monitor is the Series X default and chooses among fixed output presets. It selects 3440×1440 for
 21:9-class displays, including 2560×1080, 3840×1600, and 5120×2160. For 32:9 it selects 5120×1440, or

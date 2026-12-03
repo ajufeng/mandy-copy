@@ -154,8 +154,9 @@ It has not been measured by the maintainer.
   were nearly black from 2026-11-27 because that stand-in had stopped running; it runs again since 2026-11-28
   ([details](d3d12/docs/fork-ray-tracing.md)).
 - **Water is darker** than on the console: the transmission-volumetrics programs are left out.
-- **Ray tracing and frame generation together do not work** (a white picture at about 0.1 frames a second); the
-  launcher leaves frame generation off with ray tracing.
+- **Ray tracing and frame generation together need video memory**: on the Series X profile with under 20 GB the
+  play script leaves frame generation off with ray tracing (an 8 GB card ran out of it at once, a 16 GB one after about
+  5 minutes); on Series S they run together, and `LEONIDA_FG_WITH_RT=1` forces it on Series X.
 - **A short stutter the first time a place is seen**, while its pipelines are made. The precompile at start makes
   only the pipelines earlier sessions drew with, so a first session, and the first drive into a new part of the
   map, stutter the most.
