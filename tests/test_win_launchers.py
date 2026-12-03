@@ -393,17 +393,17 @@ try {
         -StreamlineDir $env:TEST_STREAMLINE -Typed @() -CardMask $mask *> $null
 } catch { "START $($_.Exception.Message)" }
 foreach ($line in (Get-Content -LiteralPath $menuFile)) { if ($line -like 'LEONIDA_*') { "FILE $line" } }
-# The automatic DLSS frame generation (Series X, -Lowest) follows -Adapter on a mixed PC.
+# Use a fixed aspect so the card-selection cases never invoke the placeholder runtime.
 $global:cards = @('AMD Radeon RX 7800 XT', 'NVIDIA GeForce RTX 4070')
 Remove-Item -LiteralPath $menuFile
 foreach ($case in @(@('mixed-amd', 'AMD Radeon RX 7800 XT'), @('mixed-rtx', 'RTX 4070'), @('mixed-none', ''))) {
     $extra = @{}; if ($case[1]) { $extra.Adapter = $case[1] }
     $lines = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoPrecompile -WindowsBarMB 0 -SeriesX `
-        -Lowest 1080 -StreamlineDir $env:TEST_STREAMLINE -Typed @() @extra
+        -Lowest 1080 -AspectRatio 16:9 -StreamlineDir $env:TEST_STREAMLINE -Typed @() @extra
     "CASE $($case[0]) LEONIDA_FRAME_GEN=$(($lines | Where-Object { $_ -like 'LEONIDA_FRAME_GEN=*' }) -replace '^LEONIDA_FRAME_GEN=', '')"
 }
 $lines = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoPrecompile -WindowsBarMB 0 -SeriesX `
-    -Lowest 1080 -StreamlineDir $env:TEST_STREAMLINE -Typed @() -CardMask $mask
+    -Lowest 1080 -AspectRatio 16:9 -StreamlineDir $env:TEST_STREAMLINE -Typed @() -CardMask $mask
 "CASE mixed-mask LEONIDA_FRAME_GEN=$(($lines | Where-Object { $_ -like 'LEONIDA_FRAME_GEN=*' }) -replace '^LEONIDA_FRAME_GEN=', '')"
 """
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
