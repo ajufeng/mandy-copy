@@ -1878,3 +1878,41 @@ three single frames of 3.6 to 10.1 s, which alone moved its mean pair difference
 - **Ultrawide at 21:9 on an 8 GB card** (#2958's native output, Series X, a 2560x1080 monitor, one run of 330 s):
   12.6 fps, the runtime's card memory 5.6 to 5.7 GB in the world, no device lost; the frames are presented at the
   3440x1440 preset.
+- **Reported by other testers on 2026-11-29 to 2026-12-02, not measured here.** Kept apart from the runs above; each
+  line is one tester's report, one machine each.
+  - *Device loss on an 8 GB laptop card.* RTX 4060 Laptop 8 GB, 16 GB of RAM, driver 621.47, Series S at 720, a walking
+    loop: 5 runs out of 6 lost the device (`0x887A0005`) after 3.7 to 8.5 min. With `LEONIDA_D3D12_BACKGROUND=0` (the
+    launcher's Developer mode) or with `LEONIDA_ALLOCATOR_TRIM=1`, 5 runs out of 5 held 30 to 45 min;
+    `LEONIDA_COMMIT_FLOOR` changed nothing. The first costs frame time (the table of the background switch above), and
+    the second freed no commit on a 32 GB PC (next line). The gate runs above lost no device in 20 batches, but each
+    lasted 330 s, shorter than some of these losses, on another driver (610.88) and with frame generation.
+  - *System commit on a 32 GB PC* (RTX 3080 10 GB, Series S, `LEONIDA_MEMORY_MAP=1`, one run each): free commit falls to
+    0.24 to 0.36 GB in the world. The Rust heap holds 1,555 MB alive against about 5.9 GB committed in mimalloc's arenas
+    (`MIMALLOC_PURGE_DELAY=0` and `MIMALLOC_EAGER_COMMIT=0` change nothing); write-combined upload memory about 8.4 GB
+    committed (74 blocks of 64 MB, 75 of 32 MB) plus 43 non-write-combined blocks of 64 MB; `LEONIDA_ALLOCATOR_TRIM=1`
+    gave nothing (1,572 host lists alive against about 1,420). A governor giving back the
+    spare pools under 2 GiB every 10 s left the lowest free commit where it was (300 MB against 289 MB). Leads: what keeps
+    mimalloc's pages committed (`mi_stats_print` before the title's `TerminateProcess`), and whether the 64 and 32 MB
+    write-combined blocks can be compacted.
+  - *Title memory trimmed from the working set each minute* (RTX 3080 10 GB, Series X, 2 pairs each, trim on against
+    off): on a 32 GB PC with ray tracing off, resident memory 18 to 22 GB against 22 to 24 GB and frame rate unchanged
+    (24.3/23.2 against 24.2/23.9); with `-HardwareRT`, 20 to 21 GB against 25 to 26 GB, 20.4/20.0 against 19.9/20.0 fps.
+    Available memory was not higher: Windows already does about the same under pressure. Of 7.1 GB of title physical
+    pages, 6.1 GB are filled from the game files, about 5.2 GB of them never change, and about 2.7 GB of those were not
+    touched by the processor again in 10 minutes in the world.
+  - *Render targets sharing pages* (RTX 3080 10 GB, Series X, ray tracing on): about 0.5 GB less card memory, +15 % frame
+    rate and about half the freezes, but a wrong picture (lighting flicker and artifacts). Likely cause: host targets lay
+    their texels out differently from the console, so targets that alias only part of their pages see each other's
+    writes in other places. A sound version needs whole shared layouts or a host layout that follows the console's.
+  - *Capping the idle staging spare* (RTX 4060 Laptop, synthetic checks only): 64 to 128 MiB released under modelled
+    pressure, but a slower first allocation, 1 to 2 extra blocks on the next burst, and system commit not falling consistently.
+  - *Water flicker on NVIDIA* (RTX 3080 10 GB, driver 610.88, Series X): with the water transmission family on (the
+    launcher's default), the sea first looks dark, then turns a lighter green, and then flickers between the two, with ray tracing
+    off and with `-HardwareRT`. `LEONIDA_WATER_TRANSMISSION=0` stops the flicker but leaves the sea dark. Open.
+  - *Linux on a 6 GB laptop card.* RTX 4050 Laptop 6 GB, NVIDIA 620.73.04, Proton Experimental, vkd3d-proton master
+    `f8c1cae83` (the 3.1 that Proton ships faults in `vkCreateComputePipelines` when the world loads, as in vkd3d-proton
+    issues 3405 and 3535), a wineserver patched to index views by address (the stock one held about 93 % of a core and
+    frames took over 10 s), Series S, `LEONIDA_CARD_ROOM_FOR_TARGETS_MB=1024 LEONIDA_THIN=0 LEONIDA_JOIN_PARTS=1
+    LEONIDA_PIPELINE_WORKERS=2 LEONIDA_FPS_CAP=30`: the opening cutscene, then walking at about 10 fps on a cold cache,
+    card 46 to 53 % busy, 5.8 of 6 GB of card memory. Killing the game left a kernel thread freeing about 26 GB for over
+    25 min, and a reboot was needed; whether closing the window avoids it is not known.
