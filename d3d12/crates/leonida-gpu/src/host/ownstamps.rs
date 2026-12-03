@@ -9,7 +9,7 @@
 //! Why: of the card's 75 ms a frame standing, the title's own commands are 50 to 55 in a timing run (which times each
 //! of them alone); what the rest is, and how much of it is ours, decides what is worth taking on.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::*;
 
@@ -68,6 +68,8 @@ unsafe impl Sync for Stamps {}
 
 static STAMPS: OnceLock<Option<Stamps>> = OnceLock::new();
 static NEXT: AtomicU32 = AtomicU32::new(0);
+/// Whether a query pair is currently reserved by an in-flight submission until readback/drop.
+static IN_USE: [AtomicBool; PAIRS as usize] = [const { AtomicBool::new(false) }; PAIRS as usize];
 /// Since the last line, per kind: lists, passes, and microseconds on the card.
 static TAKEN: [[AtomicU64; 3]; KINDS] = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
 
@@ -110,15 +112,34 @@ fn ticks_to_us(a: u64, b: u64, ticks_per_ms: f64) -> Option<u64> {
     Some(((b - a) as f64 / ticks_per_ms * 1000.0) as u64)
 }
 
+fn claim_slot(in_use: &[AtomicBool], next: &AtomicU32) -> Option<u32> {
+    let n = in_use.len() as u32;
+    let start = next.fetch_add(1, Ordering::Relaxed);
+    for step in 0..n {
+        let pair = start.wrapping_add(step) % n;
+        if in_use[pair as usize].compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+            return Some(pair);
+        }
+    }
+    None
+}
+
+fn release_slot(in_use: &[AtomicBool], pair: u32) {
+    if let Some(slot) = in_use.get(pair as usize) {
+        slot.store(false, Ordering::Release);
+    }
+}
+
 /// Reserves a query pair for a list that will be recorded now or later (e.g. on the sender thread).
-/// Clears the readback slot so an unrecorded stamp never reports stale ticks from an earlier wrap.
+/// Skips occupied pairs and returns `None` if every pair is still awaiting readback; clears the
+/// readback slot so an unrecorded stamp never reports stale ticks from an earlier wrap.
 pub(super) fn reserve(host: &Host, kind: Kind, passes: u32) -> Option<Stamp> {
     if !active() {
         return None;
     }
     let s = stamps(host)?;
-    let pair = NEXT.fetch_add(1, Ordering::Relaxed) % PAIRS;
-    // SAFETY: the mapping holds two u64 tick counts per pair; this pair is freshly allocated and not in flight.
+    let pair = claim_slot(&IN_USE, &NEXT)?;
+    // SAFETY: the mapping holds two u64 tick counts per pair; this pair is exclusively claimed and not in flight.
     unsafe { (s.back.1 as *mut [u64; 2]).add(pair as usize).write_volatile([0, 0]) };
     Some(Stamp { pair, kind, passes: passes.max(1) })
 }
@@ -181,18 +202,26 @@ fn record_sample(kind: Kind, passes: u32, us: u64) {
     }
 }
 
-/// The lists of a submission that has run: their times are counted.
-pub(super) fn read(stamps: &[Stamp]) {
-    let Some(Some(s)) = STAMPS.get() else {
-        return;
-    };
-    for &stamp in stamps {
-        // SAFETY: the mapping holds two tick counts per pair; the card wrote these, its submission has run.
-        let [a, b] = unsafe { (s.back.1 as *const [u64; 2]).add(stamp.pair as usize).read_volatile() };
-        let Some(us) = ticks_to_us(a, b, s.ticks_per_ms) else {
-            continue;
-        };
-        record_sample(stamp.kind, stamp.passes, us);
+/// Releases reserved query pairs without recording them (e.g. if a plan is dropped before `read`).
+pub(super) fn release(stamps: &mut Vec<Stamp>) {
+    for stamp in stamps.drain(..) {
+        release_slot(&IN_USE, stamp.pair);
+    }
+}
+
+/// The lists of a submission that has run: their times are counted and their query pairs released.
+pub(super) fn read(stamps: &mut Vec<Stamp>) {
+    let s = STAMPS.get().and_then(|s| s.as_ref());
+    for stamp in stamps.drain(..) {
+        let sample = s.and_then(|s| {
+            // SAFETY: the mapping holds two tick counts per pair; the card wrote these, its submission has run.
+            let [a, b] = unsafe { (s.back.1 as *const [u64; 2]).add(stamp.pair as usize).read_volatile() };
+            ticks_to_us(a, b, s.ticks_per_ms)
+        });
+        release_slot(&IN_USE, stamp.pair);
+        if let Some(us) = sample {
+            record_sample(stamp.kind, stamp.passes, us);
+        }
     }
 }
 
@@ -251,6 +280,20 @@ mod tests {
         assert_eq!(Kind::Compare.timing_op(), "own [card compare]");
     }
 
+    #[test]
+    fn claim_slot_skips_occupied_pairs_and_returns_none_when_full() {
+        let in_use = [const { AtomicBool::new(false) }; 4];
+        let next = AtomicU32::new(0);
+        let claimed: Vec<u32> = (0..4).map(|_| claim_slot(&in_use, &next).expect("slot free")).collect();
+        assert_eq!(claimed, vec![0, 1, 2, 3]);
+        // Every pair is still awaiting readback: refusing keeps slot 0 intact instead of clobbering it.
+        assert_eq!(claim_slot(&in_use, &next), None);
+        // Releasing a single middle slot lets the next reservation skip occupied slots and claim it.
+        release_slot(&in_use, 2);
+        assert_eq!(claim_slot(&in_use, &next), Some(2));
+        assert_eq!(claim_slot(&in_use, &next), None);
+    }
+
     #[cfg(feature = "diagnostics")]
     #[test]
     fn command_took_many_sums_passes_and_keeps_all_four_own_keys_distinct() {
@@ -263,13 +306,18 @@ mod tests {
             crate::copystat::command_took_many(kind.timing_op(), count, us);
         }
         crate::copystat::command_took_many(Kind::Hash.timing_op(), 8, 650);
+        crate::copystat::command_took("dispatch 1x1 [compute 1111111111111111]", 0.25);
         assert_eq!(crate::copystat::command_key_of(Kind::Sends.timing_op()), "own [card sends]");
         assert_eq!(crate::copystat::command_key_of(Kind::Hash.timing_op()), "own [card hash]");
         assert_eq!(crate::copystat::command_key_of(Kind::Cross.timing_op()), "own [card cross]");
         assert_eq!(crate::copystat::command_key_of(Kind::Compare.timing_op()), "own [card compare]");
-        assert_eq!(crate::copystat::take_command_timing(Kind::Sends.timing_op()), Some((1, 110, 110)));
-        assert_eq!(crate::copystat::take_command_timing(Kind::Hash.timing_op()), Some((20, 1070, 650)));
-        assert_eq!(crate::copystat::take_command_timing(Kind::Cross.timing_op()), Some((2, 75, 75)));
-        assert_eq!(crate::copystat::take_command_timing(Kind::Compare.timing_op()), Some((15, 530, 530)));
+        assert_eq!(crate::copystat::take_command_timing(Kind::Sends.timing_op()), Some((1, 110, 110, true)));
+        assert_eq!(crate::copystat::take_command_timing(Kind::Hash.timing_op()), Some((20, 1070, 650, true)));
+        assert_eq!(crate::copystat::take_command_timing(Kind::Cross.timing_op()), Some((2, 75, 75, true)));
+        assert_eq!(crate::copystat::take_command_timing(Kind::Compare.timing_op()), Some((15, 530, 530, true)));
+        assert_eq!(
+            crate::copystat::take_command_timing("dispatch 1x1 [compute 1111111111111111]"),
+            Some((1, 250, 250, false))
+        );
     }
 }

@@ -3732,6 +3732,12 @@ struct CardPlan {
     pending: Option<PendingCompare>,
 }
 
+impl Drop for CardPlan {
+    fn drop(&mut self) {
+        ownstamps::release(&mut self.stamps);
+    }
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes): the title's
@@ -7029,19 +7035,19 @@ impl Host {
     /// ([`Host::card_back`]): its lists are free for the next plan. Called
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
-    fn card_done(&self, plan: CardPlan) {
-        if let Some(looks) = plan.looks {
+    fn card_done(&self, mut plan: CardPlan) {
+        if let Some(looks) = plan.looks.take() {
             looks.read();
         }
-        ownstamps::read(&plan.stamps);
-        if let Some(memory) = plan.sends {
+        ownstamps::read(&mut plan.stamps);
+        if let Some(memory) = plan.sends.take() {
             send::give_back(memory);
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
             return;
         };
-        for (check, list) in plan.lists {
+        for (check, list) in plan.lists.drain(..) {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
         work.out = work.out.saturating_sub(1);
