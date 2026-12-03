@@ -203,6 +203,42 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(info.describe_options(["-FsrFrameGen"])["frame_gen"], "FSR 3")
         self.assertEqual(info.describe_options([])["upscaler"], "DLSS (auto)")
 
+    def test_adapter_name_with_spaces_is_shown(self):
+        # #3336: "-Adapter AMD Radeon RX 7800 XT" read as a list ("<5 entries>").
+        text = build(CARD_LOG, "", args=["-SeriesS", "-Adapter", "AMD Radeon RX 7800 XT", "-Log"])
+        self.assertIn("Options: -SeriesS -Adapter AMD Radeon RX 7800 XT -Log", text)
+        self.assertNotIn("entries>", text)
+
+    def test_adapter_value_still_goes_through_the_allowlist(self):
+        text = build(CARD_LOG, "", args=["-Adapter", r"C:\Users\bob\PS_Water_0123456789"])
+        self.assertNotIn("bob", text)
+        self.assertNotIn("PS_Water", text)
+
+    def test_no_dlss_on_a_card_that_is_not_nvidia(self):
+        # #3336: "Upscaler: DLSS (auto)" on an AMD card.
+        text = build(CARD_LOG, "", args=["-SeriesS"], nvidia=False)
+        self.assertIn("Upscaler: off (DLSS needs an NVIDIA card)", text)
+        self.assertIn("Frame generation: off", text)
+        self.assertIn("Frame generation: FSR 3", build(CARD_LOG, "", args=["-FsrFrameGen"], nvidia=False))
+        self.assertIn("Upscaler: DLSS (auto)", build(CARD_LOG, "", args=["-SeriesS"]))
+
+    def test_driver_from_the_host_card_line(self):
+        # #3336 / #3325: the runtime's host card line names the driver, the memory and the device's own card.
+        line = ('2026-12-03T10:00:00.1Z  INFO leonida_gpu::host: host card adapter="NVIDIA GeForce RTX 4060" '
+                'vendor_id=0x10de device_id=0x2882 driver=610.88 umd=32.0.16.1088 memory_mb=7957\n')
+        gpu = info.gpu_from_log(CARD_LOG + line)
+        self.assertEqual(gpu, {"name": "NVIDIA GeForce RTX 4060", "memory_mb": 7957,
+                               "driver": "610.88 (32.0.16.1088)"})
+        text = build(line + CARD_LOG, "")
+        self.assertIn("Driver: 610.88 (32.0.16.1088)", text)
+        self.assertIn("Video memory: 7957 MB", text)
+        amd = line.replace("NVIDIA GeForce RTX 4060", "AMD Radeon RX 7800 XT").replace("driver=610.88 ", "")
+        self.assertEqual(info.gpu_from_log(amd)["driver"], "32.0.16.1088")
+        self.assertIsNone(info.gpu_from_log(line.replace("driver=610.88 umd=32.0.16.1088 ", ""))["driver"])
+
+    def test_no_driver_before_the_host_card_line(self):
+        self.assertIn("Driver: not in the log", build(CARD_LOG, ""))
+
     def test_no_user_name_anywhere(self):
         text = build(CARD_LOG, r"ERROR C:\Users\bob\x failed", version=r"abc C:\Users\bob", system=r"Win /home/bob")
         self.assertNotIn("bob", text)
@@ -234,6 +270,19 @@ class LauncherTests(unittest.TestCase):
                                             windows=True, system="Windows 11 (x)")
         self.assertIn("no play log found", text)
         self.assertIn("GPU: not in the log", text)
+
+    def test_bug_report_text_follows_the_card(self):
+        # #3336: the switches are the ones PLAY passes on the chosen card (for_card): no DLSS on an AMD card.
+        amd = {"known": True, "nvidia": False, "vendor": "amd", "vram": 0, "names": ["AMD Radeon RX 7800 XT"]}
+        settings = dict(launcher.DEFAULTS, game_dir="D:/Games/GTA", series_s=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            on_amd = launcher.bug_report_text(settings, repo=tmp, logs=os.path.join(tmp, "none"), windows=False,
+                                              system="Windows 11 (x)", card=amd)
+            plain = launcher.bug_report_text(settings, repo=tmp, logs=os.path.join(tmp, "none"), windows=False,
+                                             system="Windows 11 (x)")
+        self.assertIn("Upscaler: off", on_amd)
+        self.assertNotIn("DLSS (auto)", on_amd)
+        self.assertIn("Upscaler: DLSS (auto)", plain)
 
 
 

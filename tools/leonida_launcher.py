@@ -1732,11 +1732,13 @@ def _bug_report_module():
 
 
 def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, windows: bool = WINDOWS,
-                    git=_git, system: str | None = None) -> str:
+                    git=_git, system: str | None = None, card: dict | None = None) -> str:
     """What "Copy info for a bug report" puts on the clipboard (tools/bug_report_info.py): the commit (leonida_version),
     Windows, the card the runtime's newest play log in the logs folder names, the play settings in effect (the profile
     the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
-    No game data, no folder names. Reads a log and runs git: not on the window's thread."""
+    No game data, no folder names. Reads a log and runs git: not on the window's thread. `card` (card_facts of the
+    chosen card) makes the switches the ones PLAY passes on it (for_card): no DLSS shown for an AMD or Intel card
+    (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read."""
     info = _bug_report_module()
     menu = read_menu_settings(repo) if windows else {}
     values = launch_values(settings, menu, windows)
@@ -1749,7 +1751,8 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
     return info.build_report(
         leonida_version(repo, git),
         system or f"{platform.system()} {platform.release()} ({platform.version()})",
-        values["console"], switch_args(settings), variables, head, tail)
+        values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
+        nvidia=(card or {}).get("nvidia", True))
 
 
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
@@ -3774,10 +3777,11 @@ def run_gui() -> int:
         def copy_report(self):
             self.collect_settings()
             settings = dict(self.settings)
+            card = self.card_now()   # the Graphics card list is read here, on the window's thread
 
             def work():
                 try:
-                    text = bug_report_text(settings)
+                    text = bug_report_text(settings, card=card)
                 except Exception as exc:   # a broken git or an unreadable log must not take the launcher down
                     text = "Leonida bug report info\n(could not be read: " + info.scrub_line(str(exc)) + ")\n"
                 self.lines.put(("report", None, text))

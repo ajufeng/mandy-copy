@@ -13,9 +13,10 @@ What the runtime logs of the card (d3d12/crates/leonida-gpu/src), through `traci
 
 * `indirect.rs` (runs_wide), at the run's first indirect execution: a field `card="<adapter description>"`;
 * `host.rs` (chosen_adapter), only with LEONIDA_ADAPTER set: `adapter=<description> index=<n> memory_mb=<MB>`;
-* `host.rs`, only with LEONIDA_D3D12_WARP: "host device on the software adapter (WARP)".
-
-The driver version is not logged at all, and the video memory only in the LEONIDA_ADAPTER case.
+* `host.rs`, only with LEONIDA_D3D12_WARP: "host device on the software adapter (WARP)";
+* `host.rs` (log_card, #3325), once after the device is made: `host card adapter="<description>" vendor_id=0x....
+  device_id=0x.... driver=<version> umd=<a.b.c.d> memory_mb=<MB>`. This line names the card the device runs on, so
+  it wins over the others; before #3325 it is not there, and the driver is then not in the log.
 """
 from __future__ import annotations
 
@@ -133,26 +134,46 @@ def error_lines(text: str, limit: int = MAX_ERROR_LINES) -> list[str]:
 CARD_FIELD = re.compile(r'\bcard="((?:[^"\\]|\\.)*)"')
 ADAPTER_FIELD = re.compile(r"\badapter=(?:\"((?:[^\"\\]|\\.)*)\"|(.+?)(?=\s+index=\d))")
 MEMORY_FIELD = re.compile(r"\bmemory_mb=(\d+)")
+HOST_CARD = re.compile(r'\bhost card adapter="((?:[^"\\]|\\.)*)"')
+DRIVER_FIELD = re.compile(r"\bdriver=([0-9][0-9.]*|unknown)\b")
+UMD_FIELD = re.compile(r"\bumd=([0-9]+(?:\.[0-9]+){1,3})\b")
 
 
 def gpu_from_log(text: str) -> dict:
-    """The card the log names: {"name": ..., "memory_mb": int or None, "driver": None}. The driver is never in the
-    runtime's log. The first line that names a card wins; the memory is the one on a LEONIDA_ADAPTER line."""
+    """The card the log names: {"name": ..., "memory_mb": int or None, "driver": str or None}. The runtime's host card
+    line (#3325) wins: it names the device's own card, its driver (`driver=`, with the Windows version `umd=`) and its
+    memory. Without it, the first line that names a card wins, the memory is the one on a LEONIDA_ADAPTER line and the
+    driver is None."""
     info: dict = {"name": None, "memory_mb": None, "driver": None}
     for raw in text.splitlines():
         line = ANSI.sub("", raw)
-        if "software adapter (WARP)" in line and info["name"] is None:
-            info["name"] = "software adapter (WARP)"
-        card = ADAPTER_FIELD.search(line) if "LEONIDA_ADAPTER" in line else None
-        if card:
-            info["name"] = (card.group(1) or card.group(2) or "").strip() or info["name"]
+        host = HOST_CARD.search(line)
+        if host:
+            info["name"] = host.group(1).strip() or info["name"]
             memory = MEMORY_FIELD.search(line)
-            if memory:
-                info["memory_mb"] = int(memory.group(1))
+            info["memory_mb"] = int(memory.group(1)) if memory else info["memory_mb"]
+            driver, umd = DRIVER_FIELD.search(line), UMD_FIELD.search(line)
+            if driver and driver.group(1) != "unknown":
+                info["driver"] = driver.group(1) + (f" ({umd.group(1)})" if umd and umd.group(1) != driver.group(1)
+                                                    else "")
+            elif umd:
+                info["driver"] = umd.group(1)
             break
-        card = CARD_FIELD.search(line)
-        if card and info["name"] in (None, "software adapter (WARP)"):
-            info["name"] = card.group(1).strip() or info["name"]
+    else:
+        for raw in text.splitlines():
+            line = ANSI.sub("", raw)
+            if "software adapter (WARP)" in line and info["name"] is None:
+                info["name"] = "software adapter (WARP)"
+            card = ADAPTER_FIELD.search(line) if "LEONIDA_ADAPTER" in line else None
+            if card:
+                info["name"] = (card.group(1) or card.group(2) or "").strip() or info["name"]
+                memory = MEMORY_FIELD.search(line)
+                if memory:
+                    info["memory_mb"] = int(memory.group(1))
+                break
+            card = CARD_FIELD.search(line)
+            if card and info["name"] in (None, "software adapter (WARP)"):
+                info["name"] = card.group(1).strip() or info["name"]
     if info["name"]:
         info["name"] = scrub_home(info["name"])
     return info
@@ -225,33 +246,54 @@ def _shown_value(value: str) -> str:
     return "<set>"
 
 
-def describe_options(args: list[str]) -> dict:
-    """What the switches PLAY passes say, for the block: resolution, upscaler, frame generation."""
+def describe_options(args: list[str], nvidia: bool = True) -> dict:
+    """What the switches PLAY passes say, for the block: resolution, upscaler, frame generation. `nvidia`: the card the
+    start runs on is an NVIDIA one (the launcher's card_facts); on another, nothing it does not ask for is DLSS."""
     def after(flag):
         return args[args.index(flag) + 1] if flag in args and args.index(flag) + 1 < len(args) else None
 
-    upscaler = "off" if "-NoDlss" in args else (f"DLSS {after('-Dlss')}" if "-Dlss" in args else "DLSS (auto)")
+    if "-NoDlss" in args:
+        upscaler = "off"
+    elif not nvidia:
+        upscaler = "off (DLSS needs an NVIDIA card)"
+    else:
+        upscaler = f"DLSS {after('-Dlss')}" if "-Dlss" in args else "DLSS (auto)"
     if "-NoFrameGen" in args:
         frame = "off"
     elif "-FsrFrameGen" in args:
         frame = "FSR 3"
-    elif "-FrameGen" in args:
+    elif "-FrameGen" in args and nvidia:
         frame = f"DLSS {after('-FrameGen')}x"
     else:
-        frame = "auto"
+        frame = "auto" if nvidia else "off"
     return {"resolution": after("-Resolution") or "default", "upscaler": upscaler, "frame_gen": frame}
+
+
+def shown_args(args: list[str]) -> str:
+    """The switches as the block shows them: a switch as it is; the adapter's name through safe_text (a card's name
+    has spaces, #3336); any other value through _shown_value."""
+    words = []
+    for i, arg in enumerate(args):
+        if re.fullmatch(r"-[A-Za-z]{1,24}", arg):
+            words.append(arg)
+        elif i > 0 and args[i - 1] == "-Adapter":
+            words.append(safe_text(arg) or "<set>")
+        else:
+            words.append(_shown_value(arg))
+    return " ".join(words)[:MAX_LINE]
 
 
 # ---------------------------------------------------------------- the block
 
 def build_report(version: str, system: str, console: str, args: list[str], variables: dict, log_head: str | None,
-                 log_tail: str | None, driver: str | None = None) -> str:
+                 log_tail: str | None, driver: str | None = None, nvidia: bool = True) -> str:
     """The block, at most MAX_LINES lines. `version`: leonida_version(); `system`: Windows' name and build; `console`:
     the profile the next PLAY runs; `args`: the switches PLAY passes; `variables`: the LEONIDA_* values in effect;
     `log_head` and `log_tail`: the ends of the newest play log, None when there is none. `driver` is only for a caller
-    that has it from elsewhere (the runtime does not log it)."""
+    that has it from elsewhere; otherwise it is the log's (#3325). `nvidia`: the start's card is an NVIDIA one."""
     gpu = gpu_from_log((log_head or "") + "\n" + (log_tail or ""))
-    options = describe_options(args)
+    driver = driver or gpu["driver"]
+    options = describe_options(args, nvidia)
     shown = [f"{name}={_shown_value(value)}" for name, value in sorted(variables.items())]
     head = [
         "Leonida bug report info",
@@ -264,8 +306,7 @@ def build_report(version: str, system: str, console: str, args: list[str], varia
         f"Resolution: {options['resolution'] if RESOLUTION.fullmatch(options['resolution']) or options['resolution'] == 'default' else '<set>'}",
         f"Upscaler: {safe_text(options['upscaler'])}",
         f"Frame generation: {safe_text(options['frame_gen'])}",
-        "Options: " + (" ".join(a if re.fullmatch(r"-[A-Za-z]{1,24}", a) else _shown_value(a) for a in args)[:MAX_LINE]
-                       or "(defaults)"),
+        "Options: " + (shown_args(args) or "(defaults)"),
         "Variables: " + ("; ".join(shown)[:MAX_LINE] if shown else "(none)"),
     ]
     if log_head is None and log_tail is None:
