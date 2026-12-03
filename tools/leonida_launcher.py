@@ -22,7 +22,9 @@ import json
 import os
 import queue
 import re
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -78,6 +80,8 @@ DEFAULTS: dict = {
     "language": "",          # the window's language, "" = the system's (system_language)
     "dred": False,           # crash tracing: LEONIDA_D3D12_DRED=1 (names what the card was doing when it stopped)
     "advanced": "",          # LEONIDA_* variables for -More, "NAME=value" separated by ; or new lines
+    "kbm_binds": "",         # the Controls page's binds: LEONIDA_KBM_BINDS, "scope:key=action;..." (kbm.rs syntax)
+    "fetch_needed": True,    # PLAY fetches the upscaler and frame generation files the card needs first (needed_files)
 }
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
 FG_LIMITS = ("", "30", "40", "60", "0")
@@ -195,6 +199,38 @@ def switch_args(settings: dict) -> list[str]:
     return args
 
 
+def for_card(settings: dict, card: dict) -> dict:
+    """The settings PLAY passes on `card` (card_facts): without an NVIDIA card (one was read and none is NVIDIA), DLSS,
+    its mode, DLSS frame generation's multiplier and Smooth Motion are off, as settings_rules greys them (-NoDlss: an
+    AMD or Intel card does not get DLSS asked of it); FSR 3 frame generation stays. The saved settings keep their values,
+    so choosing an NVIDIA card again brings them back."""
+    if card.get("nvidia", True):
+        return settings
+    hidden = settings.get("dlss") and settings.get("dlss_mode")   # a DLSS mode left the resolution out (switch_args)
+    settings = dict(settings, dlss=False, dlss_mode="", smooth_motion=False)
+    if not settings.get("no_frame_gen") and not settings.get("fsr_frame_gen"):
+        settings["frame_gen"] = 0
+    # That resolution comes back without DLSS: one above what the Series S outputs (1080 lines) would stop the
+    # script, so it stays out (review of #3272).
+    if hidden and settings.get("series_s") and settings.get("resolution", "").isdigit()             and int(settings["resolution"]) > SERIES_S_OUTPUT_LINES:
+        settings["resolution"] = ""
+    return settings
+
+
+SERIES_S_OUTPUT_LINES = 1080   # play-nvidia.ps1: $outHeight on the Series S profile
+# The switches whose settings the F1 menu's file also holds and that an AMD or Intel card cannot run (for_card),
+# passed as play-d3d12.ps1's -CardMask: play-nvidia.ps1 leaves the menu's values for them out of this start only and
+# keeps them in the menu file, for a later start on an NVIDIA card ($switchSettings: NoDlss, NoFrameGen,
+# NoSmoothMotion). The menu's FSR frame generation stays. They are not named in -Chosen: a switch named there removes
+# the menu's value from its file (review of #3272: the saved choices were lost after one start on the AMD card).
+CARD_MASK = ("NoDlss", "NoFrameGen", "SmoothMotion")
+
+
+def card_mask(card: dict) -> list[str]:
+    """The -CardMask of a start on `card`: CARD_MASK without an NVIDIA card, nothing otherwise."""
+    return [] if card.get("nvidia", True) else list(CARD_MASK)
+
+
 def switch_values(args: list[str]) -> dict:
     """The switches of `args` (switch_args) by name, each with its value or True."""
     values: dict = {}
@@ -244,16 +280,131 @@ def parse_advanced(text: str) -> tuple[dict, list[str]]:
 
 
 def extra_variables(settings: dict, extra: dict | None = None) -> dict:
-    """What PLAY passes to -More: the frame limit when one is chosen, the advanced options over it, crash tracing when
-    it is on, then `extra` (the diagnostic start's) over them."""
+    """What PLAY passes to -More: the frame limit when one is chosen, the Controls page's binds, the advanced options
+    over them (a LEONIDA_KBM_BINDS typed there wins), crash tracing when it is on, then `extra` (the diagnostic start's)
+    over them."""
     values = {}
     if settings.get("fg_limit"):
         values["LEONIDA_FG_LIMIT_FPS"] = settings["fg_limit"]
+    if settings.get("kbm_binds", "").strip():
+        values["LEONIDA_KBM_BINDS"] = settings["kbm_binds"].strip()
     values.update(parse_advanced(settings.get("advanced", ""))[0])
     if settings.get("dred"):
         values["LEONIDA_D3D12_DRED"] = "1"
     values.update(extra or {})
     return values
+
+
+# ---------------------------------------------------------------- the Controls page (LEONIDA_KBM_BINDS)
+
+# The runtime's own words for LEONIDA_KBM_BINDS (d3d12/crates/leonida-hle/src/modules/gameinput/kbm.rs: key_named,
+# action_named, RESERVED; docs/gameinput.md "Your own binds"), as the page writes them. A test checks each against
+# kbm.rs. The scopes, in the page's order.
+KBM_SCOPES = ("both", "foot", "vehicle")
+# Key names other than a letter, a digit, F1 to F12 and Numpad0 to Numpad9.
+KBM_NAMED_KEYS = ("Space", "Enter", "Tab", "Esc", "Backspace", "LShift", "RShift", "LCtrl", "RCtrl", "Up", "Down",
+                  "Left", "Right", "Insert", "Delete", "Home", "End", "PageUp", "PageDown", "MouseLeft", "MouseRight")
+# The runtime's own keys: kbm.rs skips an entry naming one (F1 settings menu, F3 numbers panel, F4 trainer, F8 ped
+# dump, F9 capture, Alt for Windows' shortcuts, Caps Lock the switch to the driving keys).
+KBM_RESERVED = ("F1", "F3", "F4", "F8", "F9", "LAlt", "RAlt", "CapsLock")
+# The pad's inputs, (the runtime's name, the page's label), in the list's order; "none" unbinds.
+KBM_ACTIONS = (("Cross", "Cross (A)"), ("Circle", "Circle (B)"), ("Square", "Square (X)"),
+               ("Triangle", "Triangle (Y)"), ("LB", "LB (L1)"), ("RB", "RB (R1)"), ("LT", "LT (L2)"),
+               ("RT", "RT (R2)"), ("LS", "Left stick click (L3)"), ("RS", "Right stick click (R3)"),
+               ("View", "View (map)"), ("Menu", "Menu (pause)"), ("DpadUp", "D-pad up"),
+               ("DpadDown", "D-pad down"), ("DpadLeft", "D-pad left"), ("DpadRight", "D-pad right"),
+               ("LeftY+", "Left stick up"), ("LeftY-", "Left stick down"), ("LeftX-", "Left stick left"),
+               ("LeftX+", "Left stick right"), ("RightY+", "Right stick up"), ("RightY-", "Right stick down"),
+               ("RightX-", "Right stick left"), ("RightX+", "Right stick right"), ("none", "Nothing"))
+# Other names kbm.rs reads for the same inputs, read back as the page's.
+KBM_ACTION_ALIASES = {"a": "Cross", "b": "Circle", "x": "Square", "y": "Triangle"}
+# Tk's keysyms whose runtime name is not the keysym itself (letters, digits and F keys are).
+KBM_KEYSYMS = {"space": "Space", "Return": "Enter", "KP_Enter": "Enter", "Tab": "Tab", "Escape": "Esc",
+               "BackSpace": "Backspace", "Shift_L": "LShift", "Shift_R": "RShift", "Control_L": "LCtrl",
+               "Control_R": "RCtrl", "Alt_L": "LAlt", "Alt_R": "RAlt", "Caps_Lock": "CapsLock", "Up": "Up",
+               "Down": "Down", "Left": "Left", "Right": "Right", "Insert": "Insert", "Delete": "Delete",
+               "Home": "Home", "End": "End", "Prior": "PageUp", "Next": "PageDown",
+               # The keypad with Num Lock off is the arrows and the block above them, as Windows reports it.
+               "KP_Up": "Up", "KP_Down": "Down", "KP_Left": "Left", "KP_Right": "Right", "KP_Home": "Home",
+               "KP_End": "End", "KP_Prior": "PageUp", "KP_Next": "PageDown", "KP_Insert": "Insert",
+               "KP_Delete": "Delete"}
+
+
+def kbm_key_name(name: str) -> str | None:
+    """A key's name as kbm.rs reads it, in the page's spelling: a letter or digit upper case, F1 to F12, Numpad0 to
+    Numpad9 (Num0 too), the KBM_NAMED_KEYS and the reserved ones (any case); None when kbm.rs knows no such key."""
+    low = name.strip().lower()
+    if len(low) == 1 and low.isascii() and low.isalnum():
+        return low.upper()
+    for prefix in ("numpad", "num"):
+        rest = low[len(prefix):]
+        if low.startswith(prefix) and rest.isdigit() and int(rest) <= 9 and rest.isascii():
+            return f"Numpad{int(rest)}"
+    if low.startswith("f") and low[1:].isdigit() and low[1:].isascii() and 1 <= int(low[1:]) <= 12:
+        return f"F{int(low[1:])}"
+    aliases = {"return": "Enter", "escape": "Esc"}
+    if low in aliases:
+        return aliases[low]
+    return next((k for k in KBM_NAMED_KEYS + KBM_RESERVED if k.lower() == low), None)
+
+
+def kbm_key_of_event(keysym: str, button: int = 0) -> str | None:
+    """The runtime's name of the key Tk reports (`keysym`) or of a mouse button (1 left, 3 right); None for one the
+    runtime cannot bind (the wheel, a media key...)."""
+    if button:
+        return {1: "MouseLeft", 3: "MouseRight"}.get(button)
+    if keysym in KBM_KEYSYMS:
+        return KBM_KEYSYMS[keysym]
+    if keysym.startswith("KP_") and keysym[3:].isdigit():
+        return kbm_key_name("Numpad" + keysym[3:])
+    return kbm_key_name(keysym) if keysym.isascii() and (len(keysym) == 1 or keysym[:1] in "Ff") else None
+
+
+def kbm_action_name(name: str) -> str | None:
+    """An action's name in the page's spelling (KBM_ACTIONS), any case and kbm.rs's other names; None if unknown."""
+    low = name.strip().lower()
+    if low in KBM_ACTION_ALIASES:
+        return KBM_ACTION_ALIASES[low]
+    return next((n for n, _label in KBM_ACTIONS if n.lower() == low), None)
+
+
+def parse_kbm_binds(text: str) -> list[tuple[str, str, str]] | None:
+    """The rows of a LEONIDA_KBM_BINDS value, (scope, key, action) in the page's spelling; None when an entry does not
+    read or names a reserved key (the page then keeps the text as it is rather than lose it)."""
+    rows = []
+    for part in (text or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        scope, sep, rest = part.partition(":")
+        key, sep2, action = rest.partition("=")
+        scope, key, action = scope.strip().lower(), kbm_key_name(key), kbm_action_name(action)
+        if not sep or not sep2 or scope not in KBM_SCOPES or key is None or key in KBM_RESERVED or action is None:
+            return None
+        rows.append((scope, key, action))
+    return rows
+
+
+def split_kbm_binds(text: str) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """The entries of a LEONIDA_KBM_BINDS value the page reads, as rows (parse_kbm_binds's), and the others as they
+    are (an unknown key or action, a reserved key, a newer launcher's): the page edits the rows and writes the others
+    back unchanged after them, so adding a row never loses one (review of #3272)."""
+    rows, kept = [], []
+    for part in (text or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        read = parse_kbm_binds(part)
+        if read:
+            rows.extend(read)
+        else:
+            kept.append(part)
+    return rows, kept
+
+
+def kbm_binds_text(rows) -> str:
+    """The LEONIDA_KBM_BINDS value of the rows: `scope:key=action` joined by `;`; rows without a key are left out."""
+    return ";".join(f"{scope}:{key}={action}" for scope, key, action in rows if key and action)
 
 
 # ---------------------------------------------------------------- the runtime's variables (Advanced mode)
@@ -520,10 +671,12 @@ def ps_quote(text: str) -> str:
 
 
 def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chosen: list[str] | None = None,
-                 extra: dict | None = None) -> list[str]:
+                 extra: dict | None = None, mask: list[str] | None = None) -> list[str]:
     """The command PLAY runs. Raises ValueError when the game folder is not set. With `chosen`, only those switches
-    count as typed for the F1 menu (-Chosen; `none` for none). With variables to pass (extra_variables), the script
-    is started with -Command, since -More takes a hashtable that -File cannot hand over."""
+    count as typed for the F1 menu (-Chosen; `none` for none); `mask` (card_mask) is -CardMask. With variables to pass
+    (extra_variables), the script is started with -Command, since -More takes a hashtable that -File cannot hand
+    over. On Linux the variables go into play-linux.sh's environment (`env NAME=value ...`), which the runtime
+    inherits: the Controls page's binds and the advanced options, as on Windows (review of #3272)."""
     game = settings["game_dir"].strip()
     if not game:
         raise ValueError("Choose the game folder in Settings first.")
@@ -534,6 +687,8 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chos
             args += ["-Data", settings["data_dir"].strip()]
         if chosen is not None:
             args += ["-Chosen", ",".join(chosen) or "none"]
+        if mask:
+            args += ["-CardMask", ",".join(mask)]
         args += switch_args(settings)
         more = extra_variables(settings, extra)
         if not more:
@@ -546,16 +701,22 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chos
     command = ["sh", os.path.join(repo, "scripts", "play-linux.sh"), os.path.join(game, EXPECTED_EXE)]
     if settings["series_x"]:
         command.append("--series-x")
+    more = extra_variables(settings, extra)
+    if more:
+        command = ["env"] + [f"{k}={v}" for k, v in more.items()] + command
     return command
 
 
 def tool_command(name: str, repo: str = REPO, windows: bool = WINDOWS) -> list[str]:
-    """The command of a Tools button: `get_dlss` or `build`. Both are Windows scripts."""
+    """The command of a Tools button: `get_dlss`, `get_fidelityfx` or `build`. All are Windows scripts."""
     if not windows:
         raise ValueError("This tool is a Windows script; on Linux see docs/linux.md.")
     runtime = os.path.join(repo, "d3d12")
     if name == "get_dlss":
         return ["cmd", "/c", os.path.join(runtime, "Get-NVIDIA-DLSS.cmd")]
+    if name == "get_fidelityfx":   # the script itself: Get-AMD-FidelityFX.cmd only adds a pause for a double-click
+        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                os.path.join(runtime, "scripts", "get-amd-fidelityfx.ps1")]
     if name == "build":
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                 os.path.join(runtime, "scripts", "build-nvidia.ps1")]
@@ -578,11 +739,46 @@ def state_for_line(state: str, line: str) -> str:
 
 # ---------------------------------------------------------------- updates
 
+REPO_URL = "https://github.com/ProjectLeonida/mandy.git"   # what a zip copy becomes a clone of (README's)
+REPO_BRANCH = "main"
+GIT_WINGET = ["install", "--id", "Git.Git", "-e", "--source", "winget", "--silent", "--accept-package-agreements",
+              "--accept-source-agreements"]
+
+
+def find_git(windows: bool = WINDOWS, which=shutil.which, isfile=os.path.isfile, env=None) -> str | None:
+    """git's program: the one on PATH, else (Windows) where Git for Windows installs it, for the machine or for this
+    user. A launcher started before Git was installed (by Update, below) still has the PATH it started with."""
+    found = which("git")
+    if found:
+        return found
+    if not windows:
+        return None
+    env = os.environ if env is None else env
+    for base in (env.get("ProgramFiles"), env.get("ProgramW6432"), env.get("ProgramFiles(x86)"),
+                 os.path.join(env["LOCALAPPDATA"], "Programs") if env.get("LOCALAPPDATA") else None):
+        if base:
+            path = os.path.join(base, "Git", "cmd", "git.exe")
+            if isfile(path):
+                return path
+    return None
+
+
+def find_winget(which=shutil.which, isfile=os.path.isfile, env=None) -> str | None:
+    found = which("winget")
+    if found:
+        return found
+    env = os.environ if env is None else env
+    if not env.get("LOCALAPPDATA"):
+        return None
+    path = os.path.join(env["LOCALAPPDATA"], "Microsoft", "WindowsApps", "winget.exe")
+    return path if isfile(path) else None
+
+
 def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProcess:
     kwargs: dict = {}
     if WINDOWS:
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=timeout,
+    return subprocess.run([find_git() or "git", "-C", repo, *args], capture_output=True, text=True, timeout=timeout,
                           stdin=subprocess.DEVNULL, check=False, **kwargs)
 
 
@@ -667,7 +863,7 @@ def update_note(status: dict) -> str:
         return t("Update available: {n} new commit(s): the Update button, or Tools > Update Mandy.",
                  n=status["behind"])
     if kind == "zip":
-        return t("This copy was downloaded as a zip: to update from the launcher, use a git clone (docs/launcher.md).")
+        return t("This copy was downloaded as a zip: Update Mandy turns it into a git copy that updates itself.")
     if kind == "nogit":
         return t("Git is not installed: the launcher cannot check for updates.")
     if kind == "error":
@@ -675,16 +871,197 @@ def update_note(status: dict) -> str:
     return ""
 
 
-def update_command(repo: str = REPO) -> list[str]:
+def update_command(repo: str = REPO, install_git: bool = False) -> list[str]:
     """The Update button's command: this file's own --update (git pull --ff-only, then a rebuild if d3d12/ moved),
-    so its output streams into the launcher like the other tools."""
-    return [sys.executable, "-I", os.path.abspath(__file__), "--update", repo]
+    so its output streams into the launcher like the other tools. `install_git`: the window asked already."""
+    command = [sys.executable, "-I", os.path.abspath(__file__), "--update", repo]
+    return command + ["--install-git"] if install_git else command
 
 
-def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS) -> int:
+def install_git(windows: bool = WINDOWS, run=None, find=find_git, winget=find_winget) -> str | None:
+    """Installs Git for Windows with winget (Windows may ask for permission) and returns git's program, or prints how
+    to install it and returns None (no winget, Linux, macOS, or the install failed)."""
+    found = find()
+    if found:
+        return found
+    if not windows:
+        print("Git is not installed: install it with your package manager (for example: sudo apt install git), "
+              "then update again.", flush=True)
+        return None
+    program = winget()
+    if program is None:
+        print("Git is not installed and winget is not available: install Git from https://git-scm.com/download/win, "
+              "then update again.", flush=True)
+        return None
+    print("Installing Git with winget (Windows may ask for permission) ...", flush=True)
+    code = (run or subprocess.call)([program, *GIT_WINGET])
+    found = find()
+    if found is None:
+        print(f"Git could not be installed (winget ended with code {code}): install it from "
+              "https://git-scm.com/download/win, then update again.", flush=True)
+        return None
+    print(f"Git is installed: {found}", flush=True)
+    return found
+
+
+def zip_backup_dir(now: float | None = None) -> str:
+    """Where a zip copy's files that differ from the repository are kept before they are replaced."""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    return os.path.join(local_data_dir(), "Leonida", f"zip-copy-backup-{stamp}")
+
+
+def _remove_tree(path: str) -> None:
+    def writable(func, target, _exc):   # git's packs and objects are read-only on Windows
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+    shutil.rmtree(path, onexc=writable)
+
+
+def zip_collisions(repo: str, paths: list[str]) -> list[str]:
+    """The local files and folders that would be lost writing the repository's `paths` over a zip copy: a folder where
+    a tracked file goes, or a file (or link) where a tracked file's folder goes. git's checkout replaces those without a
+    word, and the backup copies files only, so zip_to_clone stops before it when there is one (review of #3272)."""
+    found: set[str] = set()
+    for path in paths:
+        parts = path.split("/")
+        local = os.path.join(repo, *parts)
+        if os.path.isdir(local) and not os.path.islink(local):
+            found.add(path)
+            continue
+        for i in range(1, len(parts)):
+            parent = os.path.join(repo, *parts[:i])
+            if os.path.lexists(parent) and (os.path.islink(parent) or not os.path.isdir(parent)):
+                found.add("/".join(parts[:i]))
+                break
+    return sorted(found)
+
+
+def zip_to_clone(repo: str, git=_git, backup: str | None = None, url: str = REPO_URL,
+                 branch: str = REPO_BRANCH) -> tuple[int, bool]:
+    """Turns a copy downloaded as a zip into a clone of `url`'s `branch`, in place, and returns (exit code, whether a
+    file under d3d12/ was replaced or added).
+
+    git init, an origin remote, a fetch of the branch, a local branch following it, the index set to it with the files
+    left as they are; then every tracked file that differs (the zip's older version or the player's own edit: they
+    cannot be told apart) is copied to `backup`, and the branch's version is checked out over the tracked files. Files
+    the repository does not track (builds, caches, settings) are not touched. A local folder where the branch has a
+    file, or a file where it has a folder (zip_collisions), stops it before anything is written. Any failure removes the new .git, so the
+    next start finds a zip copy again (one whose replaced files already match, if it got that far), never half a
+    clone."""
+    git_dir = os.path.join(repo, ".git")
+    backup = backup or zip_backup_dir()
+
+    def give_up(what: str, done: subprocess.CompletedProcess | None = None) -> tuple[int, bool]:
+        detail = (done.stderr or done.stdout or "").strip()[:300] if done is not None else ""
+        print(f"The update stopped: {what}" + (f" ({detail})" if detail else "") + ".", flush=True)
+        try:
+            if os.path.isdir(git_dir):
+                _remove_tree(git_dir)
+            print("This copy is a zip copy again: press Update Mandy to try again.", flush=True)
+        except OSError as exc:
+            print(f"The new .git folder could not be removed ({exc}): delete {git_dir} before trying again.",
+                  flush=True)
+        return ((done.returncode or 1) if done is not None else 1), False
+
+    print("This copy was downloaded as a zip: making it a git copy of the repository, so it can update itself.",
+          flush=True)
+    replaced: list[str] = []
+    try:
+        for args, what in ((("init", "-q"), "git init failed"),
+                           (("symbolic-ref", "HEAD", f"refs/heads/{branch}"), "git could not name the branch"),
+                           (("remote", "add", "origin", url), "git could not add the repository")):
+            done = git(repo, *args)
+            if done.returncode != 0:
+                return give_up(what, done)
+        print(f"Downloading {url} ({branch}): a few minutes the first time ...", flush=True)
+        done = git(repo, "fetch", "--quiet", "origin", branch, timeout=3600)
+        if done.returncode != 0:
+            return give_up("the download failed", done)
+        for args, what in ((("update-ref", f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"),
+                            "git could not make the branch"),
+                           (("branch", "-q", f"--set-upstream-to=origin/{branch}", branch),
+                            "git could not make the branch follow the repository's"),
+                           (("reset", "-q"), "git could not read the files")):
+            done = git(repo, *args, timeout=600)
+            if done.returncode != 0:
+                return give_up(what, done)
+        # Tracked files that differ from the branch: changed (kept first) or missing (new in the repository).
+        changed = git(repo, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=MT", timeout=600)
+        every = git(repo, "diff", "--name-only", "-z", "--no-renames", timeout=600)
+        if changed.returncode != 0 or every.returncode != 0:
+            return give_up("git could not compare the files", changed if changed.returncode else every)
+        kept = [p for p in changed.stdout.split("\0") if p]
+        replaced = [p for p in every.stdout.split("\0") if p]
+        # A folder where the repository puts a file, or a file where it puts a folder: the checkout would replace it
+        # and the backup (files only) would not have it. Stop first: nothing is changed, the copy stays a zip copy.
+        blocked = zip_collisions(repo, replaced)
+        if blocked:
+            shown = ", ".join(blocked[:5]) + (f" and {len(blocked) - 5} more" if len(blocked) > 5 else "")
+            return give_up(f"these are in the way of the repository's files: {shown}. Move or rename them, then "
+                           "press Update Mandy again")
+        for path in kept:
+            source = os.path.join(repo, *path.split("/"))
+            target = os.path.join(backup, *path.split("/"))
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copy2(source, target)
+            except OSError as exc:
+                return give_up(f"{path} could not be kept in {backup}: {exc}")
+        if kept:
+            print(f"{len(kept)} file(s) differ from the repository: a copy of each is in {backup}", flush=True)
+        if replaced:
+            done = git(repo, "checkout", "-q", "HEAD", "--", ".", timeout=600)
+            if done.returncode != 0:
+                if kept:
+                    print(f"Your copies of the files are still in {backup}.", flush=True)
+                return give_up("git could not write the new files", done)
+        left = git(repo, "status", "--porcelain", "--untracked-files=no")
+        if left.returncode == 0 and left.stdout.strip():
+            print("Still different after the update (line endings?):\n" + left.stdout.rstrip(), flush=True)
+    except FileNotFoundError:
+        return give_up("git is not installed")
+    except subprocess.TimeoutExpired:
+        return give_up("git took too long")
+    head = git(repo, "rev-parse", "--short", "HEAD").stdout.strip()
+    print(f"This copy is now a git copy of {branch} ({head}): {len(replaced)} file(s) updated. "
+          "Next time, Update Mandy is a git pull.", flush=True)
+    return 0, any(p.startswith("d3d12/") for p in replaced)
+
+
+def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WINDOWS) -> int:
+    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so)."""
+    if not changed:
+        print("Updated. The runtime did not change: no rebuild needed.", flush=True)
+        return 0
+    if not windows:
+        print("Updated. d3d12/ changed: rebuild the runtime (docs/linux.md).", flush=True)
+        return 0
+    print("Updated. d3d12/ changed: rebuilding the runtime (a few minutes) ...", flush=True)
+    if build is None:
+        build = lambda: subprocess.call(tool_command("build", repo))
+    return build()
+
+
+def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install: bool = False, ask=None,
+               find=find_git, get_git=None, backup: str | None = None) -> int:
     """`--update`: fast-forward the clone to its upstream, then rebuild the runtime when d3d12/ changed. Prints what
-    it does; returns the exit code. `build` runs the build (the tests replace it)."""
+    it does; returns the exit code. `build` runs the build (the tests replace it).
+
+    A zip copy is made a clone first (zip_to_clone). Without Git, Git is installed first (install_git; `get_git` in
+    the tests) when `install` is set (the launcher's window asked already) or `ask()` says yes (a console)."""
     status = update_status(repo, git)
+    if status["kind"] == "zip":
+        if find() is None:
+            if not (install or (ask is not None and ask())):
+                print("A zip copy needs Git to update, and Git is not installed: use the launcher's Update Mandy, "
+                      "or install Git (https://git-scm.com/download/win) and update again.", flush=True)
+                return 1
+            if (get_git or (lambda: install_git(windows)))() is None:
+                return 1
+        code, changed = zip_to_clone(repo, git, backup)
+        if code:
+            return code
+        return rebuild_if_changed(changed, repo, build, windows)
     if status["kind"] not in ("behind", "current"):
         print(update_note(status) or f"Cannot update ({status['kind']}).", flush=True)
         return 1
@@ -700,16 +1077,8 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS) -> int:
               "Nothing was changed.", flush=True)
         return pulled.returncode
     after = git(repo, "rev-parse", "HEAD").stdout.strip()
-    if git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode == 0:
-        print("Updated. The runtime did not change: no rebuild needed.", flush=True)
-        return 0
-    if not windows:
-        print("Updated. d3d12/ changed: rebuild the runtime (docs/linux.md).", flush=True)
-        return 0
-    print("Updated. d3d12/ changed: rebuilding the runtime (a few minutes) ...", flush=True)
-    if build is None:
-        build = lambda: subprocess.call(tool_command("build", repo))
-    return build()
+    changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
+    return rebuild_if_changed(changed, repo, build, windows)
 
 
 # ---------------------------------------------------------------- folders
@@ -935,23 +1304,156 @@ def card_vendor(name: str) -> str:
 def card_facts(entries: list, adapter: str = "") -> dict:
     """What Settings' rules know of the card the game runs on, from the display class `entries` (read_entries):
     {"known": a card was read, "nvidia": an NVIDIA card is among those judged, "vendor": their maker (card_vendor;
-    "nvidia" when one is), "memory": video memory in bytes, 0 when unknown}. With `adapter` (the Graphics card list's
-    value) the cards whose name contains it (any case, as the runtime looks for it) are judged; without one, or when
-    no card's name has it (#1, a card taken out), every card, and the memory is the largest value of the class, as
-    play-nvidia.ps1 reads it. Nothing read (off Windows): known False, NVIDIA assumed, nothing greyed."""
+    "nvidia" when one is), "vram": play-nvidia.ps1's $vram, in bytes, 0 when unknown}. With `adapter` (the Graphics
+    card list's value) the cards whose name contains it (any case, as the runtime looks for it) are judged; without
+    one, or when no card's name has it (#1, a card taken out), every card. That choice is about what the chosen card
+    can do (DLSS, Smooth Motion, its maker) and leaves "vram" alone. Nothing read (off Windows): known False, NVIDIA
+    assumed, nothing greyed."""
+    # play-nvidia.ps1's $vram: the largest qwMemorySize of every subkey of the display class, whatever -Adapter says
+    # (the script does not look at -Adapter for it). Its 20 GB rule of frame generation with ray tracing reads it, so
+    # Settings does too: an 8 GB card chosen beside a 24 GB one runs that rule with 24 GB.
+    vram = max([card_memory(e.get(CARD_MEMORY)) for e in entries if isinstance(e, dict)] + [0])
     cards = card_entries(entries)
     if not cards:
-        return {"known": False, "nvidia": True, "vendor": "", "memory": 0}
+        return {"known": False, "nvidia": True, "vendor": "", "vram": vram, "names": []}
     wanted = adapter.strip().lower()
-    judged = [c for c in cards if wanted and wanted in c["name"].lower()]
-    if judged:
-        memory = max(c["memory"] for c in judged)
-    else:
-        judged = cards
-        memory = max([card_memory(e.get(CARD_MEMORY)) for e in entries if isinstance(e, dict)] + [0])
+    judged = [c for c in cards if wanted and wanted in c["name"].lower()] or cards
     vendors = [card_vendor(c["name"]) for c in judged]
     vendor = "nvidia" if "nvidia" in vendors else next((v for v in vendors if v), "")
-    return {"known": True, "nvidia": "nvidia" in vendors, "vendor": vendor, "memory": memory}
+    return {"known": True, "nvidia": "nvidia" in vendors, "vendor": vendor, "vram": vram,
+            "names": [c["name"] for c in judged]}
+
+
+# play-nvidia.ps1's test for DLSS frame generation's cards (its automatic 2x): `$card -match 'RTX\s*(40|50)\d\d'`.
+DLSS_FG_CARD = re.compile(r"RTX\s*(40|50)\d\d", re.I)
+FIDELITYFX_DLLS = ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll")
+
+
+def fidelityfx_dir(repo: str = REPO) -> str:
+    """Where play-nvidia.ps1 looks for AMD's FSR 3 DLLs by default (-FidelityFxDir): d3d12\\amd-sdk\\FidelityFX\\bin."""
+    return os.path.join(repo, "d3d12", "amd-sdk", "FidelityFX", "bin")
+
+
+def fidelityfx_present(repo: str = REPO) -> bool:
+    """AMD's two FSR 3 frame generation DLLs are where play-nvidia.ps1 looks (scripts/get-amd-fidelityfx.ps1 puts
+    them there); without them the script leaves FSR 3 off."""
+    return all(os.path.isfile(os.path.join(fidelityfx_dir(repo), name)) for name in FIDELITYFX_DLLS)
+
+
+def dlss_present(repo: str = REPO) -> bool:
+    """NVIDIA's files that scripts/get-nvidia-sdks.ps1 fetches and play-nvidia.ps1 looks for: DLSS's library and DLL,
+    and Streamline's interposer (DLSS frame generation)."""
+    sdk = os.path.join(repo, "d3d12", "nvidia-sdk")
+    return all(os.path.isfile(os.path.join(sdk, *rel)) for rel in (
+        ("DLSS", "lib", "Windows_x86_64", "x64", "nvsdk_ngx_d.lib"),
+        ("DLSS", "lib", "Windows_x86_64", "rel", "nvngx_dlss.dll"),
+        ("Streamline", "bin", "x64", "sl.interposer.dll")))
+
+
+def fsr3_note(fg_mode: str, present: bool, fetch: bool) -> str | None:
+    """The note under Frame generation when FSR 3 is chosen and AMD's DLLs are not here (play-nvidia.ps1 would leave
+    it off): PLAY fetches them first, or Tools does."""
+    if fg_mode != "fsr" or present:
+        return None
+    if fetch:
+        return t("AMD's FSR 3 files are not here yet: PLAY downloads them first (about 29 MB).")
+    return t("AMD's FSR 3 files are not here, so FSR 3 stays off: Tools > Fetch AMD FidelityFX files.")
+
+
+def needed_files(card: dict, repo: str = REPO, windows: bool = WINDOWS, settings: dict | None = None) -> list[str]:
+    """The fetches (tool_command names) the start needs and that are not done yet, from the card the game runs on
+    and, with `settings` (the ones PLAY passes: for_card), the modes chosen:
+    - NVIDIA's DLSS and Streamline files (get_dlss) on an NVIDIA RTX card, unless the settings use neither DLSS nor
+      DLSS frame generation;
+    - AMD's FSR 3 frame generation DLLs (get_fidelityfx) when FSR 3 is chosen, on any card (review of #3272: an RTX
+      4070 with FSR 3 chosen fetched only NVIDIA's files and started without AMD's), and on a card DLSS frame
+      generation does not run on (not an RTX 40 or 50 by play-nvidia.ps1's test) whatever is chosen.
+    Nothing off Windows (the fetchers are Windows scripts). Once the files are there, nothing."""
+    if not windows:
+        return []
+    needed = []
+    fsr = bool(settings and settings.get("fsr_frame_gen"))
+    if card.get("known"):
+        names = card.get("names") or []
+        uses_dlss = settings is None or settings.get("dlss") or not (
+            settings.get("no_frame_gen") or settings.get("fsr_frame_gen"))
+        if card.get("nvidia") and any("rtx" in name.lower() for name in names) and uses_dlss \
+                and not dlss_present(repo):
+            needed.append("get_dlss")
+        if not any(DLSS_FG_CARD.search(name) for name in names):
+            fsr = True
+    if fsr and not fidelityfx_present(repo):
+        needed.append("get_fidelityfx")
+    return needed
+
+
+def launch_snapshot(settings: dict, card: dict | None = None) -> str:
+    """The player's own switches at this PLAY (switch_args of the saved settings, before for_card), as last_switches
+    keeps them: taken with the command, so a start that waits for downloads records what it was given, not a change
+    saved while they ran. Not the card's output: a switch for_card adds (-NoDlss on an AMD card) is no choice of the
+    player's, and counting it as one would make -Chosen drop the F1 menu's values when the card changes (review of
+    #3272; the card's part goes as -CardMask). `card` is not used; kept for the callers."""
+    return json.dumps(switch_args(settings))
+
+
+# The settings play-nvidia.ps1 decides frame generation with ray tracing from (after the menu merge and -More).
+LAUNCH_KEYS = ("LEONIDA_HW_RT", "LEONIDA_BVH_BUILDER", "LEONIDA_FG_WITH_RT", "LEONIDA_FRAME_GEN",
+               "LEONIDA_FSR_FRAMEGEN")
+# play-nvidia.ps1's $switchSettings for those keys and the console: a switch named in -Chosen (changed since the last
+# PLAY) takes them from the F1 menu's file. A switch not listed takes none: -HardwareRT is not in the script's table,
+# so the menu file's LEONIDA_HW_RT wins over the Ray tracing control even when it was changed since the last PLAY.
+# play-d3d12.ps1 passes -SeriesS on as SeriesX. A test reads the script's table to keep this one equal to it.
+LAUNCH_SWITCH_SETTINGS = {
+    "SeriesX": ("LEONIDA_MENU_CONSOLE",),
+    "SeriesS": ("LEONIDA_MENU_CONSOLE",),
+    "FrameGen": ("LEONIDA_FRAME_GEN", "LEONIDA_FSR_FRAMEGEN"),
+    "NoFrameGen": ("LEONIDA_FRAME_GEN",),
+    "FsrFrameGen": ("LEONIDA_FSR_FRAMEGEN", "LEONIDA_FRAME_GEN"),
+    "RayTracing": ("LEONIDA_BVH_BUILDER", "LEONIDA_AMBIENT"),
+}
+
+
+def launch_values(settings: dict, menu: dict, windows: bool = WINDOWS) -> dict:
+    """What play-nvidia.ps1 will hold for LAUNCH_KEYS and the console when PLAY starts it with `settings` (the
+    launcher's, as the controls are now) and the F1 menu's file `menu` (read_menu_settings), in the script's order:
+    the launcher's switches (switch_args) first; then the menu file's value of each key that no switch changed since
+    the last PLAY takes (LAUNCH_SWITCH_SETTINGS; an empty value unsets it); then -More (extra_variables: the Advanced
+    field, the frame limit), which always wins. Returns {"console": effective_console's, KEY: value for each key set,
+    "from": {KEY: "launcher", "menu" or "advanced", the last step that set or unset it}}. Linux: play-linux.sh reads
+    neither the menu file nor -More, the launcher's switches only."""
+    passed = switch_values(switch_args(settings))
+    values: dict = {}
+    sources: dict = {}
+
+    def put(name, value, source):
+        if value:
+            values[name] = value
+        else:
+            values.pop(name, None)
+        sources[name] = source
+
+    if "HardwareRT" in passed:   # the script's -HardwareRT, else -RayTracing
+        put("LEONIDA_HW_RT", "1", "launcher")
+    elif "RayTracing" in passed:
+        put("LEONIDA_BVH_BUILDER", "1", "launcher")
+    if passed.get("FrameGen") not in (None, True):
+        put("LEONIDA_FRAME_GEN", str(passed["FrameGen"]), "launcher")
+    if "FsrFrameGen" in passed:
+        put("LEONIDA_FSR_FRAMEGEN", "1", "launcher")
+    if not windows:
+        return {"console": effective_console(settings, menu, windows), **values, "from": sources}
+    more = extra_variables(settings)
+    chosen = {k for name in chosen_switches(switch_args(settings), settings.get("last_switches", ""))
+              for k in LAUNCH_SWITCH_SETTINGS.get(name, ())}
+    for name, value in menu.items():
+        if name in LAUNCH_KEYS and name not in chosen and name not in more:
+            put(name, str(value).strip(), "menu")
+    for name, value in more.items():
+        if name in LAUNCH_KEYS:
+            put(name, str(value), "advanced")
+    # A -More name counts as chosen now in the script too: the menu's value of it is dropped (the console's as well).
+    kept = {k: v for k, v in menu.items() if k not in more}
+    return {"console": effective_console(settings, kept, windows), **values, "from": sources}
 
 
 # Frame generation with ray tracing (play-nvidia.ps1, LEONIDA_FG_WITH_RT): left off on the Series X profile with under
@@ -959,36 +1461,41 @@ def card_facts(entries: list, adapter: str = "") -> dict:
 FG_RT_MEMORY = 20 * 1024 ** 3
 
 
-def fg_with_rt(hardware_rt: bool, console: str, memory: int, unlock: str | None) -> str:
-    """What play-nvidia.ps1 does with frame generation under ray tracing: "" without ray tracing; "off" with
-    LEONIDA_FG_WITH_RT=0 (left off everywhere); "memory" on the Series X profile under FG_RT_MEMORY (left off);
-    "unlocked" there with LEONIDA_FG_WITH_RT=1; "asked" otherwise (it runs when asked for: never the automatic 2x)."""
-    if not hardware_rt:
+def fg_with_rt(ray_tracing: bool, console: str, vram: int, unlock: str | None) -> str:
+    """What play-nvidia.ps1 does with frame generation under ray tracing (software or hardware): "" without ray
+    tracing; "off" with LEONIDA_FG_WITH_RT=0 (left off everywhere); "memory" on the Series X profile with `vram` (the
+    script's $vram: card_facts) under FG_RT_MEMORY (left off); "unlocked" there with LEONIDA_FG_WITH_RT=1; "asked"
+    otherwise (it runs when asked for: never the automatic 2x)."""
+    if not ray_tracing:
         return ""
     unlock = (unlock or "").strip()
     if unlock == "0":
         return "off"
-    if console == "series-x" and 0 < memory < FG_RT_MEMORY:
+    if console == "series-x" and 0 < vram < FG_RT_MEMORY:
         return "unlocked" if unlock == "1" else "memory"
     return "asked"
 
 
-def settings_rules(values: dict, card: dict, console: str) -> tuple[dict, dict]:
-    """Settings' greying and notes from the controls' values, the card (card_facts) and the console the next PLAY runs
-    (effective_console). `values`: rt ("off"/"hw"), dlss (bool), dlss_mode ("" = Auto), fg_mode ("dlss"/"fsr"/"off"),
-    frame_gen ("0" = Auto), aspect, precompile_all, advanced (the field's text). Returns ({control: enabled}, notes):
+def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
+    """Settings' greying and notes from the controls' values, the card (card_facts) and what the next PLAY's script
+    will hold (launch_values: the console, ray tracing, frame generation and LEONIDA_FG_WITH_RT after the F1 menu's
+    file and Advanced), so that the greying, the notes and the launch agree. `values`: rt ("off"/"hw"), dlss (bool),
+    dlss_mode ("" = Auto), fg_mode ("dlss"/"fsr"/"off"), aspect, precompile_all. Returns ({control: enabled}, notes):
     "fg_dlss" is the DLSS button of the frame generation mode, and the notes are {"fg": (text, warning) or None,
     "nvidia": text or None, "rt": text or None}. Nothing here changes a value: a greyed control keeps its own."""
     nvidia = bool(card.get("nvidia", True)) or not card.get("known")
     dlss_on = bool(values.get("dlss"))
     fg_mode = values.get("fg_mode", "dlss")
-    advanced = parse_advanced(values.get("advanced", ""))[0]
-    state = fg_with_rt(values.get("rt") == "hw", console, card.get("memory", 0), advanced.get("LEONIDA_FG_WITH_RT"))
+    sources = launch.get("from", {})
+    hardware = launch.get("LEONIDA_HW_RT") == "1"
+    software = launch.get("LEONIDA_BVH_BUILDER") == "1"
+    state = fg_with_rt(hardware or software, launch.get("console", ""), card.get("vram", 0),
+                       launch.get("LEONIDA_FG_WITH_RT"))
     blocked = state in ("off", "memory")
     enabled = {
         "dlss": nvidia,
         "dlss_mode": nvidia and dlss_on,
-        "resolution": not (dlss_on and values.get("dlss_mode", "")),
+        "resolution": not (nvidia and dlss_on and values.get("dlss_mode", "")),
         "smooth_motion": nvidia,
         "fg_mode": not blocked,
         "fg_dlss": nvidia,
@@ -997,21 +1504,41 @@ def settings_rules(values: dict, card: dict, console: str) -> tuple[dict, dict]:
         "present_scale": values.get("aspect", "") != "",
         "precompile": not values.get("precompile_all"),
     }
+    in_file = sources.get("LEONIDA_FG_WITH_RT") == "menu"
     lines, warning = [], False
     if state == "off":
-        lines.append(t("Frame generation is off with ray tracing: LEONIDA_FG_WITH_RT=0 in Advanced"))
+        lines.append(t("Frame generation is off with ray tracing: LEONIDA_FG_WITH_RT=0 in the F1 menu's file")
+                     if in_file else t("Frame generation is off with ray tracing: LEONIDA_FG_WITH_RT=0 in Advanced"))
         warning = True
     elif state == "memory":
         lines.append(t("Series X with ray tracing needs 20 GB of video memory for frame generation"))
         warning = True
     elif state == "unlocked":
-        lines.append(t("Frame generation with ray tracing: unlocked in Advanced (LEONIDA_FG_WITH_RT=1)"))
-    if state in ("asked", "unlocked") and fg_mode == "dlss" and nvidia and values.get("frame_gen", "0") == "0":
+        lines.append(t("Frame generation with ray tracing: unlocked in the F1 menu's file (LEONIDA_FG_WITH_RT=1)")
+                     if in_file else t("Frame generation with ray tracing: unlocked in Advanced (LEONIDA_FG_WITH_RT=1)"))
+    asked = launch.get("LEONIDA_FRAME_GEN") or launch.get("LEONIDA_FSR_FRAMEGEN") == "1"
+    if state in ("asked", "unlocked") and fg_mode == "dlss" and nvidia and not asked:
         lines.append(t("With ray tracing, frame generation runs only when asked: choose 2x"))
-    tested = card.get("known") and card.get("vendor") in ("amd", "intel")
+    # Muted notes under the Ray tracing control when the F1 menu's file or Advanced decides it, not the control.
+    rt_lines = []
+    where = sources.get("LEONIDA_HW_RT")
+    if where == "menu" and hardware:
+        rt_lines.append(t("Hardware ray tracing is on from the F1 menu"))
+    elif where == "advanced" and hardware:
+        rt_lines.append(t("Hardware ray tracing is on from Advanced"))
+    elif where == "menu" and values.get("rt") == "hw":
+        rt_lines.append(t("Hardware ray tracing is off from the F1 menu"))
+    elif where == "advanced" and values.get("rt") == "hw":
+        rt_lines.append(t("Hardware ray tracing is off from Advanced"))
+    where = sources.get("LEONIDA_BVH_BUILDER")
+    if software and where in ("menu", "advanced"):
+        rt_lines.append(t("Ray tracing is on from the F1 menu") if where == "menu"
+                        else t("Ray tracing is on from Advanced"))
+    if card.get("known") and card.get("vendor") in ("amd", "intel"):
+        rt_lines.append(t("Not tested on AMD/Intel cards yet"))
     notes = {"fg": ("\n".join(lines), warning) if lines else None,
              "nvidia": None if nvidia else t("DLSS and Smooth Motion need an NVIDIA RTX card"),
-             "rt": t("Not tested on AMD/Intel cards yet") if tested else None}
+             "rt": "\n".join(rt_lines) or None}
     return enabled, notes
 
 
@@ -1251,6 +1778,104 @@ def data_root(settings: dict) -> str:
     return settings.get("data_dir", "").strip() or os.path.join(local_data_dir(), "Leonida", "d3d12")
 
 
+SHADER_CACHE = "cache-2"   # scripts/play-d3d12.ps1: LEONIDA_CACHE_DIR = <data>\cache-2 (made again at each start)
+
+
+def runtime_dir(settings: dict, key: str, windows: bool = WINDOWS, environ=None) -> str:
+    """The absolute folder the runtime uses for LEONIDA_CACHE_DIR or LEONIDA_DATA_DIR (the saves) when PLAY starts it,
+    resolved as the runtime does (leonida-core's config: the value as it is, no ~, relative to the folder it starts
+    in). Windows: Advanced's value (-More, over play-d3d12.ps1's), else <data>/cache-2 and <data>/data; the runtime
+    starts in d3d12/ (play-nvidia.ps1 pushes there). Linux: Advanced's value, else the launcher's own environment
+    (play-linux.sh keeps an inherited one), else ${XDG_DATA_HOME:-~/.local/share}/leonida/cache or /data; it starts in
+    the checkout (the launcher's working folder for PLAY). Review of #3272."""
+    name = {"LEONIDA_CACHE_DIR": "cache", "LEONIDA_DATA_DIR": "data"}[key]
+    env = os.environ if environ is None else environ
+    value = parse_advanced(settings.get("advanced", ""))[0].get(key, "").strip()
+    if not value and not windows:
+        value = env.get(key, "")
+    if value:
+        base = os.path.join(REPO, "d3d12") if windows else REPO
+        return os.path.normpath(os.path.join(base, value))
+    if windows:
+        return os.path.join(data_root(settings), SHADER_CACHE if name == "cache" else "data")
+    data = env.get("XDG_DATA_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".local", "share")
+    return os.path.join(data, "leonida", name)
+
+
+def shader_cache_dir(settings: dict, windows: bool = WINDOWS, environ=None) -> str:
+    """The runtime's cache for PLAY's starts: translated shaders, pipelines, the title's prepared images
+    (runtime_dir's LEONIDA_CACHE_DIR: one absolute path for PLAY, the confirmation and the deletion)."""
+    return runtime_dir(settings, "LEONIDA_CACHE_DIR", windows, environ)
+
+
+def folder_size(path: str) -> int:
+    """The bytes of the files under `path` (links not followed); 0 when it is not there."""
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(root, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def size_text(n: int) -> str:
+    """`n` bytes in the largest unit that keeps it at 1 or more: B, KB, MB or GB."""
+    for unit, scale in (("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)):
+        if n >= scale:
+            return f"{n / scale:.1f} {unit}"
+    return f"{n} B"
+
+
+def _inside(path: str, folder: str) -> bool:
+    """Whether `path` is `folder` or under it (both made absolute, links resolved, case as the system compares)."""
+    a, b = (os.path.normcase(os.path.realpath(x)) for x in (path, folder))
+    try:
+        return os.path.commonpath([a, b]) == b
+    except ValueError:   # other drives
+        return False
+
+
+def cache_dir_problem(path: str, settings: dict, windows: bool = WINDOWS, environ=None) -> str | None:
+    """Why `path` must not be deleted as the shader cache, or None. Clear shader cache deletes it whole, and an
+    Advanced LEONIDA_CACHE_DIR makes it whatever was typed: a drive's root, the home folder, or a folder that holds or
+    sits in the saves, the game, Mandy's own folder or the data folder is refused (review of #3272)."""
+    full = os.path.realpath(path)
+    if os.path.dirname(full) == full:
+        return t("{path} is a drive's root.", path=full)
+    # The saves where PLAY really puts them (runtime_dir: Advanced's LEONIDA_DATA_DIR, Linux's own default or
+    # environment), and the launcher's data folder's too.
+    saves = runtime_dir(settings, "LEONIDA_DATA_DIR", windows, environ)
+    guarded = [(os.path.expanduser("~"), False), (REPO, True), (settings.get("game_dir", "").strip(), True),
+               (saves, True), (os.path.join(data_root(settings), "data"), True), (data_root(settings), False)]
+    for folder, both_ways in guarded:
+        if not folder:
+            continue
+        if _inside(folder, full) or (both_ways and _inside(full, folder)):
+            return t("{path} holds or is inside {folder}: it is not deleted. Clear it by hand if you are sure.",
+                     path=full, folder=os.path.realpath(folder))
+    return None
+
+
+def clear_shader_cache(settings: dict, running=None, windows: bool = WINDOWS) -> tuple[bool, str]:
+    """Tools > Clear shader cache: deletes the data folder's cache-2 (shader_cache_dir), nothing else, the saves in
+    <data>/data included; the next start makes it again. Refused while the game runs. (done, message)."""
+    if (running or game_running)():
+        return False, t("Close the game first: its cache is in use.")
+    path = shader_cache_dir(settings, windows=windows)
+    problem = cache_dir_problem(path, settings, windows=windows)
+    if problem:
+        return False, problem
+    if not os.path.isdir(path):
+        return True, t("The shader cache is already empty.")
+    try:
+        _remove_tree(path)
+    except OSError as exc:
+        return False, t("The shader cache could not be deleted: {error}", error=exc)
+    return True, t("Shader cache deleted. The next start makes it again, which takes a while.")
+
+
 def game_running(windows: bool = WINDOWS) -> bool:
     """Whether a runtime process (leonida.exe or its Smooth Motion copy) is running, started here or not."""
     try:
@@ -1343,6 +1968,7 @@ MUTED = "#a9a6bd"
 FAINT = "#7d7a93"
 DISABLED = "#5c596f"
 VIOLET = "#8b5cf6"
+VIOLET_DEEP = "#7c3aed"   # a chosen segment: white text on it at 5.7:1 (VIOLET gives 4.2)
 PINK = "#ec4899"
 ON_ACCENT = "#ffffff"
 OK = "#4cc38a"
@@ -1378,7 +2004,8 @@ Licence: GPL-3.0-or-later (the LICENSE file in the repository). The launcher is 
 
 # The states the bar under PLAY shows (state_for_line and the buttons), translated when shown.
 STATE_TEXTS = ("Ready", "Starting", "Running", "Preparing shaders", "Building the runtime", "Updating",
-               "Fetching the DLSS files", "Rebuilding the runtime", "Could not start")
+               "Fetching the DLSS files", "Fetching the FidelityFX files", "Fetching the files your card needs",
+               "Rebuilding the runtime", "Could not start")
 
 
 def run_gui() -> int:
@@ -1403,6 +2030,7 @@ def run_gui() -> int:
             self.var = var
             self.focused = False
             self.active = True
+            self.shown_off = False   # greyed because the card cannot run it: drawn off (PLAY passes it off: for_card)
             self.bind("<Button-1>", lambda _e: self.flip())
             self.bind("<space>", lambda _e: self.flip())
             self.bind("<FocusIn>", lambda _e: self.set_focus(True))
@@ -1428,9 +2056,16 @@ def run_gui() -> int:
                 self.configure(cursor="hand2" if flag else "arrow", takefocus=1 if flag else 0)
                 self.draw()
 
+        def show_off(self, flag):
+            """Drawn off while greyed (the card cannot run it and PLAY passes it off); the value stays as it is."""
+            flag = bool(flag)
+            if flag != self.shown_off:
+                self.shown_off = flag
+                self.draw()
+
         def draw(self):
             self.delete("all")
-            on = bool(self.var.get())
+            on = bool(self.var.get()) and not (self.shown_off and not self.active)
             w, h = self.w, self.h
             r = h // 2
             if not self.active:
@@ -1503,13 +2138,16 @@ def run_gui() -> int:
                 chosen = value == current
                 live = self.live(value)
                 label.configure(cursor="hand2" if live else "arrow")
-                bg = RAISED if chosen else PANEL
-                edge = EDGE if chosen and live else bg
-                if live:
-                    fg = TEXT if chosen else MUTED
+                # The choice in the switches' violet with white text, as an "on" switch: a raised grey was too close
+                # to the others to read on a screenshot (players could not tell FSR was chosen). Greyed, the same violet
+                # dimmed, as a greyed "on" switch.
+                if chosen:
+                    bg = VIOLET_DEEP if live else blend(VIOLET_DEEP, PANEL, 0.55)
+                    fg = ON_ACCENT if live else TEXT
                 else:
-                    fg = FAINT if chosen else DISABLED
-                label.configure(bg=bg, fg=fg, highlightbackground=edge, highlightcolor=edge)
+                    bg = PANEL
+                    fg = MUTED if live else DISABLED
+                label.configure(bg=bg, fg=fg, highlightbackground=bg, highlightcolor=bg)
 
     class Tip:
         """The longer text of an option, shown when the pointer rests on it ("Hover any option for what it does")."""
@@ -2152,7 +2790,7 @@ def run_gui() -> int:
                 self.tip_window = None
 
     class Launcher:
-        PAGES = ("Play", "Settings", "Mods", "Saves", "Tools", "About")
+        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "About")
 
         def __init__(self, root, settings):
             self.root = root
@@ -2231,6 +2869,7 @@ def run_gui() -> int:
                 frame.grid(row=0, column=0, sticky="nsew")
             self.build_play()
             self.build_settings()
+            self.build_controls()
             self.build_mods()
             self.build_saves()
             self.build_tools()
@@ -2287,8 +2926,8 @@ def run_gui() -> int:
                      padx=0, pady=0).pack(fill="x", padx=px(16), pady=(px(16), 0))
             tk.Label(nav, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
                      anchor="w").pack(fill="x", padx=px(16), pady=(0, px(16)))
-            names = {"Play": t("Play"), "Settings": t("Settings"), "Mods": t("Mods"), "Saves": t("Saves"),
-                     "Tools": t("Tools"), "About": t("About")}
+            names = {"Play": t("Play"), "Settings": t("Settings"), "Controls": t("Controls"), "Mods": t("Mods"),
+                     "Saves": t("Saves"), "Tools": t("Tools"), "About": t("About")}
             for name in self.PAGES:
                 row = tk.Frame(nav, bg=NAV, cursor="hand2")
                 row.pack(fill="x", pady=(0, px(2)))
@@ -2355,6 +2994,8 @@ def run_gui() -> int:
                 self.refresh_mods()
             if name == "Saves":
                 self.refresh_saves()
+            if name == "Controls":
+                self.refresh_controls_note()
 
         def title(self, parent, text, row=0, note=None):
             ttk.Label(parent, text=text, font=("Segoe UI Semibold", 20)).grid(row=row, column=0, columnspan=3,
@@ -2396,6 +3037,27 @@ def run_gui() -> int:
             tk.Label(play, textvariable=self.hint_var, bg=PANEL, fg=MUTED, font=("Segoe UI", 8), anchor="w",
                      justify="left", wraplength=px(420)).grid(row=play.next_row, column=0, columnspan=2, sticky="ew",
                                                               padx=px(16), pady=(px(4), 0))
+            play.next_row += 1
+            # While no game folder with the executable is set: a box that says so where PLAY is, with the button that
+            # picks it (refresh_hint shows or hides it; the same field as Settings' Game folder).
+            self.folder_box = tk.Frame(play, bg=PANEL2, highlightthickness=1, highlightbackground=WARN)
+            self.folder_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16),
+                                 pady=(px(12), px(4)))
+            self.folder_box.columnconfigure(0, weight=1)
+            tk.Label(self.folder_box, text=t("Where is your game?"), bg=PANEL2, fg=TEXT, font=("Segoe UI", 10),
+                     anchor="w").grid(row=0, column=0, sticky="ew", padx=px(12), pady=(px(10), 0))
+            tk.Label(self.folder_box, text=t("Choose the folder of your own copy, the one with {exe}.",
+                                             exe=EXPECTED_EXE),
+                     bg=PANEL2, fg=MUTED, font=("Segoe UI", 8), anchor="w", justify="left",
+                     wraplength=px(380)).grid(row=1, column=0, sticky="ew", padx=px(12), pady=(px(2), 0))
+            self.folder_error = tk.StringVar()
+            self.folder_error_label = tk.Label(self.folder_box, textvariable=self.folder_error, bg=PANEL2, fg=DANGER,
+                                               font=("Segoe UI", 8), anchor="w", justify="left", wraplength=px(380))
+            self.folder_error_label.grid(row=2, column=0, sticky="ew", padx=px(12), pady=(px(2), 0))
+            self.folder_error_label.grid_remove()
+            PrimaryButton(self.folder_box, t("Choose game folder"), self.choose_game_folder, self.k,
+                          bg=PANEL2).grid(row=3, column=0, sticky="w", padx=px(12), pady=(px(10), px(12)))
+            self.folder_box.grid_remove()
             play.next_row += 1
             # One line while the saved profile is Series X and Windows' commit limit is under what it needs
             # (memory_note); refresh_hint shows or hides it. A warning only: PLAY stays as it is.
@@ -2459,7 +3121,8 @@ def run_gui() -> int:
             self.menu_shown = values
             self.render_menu_notes(values)
             # The F1 menu's console can be the one the next PLAY runs: Play's commit-limit line follows it, and so
-            # does frame generation with ray tracing on Settings (apply_rules).
+            # does frame generation with ray tracing on Settings (apply_rules), as the menu's ray tracing and frame
+            # generation do (launch_values).
             self.refresh_memory()
             self.apply_rules()
             px = self.px
@@ -2574,10 +3237,13 @@ def run_gui() -> int:
                 row += 1
                 # A log: the pull request's number in mono in a column of its own (blank for a direct commit),
                 # the title in the interface font, cut to the card's width.
+                entries = tk.Frame(body, bg=PANEL)
+                entries.grid(row=row, column=0, sticky="ew")
+                entries.columnconfigure(0, weight=1)
                 lines = []
-                for change in changes[:6]:
-                    entry = tk.Frame(body, bg=PANEL)
-                    entry.grid(row=row, column=0, sticky="ew")
+                for index, change in enumerate(changes[:6]):
+                    entry = tk.Frame(entries, bg=PANEL)
+                    entry.grid(row=index, column=0, sticky="ew")
                     number = f"#{change['pr']}" if change.get("pr") else ""
                     tk.Label(entry, text=number, bg=PANEL, fg=MUTED, font=("Consolas", 9), width=6, anchor="w",
                              padx=0).pack(side="left")
@@ -2585,14 +3251,14 @@ def run_gui() -> int:
                     label.pack(side="left", fill="x", expand=True, padx=(px(4), 0))
                     title = change_line(dict(change, pr=None), limit=200)
                     lines.append((label, title))
-                    row += 1
-                self.fit_lines(body, lines, indent=lines[0][0].master.winfo_children()[0])
+                self.fit_lines(entries, lines, indent=lines[0][0].master.winfo_children()[0])
+                row += 1
                 more = status["behind"] - min(6, len(changes))
                 if more > 0:
                     tk.Label(body, text=t("+ {n} more", n=more), bg=PANEL, fg=FAINT, font=("Segoe UI", 8),
                              anchor="w").grid(row=row, column=0, sticky="ew", pady=(px(4), 0))
                     row += 1
-            if kind == "behind":
+            if kind in ("behind", "zip"):
                 holder = tk.Frame(body, bg=PANEL)
                 holder.grid(row=row, column=0, sticky="w", pady=(px(12), 0))
                 PrimaryButton(holder, t("Update Mandy"), self.update, self.k, bg=PANEL).pack(side="left")
@@ -2604,7 +3270,7 @@ def run_gui() -> int:
             kind = (self.update_seen or {}).get("kind")
             if self.checking:
                 return FAINT
-            return {"current": OK, "behind": WARN, "error": DANGER}.get(kind, FAINT)
+            return {"current": OK, "behind": WARN, "zip": WARN, "error": DANGER}.get(kind, FAINT)
 
         def status_dot(self, parent, bg):
             return tk.Label(parent, text="\u25cf", bg=bg, fg=self.dot_colour(), font=("Segoe UI", 9), padx=0, pady=0)
@@ -2620,7 +3286,7 @@ def run_gui() -> int:
             elif kind == "current":
                 text = t("Up to date")
             elif kind == "zip":
-                text = t("Zip copy: no updates")
+                text = t("Zip copy: press Update Mandy")
             elif kind == "nogit":
                 text = t("Git not installed")
             elif kind == "noupstream":
@@ -2654,7 +3320,8 @@ def run_gui() -> int:
             for label, text in lines:
                 label.configure(text=text)
             body.bind("<Configure>", fit)
-            body.after_idle(fit)
+            job = body.after_idle(fit)
+            body.bind("<Destroy>", lambda _event: body.after_cancel(job))
 
         def last_check_text(self):
             if self.checking:
@@ -2724,7 +3391,8 @@ def run_gui() -> int:
 
         def refresh_options(self):
             try:
-                args = switch_args(self.settings) + [f"{k}={v}" for k, v in extra_variables(self.settings).items()]
+                args = (switch_args(for_card(self.settings, self.card_now()))
+                        + [f"{k}={v}" for k, v in extra_variables(self.settings).items()])
                 self.options_var.set(t("Options: {switches}", switches=" ".join(args) or t("the defaults")))
             except (AttributeError, tk.TclError):
                 pass
@@ -2760,9 +3428,42 @@ def run_gui() -> int:
             if self.process is not None:
                 self.hint_var.set("")
             elif not game_exe_present(self.settings["game_dir"]):
-                self.hint_var.set(t("Choose your game folder in Settings"))
+                self.hint_var.set("")
             else:
                 self.hint_var.set(self.settings["game_dir"])
+            box = getattr(self, "folder_box", None)
+            if box is not None:
+                if self.process is None and not game_exe_present(self.settings["game_dir"]):
+                    box.grid()
+                else:
+                    box.grid_remove()
+                    self.folder_error.set("")
+                    self.folder_error_label.grid_remove()
+
+        def choose_game_folder(self):
+            """The Play page's Choose game folder (and PLAY without one): the folder picker; a folder with the
+            executable is saved at once, as Settings' Game folder; another one says so in the box and changes nothing.
+            True when a folder with the executable is set."""
+            start = self.settings.get("game_dir") or os.path.expanduser("~")
+            chosen = filedialog.askdirectory(title=t("Where is your game?"), initialdir=start, mustexist=True)
+            if not chosen:
+                return False
+            folder = os.path.normpath(chosen)
+            if not game_exe_present(folder):
+                self.folder_error.set(t("{exe} is not in this folder", exe=EXPECTED_EXE) + ": " + folder)
+                self.folder_error_label.grid()
+                return False
+            if "game_dir" in self.vars:
+                self.vars["game_dir"].set(folder)
+            self.settings["game_dir"] = folder
+            try:
+                save_settings(self.settings)
+            except OSError as exc:
+                self.folder_error.set(t("Could not save: {error}", error=exc))
+                self.folder_error_label.grid()
+                return False
+            self.refresh_hint()
+            return True
 
         def append(self, text):
             self.log.configure(state="normal")
@@ -2786,42 +3487,87 @@ def run_gui() -> int:
             if self.process is not None:
                 return
             self.collect_settings()
-            if not game_exe_present(self.settings["game_dir"]):
-                messagebox.showwarning(t("Game folder"), t(
-                    "{exe} is not in the game folder.\nChoose the folder of your own copy in Settings.",
-                    exe=EXPECTED_EXE))
-                self.show("Settings")
+            if not game_exe_present(self.settings["game_dir"]) and not self.choose_game_folder():
                 return
-            settings, extra = dict(self.settings), None
+            card = self.card_now()
+            settings, extra = for_card(dict(self.settings), card), None
             if diagnostic:
                 settings["log"] = True
                 extra = {"LEONIDA_D3D12_DRED": "1"}
-            args = switch_args(settings)
+            # -Chosen compares the player's own switches with the last PLAY's (both before the card's filter, as
+            # last_switches keeps them): the card's output (for_card, -CardMask) is not a change of theirs.
+            own = dict(self.settings, log=True) if diagnostic else dict(self.settings)
             try:
-                command = play_command(settings, chosen=chosen_switches(args, self.settings["last_switches"]),
-                                       extra=extra)
+                command = play_command(settings, extra=extra, mask=card_mask(card),
+                                       chosen=chosen_switches(switch_args(own), self.settings["last_switches"]))
             except ValueError as exc:
                 messagebox.showwarning(t("Play"), str(exc))
                 return
-            self.run(command, "game", t("the game"), "Starting")
+            snapshot = launch_snapshot(dict(self.settings))   # the player's switches at this start, recorded once it runs
+            fetches = needed_files(card, settings=settings) if self.settings.get("fetch_needed", True) else []
+            if fetches:
+                # The files the card needs first, one after another in the Output panel, then the game, whatever the
+                # fetches did: without the files the script starts without DLSS or FSR 3 (fetch_chain).
+                self.fetch_chain(fetches, lambda: self.start_game(command, card, diagnostic, snapshot, clear=False))
+                return
+            self.start_game(command, card, diagnostic, snapshot)
+
+        def start_game(self, command, card, diagnostic, snapshot, clear=True):
+            self.run(command, "game", t("the game"), "Starting", clear=clear)
             # The options this start passed, for the next one to tell a changed option from one passed again; only
             # once it started, so a start that failed leaves a change to count as one the next time.
             if self.process is not None:
                 self.diagnostic = diagnostic
                 # The options of a normal PLAY: a diagnostic start's -Log must not count as chosen at the next one.
-                self.settings["last_switches"] = json.dumps(switch_args(self.settings))
+                self.settings["last_switches"] = snapshot
                 try:
                     save_settings(self.settings)
                 except OSError:
                     pass
+                # Nothing counts as changed now: the F1 menu's values stand again for the next PLAY (launch_values).
+                self.apply_rules()
 
-        def run(self, command, kind, what, state):
+        def fetch_chain(self, names, then):
+            """PLAY's fetches of the files the card needs (needed_files), one after another in the Output panel, then
+            `then` (the game), once, whether they worked or not; Stop during a fetch ends the chain, game included."""
+            self.chain = {"names": list(names), "then": then, "failed": [], "first": True}
+            self.next_fetch()
+
+        def next_fetch(self):
+            chain = getattr(self, "chain", None)
+            if chain is None:
+                return
+            if chain["names"]:
+                name = chain["names"].pop(0)
+                try:
+                    command = tool_command(name)
+                except ValueError:
+                    chain["failed"].append(name)
+                    self.next_fetch()
+                    return
+                what = {"get_dlss": t("NVIDIA's DLSS files"), "get_fidelityfx": t("AMD's FidelityFX files")}.get(name, name)
+                self.run(command, "fetch", what, "Fetching the files your card needs", clear=chain["first"])
+                chain["first"] = False
+                if self.process is None:   # it could not start
+                    chain["failed"].append(name)
+                    self.next_fetch()
+                else:
+                    self.fetching = name
+                return
+            self.chain = None
+            if chain["failed"]:
+                self.append("\n" + t("Not every file could be downloaded: the game starts without them (Tools can "
+                                      "fetch them later).") + "\n")
+            chain["then"]()
+
+        def run(self, command, kind, what, state, clear=True):
             if self.process is not None:
                 messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
                 return
-            self.log.configure(state="normal")
-            self.log.delete("1.0", "end")
-            self.log.configure(state="disabled")
+            if clear:
+                self.log.configure(state="normal")
+                self.log.delete("1.0", "end")
+                self.log.configure(state="disabled")
             self.append("> " + " ".join(f'"{c}"' if " " in c else c for c in command) + "\n")
             try:
                 self.process = spawn(command, REPO)
@@ -2892,12 +3638,19 @@ def run_gui() -> int:
             if self.diagnostic:
                 self.append(t("Diagnostic run over: the logs folder is {folder}", folder=logs_dir()) + "\n")
                 self.open(logs_dir())
+            kind = self.kind
             self.process = None
             self.diagnostic = False
             self.button_hover = False
             self.draw_button()
             self.refresh_hint()
             self.render_menu_settings()
+            chain = getattr(self, "chain", None)
+            if kind == "fetch" and chain is not None:
+                if code != 0:
+                    chain["failed"].append(getattr(self, "fetching", ""))
+                self.apply_rules()   # the FSR 3 note follows what is there now
+                self.root.after(0, self.next_fetch)
 
         # ---- what to send when asking for help
         def copy_info(self):
@@ -2948,6 +3701,9 @@ def run_gui() -> int:
             self.render_updates()
 
         def update(self):
+            if not os.path.exists(os.path.join(REPO, ".git")):
+                self.update_zip()
+                return
             if not messagebox.askokcancel(t("Update Mandy"), t(
                     "This runs git pull in the launcher's folder, then rebuilds the runtime if it changed (a few "
                     "minutes).\n\nContinue?")):
@@ -2955,10 +3711,32 @@ def run_gui() -> int:
             self.show("Play")
             self.run(update_command(), "update", t("the update"), "Updating")
 
+        def update_zip(self):
+            """Update on a zip copy: one question (Git's install included when it is missing), then --update makes
+            the folder a clone (zip_to_clone)."""
+            missing = find_git() is None
+            if missing and not WINDOWS:
+                messagebox.showinfo(t("Update Mandy"), t("Git is not installed: install it with your package manager, "
+                                                         "then press Update Mandy again."))
+                return
+            text = t("This copy was downloaded as a zip, so it cannot update itself. Update Mandy makes this folder a "
+                     "git copy of the repository: it downloads the repository, keeps a copy of every file that "
+                     "differs in {folder}, puts the current version in their place, then rebuilds the runtime (a few "
+                     "minutes). Your settings, saves and builds are not touched.",
+                     folder=os.path.dirname(zip_backup_dir()))
+            if missing:
+                text += "\n\n" + t("Git is not installed: it is installed first, with winget (Windows may ask for "
+                                    "permission).")
+            if not messagebox.askokcancel(t("Update Mandy"), text + "\n\n" + t("Continue?")):
+                return
+            self.show("Play")
+            self.run(update_command(install_git=missing), "update", t("the update"), "Updating")
+
         def stop(self):
             if self.process is None:
                 return
             if messagebox.askyesno(t("Stop"), t("Stop {what}? Everything it started is ended.", what=self.what)):
+                self.chain = None   # a fetch PLAY started: the game does not start after it either
                 stop_tree(self.process)
                 self.append("\n" + t("Stopping ...") + "\n")
 
@@ -3152,6 +3930,11 @@ def run_gui() -> int:
                         t("NVIDIA's upscaler (its files come from Tools). Off: the picture is stretched instead."))
             # Without an NVIDIA card (the one chosen in Graphics card, or none on this PC): DLSS and its mode greyed.
             self.nvidia_note = self.rule_note(picture)
+            self.toggle(picture, "fetch_needed", t("Download the files my card needs"),
+                        t("DLSS or FSR 3, before PLAY, once"),
+                        t("Before the game starts, PLAY fetches what the card needs and is missing: NVIDIA's DLSS "
+                          "files on an RTX card, AMD's FSR 3 frame generation files on other cards (Tools has both "
+                          "buttons too). Off: nothing is downloaded by itself."))
             # The DLSS mode (-Dlss): on the Series X profile DLSS makes the picture only with one; Auto passes none.
             self.select(picture, "dlss_mode", s["dlss_mode"], t("DLSS mode"),
                         [("", t("Auto")), ("quality", t("Quality")), ("balanced", t("Balanced")),
@@ -3179,9 +3962,10 @@ def run_gui() -> int:
 
             frames = self.card(inner, 1, 1, t("Frame generation"), t("More frames shown per frame rendered"))
             mode = "off" if s["no_frame_gen"] else ("fsr" if s["fsr_frame_gen"] else "dlss")
-            self.segmented(frames, "fg_mode", mode, t("Mode"), [("dlss", "DLSS"), ("fsr", "FSR"), ("off", t("Off"))],
+            self.segmented(frames, "fg_mode", mode, t("Mode"), [("dlss", "DLSS"), ("fsr", "FSR 3"), ("off", t("Off"))],
                            tip=t("DLSS: NVIDIA's frame generation, on by itself on RTX 40 and 50 with NVIDIA's files. "
-                                 "FSR: AMD's, for other cards. Off: only the frames the game renders."))
+                                 "FSR 3: AMD's, for other cards, with AMD's files. Off: only the frames the game "
+                                 "renders."))
             # -FrameGen n (play-nvidia.ps1 takes 2 to 6). The runtime asks the card for its most and makes no more
             # (fg.rs): an RTX 40 makes 2x whatever is asked, 3x and up are RTX 50's.
             self.select(frames, "frame_gen", str(s["frame_gen"]), t("Multiplier"), frame_gen_options(),
@@ -3199,10 +3983,12 @@ def run_gui() -> int:
                         t("NVIDIA's driver doubles the frames shown (RTX 40 and 50). A trial."))
             # Without an NVIDIA card: DLSS's frame generation and Smooth Motion greyed, the same note as Picture's.
             self.nvidia_fg_note = self.rule_note(frames)
-            # With hardware ray tracing, what play-nvidia.ps1 does with frame generation (settings_rules): off on the
-            # Series X profile under 20 GB of video memory (unless LEONIDA_FG_WITH_RT=1) or with LEONIDA_FG_WITH_RT=0,
-            # otherwise only when a multiplier is chosen.
+            # With ray tracing (the control's, the F1 menu's or Advanced's), what play-nvidia.ps1 does with frame
+            # generation (settings_rules): off on the Series X profile under 20 GB of video memory (unless
+            # LEONIDA_FG_WITH_RT=1) or with LEONIDA_FG_WITH_RT=0, otherwise only when a multiplier is asked for.
             self.fg_note = self.rule_note(frames)
+            # FSR 3 chosen and AMD's DLLs not here: what PLAY does about it (fsr3_note).
+            self.fsr_note = self.rule_note(frames)
             self.card_end(frames)
 
             rays = self.card(inner, 2, 0, t("Ray tracing"), t("Off by default"))
@@ -3253,7 +4039,8 @@ def run_gui() -> int:
             self.select(diag, "adapter", s["adapter"], t("Graphics card"),
                         adapter_options(display_adapters(), s["adapter"]), small=t("On a PC with more than one"),
                         width=30, tip=t("The card the game runs on (-Adapter). Default: Windows' own choice."))
-            # The card chosen there is the one DLSS, frame generation with ray tracing and the notes are judged by.
+            # The card chosen there is the one DLSS, Smooth Motion and the card notes are judged by; frame generation
+            # with ray tracing is not: the script's 20 GB rule reads the largest card of the registry (card_facts).
             self.vars["adapter"].trace_add("write", lambda *_: self.apply_rules())
             self.toggle(diag, "log", t("Log to a file"), tip=t("Writes the game's output to the logs folder (-Log)."))
             self.toggle(diag, "dred", t("Crash tracing (DRED)"), t("Names what the GPU was doing when it stopped"),
@@ -3348,8 +4135,9 @@ def run_gui() -> int:
             return note
 
         def card_now(self):
-            """card_facts of the card chosen in the Graphics card list (Default: this PC's cards), from the registry
-            read once per window (read_entries)."""
+            """card_facts of the card chosen in the Graphics card list (Default: this PC's cards; "vram" is always the
+            largest of the registry, as play-nvidia.ps1 reads it), from the registry read once per window
+            (read_entries)."""
             if getattr(self, "card_read", None) is None:
                 self.card_read = read_entries()
             adapter = ""
@@ -3357,27 +4145,17 @@ def run_gui() -> int:
                 adapter = self.choices.get("adapter", {}).get(self.vars["adapter"].get(), "")
             return card_facts(self.card_read, adapter)
 
-        def console_now(self):
-            """The console the next PLAY runs with the Profile control as it is now (effective_console: the F1 menu's
-            when the launcher's has not changed since the last PLAY)."""
-            settings = dict(self.settings)
-            if "profile" in self.vars:
-                value = self.vars["profile"].get()
-                settings["series_s"] = value == "s"
-                if value == "s" or not WINDOWS:
-                    settings["series_x"] = value == "x"
-            menu = self.menu_shown if getattr(self, "menu_shown", None) is not None else read_menu_settings(REPO)
-            return effective_console(settings, menu)
-
         def apply_rules(self):
             """Greys what the other choices or the card make pointless (settings_rules), from the controls' values:
             only the controls change, never a value, so turning the other choice back brings the earlier one back.
-            - hardware ray tracing: frame generation's mode, multiplier and limit on the Series X profile (the one the
-              next PLAY runs) with under 20 GB of video memory, unless LEONIDA_FG_WITH_RT=1 in the advanced options,
+            - ray tracing as the next PLAY's script will have it (launch_values: the control, then the F1 menu's file
+              for what was not changed since the last PLAY, then Advanced; a note says when it is not the control's):
+              frame generation's mode, multiplier and limit on the Series X profile (the one the next PLAY runs) with
+              under 20 GB of video memory (the largest card's, as the script reads it), unless LEONIDA_FG_WITH_RT=1,
               and everywhere with LEONIDA_FG_WITH_RT=0 (play-nvidia.ps1 leaves it off there); otherwise live, with a
-              note when the multiplier is Auto (the script's automatic 2x never comes with ray tracing);
+              note when no multiplier is asked for (the script's automatic 2x never comes with ray tracing);
             - no NVIDIA card (the chosen one, or none read on this PC): DLSS, its mode, DLSS frame generation (the
-              mode's button and the multiplier) and Smooth Motion; FSR stays;
+              mode's button and the multiplier) and Smooth Motion; FSR 3 stays;
             - DLSS off: the DLSS mode; DLSS with a mode: the resolution (switch_args leaves it out);
             - frame generation off: its limit; frame generation off or FSR: the multiplier (switch_args passes
               -FrameGen with DLSS's only);
@@ -3389,12 +4167,11 @@ def run_gui() -> int:
             values = {"rt": v["rt"].get(), "dlss": bool(v["dlss"].get()),
                       "dlss_mode": self.choices.get("dlss_mode", {}).get(v["dlss_mode"].get(), ""),
                       "fg_mode": v["fg_mode"].get(),
-                      "frame_gen": self.choices.get("frame_gen", {}).get(v["frame_gen"].get(), "0")
-                      if "frame_gen" in v else "0",
                       "aspect": self.choices.get("aspect", {}).get(v["aspect"].get(), "") if "aspect" in v else "",
-                      "precompile_all": bool(v["precompile_all"].get()),
-                      "advanced": v["advanced"].get() if "advanced" in v else ""}
-            enabled, notes = settings_rules(values, self.card_now(), self.console_now())
+                      "precompile_all": bool(v["precompile_all"].get())}
+            menu = self.menu_shown if getattr(self, "menu_shown", None) is not None else read_menu_settings(REPO)
+            card = self.card_now()
+            enabled, notes = settings_rules(values, card, launch_values(self.settings_now(), menu))
             for key, flag in enabled.items():
                 if key == "fg_dlss":
                     control = self.controls.get("fg_mode")
@@ -3402,6 +4179,25 @@ def run_gui() -> int:
                         control.option_enabled("dlss", flag)
                 elif key != "present_scale" or "aspect" in v:
                     self.set_enabled(key, flag)
+            note = getattr(self, "fsr_note", None)
+            if note is not None:
+                # The same decision as PLAY's (needed_files): FSR 3 chosen makes PLAY fetch AMD's files first.
+                fetch = bool(v["fetch_needed"].get()) if "fetch_needed" in v else True
+                if fetch and WINDOWS:
+                    plan = needed_files(self.card_now(), settings=for_card(self.settings_now(), self.card_now()))
+                    fetch = "get_fidelityfx" in plan
+                text = fsr3_note(v["fg_mode"].get(), fidelityfx_present(), fetch)
+                note.configure(text=text or "")
+                if text:
+                    note.grid()
+                else:
+                    note.grid_remove()
+            # Without an NVIDIA card PLAY passes DLSS and Smooth Motion off (for_card): their switches show it.
+            for key in ("dlss", "smooth_motion"):
+                control = self.controls.get(key)
+                if control is not None and hasattr(control, "show_off"):
+                    control.show_off(not card.get("nvidia", True))
+            self.refresh_options()
             fg = notes["fg"]
             shown = [(getattr(self, "fg_note", None), fg[0] if fg else None, WARN if fg and fg[1] else MUTED),
                      (getattr(self, "nvidia_note", None), notes["nvidia"], MUTED),
@@ -3452,29 +4248,35 @@ def run_gui() -> int:
             self.advanced_check.set(t("Not passed (not NAME=value with a LEONIDA_ name): {parts}",
                                       parts="; ".join(wrong)) if wrong else "")
 
-        def collect_settings(self):
+        def settings_now(self):
+            """The launcher's settings with the controls' values as they are now (what Save keeps), self.settings left
+            as it is: what the rules judge the next PLAY by."""
+            settings = dict(self.settings)
             for key, var in self.vars.items():
                 value = var.get()
                 if key in self.choices:
                     value = self.choices[key].get(value, "")
                 if key == "profile":
-                    self.settings["series_s"] = value == "s"
+                    settings["series_s"] = value == "s"
                     if value == "s":
-                        self.settings["series_x"] = False
+                        settings["series_x"] = False
                     if not WINDOWS:
-                        self.settings["series_x"] = value == "x"
+                        settings["series_x"] = value == "x"
                 elif key == "fg_mode":
-                    self.settings["no_frame_gen"] = value == "off"
-                    self.settings["fsr_frame_gen"] = value == "fsr"
+                    settings["no_frame_gen"] = value == "off"
+                    settings["fsr_frame_gen"] = value == "fsr"
                 elif key == "frame_gen":
-                    self.settings["frame_gen"] = int(value) if value.isdigit() else 0
+                    settings["frame_gen"] = int(value) if value.isdigit() else 0
                 elif key == "rt":
                     # Software ray tracing is no longer offered: a choice saved by an older launcher is dropped.
-                    self.settings["hardware_rt"] = value == "hw"
-                    self.settings["ray_tracing"] = False
+                    settings["hardware_rt"] = value == "hw"
+                    settings["ray_tracing"] = False
                 else:
-                    self.settings[key] = value.strip() if isinstance(value, str) else value
-            self.settings = normalise(self.settings)
+                    settings[key] = value.strip() if isinstance(value, str) else value
+            return normalise(settings)
+
+        def collect_settings(self):
+            self.settings = self.settings_now()
 
         def save(self):
             self.collect_settings()
@@ -3905,6 +4707,206 @@ def run_gui() -> int:
         def save_open_backups(self):
             self.open(self.saves_paths()[2])
 
+        # ---- Controls
+        KBM_DEFAULTS = (("W A S D", "Move (left stick); in a vehicle W and S are RT and LT"),
+                        ("Mouse, left / right button", "Camera; shoot (RT) / aim (LT)"),
+                        ("Space / Left Ctrl / R / F", "Cross (jump) / Circle (crouch) / Square (reload, melee) / "
+                                                      "Triangle (enter and leave a vehicle)"),
+                        ("E", "Triangle (interact); horn in a vehicle"),
+                        ("Q / Tab", "RB (cover) / LB (loadout wheel)"),
+                        ("Left Shift / C", "Run (L3) / look behind (R3)"),
+                        ("M / Esc", "Map (View) / pause (Menu)"),
+                        ("Arrows, Enter, Backspace", "Phone and menus (d-pad, Cross, Circle)"))
+
+        def build_controls(self):
+            """The Controls page: the default keys in short, then the player's own binds as rows (scope, the key, the
+            pad input), written to settings["kbm_binds"] as LEONIDA_KBM_BINDS at every change and saved at once."""
+            px = self.px
+            page = self.pages["Controls"]
+            page.columnconfigure(0, weight=1)
+            page.rowconfigure(0, weight=1)
+            inner = self.scrolled(page)
+            inner.columnconfigure(0, weight=1)
+            head = tk.Frame(inner, bg=BG)
+            head.grid(row=0, column=0, sticky="ew", padx=px(24), pady=(px(24), px(16)))
+            tk.Label(head, text=t("Controls"), bg=BG, fg=TEXT, font=("Segoe UI Semibold", 16), anchor="w",
+                     padx=0).pack(fill="x")
+            tk.Label(head, text=t("Your own keyboard and mouse binds, on top of the default keys; they apply at the "
+                                  "next PLAY"), bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                     padx=0).pack(fill="x")
+            defaults = self.card(inner, 1, 0, t("Default keys"),
+                                 t("The main ones; the full list is in docs/gameinput.md"), wide=True)
+            for keys, does in self.KBM_DEFAULTS:
+                row = tk.Frame(defaults, bg=PANEL)
+                row.grid(row=defaults.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(0, px(4)))
+                defaults.next_row += 1
+                tk.Label(row, text=keys, bg=PANEL, fg=TEXT, font=("Segoe UI", 9), width=26, anchor="w",
+                         padx=0).pack(side="left")
+                tk.Label(row, text=t(does), bg=PANEL, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                         padx=0).pack(side="left", fill="x", expand=True)
+            self.card_end(defaults)
+
+            mine = self.card(inner, 2, 0, t("Your binds"),
+                             t("A bind replaces every default of its key there: R set to Nothing frees R. "
+                               "F1, F3, F4, F8, F9, Alt and Caps Lock are the runtime's own."), wide=True)
+            self.kbm_note = tk.Label(mine, text="", bg=PANEL, fg=MUTED, anchor="w", justify="left",
+                                     font=("Segoe UI", 8), padx=0)
+            self.kbm_note.grid(row=mine.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(0, px(6)))
+            mine.next_row += 1
+            self.kbm_rows_frame = tk.Frame(mine, bg=PANEL)
+            self.kbm_rows_frame.grid(row=mine.next_row, column=0, columnspan=2, sticky="ew", padx=px(16))
+            self.kbm_rows_frame.columnconfigure(3, weight=1)
+            mine.next_row += 1
+            self.kbm_error = tk.Label(mine, text="", bg=PANEL, fg=DANGER, anchor="w", font=("Segoe UI", 8), padx=0)
+            self.kbm_error.grid(row=mine.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(4), 0))
+            mine.next_row += 1
+            buttons = tk.Frame(mine, bg=PANEL)
+            buttons.grid(row=mine.next_row, column=0, columnspan=2, sticky="w", padx=px(16), pady=(px(10), 0))
+            mine.next_row += 1
+            PrimaryButton(buttons, t("Add bind"), self.kbm_add, self.k, bg=PANEL).pack(side="left")
+            ttk.Button(buttons, text=t("Reset to defaults"), command=self.kbm_reset).pack(side="left",
+                                                                                      padx=(px(8), 0))
+            self.card_end(mine)
+            if "kbm_binds" not in self.vars:
+                self.vars["kbm_binds"] = tk.StringVar(value=self.settings.get("kbm_binds", ""))
+            rows, kept = split_kbm_binds(self.vars["kbm_binds"].get())
+            # Entries the page cannot read (typed by hand, or by a newer launcher) are kept as they are and shown;
+            # the rows around them stay editable, and saving writes them back after the rows.
+            self.kbm_raw = ";".join(kept) or None
+            self.kbm_rows = [list(r) for r in rows]
+            self.kbm_capturing = None
+            self.render_kbm()
+
+        def render_kbm(self):
+            px = self.px
+            frame = self.kbm_rows_frame
+            for child in frame.winfo_children():
+                child.destroy()
+            if self.kbm_raw is not None:
+                tk.Label(frame, text=t("Kept as saved (the page cannot read it): {entries}", entries=self.kbm_raw),
+                         bg=PANEL, fg=WARN, font=("Segoe UI", 9), anchor="w", justify="left",
+                         wraplength=px(560), padx=0).grid(row=0, column=0, columnspan=5, sticky="ew")
+            if self.kbm_raw is None and not self.kbm_rows:
+                tk.Label(frame, text=t("No binds of your own: the default keys."), bg=PANEL, fg=FAINT,
+                         font=("Segoe UI", 9), anchor="w", padx=0).grid(row=0, column=0, columnspan=5, sticky="ew")
+            labels = [t(label) for _name, label in KBM_ACTIONS]
+            scopes = [("both", t("Both")), ("foot", t("On foot")), ("vehicle", t("In a vehicle"))]
+            for index, row in enumerate(self.kbm_rows):
+                scope = tk.StringVar(value=row[0])
+                scope.trace_add("write", lambda *_a, i=index, v=scope: self.kbm_set(i, 0, v.get()))
+                Segmented(frame, scope, scopes, self.k).grid(row=index + 1, column=0, sticky="w", pady=px(4))
+                key = ttk.Button(frame, text=row[1] or t("Choose a key"), width=14,
+                                 command=lambda i=index: self.kbm_capture(i))
+                key.grid(row=index + 1, column=1, sticky="w", padx=(px(12), 0), pady=px(4))
+                action = ttk.Combobox(frame, values=labels, state="readonly", width=24)
+                names = [n for n, _label in KBM_ACTIONS]
+                action.current(names.index(row[2]) if row[2] in names else 0)
+                action.bind("<<ComboboxSelected>>",
+                            lambda _e, i=index, c=action: self.kbm_set(i, 2, KBM_ACTIONS[c.current()][0]))
+                action.grid(row=index + 1, column=2, sticky="w", padx=(px(12), 0), pady=px(4))
+                remove = tk.Label(frame, text="\u2715", bg=PANEL, fg=MUTED, font=("Segoe UI", 10), cursor="hand2",
+                                  padx=px(6))
+                remove.bind("<Button-1>", lambda _e, i=index: self.kbm_remove(i))
+                remove.bind("<Enter>", lambda e: e.widget.configure(fg=DANGER))
+                remove.bind("<Leave>", lambda e: e.widget.configure(fg=MUTED))
+                remove.grid(row=index + 1, column=3, sticky="w", padx=(px(8), 0))
+                Tip([remove], t("Remove this bind"), self.k)
+                row.append(key)   # the key's button, for the capture
+            self.refresh_controls_note()
+
+        def kbm_store(self):
+            """Writes the rows to kbm_binds and saves the settings (the page has no Save button)."""
+            self.vars["kbm_binds"].set(";".join(p for p in (kbm_binds_text(r[:3] for r in self.kbm_rows),
+                                                             self.kbm_raw or "") if p))
+            self.collect_settings()
+            try:
+                save_settings(self.settings)
+            except OSError as exc:
+                self.kbm_error.configure(text=t("Could not save: {error}", error=exc))
+            self.refresh_hint()
+            self.refresh_controls_note()
+
+        def kbm_set(self, index, field, value):
+            self.kbm_rows[index][field] = value
+            self.kbm_store()
+
+        def kbm_add(self):
+            self.kbm_rows = [r[:3] for r in self.kbm_rows] + [["both", "", "Square"]]
+            self.render_kbm()
+            self.kbm_capture(len(self.kbm_rows) - 1)
+
+        def kbm_remove(self, index):
+            del self.kbm_rows[index]
+            self.kbm_rows = [r[:3] for r in self.kbm_rows]
+            self.render_kbm()
+            self.kbm_store()
+
+        def kbm_reset(self):
+            if (self.kbm_rows or self.kbm_raw) and not messagebox.askokcancel(
+                    t("Reset to defaults"), t("Remove all your binds? The default keys stay.")):
+                return
+            self.kbm_raw, self.kbm_rows = None, []
+            self.render_kbm()
+            self.kbm_store()
+
+        def kbm_capture(self, index):
+            """The key's button reads "Press a key…" and the next key or mouse button (left, right) pressed in the
+            window becomes the row's key; Esc cancels, a key of the runtime's own or one it cannot bind is refused."""
+            self.kbm_stop_capture()
+            button = self.kbm_rows[index][3] if len(self.kbm_rows[index]) > 3 else None
+            if button is None:
+                return
+            button.configure(text=t("Press a key\u2026"))
+            self.kbm_error.configure(text="")
+            self.kbm_capturing = index
+            # After this click's own release, so the click that started it is not taken as the left button.
+            self.root.after(150, lambda: self.kbm_listen(index))
+
+        def kbm_listen(self, index):
+            if self.kbm_capturing != index:
+                return
+            self.root.bind_all("<KeyPress>", lambda e: self.kbm_caught(e.keysym, 0), add=False)
+            self.root.bind_all("<ButtonPress-1>", lambda e: self.kbm_caught("", 1), add=False)
+            self.root.bind_all("<ButtonPress-3>", lambda e: self.kbm_caught("", 3), add=False)
+
+        def kbm_stop_capture(self):
+            self.kbm_capturing = None
+            for sequence in ("<KeyPress>", "<ButtonPress-1>", "<ButtonPress-3>"):
+                self.root.unbind_all(sequence)
+
+        def kbm_caught(self, keysym, button):
+            index = self.kbm_capturing
+            if index is None or index >= len(self.kbm_rows):
+                self.kbm_stop_capture()
+                return "break"
+            if keysym == "Escape" and not button and self.kbm_rows[index][1]:
+                self.kbm_stop_capture()
+                self.render_kbm()
+                return "break"
+            name = kbm_key_of_event(keysym, button)
+            if name is None or name in KBM_RESERVED:
+                self.kbm_error.configure(text=t("{key} cannot be bound: it is the runtime's own key or one it "
+                                                "cannot read. Press another.", key=name or keysym or "?"))
+                return "break"
+            self.kbm_stop_capture()
+            self.kbm_rows[index][1] = name
+            self.kbm_rows = [r[:3] for r in self.kbm_rows]
+            self.render_kbm()
+            self.kbm_store()
+            return "break"
+
+        def refresh_controls_note(self):
+            note = getattr(self, "kbm_note", None)
+            if note is None:
+                return
+            typed = "LEONIDA_KBM_BINDS" in parse_advanced(self.settings.get("advanced", ""))[0]
+            note.configure(text=t("LEONIDA_KBM_BINDS is also in Settings' advanced options: that one wins at PLAY.")
+                           if typed else "", fg=WARN if typed else MUTED)
+            if typed:
+                note.grid()
+            else:
+                note.grid_remove()
+
         # ---- Tools
         def build_tools(self):
             px = self.px
@@ -3916,11 +4918,15 @@ def run_gui() -> int:
             items = ((t("Update Mandy"), t("git pull, then a rebuild if the runtime changed"), self.update),
                      (t("Fetch NVIDIA DLSS files"), t("Downloads about 70 MB from NVIDIA's GitHub, once"),
                       self.fetch_dlss),
+                     (t("Fetch AMD FidelityFX files"), t("Downloads about 29 MB from AMD's GitHub, once (FSR 3)"),
+                      self.fetch_fidelityfx),
                      (t("Rebuild the runtime"), t("d3d12\\scripts\\build-nvidia.ps1 (a few minutes)"), self.rebuild),
                      (t("Run in diagnostic mode"), t("PLAY with a log file and crash tracing, then the logs folder"),
                       self.play_diagnostic),
                      (t("Copy my info"), t("Your card, driver, Mandy version and options, to paste in a report"),
                       self.copy_info),
+                     (t("Clear shader cache"), t("Deletes the shaders and pipelines made so far; your saves stay"),
+                      self.clear_cache),
                      (t("Open the logs folder"), t("The files -Log and the diagnostic mode write"),
                       lambda: self.open(logs_dir())),
                      (t("Open the screenshots folder"), t("The F4 menu's screenshots, else the F9 captures"),
@@ -3937,8 +4943,40 @@ def run_gui() -> int:
                 return
             self.run_tool("get_dlss", t("the DLSS download"), "Fetching the DLSS files")
 
+        def fetch_fidelityfx(self):
+            if not messagebox.askokcancel(t("Fetch AMD FidelityFX files"), t(
+                    "This downloads about 29 MB from AMD's GitHub (the two signed FidelityFX DLLs FSR 3 frame "
+                    "generation needs, under AMD's licence); each is checked against its pinned size, hash and AMD's "
+                    "signature.\n\nContinue?")):
+                return
+            self.run_tool("get_fidelityfx", t("the FidelityFX download"), "Fetching the FidelityFX files")
+
         def rebuild(self):
             self.run_tool("build", t("the runtime build"), "Rebuilding the runtime")
+
+        def clear_cache(self):
+            """Tools > Clear shader cache: what and how much, a confirmation, then clear_shader_cache."""
+            self.collect_settings()
+            if self.process is not None or game_running():
+                messagebox.showinfo(t("Clear shader cache"), t("Close the game first: its cache is in use."))
+                return
+            path = shader_cache_dir(self.settings)
+            problem = cache_dir_problem(path, self.settings)
+            if problem:
+                messagebox.showwarning(t("Clear shader cache"), problem)
+                return
+            if not os.path.isdir(path):
+                messagebox.showinfo(t("Clear shader cache"), t("The shader cache is already empty."))
+                return
+            if not messagebox.askokcancel(t("Clear shader cache"), t(
+                    "This deletes {path} ({size}): the shaders and pipelines made so far. The next start makes them "
+                    "again, which takes a while (longer with Precompile every pipeline).\n\nYour saves are not "
+                    "touched.\n\nContinue?", path=path, size=size_text(folder_size(path))), icon="warning"):
+                return
+            # The game may have been started (here or elsewhere) while the dialog was open: asked again now.
+            done, message = clear_shader_cache(self.settings,
+                                               running=lambda: self.process is not None or game_running())
+            (messagebox.showinfo if done else messagebox.showwarning)(t("Clear shader cache"), message)
 
         def run_tool(self, name, what, state):
             try:
@@ -4008,7 +5046,19 @@ def run_gui() -> int:
 
 def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "--update":
-        return run_update(sys.argv[2] if len(sys.argv) > 2 else REPO)
+        rest = sys.argv[2:]
+        paths = [a for a in rest if a != "--install-git"]
+
+        def ask() -> bool:
+            """A console asks before installing Git; the launcher's window passes --install-git instead."""
+            if sys.stdin is None or not sys.stdin.isatty():
+                return False
+            try:
+                answer = input("Git is needed and not installed. Install it now with winget? [y/N] ")
+            except EOFError:
+                return False
+            return answer.strip().lower() in ("y", "yes", "o", "oui")
+        return run_update(paths[0] if paths else REPO, install="--install-git" in rest, ask=ask)
     return run_gui()
 
 

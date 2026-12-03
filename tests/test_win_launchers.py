@@ -397,6 +397,129 @@ Show-Case 'S-auto-none' 8GB @{ Lowest = '1080' }
                 "S-auto-none": "fg=2 with_rt=",     # without ray tracing the automatic 2x stays
             }, result.stdout + result.stderr)
 
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_card_mask_leaves_the_menus_nvidia_values_out_and_in_the_file(self) -> None:
+        """Without an NVIDIA card the launcher passes -CardMask NoDlss,NoFrameGen,SmoothMotion (card_mask; play-d3d12.ps1
+        hands SmoothMotion over as NoSmoothMotion): this start runs without the F1 menu's saved DLSS, DLSS frame
+        generation and Smooth Motion, and keeps its FSR frame generation; the menu file keeps all of them, also after a
+        real start (not a dry run), for a later start on an NVIDIA card (review of #3272). Without the mask the menu's
+        win. With -Adapter naming the AMD card of an AMD + RTX 4070 PC, no automatic DLSS frame generation; naming the
+        RTX 4070, the automatic 2x stays."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            diag = root / "target" / "diag"
+            diag.mkdir(parents=True)
+            (diag / "leonida.exe").touch()
+            (diag / "built-with.txt").write_text("diagnostics\n", encoding="utf-8")
+            streamline = root / "streamline"
+            streamline.mkdir()
+            (streamline / "sl.interposer.dll").touch()
+            fidelityfx = root / "amd-sdk" / "FidelityFX" / "bin"
+            fidelityfx.mkdir(parents=True)
+            for dll in ("amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"):
+                (fidelityfx / dll).touch()
+            command = r"""
+$ErrorActionPreference = 'Stop'
+$global:cards = @('AMD Radeon RX 9070')
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_VideoController') { return @($global:cards | ForEach-Object { [pscustomobject]@{ Name = $_ } }) }
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '26100' }
+}
+function Start-Process { [pscustomobject]@{ ExitCode = 0; Id = 1; HasExited = $true } }
+$menuFile = Join-Path $env:TEST_ROOT 'leonida-settings.txt'
+function Show-Case([string]$name, [string]$menu, [string[]]$mask) {
+    Set-Content -LiteralPath $menuFile -Value $menu -Encoding ascii
+    $lines = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoSmoothMotion -NoPrecompile `
+        -WindowsBarMB 0 -StreamlineDir $env:TEST_STREAMLINE -Typed @() -CardMask $mask
+    foreach ($key in 'LEONIDA_UPSCALE', 'LEONIDA_FRAME_GEN', 'LEONIDA_MENU_SMOOTH_MOTION', 'LEONIDA_FSR_FRAMEGEN') {
+        $v = ($lines | Where-Object { $_ -like "$key=*" }) -replace "^$key=", ''
+        "CASE $name $key=$v"
+    }
+}
+$nvidiaMenu = "LEONIDA_UPSCALE=dlss`r`nLEONIDA_FRAME_GEN=2`r`nLEONIDA_MENU_SMOOTH_MOTION=1"
+$mask = @('NoDlss', 'NoFrameGen', 'NoSmoothMotion')
+Show-Case 'menu-wins' $nvidiaMenu @()
+Show-Case 'card' $nvidiaMenu $mask
+Show-Case 'card-fsr' "LEONIDA_FSR_FRAMEGEN=1`r`nLEONIDA_MENU_SMOOTH_MOTION=1" $mask
+# SAVE AND RESTART: the menu starts the script again with LEONIDA_MENU_ARGS, which carries -CardMask, so the menu's
+# saved DLSS frame generation stays masked on the second start too.
+Set-Content -LiteralPath $menuFile -Value $nvidiaMenu -Encoding ascii
+$first = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoSmoothMotion -NoPrecompile `
+    -WindowsBarMB 0 -StreamlineDir $env:TEST_STREAMLINE -Typed @() -CardMask $mask
+$replay = ($first | Where-Object { $_ -like 'LEONIDA_MENU_ARGS=*' }) -replace '^LEONIDA_MENU_ARGS=', ''
+"REPLAY-MASK $([bool]($replay -match '-CardMask '))"
+$second = & ([scriptblock]::Create("& '$($env:TEST_NVIDIA_LAUNCHER -replace "'", "''")' $replay -DryRun"))
+"CASE restart LEONIDA_FRAME_GEN=$(($second | Where-Object { $_ -like 'LEONIDA_FRAME_GEN=*' }) -replace '^LEONIDA_FRAME_GEN=', '')"
+"CASE restart LEONIDA_UPSCALE=$(($second | Where-Object { $_ -like 'LEONIDA_UPSCALE=*' }) -replace '^LEONIDA_UPSCALE=', '')"
+# A real start (no -DryRun), the title's launch stubbed: the menu file keeps the masked values.
+Set-Content -LiteralPath $menuFile -Value "$nvidiaMenu`r`nLEONIDA_FSR_FRAMEGEN=1" -Encoding ascii
+try {
+    & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -NoDlss -NoSmoothMotion -NoPrecompile -WindowsBarMB 0 `
+        -StreamlineDir $env:TEST_STREAMLINE -Typed @() -CardMask $mask *> $null
+} catch { "START $($_.Exception.Message)" }
+foreach ($line in (Get-Content -LiteralPath $menuFile)) { if ($line -like 'LEONIDA_*') { "FILE $line" } }
+# The automatic DLSS frame generation (Series X, -Lowest) follows -Adapter on a mixed PC.
+$global:cards = @('AMD Radeon RX 7800 XT', 'NVIDIA GeForce RTX 4070')
+Remove-Item -LiteralPath $menuFile
+foreach ($case in @(@('mixed-amd', 'AMD Radeon RX 7800 XT'), @('mixed-rtx', 'RTX 4070'), @('mixed-none', ''))) {
+    $extra = @{}; if ($case[1]) { $extra.Adapter = $case[1] }
+    $lines = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoPrecompile -WindowsBarMB 0 -SeriesX `
+        -Lowest 1080 -StreamlineDir $env:TEST_STREAMLINE -Typed @() @extra
+    "CASE $($case[0]) LEONIDA_FRAME_GEN=$(($lines | Where-Object { $_ -like 'LEONIDA_FRAME_GEN=*' }) -replace '^LEONIDA_FRAME_GEN=', '')"
+}
+$lines = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoPrecompile -WindowsBarMB 0 -SeriesX `
+    -Lowest 1080 -StreamlineDir $env:TEST_STREAMLINE -Typed @() -CardMask $mask
+"CASE mixed-mask LEONIDA_FRAME_GEN=$(($lines | Where-Object { $_ -like 'LEONIDA_FRAME_GEN=*' }) -replace '^LEONIDA_FRAME_GEN=', '')"
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable), TEST_ROOT=str(root),
+                       TEST_STREAMLINE=str(streamline))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=180,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            got = {line.split(" ", 2)[1] + " " + line.split(" ", 2)[2] for line in result.stdout.splitlines()
+                   if line.startswith("CASE ")}
+            files = [line[5:] for line in result.stdout.splitlines() if line.startswith("FILE ")]
+            # The menu's saved frame generation wins without the mask ...
+            self.assertIn("menu-wins LEONIDA_FRAME_GEN=2", got, result.stdout)
+            # ... with it this start runs without them, the menu's FSR frame generation kept ...
+            for line in ("card LEONIDA_UPSCALE=stretch", "card LEONIDA_FRAME_GEN=", "card LEONIDA_MENU_SMOOTH_MOTION=0",
+                         "card-fsr LEONIDA_FSR_FRAMEGEN=1", "card-fsr LEONIDA_MENU_SMOOTH_MOTION=0"):
+                self.assertIn(line, got, result.stdout + result.stderr)
+            # ... a SAVE AND RESTART keeps the mask (review of #3272) ...
+            self.assertIn("REPLAY-MASK True", result.stdout, result.stdout + result.stderr)
+            for line in ("restart LEONIDA_FRAME_GEN=", "restart LEONIDA_UPSCALE=stretch"):
+                self.assertIn(line, got, result.stdout + result.stderr)
+            # ... and a real start leaves every one of them in the menu file.
+            for line in ("LEONIDA_UPSCALE=dlss", "LEONIDA_FRAME_GEN=2", "LEONIDA_MENU_SMOOTH_MOTION=1",
+                         "LEONIDA_FSR_FRAMEGEN=1"):
+                self.assertIn(line, files, result.stdout + result.stderr)
+            # Mixed PC: the chosen card decides the automatic DLSS frame generation; the mask keeps it off too.
+            for line in ("mixed-amd LEONIDA_FRAME_GEN=", "mixed-rtx LEONIDA_FRAME_GEN=2", "mixed-none LEONIDA_FRAME_GEN=2",
+                         "mixed-mask LEONIDA_FRAME_GEN="):
+                self.assertIn(line, got, result.stdout + result.stderr)
+            # The launcher's names are the script's: each maps (play-d3d12.ps1) to a $switchSettings entry, and
+            # play-d3d12.ps1 hands -CardMask over.
+            import sys
+            sys.path.insert(0, str(ROOT / "tools"))
+            import leonida_launcher
+            script = NVIDIA_LAUNCHER.read_text(encoding="utf-8")
+            for name in leonida_launcher.CARD_MASK:
+                typed = {"SmoothMotion": "NoSmoothMotion"}.get(name, name)
+                self.assertRegex(script, rf"(?m)^\s+{typed} = 'LEONIDA_", name)
+            wrapper = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
+            self.assertIn("$launch.CardMask", wrapper)
+
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")
         mods_txt = MODS_BAT.read_text(encoding="utf-8")
