@@ -445,7 +445,9 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// title memory). Kept are: empty blocks of textures ([`crate::pool`]) below
 /// 85 % of the card's budget, windows of title memory and staging buffers
 /// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
-/// scratch chunks.
+/// scratch chunks (in the card's memory [`spare_card_most`] bytes of them;
+/// past 85 % of its budget those no list took of late go:
+/// [`trim_idle_chunks`]).
 pub(crate) fn keep_freed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_KEEP_FREED").is_none_or(|v| v != "0"))
@@ -529,7 +531,9 @@ fn sweep() {
         trim_spare_chunks();
         trim_spare_backs();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let memory = host().and_then(|h| h.video_memory());
+    trim_idle_chunks(memory);
+    crate::pool::room(memory);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -2611,20 +2615,47 @@ fn scratch_pool() -> bool {
 /// Things of some sizes that nothing holds now, kept for whoever next asks
 /// for one of the same size.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    /// Each with its size and the count of [`Spare::idle`] it was given at.
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
+    /// How often [`Spare::idle`] was asked.
+    looks: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { kept: Vec::new(), bytes: 0, looks: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
+    }
+
+    /// Another look. Those given `looks` looks ago or before, and taken by
+    /// nobody since, come back with their sizes to be freed, those kept
+    /// longest first: at most `count` of them and `most` bytes (one larger
+    /// than that alone), and `floor` bytes of all that is kept stay.
+    fn idle(&mut self, looks: u64, count: usize, most: u64, floor: u64) -> Vec<(T, u64)> {
+        self.looks += 1;
+        let mut freed = Vec::new();
+        let (mut bytes, mut at) = (0, 0);
+        // (They lie in the order they were given. One that is too large for what is left is passed by.)
+        while freed.len() < count
+            && let Some(&(_, size, given)) = self.kept.get(at)
+            && given + looks <= self.looks
+        {
+            if (bytes + size <= most || freed.is_empty()) && size <= self.bytes.saturating_sub(floor) {
+                bytes += size;
+                self.bytes -= size;
+                freed.push((self.kept.remove(at).0, size));
+            } else {
+                at += 1;
+            }
+        }
+        freed
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
@@ -2634,7 +2665,7 @@ impl<T> Spare<T> {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, self.looks));
         None
     }
 
@@ -2649,12 +2680,12 @@ impl<T> Spare<T> {
         }
         let mut gone = Vec::new();
         while self.bytes + size > most && !self.kept.is_empty() {
-            let (old, old_size) = self.kept.remove(0);
+            let (old, old_size, _) = self.kept.remove(0);
             self.bytes -= old_size;
             gone.push((old, old_size));
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, self.looks));
         gone
     }
 }
@@ -2813,6 +2844,44 @@ mod scratch_card_tests {
         assert_eq!(spare.give_evicting(9, 11, 10), [(9, 11)]);
         assert_eq!(spare.take(4), Some(2));
         assert_eq!(spare.take(4), None);
+    }
+
+    /// What nobody took for some looks goes, those kept longest first; what the lists go through stays.
+    #[test]
+    fn the_spare_pool_lets_the_idle_go() {
+        let names = |gone: Vec<(u32, u64)>| gone.into_iter().map(|(n, _)| n).collect::<Vec<u32>>();
+        let mut spare: Spare<u32> = Spare::new();
+        for n in 0..10 {
+            assert!(spare.give_evicting(n, 4, 1000).is_empty());
+        }
+        for _ in 0..2 {
+            assert!(spare.idle(3, 99, 1000, 0).is_empty(), "not three looks yet");
+            // The lists go through three of them.
+            let held: Vec<u32> = (0..3).map(|_| spare.take(4).unwrap()).collect();
+            held.into_iter().for_each(|n| assert!(spare.give_evicting(n, 4, 1000).is_empty()));
+        }
+        assert_eq!(names(spare.idle(3, 99, 12, 0)), [0, 1, 2], "12 bytes at a look");
+        assert_eq!(names(spare.idle(3, 2, 1000, 0)), [3, 4], "two at a look");
+        assert!(spare.idle(9, 99, 1000, 0).is_empty(), "nine looks asked for");
+        assert!(spare.idle(3, 0, 1000, 0).is_empty(), "none");
+        // All but the floor go; the last three were given two looks in.
+        assert_eq!(names(spare.idle(3, 99, 1000, 8)).len(), 3);
+        assert_eq!((spare.bytes, spare.kept.len()), (8, 2));
+    }
+
+    /// One that is too large for what a look or the floor leaves does not keep those behind it.
+    #[test]
+    fn a_large_spare_does_not_keep_the_others() {
+        let mut spare: Spare<u32> = Spare::new();
+        for (n, size) in [(0, 50), (1, 4), (2, 40), (3, 4)] {
+            assert!(spare.give_evicting(n, size, 1000).is_empty());
+        }
+        // 98 bytes: with a floor of 60 neither the 50 nor the 40 may go.
+        assert_eq!(spare.idle(1, 9, 32, 60), [(1, 4), (3, 4)]);
+        // Larger than a look's bytes: alone.
+        assert_eq!(spare.idle(1, 9, 32, 0), [(0, 50)]);
+        assert_eq!(spare.idle(1, 9, 32, 0), [(2, 40)]);
+        assert_eq!((spare.bytes, spare.kept.len()), (0, 0));
     }
 }
 
@@ -3282,9 +3351,48 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     drop(freed);
 }
 
+/// Once a second ([`sweep`]): lets go of the spare scratch chunks in the
+/// card's memory that no list took for ten seconds, some at a time, where
+/// the card is known to be short of room ([`crate::pool::roomy`]). A burst of
+/// lists (a scene change) leaves as many chunks as it had, and the lists
+/// after it take the few given back last: on an RTX 3080 10 GB they grew to
+/// some 550 MB in five minutes in the world, with 124 MB at most in use in
+/// any of the memory lines, room its textures lacked.
+/// `LEONIDA_SPARE_IDLE=0`: they stay, as before.
+fn trim_idle_chunks(memory: Option<[u64; 4]>) {
+    /// Looks (seconds) a chunk lies unused.
+    const LOOKS: u64 = 10;
+    /// At one look, so that a submission does not wait for hundreds of them.
+    const AT_ONCE: usize = 32;
+    const BYTES_AT_ONCE: u64 = 32 << 20;
+    /// Of the pool, always kept.
+    const FLOOR: u64 = 32 << 20;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LEONIDA_SPARE_IDLE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let short = memory.is_some() && !crate::pool::roomy(memory);
+    let freed = SPARE_CARD.lock().unwrap_or_else(|e| e.into_inner()).idle(
+        LOOKS,
+        if short { AT_ONCE } else { 0 },
+        BYTES_AT_ONCE,
+        FLOOR,
+    );
+    let count = freed.len() as u64;
+    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    // Outside the lock, and not on this thread ([`bury`]).
+    if !freed.is_empty() {
+        retire(freed);
+    }
+}
+
 /// Drops spare scratch chunks kept idle when host memory is pressured.
 fn trim_spare_chunks() {
-    let freed: Vec<(Chunk, u64)> = {
+    let freed: Vec<(Chunk, u64, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
             return;
@@ -3293,7 +3401,7 @@ fn trim_spare_chunks() {
         std::mem::take(&mut spare.kept)
     };
     let count = freed.len() as u64;
-    let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    let bytes: u64 = freed.iter().map(|(_, s, _)| *s).sum();
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);

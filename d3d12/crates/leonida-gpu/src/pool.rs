@@ -77,11 +77,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 pub(crate) mod small;
 
+/// Whether the card has room for what nobody uses: below 85 % of its budget.
+pub(crate) fn roomy(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[budget, used, ..]| u128::from(used) * 100 < u128::from(budget) * 85)
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
-        _ => SPARE,
-    }
+    if keep && roomy(memory) { SPARE_KEPT } else { SPARE }
 }
 
 /// Milliseconds until a piece given back is used again. (It was three

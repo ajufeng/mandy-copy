@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-684 names; 644 have a sentence of a comment below, the others no comment or only a bare list.
+685 names; 645 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -519,6 +519,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_SPANS_QUICK` | off unless set and not `0` | yes |  | yes | `leonida-gpu/descriptor/host.rs` | Off by default (`LEONIDA_SPANS_QUICK=1`; `LEONIDA_AB` can name it): here the lock was not waited for, and in four runs by turns the submitting thread worked 0.12 to 0.30 ms a frame more with it (runs d41, d43; `docs/find... |
 | `LEONIDA_SPARE_CARD_GROW` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | ...spare_card_most`] keeps at least, and all it keeps without `LEONIDA_SPARE_CARD_GROW`.... |
 | `LEONIDA_SPARE_CARD_MB` | see the code |  |  |  | `leonida-gpu/host.rs` | ... the card's budget, between [`SPARE_CARD_MOST`] and 1 GiB (`LEONIDA_SPARE_CARD_MB=&lt;MB&gt;` says it), and those kept longest let go first when it is full ([`Spare::give_evicting`]).... |
+| `LEONIDA_SPARE_IDLE` | see the code |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_SPARE_IDLE=0`: they stay, as before. |
 | `LEONIDA_SPLIT_WAITS` | see the code |  |  |  | `leonida-gpu/queue.rs` | `LEONIDA_SPLIT_WAITS=0` holds whole submissions, as before. |
 | `LEONIDA_STALE_TEXTURES` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | ...s neighbours out of the queue and off the card, for good). `LEONIDA_STALE_TEXTURES=overlap`.... |
 | `LEONIDA_STATE_CACHE` | on, `0` turns it off | yes |  |  | `leonida-gpu/copystat.rs` +1 | What a host list was last given for its root parameters and its vertex and index buffers, so that a draw that sets the same value again records nothing (`LEONIDA_STATE_CACHE=0`: every call is recorded, as before). |
