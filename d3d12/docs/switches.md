@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-682 names; 642 have a sentence of a comment below, the others no comment or only a bare list.
+684 names; 644 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -270,7 +270,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_FG_REFLEX` | see the code |  |  |  | `leonida-gpu/fg.rs` | `LEONIDA_FG_REFLEX=0`: Reflex left off and its sleep not taken (to tell its cost from the rest). |
 | `LEONIDA_FG_RESET_STALE` | see the code |  |  | yes | `leonida-gpu/fg.rs` | Each is told as a reset (`LEONIDA_FG_RESET_STALE`, on; `0`: only the upscale's own), so that no frame is made between two pictures the vectors do not join. |
 | `LEONIDA_FG_TURNS` | see the code | yes |  | yes | `leonida-gpu/fg.rs` | Leonida: by turns, for what generation costs a rendered frame (`LEONIDA_AB=&lt;s&gt;,LEONIDA_FG_TURNS`, diagnostics builds): off in the phases the switch is off, as the F1 menu turns it off (its resources kept). |
-| `LEONIDA_FG_WITH_RT` | see the code |  |  |  | `leonida-gpu/fg.rs` +1 | `LEONIDA_FG_WITH_RT=1` starts it anyway. |
+| `LEONIDA_FG_WITH_RT` | see the code |  | yes |  | `leonida-gpu/fg.rs` +1 | `LEONIDA_FG_WITH_RT=1` starts it anyway. |
 | `LEONIDA_FIDELITYFX_DIR` | see the code |  | yes |  | `leonida-gpu/fsr.rs` +1 | ... the swap chain stays FidelityFX's until the next start. - `LEONIDA_FIDELITYFX_DIR`: the folder of AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` (the FidelityFX SDK's `bin`;... |
 | `LEONIDA_FILL_TITLE` | see the code | yes | yes |  | `leonida-gpu/host.rs` +2 | Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for flights when the title itself wrote the memory since they were given it (`LEONIDA_FILL_TITLE=1`; off by default). |
 | `LEONIDA_FIRSTLANE_OWN` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | `LEONIDA_FIRSTLANE_OWN=1` takes the host wave's own first lane, exact when the value is the same in every lane of the console wave (the ray-tracing builder's scans read a sum of scalars this way, inside a loop whose exit... |
@@ -480,6 +480,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_RENDER_SCALE_MIN` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +2 |  |
 | `LEONIDA_REPLAY_GBV` | see the code |  |  |  | `leonida-gpu/replay/play.rs` |  |
 | `LEONIDA_REPLAY_PEEK` | see the code |  |  |  | `leonida-gpu/replay/play/diverge.rs` |  |
+| `LEONIDA_RESIDENCY_PRIORITY` | off unless set and not `0` | yes |  |  | `leonida-gpu/host.rs` | Whether memory the card writes every frame gets a high residency priority (`LEONIDA_RESIDENCY_PRIORITY=1`; off by default; `LEONIDA_AB` can name it, though a priority once given stays). |
 | `LEONIDA_RETIRE_QUEUES` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | `LEONIDA_RETIRE_QUEUES=0`: every thread takes the first, as before. |
 | `LEONIDA_REUPLOAD_WHEN_FULL` | see the code |  |  |  | `leonida-gpu/draw.rs` | Whether a texture that has its host copy is still brought up to date while the card has no room for new ones (`LEONIDA_REUPLOAD_WHEN_FULL=0`: no). |
 | `LEONIDA_RIPE_BLOCKS` | see the code |  |  |  | `leonida-gpu/pool.rs` | How many blocks of textures are made ahead, so that one has been there for a while when its first piece is taken (`LEONIDA_RIPE_BLOCKS`, 12; 0: none, and new blocks are used at once, as before). |
