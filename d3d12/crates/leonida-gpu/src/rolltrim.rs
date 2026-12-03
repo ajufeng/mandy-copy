@@ -168,6 +168,15 @@ fn judge(left: Option<Left>, looked: usize, there: usize) -> (bool, Left) {
     }
 }
 
+/// [`judge`] of what [`there`] tells. A step of which nothing is told, or that has a locked page, is left alone and as
+/// it was: what is known of it counts again once that is over.
+fn decide(before: Option<Left>, seen: Option<(usize, usize, bool)>) -> (bool, Left) {
+    match seen {
+        Some((looked, inside, false)) => judge(before, looked, inside),
+        Some((_, _, true)) | None => (false, before.unwrap_or(Left::Empty)),
+    }
+}
+
 /// How a step that was to be let go is left once `VirtualUnlock` returned (`left`: as judged): what was not let go
 /// is judged anew at the next turn (`None`), not as a step that came back; what was locked rests.
 fn after(unlocked: bool, error: u32, left: Option<Left>) -> Option<Left> {
@@ -207,16 +216,10 @@ fn one_turn(seconds: u64, turn: u64, steps_before: &mut HashMap<usize, Left>) {
     let (mut done, mut bytes, mut spent) = (0u64, 0u64, 0u64);
     for (at, len) in parts.into_iter().flat_map(steps) {
         let asked = std::time::Instant::now();
-        // (A page whose state is not told is left alone, as memory whose state is.)
         let before = steps_before.get(&at).copied();
-        let (go, left) = match there(at, len, turn) {
-            Some((_, _, true)) => {
-                locked += 1;
-                (false, Left::Empty)
-            }
-            Some((looked, inside, false)) => judge(before, looked, inside),
-            None => (false, before.unwrap_or(Left::Empty)),
-        };
+        let seen = there(at, len, turn);
+        locked += u64::from(seen.is_some_and(|(_, _, locked)| locked));
+        let (go, left) = decide(before, seen);
         let mut left = Some(left);
         if go {
             // SAFETY: unlocking pages that are not locked fails, as expected, and takes them out of the working set;
@@ -351,6 +354,39 @@ mod tests {
             (left, rested) = (next, rested + 1);
         }
         assert_eq!(rested, REST);
+    }
+
+    #[test]
+    fn a_lock_seen_for_a_turn_does_not_forget_the_step() {
+        let locked = Some((64, 64, true));
+        for before in [
+            None,
+            Some(Left::Empty),
+            Some(Left::Went),
+            Some(Left::Rests(3)),
+        ] {
+            let left = before.unwrap_or(Left::Empty);
+            assert_eq!(
+                decide(before, locked),
+                (false, left),
+                "{before:?}: left alone and as it was"
+            );
+            assert_eq!(
+                decide(before, None),
+                (false, left),
+                "{before:?}: nothing told"
+            );
+        }
+        // The step rests on where it was, and one that came back is in use, not taken as new.
+        assert_eq!(
+            decide(Some(Left::Rests(3)), Some((64, 64, false))),
+            (false, Left::Rests(2))
+        );
+        let after_lock = decide(Some(Left::Went), locked).1;
+        assert_eq!(
+            decide(Some(after_lock), Some((64, 64, false))),
+            (false, Left::Rests(REST))
+        );
     }
 
     #[test]
