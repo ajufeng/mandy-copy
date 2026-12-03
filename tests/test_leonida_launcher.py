@@ -1,13 +1,20 @@
-"""tools/leonida_launcher.py: settings, the command line and the mod list (no display, no game data).
+"""tools/leonida_launcher.py: settings, the command line and the update card (no game data).
 
     python -I tests/test_leonida_launcher.py -v
+
+The update card's widget test requires a Tk display.
 """
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -152,6 +159,11 @@ class CommandTests(unittest.TestCase):
     def test_tools(self):
         self.assertEqual(launcher.tool_command("get_dlss", repo="R", windows=True)[:2], ["cmd", "/c"])
         self.assertTrue(launcher.tool_command("build", repo="R", windows=True)[-1].endswith("build-nvidia.ps1"))
+        fidelityfx = launcher.tool_command("get_fidelityfx", repo="R", windows=True)
+        self.assertEqual(fidelityfx[0], "powershell")
+        self.assertEqual(fidelityfx[-1], os.path.join("R", "d3d12", "scripts", "get-amd-fidelityfx.ps1"))
+        with self.assertRaises(ValueError):
+            launcher.tool_command("get_fidelityfx", windows=False)
         with self.assertRaises(ValueError):
             launcher.tool_command("build", windows=False)
         with self.assertRaises(ValueError):
@@ -167,6 +179,80 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(state, want, line)
         self.assertEqual(launcher.state_for_line("Starting", "Building the layer (a few minutes) ...\n"),
                          "Building the runtime")
+
+
+class ForCardTests(unittest.TestCase):
+    """Without an NVIDIA card PLAY passes DLSS, its mode, DLSS frame generation's multiplier and Smooth Motion off."""
+
+    AMD = {"known": True, "nvidia": False, "vendor": "amd", "vram": 16 << 30}
+    NVIDIA = {"known": True, "nvidia": True, "vendor": "nvidia", "vram": 12 << 30}
+    UNKNOWN = {"known": False, "nvidia": True, "vendor": "", "vram": 0}
+
+    def settings(self, **over):
+        return launcher.normalise(dict({"dlss": True, "dlss_mode": "quality", "frame_gen": 2, "smooth_motion": True,
+                                        "resolution": "1440"}, **over))
+
+    def test_amd_card_gets_no_dlss(self) -> None:
+        saved = self.settings()
+        args = launcher.switch_args(launcher.for_card(saved, self.AMD))
+        self.assertIn("-NoDlss", args)
+        for gone in ("-Dlss", "-FrameGen", "-SmoothMotion"):
+            self.assertNotIn(gone, args)
+        self.assertIn("-Resolution", args)          # no DLSS mode: the resolution is passed again
+        self.assertEqual(saved, self.settings())   # the saved settings keep their values
+
+    def test_fsr_frame_generation_stays_on_amd(self) -> None:
+        args = launcher.switch_args(launcher.for_card(self.settings(fsr_frame_gen=True), self.AMD))
+        self.assertIn("-FsrFrameGen", args)
+        self.assertIn("-NoDlss", args)
+
+    def test_frame_generation_off_stays_off_on_amd(self) -> None:
+        args = launcher.switch_args(launcher.for_card(self.settings(no_frame_gen=True), self.AMD))
+        self.assertIn("-NoFrameGen", args)
+
+    def test_resolution_live_on_amd_with_a_saved_dlss_mode(self) -> None:
+        values = {"rt": "off", "dlss": True, "dlss_mode": "quality", "fg_mode": "dlss", "frame_gen": "0",
+                  "aspect": "", "precompile_all": False, "advanced": ""}
+        enabled, _ = launcher.settings_rules(values, self.AMD, launch(console="series-s", rt="off"))
+        self.assertTrue(enabled["resolution"])     # PLAY passes -Resolution there (no DLSS mode on AMD)
+        enabled, _ = launcher.settings_rules(values, self.NVIDIA, launch(console="series-s", rt="off"))
+        self.assertFalse(enabled["resolution"])    # with DLSS's mode the script wants it left out
+
+    def test_card_mask_names_the_menus_nvidia_switches(self) -> None:
+        self.assertEqual(launcher.card_mask(self.AMD), ["NoDlss", "NoFrameGen", "SmoothMotion"])
+        for card in (self.NVIDIA, self.UNKNOWN):
+            self.assertEqual(launcher.card_mask(card), [])
+        # Through play_command: -CardMask carries them, and -Chosen does not (a name there would remove the menu's
+        # value from its file).
+        command = launcher.play_command(self.settings(game_dir="D:\\Games"), repo="R", windows=True, chosen=[],
+                                        mask=launcher.card_mask(self.AMD))
+        self.assertEqual(command[command.index("-CardMask") + 1], "NoDlss,NoFrameGen,SmoothMotion")
+        self.assertEqual(command[command.index("-Chosen") + 1], "none")
+        command = launcher.play_command(self.settings(game_dir="D:\\Games"), repo="R", windows=True, chosen=[],
+                                        mask=launcher.card_mask(self.NVIDIA))
+        self.assertNotIn("-CardMask", command)
+
+    def test_a_resolution_above_series_s_output_stays_out_without_dlss(self) -> None:
+        # Series S with DLSS Quality and a saved 1440 (left out by the mode): on AMD it would come back and stop the
+        # script (Series S outputs 1080 lines), so it stays out; 1080 or less comes back.
+        args = launcher.switch_args(launcher.for_card(self.settings(series_s=True, resolution="1440"), self.AMD))
+        self.assertNotIn("-Resolution", args)
+        args = launcher.switch_args(launcher.for_card(self.settings(series_s=True, resolution="720"), self.AMD))
+        self.assertEqual(args[args.index("-Resolution") + 1], "720")
+        # Series X outputs up to 2160: kept.
+        args = launcher.switch_args(launcher.for_card(self.settings(series_s=False, series_x=True,
+                                                                    resolution="1440"), self.AMD))
+        self.assertIn("-Resolution", args)
+        # Without a DLSS mode it was passed already: for_card leaves it as it was.
+        args = launcher.switch_args(launcher.for_card(self.settings(series_s=True, dlss_mode="",
+                                                                    resolution="1440"), self.AMD))
+        self.assertIn("-Resolution", args)
+
+    def test_nvidia_and_unknown_cards_unchanged(self) -> None:
+        for card in (self.NVIDIA, self.UNKNOWN):
+            saved = self.settings()
+            self.assertEqual(launcher.switch_args(launcher.for_card(saved, card)), launcher.switch_args(saved))
+            self.assertIn("-Dlss", launcher.switch_args(launcher.for_card(saved, card)))
 
 
 class ModsAndPicturesTests(unittest.TestCase):
@@ -212,11 +298,75 @@ class UpdateTests(unittest.TestCase):
             os.mkdir(os.path.join(tmp, ".git"))
         return tmp
 
-    def test_a_zip_copy_is_told_to_clone(self):
+    def test_a_zip_copy_is_offered_the_update(self):
         with tempfile.TemporaryDirectory() as tmp:
             status = launcher.update_status(self.repo(tmp, git=False), FakeGit({}))
         self.assertEqual(status["kind"], "zip")
-        self.assertIn("git clone", launcher.update_note(status))
+        self.assertIn("Update Mandy", launcher.update_note(status))
+
+    def test_git_is_found_where_git_for_windows_installs_it(self):
+        # A launcher started before Git was installed has a PATH without it.
+        env = {"ProgramFiles": r"C:\Program Files", "LOCALAPPDATA": r"C:\Users\p\AppData\Local"}
+        machine = os.path.join(r"C:\Program Files", "Git", "cmd", "git.exe")
+        user = os.path.join(r"C:\Users\p\AppData\Local", "Programs", "Git", "cmd", "git.exe")
+        none = lambda _name: None
+        self.assertEqual(launcher.find_git(True, which=lambda _n: "C:/x/git.exe", isfile=lambda _p: False, env=env),
+                         "C:/x/git.exe")
+        self.assertEqual(launcher.find_git(True, which=none, isfile=lambda p: p == machine, env=env), machine)
+        self.assertEqual(launcher.find_git(True, which=none, isfile=lambda p: p == user, env=env), user)
+        self.assertIsNone(launcher.find_git(True, which=none, isfile=lambda _p: False, env=env))
+        self.assertIsNone(launcher.find_git(False, which=none, isfile=lambda _p: True, env=env))
+
+    def test_git_is_installed_with_winget_or_the_way_is_said(self):
+        ran, found = [], iter([None, "C:/Git/cmd/git.exe"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = launcher.install_git(True, run=lambda c: ran.append(c) or 0, find=lambda: next(found),
+                                       winget=lambda: "C:/winget.exe")
+        self.assertEqual(got, "C:/Git/cmd/git.exe")
+        self.assertEqual(ran, [["C:/winget.exe", *launcher.GIT_WINGET]])
+        self.assertIn("Git.Git", launcher.GIT_WINGET)
+        self.assertIn("--silent", launcher.GIT_WINGET)
+        for windows, winget in ((True, lambda: None), (False, lambda: "C:/winget.exe")):
+            ran.clear()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                got = launcher.install_git(windows, run=lambda c: ran.append(c) or 0, find=lambda: None, winget=winget)
+            self.assertIsNone(got)
+            self.assertEqual(ran, [])
+            self.assertIn("install", out.getvalue())
+        # winget ran but no git.exe appeared: said, None.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertIsNone(launcher.install_git(True, run=lambda c: 5, find=lambda: None, winget=lambda: "w"))
+        self.assertIn("code 5", out.getvalue())
+
+    def test_a_zip_copy_without_git_asks_before_installing(self):
+        installs, converted = [], []
+        saved = launcher.zip_to_clone
+        launcher.zip_to_clone = lambda *a, **k: converted.append(a) or (0, False)
+        try:
+            with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                def update(**kw):
+                    kw.setdefault("get_git", lambda: installs.append(1) or "git")
+                    return launcher.run_update(tmp, FakeGit({}), **kw)
+                # Not allowed and not asked (the window passes --install-git; a pipe cannot be asked), or refused.
+                self.assertEqual(update(find=lambda: None), 1)
+                self.assertEqual(update(find=lambda: None, ask=lambda: False), 1)
+                self.assertEqual((installs, converted), ([], []))
+                # Asked and accepted, or allowed: installed, then converted.
+                self.assertEqual(update(find=lambda: None, ask=lambda: True), 0)
+                self.assertEqual(update(find=lambda: None, install=True), 0)
+                # The install failed: nothing converted.
+                self.assertEqual(update(find=lambda: None, install=True, get_git=lambda: None), 1)
+                # Git there: no install.
+                self.assertEqual(update(find=lambda: "git"), 0)
+        finally:
+            launcher.zip_to_clone = saved
+        self.assertEqual((len(installs), len(converted)), (2, 3))
+
+    def test_the_window_passes_install_git(self):
+        self.assertEqual(launcher.update_command("C:/mandy", install_git=True)[-2:], ["C:/mandy", "--install-git"])
+        self.assertEqual(launcher.update_command("C:/mandy")[-1], "C:/mandy")
 
     def test_the_count_is_one_per_merged_pull_request(self):
         # rev-list answers 9 for every commit, 2 for the first-parent ones: the launcher shows 2.
@@ -293,6 +443,708 @@ class UpdateTests(unittest.TestCase):
     def test_the_check_can_be_turned_off(self):
         self.assertTrue(launcher.DEFAULTS["check_updates"])
         self.assertFalse(launcher.normalise({"check_updates": False})["check_updates"])
+
+    def test_update_card_redraw_discards_pending_layout(self):
+        try:
+            import tkinter as tk
+        except ImportError:
+            self.skipTest("Tkinter is unavailable")
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        errors = []
+        current = {"kind": "current", "behind": 0}
+        behind = {"kind": "behind", "behind": 1,
+                  "changes": [{"title": "An update", "pr": 1, "hash": "0123456"}]}
+
+        def redraw():
+            # run_gui installs a bound method on the real root before entering the event loop.
+            app = root.report_callback_exception.__self__
+            root.report_callback_exception = lambda _kind, error, _tb: errors.append(str(error))
+            root.tk.createcommand("bgerror", errors.append)
+            app.show_update(behind)
+            app.show_update(current)
+            root.update()
+            app.show_update(behind)
+            app.build_all("Play")
+            root.update()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (patch.object(tk, "Tk", return_value=root), patch.object(root, "mainloop", redraw),
+                  patch.object(launcher, "load_settings", return_value=settings(data_dir=tmp, game_dir="")),
+                  patch.object(launcher, "update_status", return_value=current),
+                  patch.object(launcher, "rail_version", return_value=""),
+                  patch.object(launcher, "graphics_cards", return_value=[]),
+                  patch("tkinter.messagebox.showerror") as showerror):
+                result = launcher.run_gui()
+            self.assertEqual(result, 0, showerror.call_args)
+        self.assertEqual(errors, [])
+
+
+@unittest.skipIf(shutil.which("git") is None, "git is not installed")
+class ZipToCloneTests(unittest.TestCase):
+    """A zip copy made a clone with the real git: a bare repository as the origin, the "zip" an older version with
+    one file the player edited, one they added and the repository's ignored builds."""
+
+    @staticmethod
+    def run_git(cwd, *args):
+        done = subprocess.run(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               "-c", "commit.gpgsign=false", *args], capture_output=True, text=True, check=False)
+        if done.returncode != 0:
+            raise AssertionError(f"git {args}: {done.stderr}")
+        return done.stdout.strip()
+
+    @staticmethod
+    def write(root, files):
+        for rel, text in files.items():
+            path = os.path.join(root, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+
+    @staticmethod
+    def read(root, rel):
+        with open(os.path.join(root, *rel.split("/")), encoding="utf-8") as f:
+            return f.read().replace("\r\n", "\n")
+
+    def origin(self, tmp):
+        work = os.path.join(tmp, "work")
+        os.mkdir(work)
+        self.run_git(work, "init", "-q")
+        self.run_git(work, "symbolic-ref", "HEAD", "refs/heads/main")
+        old = {"a.txt": "one\n", "d3d12/x.rs": "old\n", "tools/t.py": "t1\n", ".gitignore": "target/\n"}
+        self.write(work, old)
+        self.run_git(work, "add", "-A")
+        self.run_git(work, "commit", "-q", "-m", "first")
+        self.write(work, {"a.txt": "two\n", "d3d12/x.rs": "new\n", "docs/new.md": "new page\n"})
+        self.run_git(work, "add", "-A")
+        self.run_git(work, "commit", "-q", "-m", "second")
+        bare = os.path.join(tmp, "origin.git")
+        subprocess.run(["git", "clone", "-q", "--bare", work, bare], capture_output=True, check=True)
+        return work, bare, old
+
+    def test_a_zip_copy_becomes_a_clone_and_keeps_what_was_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, bare, old = self.origin(tmp)
+            copy = os.path.join(tmp, "mandy-main")
+            os.mkdir(copy)
+            self.write(copy, dict(old, **{"tools/t.py": "t1 with my edit\n", "game_path.txt": "D:/Games\n",
+                                         "target/build.bin": "built\n", "mine.txt": "my notes\n"}))
+            backup = os.path.join(tmp, "backup")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code, d3d12 = launcher.zip_to_clone(copy, backup=backup, url=bare, branch="main")
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertTrue(d3d12)
+            self.assertEqual(self.run_git(copy, "rev-parse", "HEAD"), self.run_git(work, "rev-parse", "HEAD"))
+            self.assertEqual(self.run_git(copy, "rev-parse", "--abbrev-ref", "@{u}"), "origin/main")
+            self.assertEqual(self.run_git(copy, "status", "--porcelain", "--untracked-files=no"), "")
+            # The repository's version is in place, new files included ...
+            for rel, text in {"a.txt": "two\n", "d3d12/x.rs": "new\n", "tools/t.py": "t1\n",
+                              "docs/new.md": "new page\n"}.items():
+                self.assertEqual(self.read(copy, rel), text, rel)
+            # ... every file that differed was kept first, the player's edit with the zip's old ones ...
+            for rel, text in {"a.txt": "one\n", "d3d12/x.rs": "old\n", "tools/t.py": "t1 with my edit\n"}.items():
+                self.assertEqual(self.read(backup, rel), text, rel)
+            self.assertFalse(os.path.exists(os.path.join(backup, "docs", "new.md")))
+            # ... and what git does not track is untouched.
+            for rel, text in {"game_path.txt": "D:/Games\n", "target/build.bin": "built\n",
+                              "mine.txt": "my notes\n"}.items():
+                self.assertEqual(self.read(copy, rel), text, rel)
+            # Next time it is a clone: the usual update sees a new commit and pulls it.
+            self.assertEqual(launcher.update_status(copy)["kind"], "current")
+            self.write(work, {"a.txt": "three\n"})
+            self.run_git(work, "commit", "-q", "-am", "third")
+            self.run_git(work, "push", "-q", bare, "main")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(launcher.run_update(copy, windows=False), 0)
+            self.assertEqual(self.read(copy, "a.txt"), "three\n")
+
+    def test_a_failed_download_leaves_the_zip_copy_as_it_was(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _work, _bare, old = self.origin(tmp)
+            copy = os.path.join(tmp, "mandy-main")
+            os.mkdir(copy)
+            self.write(copy, old)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code, _ = launcher.zip_to_clone(copy, backup=os.path.join(tmp, "b"),
+                                                url=os.path.join(tmp, "no-such-repository"), branch="main")
+            self.assertNotEqual(code, 0)
+            self.assertIn("zip copy again", out.getvalue())
+            self.assertFalse(os.path.exists(os.path.join(copy, ".git")))
+            self.assertEqual(launcher.update_status(copy)["kind"], "zip")
+            for rel, text in old.items():
+                self.assertEqual(self.read(copy, rel), text, rel)
+
+
+    def collide(self, tmp, local):
+        """An origin whose last commit tracks a file `layout` and a folder `settings`, and a zip copy of its first
+        commit with `local` added; zip_to_clone's code and output."""
+        work, bare, old = self.origin(tmp)
+        self.write(work, {"layout": "the repository's layout\n", "settings/defaults.txt": "defaults\n"})
+        self.run_git(work, "add", "-A")
+        self.run_git(work, "commit", "-q", "-m", "third")
+        self.run_git(work, "push", "-q", bare, "main")
+        copy = os.path.join(tmp, "mandy-main")
+        os.mkdir(copy)
+        self.write(copy, dict(old, **local))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code, _ = launcher.zip_to_clone(copy, backup=os.path.join(tmp, "backup"), url=bare, branch="main")
+        return copy, code, out.getvalue()
+
+    def test_a_local_folder_where_the_repository_has_a_file_stops_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy, code, out = self.collide(tmp, {"layout/local-notes.txt": "my notes\n"})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("layout", out)
+            self.assertEqual(self.read(copy, "layout/local-notes.txt"), "my notes\n")
+            self.assertFalse(os.path.exists(os.path.join(copy, ".git")))
+            self.assertEqual(launcher.update_status(copy)["kind"], "zip")
+
+    def test_a_local_file_where_the_repository_has_a_folder_stops_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            copy, code, out = self.collide(tmp, {"settings": "my settings\n"})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("settings", out)
+            self.assertEqual(self.read(copy, "settings"), "my settings\n")
+            self.assertFalse(os.path.exists(os.path.join(copy, ".git")))
+            self.assertEqual(self.read(copy, "a.txt"), "one\n")   # nothing was written
+
+    def test_zip_collisions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.write(tmp, {"dir/inside.txt": "x", "file": "y", "ok/a.txt": "z"})
+            self.assertEqual(launcher.zip_collisions(tmp, ["dir", "file/sub.txt", "ok/a.txt", "ok/new.txt",
+                                                           "missing/new.txt"]), ["dir", "file"])
+
+
+class ClearShaderCacheTests(unittest.TestCase):
+    """Tools > Clear shader cache: the data folder's cache-2 goes, the saves in data/ and anything else stay; refused
+    while the game runs."""
+
+    def make(self, root):
+        for rel in ("cache-2/images/leonida-image-1.dll", "cache-2/shaders/a.bin", "data/7952987A/saves/x/0",
+                    "leonida-settings.txt"):
+            path = os.path.join(root, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(b"x" * 1000)
+        os.chmod(os.path.join(root, "cache-2", "shaders", "a.bin"), 0o444)   # read-only, as some cache files are
+
+    def test_only_the_cache_goes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make(tmp)
+            settings = launcher.normalise({"data_dir": tmp})
+            self.assertEqual(launcher.shader_cache_dir(settings, windows=True), os.path.join(tmp, "cache-2"))
+            self.assertEqual(launcher.folder_size(launcher.shader_cache_dir(settings, windows=True)), 2000)
+            done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+            self.assertTrue(done, message)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "cache-2")))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "data", "7952987A", "saves", "x", "0")))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "leonida-settings.txt")))
+            # Again: already empty, nothing else touched.
+            done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+            self.assertTrue(done)
+            self.assertIn("already empty", message)
+
+    def test_refused_while_the_game_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make(tmp)
+            done, message = launcher.clear_shader_cache(launcher.normalise({"data_dir": tmp}), running=lambda: True)
+            self.assertFalse(done)
+            self.assertIn("Close the game", message)
+            self.assertTrue(os.path.isdir(os.path.join(tmp, "cache-2", "images")))
+
+    def test_the_name_is_the_start_scripts(self):
+        script = (Path(launcher.REPO) / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
+        self.assertIn(f'$env:LEONIDA_CACHE_DIR = Join-Path $Data "{launcher.SHADER_CACHE}"', script)
+
+    def test_an_advanced_cache_dir_is_the_one_cleared(self):
+        """Review of #3272: LEONIDA_CACHE_DIR typed in the advanced options is the cache PLAY uses on both systems
+        (-More over play-d3d12.ps1's; play-linux.sh's environment), so it is the one Clear shader cache deletes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make(tmp)
+            mine = os.path.join(tmp, "my cache")
+            os.makedirs(os.path.join(mine, "shaders"))
+            with open(os.path.join(mine, "shaders", "a.bin"), "wb") as f:
+                f.write(b"x")
+            settings = launcher.normalise({"data_dir": tmp, "advanced": f"LEONIDA_CACHE_DIR={mine}"})
+            for windows in (True, False):
+                self.assertEqual(launcher.shader_cache_dir(settings, windows=windows, environ={}), mine)
+            done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+            self.assertTrue(done, message)
+            self.assertFalse(os.path.exists(mine))
+            self.assertTrue(os.path.isdir(os.path.join(tmp, "cache-2")))   # the default one is not the one in use
+
+    def test_the_default_data_folder_and_sizes(self):
+        default = launcher.shader_cache_dir(launcher.normalise({}), windows=True)
+        self.assertEqual(default, os.path.join(launcher.local_data_dir(), "Leonida", "d3d12", "cache-2"))
+        self.assertEqual(launcher.size_text(512), "512 B")
+        self.assertEqual(launcher.size_text(3 << 30), "3.0 GB")
+        self.assertEqual(launcher.size_text(1536 << 20), "1.5 GB")
+
+
+class ControlsTests(unittest.TestCase):
+    """The Controls page's binds: LEONIDA_KBM_BINDS in kbm.rs's syntax, read back into rows, keys from Tk's events."""
+
+    def test_round_trip(self):
+        text = "both:R=none;both:G=Square;foot:V=RB;vehicle:Up=RT;foot:Numpad0=LeftY+;both:MouseRight=LT"
+        rows = launcher.parse_kbm_binds(text)
+        self.assertEqual(rows[:3], [("both", "R", "none"), ("both", "G", "Square"), ("foot", "V", "RB")])
+        self.assertEqual(launcher.kbm_binds_text(rows), text)
+        # Any case, spaces, kbm.rs's other names: read into the page's spelling.
+        self.assertEqual(launcher.parse_kbm_binds(" Both : g = x ; FOOT:num3=a; vehicle:return=y;foot:escape=b"),
+                         [("both", "G", "Square"), ("foot", "Numpad3", "Cross"), ("vehicle", "Enter", "Triangle"),
+                          ("foot", "Esc", "Circle")])
+        self.assertEqual(launcher.parse_kbm_binds(""), [])
+        self.assertEqual(launcher.kbm_binds_text([("both", "", "Square"), ("foot", "Q", "RB")]), "foot:Q=RB")
+        # Unreadable or reserved: None, so the page keeps the text instead.
+        for bad in ("G=Square", "feet:G=RT", "foot:F13=RT", "foot:G=Jump", "both:F1=A", "both:CapsLock=LT",
+                    "foot:Numpad10=RT", "foot:G"):
+            self.assertIsNone(launcher.parse_kbm_binds(bad), bad)
+
+    def test_keys_of_events(self):
+        cases = {"a": "A", "Z": "Z", "5": "5", "F5": "F5", "F12": "F12", "KP_0": "Numpad0", "KP_9": "Numpad9",
+                 "KP_Up": "Up", "Up": "Up", "Left": "Left", "space": "Space", "Return": "Enter", "KP_Enter": "Enter",
+                 "Escape": "Esc", "Tab": "Tab", "BackSpace": "Backspace", "Shift_L": "LShift", "Shift_R": "RShift",
+                 "Control_L": "LCtrl", "Control_R": "RCtrl", "Prior": "PageUp", "Next": "PageDown",
+                 "Alt_L": "LAlt", "Caps_Lock": "CapsLock", "F1": "F1"}
+        for keysym, name in cases.items():
+            self.assertEqual(launcher.kbm_key_of_event(keysym), name, keysym)
+        self.assertEqual(launcher.kbm_key_of_event("", 1), "MouseLeft")
+        self.assertEqual(launcher.kbm_key_of_event("", 3), "MouseRight")
+        for keysym, button in (("", 2), ("F13", 0), ("eacute", 0), ("XF86AudioPlay", 0), ("semicolon", 0)):
+            self.assertIsNone(launcher.kbm_key_of_event(keysym, button), keysym)
+
+    def test_reserved_keys(self):
+        self.assertEqual(set(launcher.KBM_RESERVED), {"F1", "F3", "F4", "F8", "F9", "LAlt", "RAlt", "CapsLock"})
+        for keysym in ("F1", "F3", "F4", "F8", "F9", "Alt_L", "Alt_R", "Caps_Lock"):
+            self.assertIn(launcher.kbm_key_of_event(keysym), launcher.KBM_RESERVED, keysym)
+        for keysym in ("F2", "F5", "F12", "r"):
+            self.assertNotIn(launcher.kbm_key_of_event(keysym), launcher.KBM_RESERVED, keysym)
+
+    def test_settings_and_play(self):
+        self.assertEqual(launcher.normalise({})["kbm_binds"], "")
+        self.assertEqual(launcher.normalise({"kbm_binds": 5})["kbm_binds"], "")
+        self.assertEqual(launcher.normalise({"kbm_binds": "both:G=Square"})["kbm_binds"], "both:G=Square")
+        s = launcher.normalise({"kbm_binds": "both:R=none;both:G=Square"})
+        self.assertEqual(launcher.extra_variables(s)["LEONIDA_KBM_BINDS"], "both:R=none;both:G=Square")
+        self.assertNotIn("LEONIDA_KBM_BINDS", launcher.extra_variables(launcher.normalise({"kbm_binds": "  "})))
+        # A LEONIDA_KBM_BINDS typed in the advanced options wins.
+        s["advanced"] = "LEONIDA_KBM_BINDS=foot:V=RB"
+        self.assertEqual(launcher.extra_variables(s)["LEONIDA_KBM_BINDS"], "foot:V=RB")
+        # PLAY passes it with -More, and Copy my info lists it.
+        command = launcher.play_command(launcher.normalise({"game_dir": "D:\\G", "kbm_binds": "both:G=Square"}),
+                                        repo="R", windows=True)
+        self.assertIn("LEONIDA_KBM_BINDS='both:G=Square'", command[-1])
+        info = launcher.info_text(launcher.normalise({"kbm_binds": "both:G=Square"}), "abc", [], "3.12", "8.6",
+                                  "Windows 11")
+        self.assertIn("LEONIDA_KBM_BINDS=both:G=Square", info)
+
+    def test_every_name_is_the_runtimes(self):
+        """Each scope, key and action the page can write is one kbm.rs reads (its key_named, action_named and the
+        scopes of entry()), and the reserved keys are its RESERVED ones: the names are taken from kbm.rs's text."""
+        import re
+        source = Path(os.environ.get("LEONIDA_KBM_RS") or
+                      ROOT / "d3d12" / "crates" / "leonida-hle" / "src" / "modules" / "gameinput" / "kbm.rs")
+        text = source.read_text(encoding="utf-8") if source.is_file() else ""
+        if "fn key_named" not in text:
+            self.skipTest("kbm.rs has no LEONIDA_KBM_BINDS yet (#3276 not merged): set LEONIDA_KBM_RS to its file")
+
+        def literals(function):
+            body = text[text.index(f"fn {function}("):]
+            body = body[:body.index("\n}\n")]
+            return {w for arm in re.findall(r'^\s*((?:"[^"]+"\s*\|?\s*)+)=>', body, re.M)
+                    for w in re.findall(r'"([^"]+)"', arm)}
+        keys = literals("key_named")
+        actions = literals("action_named")
+        for name in launcher.KBM_NAMED_KEYS + launcher.KBM_RESERVED:
+            if not (name.startswith("F") and name[1:].isdigit()):
+                self.assertIn(name.lower(), keys, name)
+        self.assertIn('strip_prefix("numpad")', text)
+        self.assertIn("(1..=12).contains(&n)", text)
+        for name, _label in launcher.KBM_ACTIONS:
+            if name != "none":
+                self.assertIn(name.lower(), actions, name)
+        self.assertIn('eq_ignore_ascii_case("none")', text)
+        self.assertEqual(set(launcher.KBM_ACTION_ALIASES), {"a", "b", "x", "y"} & actions)
+        for scope in launcher.KBM_SCOPES:
+            self.assertIn(f'"{scope}" => Scope::', text)
+        reserved = text[text.index("const RESERVED"):]
+        reserved = reserved[:reserved.index("];")]
+        for word in ("F1 opens", "F3 shows", "F4 opens", "F8 is", "F9 is", "VK_LMENU", "VK_RMENU", "VK_CAPITAL"):
+            self.assertIn(word, reserved)
+        self.assertEqual(reserved.count("(VK_"), 8)
+
+
+class LinuxPlayTests(unittest.TestCase):
+    """Linux PLAY: play-linux.sh gets the Controls page's binds and the advanced options in its environment (the
+    runtime inherits it), Advanced winning; the shader cache is the one play-linux.sh uses (review of #3272)."""
+
+    def test_variables_reach_play_linux(self):
+        settings = launcher.normalise({"game_dir": "/games/gta", "kbm_binds": "both:G=Square",
+                                       "advanced": "LEONIDA_HW_RT=1"})
+        command = launcher.play_command(settings, repo="/r", windows=False)
+        self.assertEqual(command[0], "env")
+        self.assertIn("LEONIDA_KBM_BINDS=both:G=Square", command)
+        self.assertIn("LEONIDA_HW_RT=1", command)
+        self.assertEqual(command[command.index("sh"):][:2], ["sh", os.path.join("/r", "scripts", "play-linux.sh")])
+        # Advanced wins over the Controls page.
+        settings = launcher.normalise({"game_dir": "/games/gta", "kbm_binds": "both:G=Square",
+                                       "advanced": "LEONIDA_KBM_BINDS=both:H=Cross"})
+        command = launcher.play_command(settings, repo="/r", windows=False)
+        self.assertIn("LEONIDA_KBM_BINDS=both:H=Cross", command)
+        self.assertNotIn("LEONIDA_KBM_BINDS=both:G=Square", command)
+        # Nothing to pass: the script alone, as before.
+        command = launcher.play_command(launcher.normalise({"game_dir": "/games/gta"}), repo="/r", windows=False)
+        self.assertEqual(command[0], "sh")
+
+    def test_the_linux_cache_is_play_linux_shs(self):
+        settings = launcher.normalise({"data_dir": "/ignored"})
+        self.assertEqual(launcher.shader_cache_dir(settings, windows=False,
+                                                   environ={"XDG_DATA_HOME": "/x", "HOME": "/h"}),
+                         os.path.join("/x", "leonida", "cache"))
+        self.assertEqual(launcher.shader_cache_dir(settings, windows=False, environ={"HOME": "/h"}),
+                         os.path.join("/h", ".local", "share", "leonida", "cache"))
+        self.assertEqual(launcher.shader_cache_dir(settings, windows=False,
+                                                   environ={"LEONIDA_CACHE_DIR": "/c", "HOME": "/h"}),
+                         os.path.normpath(os.path.join(launcher.REPO, "/c")))   # "/c" on Linux itself
+        self.assertEqual(launcher.shader_cache_dir(settings, windows=True),
+                         os.path.join("/ignored", launcher.SHADER_CACHE))
+        script = (Path(launcher.REPO) / "scripts" / "play-linux.sh").read_text(encoding="utf-8")
+        self.assertIn("data=${XDG_DATA_HOME:-$HOME/.local/share}/leonida", script)
+        self.assertIn("LEONIDA_CACHE_DIR=${LEONIDA_CACHE_DIR:-$data/cache}", script)
+
+
+class SplitBindsTests(unittest.TestCase):
+    """Entries the Controls page cannot read are kept beside the rows it edits (review of #3272)."""
+
+    def test_no_t_call_passes_text(self):
+        # t(text, **values): a placeholder named {text} made t() fail with two values for `text` (the Controls page
+        # crashed as soon as it showed an entry it cannot read).
+        source = (Path(launcher.__file__)).read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"\bt\((?:[^()]|\([^()]*\))*\btext=")
+        self.assertEqual(launcher.t("Kept as saved (the page cannot read it): {entries}", entries="x:Y=Z"),
+                         "Kept as saved (the page cannot read it): x:Y=Z")
+
+    def test_readable_and_kept(self):
+        rows, kept = launcher.split_kbm_binds("both:G=Square;vehicle:N=FutureAction; foot:F1=A ;foot:V=RB")
+        self.assertEqual(rows, [("both", "G", "Square"), ("foot", "V", "RB")])
+        self.assertEqual(kept, ["vehicle:N=FutureAction", "foot:F1=A"])
+        self.assertEqual(launcher.split_kbm_binds(""), ([], []))
+
+
+class NeededFilesTests(unittest.TestCase):
+    """What PLAY fetches first for the card (needed_files), the FSR 3 note, the FidelityFX fetcher."""
+
+    @staticmethod
+    def card(*names, known=True):
+        vendors = [launcher.card_vendor(n) for n in names]
+        return {"known": known, "nvidia": "nvidia" in vendors, "vendor": vendors[0] if vendors else "",
+                "vram": 8 << 30, "names": list(names)}
+
+    @staticmethod
+    def put(repo, *rels):
+        for rel in rels:
+            path = os.path.join(repo, *rel.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "wb").close()
+
+    DLSS = ("d3d12/nvidia-sdk/DLSS/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib",
+            "d3d12/nvidia-sdk/DLSS/lib/Windows_x86_64/rel/nvngx_dlss.dll",
+            "d3d12/nvidia-sdk/Streamline/bin/x64/sl.interposer.dll")
+    FFX = ("d3d12/amd-sdk/FidelityFX/bin/amd_fidelityfx_loader_dx12.dll",
+           "d3d12/amd-sdk/FidelityFX/bin/amd_fidelityfx_framegeneration_dx12.dll")
+
+    def test_each_card_with_nothing_there(self):
+        with tempfile.TemporaryDirectory() as repo:
+            cases = {"NVIDIA GeForce RTX 4070 Laptop GPU": ["get_dlss"],
+                     "NVIDIA GeForce RTX 5080": ["get_dlss"],
+                     "NVIDIA GeForce RTX 3060": ["get_dlss", "get_fidelityfx"],
+                     "NVIDIA GeForce RTX 2080 SUPER": ["get_dlss", "get_fidelityfx"],
+                     "NVIDIA GeForce GTX 1660": ["get_fidelityfx"],
+                     "AMD Radeon RX 9070": ["get_fidelityfx"],
+                     "Intel(R) Arc(TM) B580 Graphics": ["get_fidelityfx"]}
+            for name, want in cases.items():
+                self.assertEqual(launcher.needed_files(self.card(name), repo, windows=True), want, name)
+
+    def test_nothing_once_the_files_are_there(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.put(repo, *self.DLSS)
+            self.assertEqual(launcher.needed_files(self.card("NVIDIA GeForce RTX 4070"), repo, windows=True), [])
+            self.assertEqual(launcher.needed_files(self.card("NVIDIA GeForce RTX 3060"), repo, windows=True),
+                             ["get_fidelityfx"])
+            self.put(repo, *self.FFX)
+            for name in ("NVIDIA GeForce RTX 3060", "AMD Radeon RX 9070", "Intel(R) Arc(TM) B580 Graphics"):
+                self.assertEqual(launcher.needed_files(self.card(name), repo, windows=True), [], name)
+        with tempfile.TemporaryDirectory() as repo:
+            self.put(repo, *self.DLSS[:2])   # DLSS without Streamline: the DLSS fetch again (it takes both)
+            self.assertEqual(launcher.needed_files(self.card("NVIDIA GeForce RTX 4070"), repo, windows=True),
+                             ["get_dlss"])
+            self.put(repo, self.FFX[0])      # one DLL of the two: still fetched
+            self.assertIn("get_fidelityfx", launcher.needed_files(self.card("AMD Radeon RX 9070"), repo, windows=True))
+
+    def test_nothing_without_a_card_or_off_windows(self):
+        with tempfile.TemporaryDirectory() as repo:
+            self.assertEqual(launcher.needed_files(self.card(known=False), repo, windows=True), [])
+            self.assertEqual(launcher.needed_files(self.card("AMD Radeon RX 9070"), repo, windows=False), [])
+            # card_facts of an unread class: known False, nothing fetched.
+            self.assertEqual(launcher.needed_files(launcher.card_facts([]), repo, windows=True), [])
+
+    def test_card_facts_names_the_judged_cards(self):
+        entries = card_class(("NVIDIA GeForce RTX 4060", 8), ("AMD Radeon RX 9070", 16))
+        self.assertEqual(launcher.card_facts(entries, "radeon")["names"], ["AMD Radeon RX 9070"])
+        self.assertEqual(len(launcher.card_facts(entries)["names"]), 2)
+
+    def test_the_rtx_40_50_test_is_the_scripts(self):
+        script = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn(r"$card -match 'RTX\s*(40|50)\d\d'", script)
+        self.assertEqual(launcher.DLSS_FG_CARD.pattern, r"RTX\s*(40|50)\d\d")
+
+    def test_the_folder_is_the_scripts(self):
+        script = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn(r"Join-Path $root 'amd-sdk\FidelityFX\bin'", script)
+        self.assertEqual(launcher.fidelityfx_dir("R"), os.path.join("R", "d3d12", "amd-sdk", "FidelityFX", "bin"))
+
+    def test_the_chosen_modes_count(self):
+        """Review of #3272: an RTX 4070 with FSR 3 chosen fetched only NVIDIA's files and started without AMD's."""
+        rtx40 = self.card("NVIDIA GeForce RTX 4070")
+        fsr = launcher.normalise({"fsr_frame_gen": True, "dlss": False})
+        with tempfile.TemporaryDirectory() as repo:
+            self.assertEqual(launcher.needed_files(rtx40, repo, windows=True, settings=fsr), ["get_fidelityfx"])
+            # DLSS kept as the upscaler with FSR 3: both.
+            both = launcher.normalise({"fsr_frame_gen": True, "dlss": True})
+            self.assertEqual(launcher.needed_files(rtx40, repo, windows=True, settings=both),
+                             ["get_dlss", "get_fidelityfx"])
+            # Neither DLSS nor DLSS frame generation on an RTX 40: nothing of NVIDIA's.
+            off = launcher.normalise({"no_frame_gen": True, "dlss": False})
+            self.assertEqual(launcher.needed_files(rtx40, repo, windows=True, settings=off), [])
+            # The defaults (DLSS, DLSS frame generation) on an RTX 40: NVIDIA's, as before.
+            self.assertEqual(launcher.needed_files(rtx40, repo, windows=True, settings=launcher.normalise({})),
+                             ["get_dlss"])
+            # FSR 3 chosen when no card was read: AMD's still.
+            self.assertEqual(launcher.needed_files(self.card(known=False), repo, windows=True, settings=fsr),
+                             ["get_fidelityfx"])
+            # AMD, whatever is chosen: AMD's (the card decides as before).
+            self.assertEqual(launcher.needed_files(self.card("AMD Radeon RX 9070"), repo, windows=True,
+                                                   settings=off), ["get_fidelityfx"])
+            self.put(repo, *self.FFX)
+            self.assertEqual(launcher.needed_files(rtx40, repo, windows=True, settings=fsr), [])
+            self.assertEqual(launcher.needed_files(rtx40, repo, windows=False, settings=fsr), [])
+
+    def test_the_options_recorded_are_those_passed(self):
+        """Review of #3272: a mode saved while PLAY's downloads ran was recorded as passed (start_game read the live
+        settings after them), so the next PLAY left it out of -Chosen. The snapshot is taken with the command."""
+        card = self.card("NVIDIA GeForce RTX 4070")
+        settings = launcher.normalise({"dlss": True, "dlss_mode": "quality"})
+        snapshot = launcher.launch_snapshot(dict(settings), card)
+        settings["dlss_mode"] = "performance"   # saved while the download runs
+        self.assertIn("quality", json.loads(snapshot))
+        self.assertNotIn("performance", json.loads(snapshot))
+        self.assertIn("Dlss", launcher.chosen_switches(launcher.switch_args(settings), snapshot))
+        # start_game records the snapshot it was given, not the settings as they are once the downloads are done.
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        body = source[source.index("        def start_game("):source.index("        def fetch_chain(")]
+        self.assertIn('self.settings["last_switches"] = snapshot', body)
+        self.assertNotIn("switch_args(", body)
+        # The player's own switches, not the card's output: an AMD card's -NoDlss is no choice of theirs.
+        amd = self.card("AMD Radeon RX 9070")
+        self.assertNotIn("-NoDlss", json.loads(launcher.launch_snapshot(dict(settings), amd)))
+
+    def test_a_new_card_is_no_change_of_the_players(self):
+        """Review of #3272: after an NVIDIA PLAY, choosing the AMD card only made -Chosen name Adapter, Dlss,
+        FrameGen, NoDlss and SmoothMotion, so the F1 menu's saved DLSS, frame generation and Smooth Motion were
+        dropped from its file. -Chosen compares the player's own switches; the card's part goes as -CardMask."""
+        settings = launcher.normalise({"dlss": True, "dlss_mode": "quality", "frame_gen": 2, "smooth_motion": True,
+                                       "adapter": ""})
+        settings["last_switches"] = launcher.launch_snapshot(dict(settings))   # the NVIDIA PLAY
+        settings["adapter"] = "AMD Radeon RX 9070"
+        chosen = launcher.chosen_switches(launcher.switch_args(settings), settings["last_switches"])
+        self.assertEqual(chosen, ["Adapter"])
+        amd = self.card("AMD Radeon RX 9070")
+        command = launcher.play_command(dict(launcher.for_card(settings, amd), game_dir="D:\\G"), repo="R",
+                                        windows=True, chosen=chosen, mask=launcher.card_mask(amd))
+        self.assertEqual(command[command.index("-Chosen") + 1], "Adapter")
+        self.assertEqual(command[command.index("-CardMask") + 1], "NoDlss,NoFrameGen,SmoothMotion")
+        # play() computes -Chosen from the player's settings (dict(self.settings)), not from for_card's.
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        body = source[source.index("        def play(self, diagnostic=False):"):source.index("        def start_game(")]
+        self.assertIn("chosen=chosen_switches(switch_args(own)", body)
+
+    def test_fsr3_note(self):
+        self.assertIsNone(launcher.fsr3_note("dlss", False, True))
+        self.assertIsNone(launcher.fsr3_note("fsr", True, True))
+        self.assertIn("PLAY downloads them first", launcher.fsr3_note("fsr", False, True))
+        self.assertIn("Tools", launcher.fsr3_note("fsr", False, False))
+
+    def test_the_setting(self):
+        self.assertTrue(launcher.normalise({})["fetch_needed"])
+        self.assertFalse(launcher.normalise({"fetch_needed": False})["fetch_needed"])
+        self.assertTrue(launcher.normalise({"fetch_needed": "no"})["fetch_needed"])   # not a bool: the default
+
+    FETCHER = ROOT / "d3d12" / "scripts" / "get-amd-fidelityfx.ps1"
+
+    def test_the_fetcher_pins_and_checks(self):
+        text = self.FETCHER.read_text(encoding="utf-8")
+        self.assertIn("https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/$Tag/Kits/FidelityFX",
+                      text)
+        self.assertIn("[string]$Tag = 'v2.4.0'", text)
+        self.assertIn("Get-AuthenticodeSignature", text)
+        self.assertIn("Advanced Micro Devices", text)
+        # Only the two DLLs fsr.rs loads, each with a size and a git blob hash.
+        names = set(__import__("re").findall(r"'(amd_fidelityfx_\w+\.dll)' = @\{ Size = \d+; Blob = '[0-9a-f]{40}' \}",
+                                              text))
+        self.assertEqual(names, set(launcher.FIDELITYFX_DLLS))
+        fsr = (ROOT / "d3d12" / "crates" / "leonida-gpu" / "src" / "fsr.rs").read_text(encoding="utf-8")
+        for name in launcher.FIDELITYFX_DLLS:
+            self.assertIn(f'"{name}"', fsr)
+        # The structure versions fsr.rs speaks are v2.4.0's (frame generation 4.0.2, its DX12 swap chain 4.0.0).
+        self.assertIn("const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;", fsr)
+        self.assertIn("const SWAPCHAIN_VERSION: u32 = 4 << 22;", fsr)
+        cmd = (ROOT / "d3d12" / "Get-AMD-FidelityFX.cmd").read_bytes()
+        self.assertIn(b"scripts\\get-amd-fidelityfx.ps1", cmd)
+        self.assertIn(b"\r\n", cmd)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
+    def test_the_fetcher_keeps_nothing_it_cannot_check(self):
+        # A copy of d3d12\scripts in a scratch d3d12, and files "from GitHub" (-From) that are not AMD's: nothing kept.
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts = os.path.join(tmp, "d3d12", "scripts")
+            os.makedirs(scripts)
+            shutil.copy2(self.FETCHER, scripts)
+            fake = os.path.join(tmp, "from")
+            os.makedirs(fake)
+            for name in launcher.FIDELITYFX_DLLS:
+                with open(os.path.join(fake, name), "wb") as f:
+                    f.write(b"MZ not AMD's")
+            done = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                   os.path.join(scripts, "get-amd-fidelityfx.ps1"), "-From", fake],
+                                  capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("were not kept", done.stdout)
+            kit = os.path.join(tmp, "d3d12", "amd-sdk", "FidelityFX")
+            self.assertFalse(launcher.fidelityfx_present(tmp))
+            self.assertFalse(os.path.exists(os.path.join(kit, "download")))
+            self.assertFalse(os.path.exists(os.path.join(kit, "bin")))
+            # An unknown tag has no pins: refused before anything.
+            done = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                   os.path.join(scripts, "get-amd-fidelityfx.ps1"), "-Tag", "v9.9.9", "-From", fake],
+                                  capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("No sizes and hashes are pinned", done.stdout)
+
+
+class NoControlCharactersTests(unittest.TestCase):
+    """A backslash before a, b, f, n, r, t or v in a Python string written to a file becomes a control character
+    (docs/launcher.md had a BEL and a BS in a path): the docs, the launcher and its translations hold none but tab,
+    LF and CR."""
+
+    def test_none(self):
+        files = sorted((ROOT / "docs").glob("*.md")) + sorted((ROOT / "tools" / "launcher_i18n").glob("*.json")) + [
+            ROOT / "tools" / "leonida_launcher.py", ROOT / "d3d12" / "README.md", ROOT / "README.md"]
+        found = []
+        for path in files:
+            data = path.read_bytes()
+            bad = [i for i, c in enumerate(data) if c < 32 and c not in (9, 10, 13)]
+            if bad:
+                found.append(f"{path.relative_to(ROOT)}: byte {data[bad[0]]:#04x} at {bad[0]} ({len(bad)} in all)")
+        self.assertEqual(found, [])
+
+
+class CacheDirGuardTests(unittest.TestCase):
+    """Clear shader cache with an Advanced LEONIDA_CACHE_DIR (review of #3272, P1): a relative value is made absolute
+    from where the runtime starts, and a path that holds or sits in the saves, the game, Mandy's folder, the data
+    folder or the home folder, or a drive's root, is never deleted."""
+
+    def settings(self, tmp, cache):
+        return launcher.normalise({"data_dir": os.path.join(tmp, "Data"), "game_dir": os.path.join(tmp, "Game"),
+                                   "advanced": f"LEONIDA_CACHE_DIR={cache}"})
+
+    def test_relative_is_made_absolute_from_where_the_runtime_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = self.settings(tmp, "my-cache")
+            self.assertEqual(launcher.shader_cache_dir(s, windows=True),
+                             os.path.normpath(os.path.join(launcher.REPO, "d3d12", "my-cache")))
+            self.assertEqual(launcher.shader_cache_dir(s, windows=False),
+                             os.path.normpath(os.path.join(launcher.REPO, "my-cache")))
+            # Inside Mandy's own folder: refused, nothing deleted.
+            done, message = launcher.clear_shader_cache(s, running=lambda: False, windows=True)
+            self.assertFalse(done)
+            self.assertIn("not deleted", message)
+
+    def test_overlapping_folders_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for rel in ("Data/data/saves/x/0", "Game/game_scarlett_master.exe", "elsewhere/cache/a.bin"):
+                path = os.path.join(tmp, *rel.split("/"))
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "wb").close()
+            for cache in (os.path.join(tmp, "Data"), os.path.join(tmp, "Data", "data"),
+                          os.path.join(tmp, "Data", "data", "saves"), os.path.join(tmp, "Game"),
+                          os.path.join(tmp, "Game", "sub"), tmp, launcher.REPO,
+                          os.path.join(launcher.REPO, "d3d12"), os.path.expanduser("~"),
+                          os.path.abspath(os.sep)):
+                s = self.settings(tmp, cache)
+                done, message = launcher.clear_shader_cache(s, running=lambda: False, windows=True)
+                self.assertFalse(done, cache)
+                self.assertTrue(os.path.isfile(os.path.join(tmp, "Data", "data", "saves", "x", "0")), cache)
+                self.assertTrue(os.path.isfile(os.path.join(tmp, "Game", "game_scarlett_master.exe")), cache)
+            # A cache of its own elsewhere is cleared.
+            s = self.settings(tmp, os.path.join(tmp, "elsewhere", "cache"))
+            done, message = launcher.clear_shader_cache(s, running=lambda: False, windows=True)
+            self.assertTrue(done, message)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "elsewhere", "cache")))
+            # The default cache beside the saves stays allowed.
+            self.assertIsNone(launcher.cache_dir_problem(os.path.join(tmp, "Data", "cache-2"),
+                                                         launcher.normalise({"data_dir": os.path.join(tmp, "Data")})))
+
+
+class RuntimeDirTests(unittest.TestCase):
+    """runtime_dir resolves LEONIDA_CACHE_DIR and LEONIDA_DATA_DIR as PLAY's runtime does (review of #3272): Advanced
+    first, Linux's inherited environment next, then each system's default; relative values from where the runtime
+    starts, ~ left as it is (the runtime does not expand it). Clear shader cache protects the effective saves."""
+
+    def test_inherited_and_typed_values_resolve_alike(self):
+        s = launcher.normalise({"data_dir": "/ignored"})
+        # Linux, inherited relative: from the checkout, as play-linux.sh's runtime sees it.
+        self.assertEqual(launcher.runtime_dir(s, "LEONIDA_CACHE_DIR", windows=False,
+                                              environ={"LEONIDA_CACHE_DIR": "rel", "HOME": "/h"}),
+                         os.path.normpath(os.path.join(launcher.REPO, "rel")))
+        # A typed ~ is not expanded: the runtime takes it literally, relative to where it starts.
+        typed = launcher.normalise({"advanced": "LEONIDA_CACHE_DIR=~/c"})
+        self.assertEqual(launcher.runtime_dir(typed, "LEONIDA_CACHE_DIR", windows=False, environ={"HOME": "/h"}),
+                         os.path.normpath(os.path.join(launcher.REPO, "~/c")))
+        self.assertEqual(launcher.runtime_dir(typed, "LEONIDA_CACHE_DIR", windows=True),
+                         os.path.normpath(os.path.join(launcher.REPO, "d3d12", "~/c")))
+        # Windows ignores an inherited value (play-d3d12.ps1 sets its own); Advanced wins there.
+        self.assertEqual(launcher.runtime_dir(s, "LEONIDA_DATA_DIR", windows=True,
+                                              environ={"LEONIDA_DATA_DIR": "/elsewhere"}),
+                         os.path.join("/ignored", "data"))
+
+    def test_the_effective_saves_are_protected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = os.path.join(tmp, "xdg")
+            saves = os.path.join(xdg, "leonida", "data")
+            os.makedirs(os.path.join(saves, "7952987A", "saves"))
+            s = launcher.normalise({"data_dir": os.path.join(tmp, "Data")})
+            env = {"XDG_DATA_HOME": xdg, "HOME": os.path.join(tmp, "home")}
+            # Linux default saves, and a cache typed onto them or their parent: refused.
+            for cache in (saves, os.path.join(xdg, "leonida")):
+                self.assertIsNotNone(launcher.cache_dir_problem(cache, s, windows=False, environ=env), cache)
+            # An Advanced LEONIDA_DATA_DIR elsewhere is protected too (both systems).
+            custom = os.path.join(tmp, "MySaves")
+            s2 = launcher.normalise({"data_dir": os.path.join(tmp, "Data"),
+                                     "advanced": f"LEONIDA_DATA_DIR={custom}"})
+            for windows in (True, False):
+                self.assertIsNotNone(launcher.cache_dir_problem(custom, s2, windows=windows, environ=env), windows)
+                self.assertIsNotNone(launcher.cache_dir_problem(os.path.join(custom, "x"), s2, windows=windows,
+                                                                environ=env), windows)
+            # The Linux default cache beside them stays allowed.
+            self.assertIsNone(launcher.cache_dir_problem(os.path.join(xdg, "leonida", "cache"), s, windows=False,
+                                                         environ=env))
 
 
 class OutputPumpTests(unittest.TestCase):
@@ -596,16 +1448,31 @@ def card_class(*cards):
 
 
 def rule_values(**changes):
-    values = {"rt": "hw", "dlss": True, "dlss_mode": "", "fg_mode": "dlss", "frame_gen": "0", "aspect": "",
-              "precompile_all": False, "advanced": ""}
+    values = {"rt": "hw", "dlss": True, "dlss_mode": "", "fg_mode": "dlss", "aspect": "", "precompile_all": False}
     values.update(changes)
     return values
 
 
+def launch(console="series-x", rt="hw", frame_gen=0, advanced="", menu=None, last=None, fg_mode="dlss", **extra):
+    """launch_values (Windows) of the launcher's settings for those choices and the F1 menu's file `menu`. The switches
+    are those of the last PLAY (nothing changed since) unless `last` gives the settings the last PLAY had."""
+    s = settings(series_s=console == "series-s", hardware_rt=rt == "hw", frame_gen=frame_gen, advanced=advanced,
+                 no_frame_gen=fg_mode == "off", fsr_frame_gen=fg_mode == "fsr", **extra)
+    s["last_switches"] = json.dumps(launcher.switch_args(s if last is None else last))
+    return launcher.launch_values(s, menu or {}, windows=True)
+
+
+def rules(card, console="series-x", rt="hw", frame_gen=0, advanced="", menu=None, last=None, **values):
+    """settings_rules for the controls `values` (rt and fg_mode included) over launch() of the same choices."""
+    values = rule_values(rt=rt, **values)
+    return launcher.settings_rules(values, card, launch(console, rt, frame_gen, advanced, menu, last,
+                                                        values["fg_mode"]))
+
+
 class SettingsRulesTests(unittest.TestCase):
-    """settings_rules: frame generation with hardware ray tracing as play-nvidia.ps1 of #3230 decides it (Series X
-    under 20 GB of video memory off unless LEONIDA_FG_WITH_RT=1, =0 off everywhere, never the automatic 2x), and the
-    NVIDIA-only controls greyed without an NVIDIA card. The registry is stubbed: no hardware is read."""
+    """settings_rules: frame generation with ray tracing as play-nvidia.ps1 of #3230 decides it (Series X under 20 GB
+    of video memory off unless LEONIDA_FG_WITH_RT=1, =0 off everywhere, never the automatic 2x), and the NVIDIA-only
+    controls greyed without an NVIDIA card. The registry is stubbed: no hardware is read."""
 
     CHOOSE = "With ray tracing, frame generation runs only when asked: choose 2x"
     MEMORY = "Series X with ray tracing needs 20 GB of video memory for frame generation"
@@ -620,10 +1487,9 @@ class SettingsRulesTests(unittest.TestCase):
             for memory in (8, 16, 24):
                 card = launcher.card_facts(card_class(("NVIDIA GeForce RTX 4070", memory)))
                 for unlock in (None, "1", "0"):
-                    for multiplier in ("2", "0"):
+                    for multiplier in (2, 0):
                         advanced = "" if unlock is None else f"LEONIDA_FG_WITH_RT={unlock}"
-                        enabled, notes = launcher.settings_rules(
-                            rule_values(advanced=advanced, frame_gen=multiplier), card, console)
+                        enabled, notes = rules(card, console, advanced=advanced, frame_gen=multiplier)
                         held = unlock == "0" or (console == "series-x" and memory < 20 and unlock != "1")
                         name = (console, memory, unlock, multiplier)
                         rows.append(name)
@@ -637,10 +1503,10 @@ class SettingsRulesTests(unittest.TestCase):
                             self.assertEqual(notes["fg"], (self.MEMORY, True), name)
                         else:
                             unlocked = console == "series-x" and memory < 20 and unlock == "1"
-                            want = ([self.UNLOCKED] if unlocked else []) + ([self.CHOOSE] if multiplier == "0" else [])
+                            want = ([self.UNLOCKED] if unlocked else []) + ([self.CHOOSE] if multiplier == 0 else [])
                             self.assertEqual(lines, want, name)
                             self.assertFalse(notes["fg"] and notes["fg"][1], name)   # muted, not a warning
-                        # Nothing NVIDIA-only greyed on an NVIDIA card, and no card note.
+                        # Nothing NVIDIA-only greyed on an NVIDIA card, and no card or ray tracing note.
                         self.assertTrue(enabled["dlss"] and enabled["fg_dlss"] and enabled["smooth_motion"], name)
                         self.assertIsNone(notes["nvidia"], name)
                         self.assertIsNone(notes["rt"], name)
@@ -649,7 +1515,7 @@ class SettingsRulesTests(unittest.TestCase):
     def test_without_ray_tracing_nothing_changes(self):
         card = launcher.card_facts(card_class(("NVIDIA GeForce RTX 4060", 8)))
         for advanced in ("", "LEONIDA_FG_WITH_RT=0", "LEONIDA_FG_WITH_RT=1"):
-            enabled, notes = launcher.settings_rules(rule_values(rt="off", advanced=advanced), card, "series-x")
+            enabled, notes = rules(card, rt="off", advanced=advanced)
             self.assertTrue(enabled["fg_mode"] and enabled["frame_gen"] and enabled["fg_limit"], advanced)
             self.assertIsNone(notes["fg"], advanced)
 
@@ -667,21 +1533,23 @@ class SettingsRulesTests(unittest.TestCase):
     def test_fsr_or_off_gives_no_choose_note(self):
         card = launcher.card_facts(card_class(("NVIDIA GeForce RTX 4070", 8)))
         for mode in ("fsr", "off"):
-            enabled, notes = launcher.settings_rules(rule_values(fg_mode=mode), card, "series-s")
+            enabled, notes = rules(card, "series-s", fg_mode=mode)
             self.assertTrue(enabled["fg_mode"], mode)
             self.assertFalse(enabled["frame_gen"], mode)
             self.assertIsNone(notes["fg"], mode)
-        self.assertFalse(launcher.settings_rules(rule_values(fg_mode="off"), card, "series-s")[0]["fg_limit"])
+        self.assertFalse(rules(card, "series-s", fg_mode="off")[0]["fg_limit"])
 
-    def test_the_memory_of_the_chosen_card(self):
+    def test_the_20_gb_rule_reads_the_largest_card_as_the_script(self):
+        # play-nvidia.ps1's $vram is the largest qwMemorySize of the display class, whatever -Adapter names: an 8 GB
+        # card chosen beside a 24 GB one keeps frame generation with ray tracing on Series X, as the launch does.
         entries = card_class(("NVIDIA GeForce RTX 4090", 24), ("NVIDIA GeForce RTX 4060", 8))
-        self.assertEqual(launcher.card_facts(entries)["memory"], 24 * GB)                 # Default: the largest
-        self.assertEqual(launcher.card_facts(entries, "RTX 4060")["memory"], 8 * GB)      # the chosen card's
-        self.assertEqual(launcher.card_facts(entries, "#1")["memory"], 24 * GB)           # no card has it
-        x = launcher.settings_rules(rule_values(), launcher.card_facts(entries), "series-x")[0]
-        self.assertTrue(x["fg_mode"])
-        x = launcher.settings_rules(rule_values(), launcher.card_facts(entries, "nvidia geforce rtx 4060"), "series-x")
-        self.assertFalse(x[0]["fg_mode"])
+        for adapter in ("", "RTX 4060", "nvidia geforce rtx 4060", "#1"):
+            card = launcher.card_facts(entries, adapter)
+            self.assertEqual(card["vram"], 24 * GB, adapter)
+            self.assertTrue(rules(card, frame_gen=2)[0]["fg_mode"], adapter)
+        # With the 8 GB card alone, both hold it back.
+        only = launcher.card_facts(card_class(("NVIDIA GeForce RTX 4060", 8)), "RTX 4060")
+        self.assertFalse(rules(only, frame_gen=2)[0]["fg_mode"])
         # A binary qwMemorySize, a value of another kind, and none at all.
         self.assertEqual(launcher.card_memory((16 * GB).to_bytes(8, "little")), 16 * GB)
         self.assertEqual(launcher.card_memory("16"), 0)
@@ -689,12 +1557,17 @@ class SettingsRulesTests(unittest.TestCase):
         # Exactly eight bytes, as play-nvidia.ps1 reads it: a shorter or longer array is no size.
         self.assertEqual(launcher.card_memory((8 * GB).to_bytes(8, "little")[:5]), 0)
         self.assertEqual(launcher.card_memory((8 * GB).to_bytes(9, "little")), 0)
-        self.assertEqual(launcher.card_facts(card_class(("NVIDIA GeForce RTX 3090", None)))["memory"], 0)
+        self.assertEqual(launcher.card_facts(card_class(("NVIDIA GeForce RTX 3090", None)))["vram"], 0)
         # The largest of the class counts every subkey, as the script's does.
         entries = card_class(("NVIDIA GeForce RTX 4060", 8)) + [{"DriverDesc": "Parsec Virtual Display Adapter",
                                                                  "MatchingDeviceId": r"Root\Parsec\VDA",
                                                                  launcher.CARD_MEMORY: 24 * GB}]
-        self.assertEqual(launcher.card_facts(entries)["memory"], 24 * GB)
+        self.assertEqual(launcher.card_facts(entries)["vram"], 24 * GB)
+        self.assertEqual(launcher.card_facts(entries, "RTX 4060")["vram"], 24 * GB)
+        # The script reads it that way (a static look, so that a change there shows here).
+        script = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn("'HardwareInformation.qwMemorySize'", script)
+        self.assertIn("[uint64]$q -gt $vram) { $vram = [uint64]$q }", script)
 
     def test_nvidia_amd_intel_and_a_chosen_card(self):
         nvidia = launcher.card_facts(card_class(("NVIDIA GeForce RTX 5070", 12)))
@@ -707,7 +1580,7 @@ class SettingsRulesTests(unittest.TestCase):
                                    ("Intel chosen", launcher.card_facts(both, "Intel(R) Arc(TM) Graphics"), "intel"),
                                    ("NVIDIA chosen", launcher.card_facts(both, "RTX 4070"), "nvidia")):
             self.assertEqual(card["vendor"], vendor, name)
-            enabled, notes = launcher.settings_rules(rule_values(rt="off"), card, "series-s")
+            enabled, notes = rules(card, "series-s", rt="off")
             on_nvidia = vendor == "nvidia"
             for key in nvidia_only:
                 self.assertEqual(enabled[key], on_nvidia, (name, key))
@@ -715,11 +1588,11 @@ class SettingsRulesTests(unittest.TestCase):
             self.assertEqual(notes["nvidia"], None if on_nvidia else self.NVIDIA, name)
             self.assertEqual(notes["rt"], None if on_nvidia else self.UNTESTED, name)   # ray tracing never greyed
             # With ray tracing on Series S: no "choose 2x" without DLSS frame generation to choose it for.
-            enabled, notes = launcher.settings_rules(rule_values(), card, "series-s")
+            enabled, notes = rules(card, "series-s")
             self.assertEqual(notes["fg"], (self.CHOOSE, False) if on_nvidia else None, name)
         # Another maker: DLSS greyed (no NVIDIA card), no ray-tracing note.
         other = launcher.card_facts(card_class(("Qualcomm Adreno X1-85 GPU", 4)))
-        enabled, notes = launcher.settings_rules(rule_values(rt="off"), other, "series-s")
+        enabled, notes = rules(other, "series-s", rt="off")
         self.assertFalse(enabled["dlss"])
         self.assertIsNone(notes["rt"])
 
@@ -727,11 +1600,11 @@ class SettingsRulesTests(unittest.TestCase):
         for entries in ([], [{"DriverDesc": "Microsoft Basic Render Driver"}], ["not a dict"]):
             card = launcher.card_facts(entries)
             self.assertFalse(card["known"])
-            enabled, notes = launcher.settings_rules(rule_values(rt="off"), card, "series-x")
+            enabled, notes = rules(card, rt="off")
             self.assertTrue(all(enabled[k] for k in ("dlss", "dlss_mode", "smooth_motion", "fg_dlss", "frame_gen")))
             self.assertEqual((notes["nvidia"], notes["rt"]), (None, None))
             # Video memory unknown: Series X with ray tracing is not held back.
-            self.assertTrue(launcher.settings_rules(rule_values(), card, "series-x")[0]["fg_mode"])
+            self.assertTrue(rules(card)[0]["fg_mode"])
 
         def broken():
             raise OSError("no registry")
@@ -747,6 +1620,109 @@ class SettingsRulesTests(unittest.TestCase):
         # Typed in Advanced, it is passed as typed.
         value = settings(hardware_rt=True, advanced="LEONIDA_FG_WITH_RT=1")
         self.assertEqual(launcher.extra_variables(value), {"LEONIDA_FG_WITH_RT": "1"})
+
+
+class LaunchValuesTests(unittest.TestCase):
+    """launch_values: the ray tracing, frame generation, LEONIDA_FG_WITH_RT and console play-nvidia.ps1 will hold, in
+    its order (the launcher's switches, the F1 menu's file for what no switch changed since the last PLAY took, -More
+    last), and settings_rules greying from them rather than from the Ray tracing control alone."""
+
+    CARD8 = launcher.card_facts(card_class(("NVIDIA GeForce RTX 4060", 8)))
+    MENU_ON = "Hardware ray tracing is on from the F1 menu"
+
+    def greyed(self, **choices):
+        return not rules(self.CARD8, frame_gen=2, **choices)[0]["fg_mode"]
+
+    def test_hardware_rt_from_the_f1_menu_greys_with_the_control_off(self):
+        values = launch(rt="off", frame_gen=2, menu={"LEONIDA_HW_RT": "1"})
+        self.assertEqual((values["LEONIDA_HW_RT"], values["from"]["LEONIDA_HW_RT"]), ("1", "menu"))
+        enabled, notes = rules(self.CARD8, rt="off", frame_gen=2, menu={"LEONIDA_HW_RT": "1"})
+        self.assertFalse(enabled["fg_mode"] or enabled["frame_gen"] or enabled["fg_limit"])
+        self.assertEqual(notes["fg"], (SettingsRulesTests.MEMORY, True))
+        self.assertEqual(notes["rt"], self.MENU_ON)
+        # Software ray tracing the menu saved does the same.
+        enabled, notes = rules(self.CARD8, rt="off", frame_gen=2, menu={"LEONIDA_BVH_BUILDER": "1"})
+        self.assertFalse(enabled["fg_mode"])
+        self.assertEqual(notes["rt"], "Ray tracing is on from the F1 menu")
+
+    def test_hardware_rt_from_advanced_greys_with_the_control_off(self):
+        self.assertTrue(self.greyed(rt="off", advanced="LEONIDA_HW_RT=1"))
+        notes = rules(self.CARD8, rt="off", frame_gen=2, advanced="LEONIDA_HW_RT=1")[1]
+        self.assertEqual(notes["rt"], "Hardware ray tracing is on from Advanced")
+        self.assertTrue(self.greyed(rt="off", advanced="LEONIDA_BVH_BUILDER=1"))
+        # Advanced wins over the menu file, both ways.
+        self.assertTrue(self.greyed(rt="off", advanced="LEONIDA_HW_RT=1", menu={"LEONIDA_HW_RT": ""}))
+        self.assertFalse(self.greyed(rt="off", advanced="LEONIDA_HW_RT=0", menu={"LEONIDA_HW_RT": "1"}))
+        enabled, notes = rules(self.CARD8, frame_gen=2, advanced="LEONIDA_HW_RT=0")
+        self.assertTrue(enabled["fg_mode"])
+        self.assertEqual(notes["rt"], "Hardware ray tracing is off from Advanced")
+
+    def test_ray_tracing_off_everywhere_greys_nothing(self):
+        for menu in ({}, {"LEONIDA_HW_RT": ""}, {"LEONIDA_BVH_BUILDER": "", "LEONIDA_FG_WITH_RT": "0"}):
+            enabled, notes = rules(self.CARD8, rt="off", frame_gen=2, menu=menu)
+            self.assertTrue(enabled["fg_mode"] and enabled["frame_gen"] and enabled["fg_limit"], menu)
+            self.assertEqual((notes["fg"], notes["rt"]), (None, None), menu)
+
+    def test_a_switch_changed_since_the_last_play_wins_over_the_f1_menu(self):
+        # play-nvidia.ps1's -RayTracing takes LEONIDA_BVH_BUILDER: an older launcher's software ray tracing at the
+        # last PLAY, Off now, drops the menu's value; unchanged, the menu's stands.
+        older = settings(ray_tracing=True, frame_gen=2)
+        self.assertFalse(self.greyed(rt="off", menu={"LEONIDA_BVH_BUILDER": "1"}, last=older))
+        self.assertTrue(self.greyed(rt="off", menu={"LEONIDA_BVH_BUILDER": "1"}))
+        # The profile: Series S chosen since the last PLAY wins over the menu's Series X (the 20 GB rule is Series X's).
+        before = settings(frame_gen=2, hardware_rt=True)
+        self.assertFalse(self.greyed(console="series-s", menu={"LEONIDA_MENU_CONSOLE": "series-x"}, last=before))
+        self.assertTrue(self.greyed(console="series-s", menu={"LEONIDA_MENU_CONSOLE": "series-x"}))
+        self.assertEqual(launch("series-s", menu={"LEONIDA_MENU_CONSOLE": "series-x"}, last=before)["console"],
+                         "series-s")
+        # Frame generation: -FrameGen 2 chosen now replaces the menu's Off (an empty value), unchanged it does not.
+        values = launch(frame_gen=2, menu={"LEONIDA_FRAME_GEN": ""}, last=settings(hardware_rt=True))
+        self.assertEqual((values["LEONIDA_FRAME_GEN"], values["from"]["LEONIDA_FRAME_GEN"]), ("2", "launcher"))
+        self.assertNotIn("LEONIDA_FRAME_GEN", launch(frame_gen=2, menu={"LEONIDA_FRAME_GEN": ""}))
+
+    def test_hardware_rt_is_not_in_the_scripts_switch_table(self):
+        # $switchSettings has no HardwareRT: the menu file's LEONIDA_HW_RT stands even over a control changed since
+        # the last PLAY, either way (the launch does the same; see the cross-check of this change).
+        before = settings(hardware_rt=True, frame_gen=2)
+        self.assertTrue(self.greyed(rt="off", menu={"LEONIDA_HW_RT": "1"}, last=before))
+        enabled, notes = rules(self.CARD8, frame_gen=2, menu={"LEONIDA_HW_RT": ""}, last=settings(frame_gen=2))
+        self.assertTrue(enabled["fg_mode"])
+        self.assertEqual(notes["rt"], "Hardware ray tracing is off from the F1 menu")
+
+    def test_the_menu_files_unlock_and_frame_generation(self):
+        values = launch(frame_gen=2, menu={"LEONIDA_FG_WITH_RT": "1"})
+        self.assertEqual(values["from"]["LEONIDA_FG_WITH_RT"], "menu")
+        enabled, notes = rules(self.CARD8, frame_gen=2, menu={"LEONIDA_FG_WITH_RT": "1"})
+        self.assertTrue(enabled["fg_mode"])
+        self.assertEqual(notes["fg"][0], "Frame generation with ray tracing: unlocked in the F1 menu's file "
+                                         "(LEONIDA_FG_WITH_RT=1)")
+        enabled, notes = rules(self.CARD8, "series-s", frame_gen=2, menu={"LEONIDA_FG_WITH_RT": "0"})
+        self.assertEqual(notes["fg"], ("Frame generation is off with ray tracing: LEONIDA_FG_WITH_RT=0 in the F1 "
+                                       "menu's file", True))
+        self.assertFalse(self.greyed(menu={"LEONIDA_FG_WITH_RT": "0"}, advanced="LEONIDA_FG_WITH_RT=1"))
+        # A multiplier the menu saved is asked for: no "choose 2x" under the Auto control.
+        self.assertEqual(rules(self.CARD8, "series-s")[1]["fg"], (SettingsRulesTests.CHOOSE, False))
+        self.assertIsNone(rules(self.CARD8, "series-s", menu={"LEONIDA_FRAME_GEN": "2"})[1]["fg"])
+
+    def test_linux_reads_neither_the_menu_nor_advanced(self):
+        s = settings(advanced="LEONIDA_HW_RT=1")
+        values = launcher.launch_values(s, {"LEONIDA_HW_RT": "1", "LEONIDA_MENU_CONSOLE": "series-x"}, windows=False)
+        self.assertNotIn("LEONIDA_HW_RT", values)
+        self.assertEqual(values["console"], "series-s")
+        self.assertEqual(launcher.launch_values(settings(hardware_rt=True), {}, windows=False)["LEONIDA_HW_RT"], "1")
+
+    def test_the_switch_table_is_the_scripts(self):
+        script = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+        block = script.split("$switchSettings = @{", 1)[1].split("\n}", 1)[0]
+        table = {}
+        for line in block.splitlines():
+            name, sep, names = line.strip().partition(" = ")
+            if sep and not name.startswith("#"):
+                table[name] = tuple(n.strip().strip("'") for n in names.split(","))
+        watched = set(launcher.LAUNCH_KEYS) | {"LEONIDA_MENU_CONSOLE"}
+        ours = {k: v for k, v in launcher.LAUNCH_SWITCH_SETTINGS.items() if k != "SeriesS"}
+        self.assertEqual({k: v for k, v in table.items() if watched & set(v)}, ours)
+        self.assertEqual(launcher.LAUNCH_SWITCH_SETTINGS["SeriesS"], table["SeriesX"])   # play-d3d12.ps1 renames it
 
 
 SWITCHES_SNIPPET = """# The D3D12 runtime's `LEONIDA_*` variables
@@ -991,6 +1967,9 @@ class LanguageTests(unittest.TestCase):
         found |= {ast.literal_eval(named["NVIDIA_CACHE_NOTE"]), ast.literal_eval(named["ABOUT"])}
         found |= set(ast.literal_eval(named["STATE_TEXTS"]))
         found |= set(ast.literal_eval(named["MENU_LABELS"]).values())
+        # The Controls page's action labels and its default keys' lines.
+        found |= {label for _name, label in ast.literal_eval(named["KBM_ACTIONS"])}
+        found |= {does for _keys, does in ast.literal_eval(named["KBM_DEFAULTS"])}
         return found
 
     def test_every_language_translates_every_text(self):
@@ -1152,13 +2131,15 @@ class LauncherBatTests(unittest.TestCase):
     def test_an_update_that_replaces_it_while_it_runs_ends_cleanly(self):
         # cmd reads the next line of a running batch file from the byte where it stopped. The Launcher.bat before
         # the overhaul stopped at byte 749 (after its python line, CRLF): there the new file must hold only :: lines
-        # (labels, skipped from any byte) up to a plain exit, and its own python line must end the script itself.
-        # That exit is `exit /b` with no code: an update run from the console keeps git's or the build's code there.
+        # (labels, skipped from any byte) up to the exit, and its own python line must end the script itself.
+        # The exit passes ERRORLEVEL explicitly so Wine's CMD also returns git's or the build's status.
         raw = (ROOT / "Launcher.bat").read_bytes()
         if b"\r\n" not in raw:   # a checkout without the CRLF attribute applied
             raw = raw.replace(b"\n", b"\r\n")
         start = raw.index(b"goto :start\r\n") + len(b"goto :start\r\n")
-        stop = raw.index(b"exit /b\r\n:start\r\n")
+        resume_exit = b"exit /b %ERRORLEVEL%\r\n:start\r\n"
+        self.assertIn(resume_exit, raw, "the replacement batch must return the updater's status")
+        stop = raw.index(resume_exit)
         self.assertLess(start, 749)
         self.assertGreater(stop, 749 + 200)
         self.assertTrue(all(line and set(line) == {":"} for line in raw[start:stop].decode("ascii").split("\r\n")[:-1]))

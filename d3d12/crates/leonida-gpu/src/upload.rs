@@ -530,8 +530,16 @@ pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Serializes tests that reserve, release, and `VirtualQuery` `[OUT_START, OUT_END)`
+    /// so parallel test threads cannot reclaim a just-freed VA span before `MEM_FREE` is checked.
+    static OUT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn out_of_reach_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        OUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn blocks_lie_below_40_bits_and_are_used_again_zeroed() {
@@ -594,6 +602,7 @@ mod tests {
     fn release_reholds_title_range_spans_and_leaves_out_of_reach_free() {
         use crate::title_range::tests::{foreign_fits_at, test_range};
         use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let _out_lock = out_of_reach_test_lock();
 
         let size = 1 << 30;
         let (range, lo) = test_range(size, 84 << 30);
@@ -687,6 +696,7 @@ mod tests {
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
         };
+        let _out_lock = out_of_reach_test_lock();
         // A bounded 128 MiB test window in [4 GiB, 2^37 - 64 KiB) filled completely by two
         // 64 MiB reservations: searching that sub-window fails at once without
         // touching the rest of the process address space.

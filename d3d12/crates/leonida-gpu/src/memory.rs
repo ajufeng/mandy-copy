@@ -1426,6 +1426,7 @@ mod tests {
     #[test]
     fn failed_arena_backs_off_for_the_frame_and_releases_unnumbered_reservations() {
         use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let _out_lock = crate::upload::tests::out_of_reach_test_lock();
 
         let mut failed_frame = None;
         let mut reserve_calls = 0usize;
@@ -1487,6 +1488,7 @@ mod tests {
 
     #[test]
     fn by_address_shadow_works_on_out_of_reach_reservation() {
+        let _out_lock = crate::upload::tests::out_of_reach_test_lock();
         let len = 2 * PAGE;
         let at = crate::upload::reserve_out_of_reach(len as usize).expect("out-of-reach reservation");
         assert!((1usize << 37..1usize << 40).contains(&at), "expected [2^37, 2^40), got {at:#x}");
