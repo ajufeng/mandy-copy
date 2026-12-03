@@ -3875,7 +3875,7 @@ def run_gui() -> int:
             canvas, px = self.play_canvas, self.px
             canvas.delete("button")
             running = self.process is not None
-            text = ("\u25a0  " + t("Stop")) if running else ("\u25b6  " + t("PLAY"))
+            text = ("\u25a0  " + t("Stop")) if running else t("PLAY")
             w, h = px(250), px(60)
             x0, y0 = 0, px(2)
             r = h / 2
