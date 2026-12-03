@@ -247,8 +247,9 @@ impl Follow {
                 (self.at_limit, self.probed) = (0, true);
             }
         } else {
-            // Slower than the limit: back to the rate they came at; a faster try that failed waits.
-            if self.probed {
+            // Slower than the limit: back to the rate they came at; a faster try that failed waits (a stall at the
+            // slowest bound is not the try failing).
+            if self.probed && settle < SLOWEST_US {
                 self.hold = BACKOFF;
             }
             new = settle;
@@ -340,12 +341,13 @@ mod follow_tests {
 
     #[test]
     fn a_stall_before_any_best_does_not_leave_the_limit_crawling() {
-        // A cold start: a stall slower than the slowest bound comes first, or after one or several windows of
-        // menus at the 60 fps clamp; the machine then renders 38 ms apart.
-        let menus_then_stall = [17_000, 17_000, 17_000, 17_000, 17_000, 150_000];
-        for start in [&[150_000][..], &[17_000, 150_000][..], &menus_then_stall[..]] {
+        // A cold start: a stall slower than the slowest bound comes first, or after up to 10 windows of menus at
+        // the 60 fps clamp (their faster tries, real or left out by the bounds); the machine then renders 38 ms
+        // apart.
+        for menus in 0..=10 {
+            let start = [vec![17_000; menus], vec![150_000]].concat();
             let mut f = Follow::default();
-            for &median in start {
+            for &median in &start {
                 f.next(median);
             }
             assert_eq!(f.limit, SLOWEST_US);
