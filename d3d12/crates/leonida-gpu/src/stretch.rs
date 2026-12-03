@@ -169,7 +169,7 @@ fn make_stretch(device: &ID3D12Device) -> windows::core::Result<Stretch> {
             },
             ..Default::default()
         };
-        let pipeline: ID3D12PipelineState = device.CreateComputePipelineState(&desc)?;
+        let pipeline: ID3D12PipelineState = crate::host::with_pipeline_create_lock(|| device.CreateComputePipelineState(&desc))?;
         let views: ID3D12DescriptorHeap =
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -282,7 +282,7 @@ pub(crate) fn record_stretch(
         device.CreateUnorderedAccessView(target, None, Some(&written), cpu(1));
         list.SetDescriptorHeaps(&[Some(p.views.clone())]);
         list.SetComputeRootSignature(&p.root);
-        list.SetPipelineState(&p.pipeline);
+        crate::host::set_pipeline_state(list, &p.pipeline);
         list.SetComputeRoot32BitConstants(0, 4, sizes.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, gpu);
         list.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);

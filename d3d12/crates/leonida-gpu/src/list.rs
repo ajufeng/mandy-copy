@@ -1150,7 +1150,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 far: up.far,
                 frame_ms: up.frame_ms,
             };
-            done = crate::dlss::record(&host.device, &list.list, &inputs);
+            done = crate::host::with_pipeline_state_lock(|| crate::dlss::record(&host.device, &list.list, &inputs));
             if done {
                 // LOCAL (11/26): frame generation's depth and motion vectors (crate::fg).
                 crate::fg::note_titles(up.depth, up.motion);

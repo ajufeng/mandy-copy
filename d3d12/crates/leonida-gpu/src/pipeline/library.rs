@@ -474,7 +474,7 @@ impl Library {
         let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
-        let loaded = load(&self.library, PCWSTR(wide.as_ptr())).ok();
+        let loaded = crate::host::with_pipeline_create_lock(|| load(&self.library, PCWSTR(wide.as_ptr())).ok());
         // The load read the library's file (see `trim`).
         LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
         TRIMMED.store(false, Ordering::Relaxed);
@@ -490,12 +490,27 @@ impl Library {
         let _call = call("store", name);
         // SAFETY: a live pipeline; a name already stored is refused, which
         // leaves the library as it was.
-        let stored = unsafe { self.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok();
+        let stored = unsafe { store_pipeline(&self.library, &wide, pso) }.is_ok();
         if stored {
             self.added.fetch_add(1, Ordering::Relaxed);
         }
         stored
     }
+}
+
+/// Calls `ID3D12PipelineLibrary1::StorePipeline` under the shared pipeline-creation lock.
+///
+/// # Safety
+/// `pso` must be a live pipeline object.
+unsafe fn store_pipeline(
+    library: &ID3D12PipelineLibrary1,
+    wide: &HSTRING,
+    pso: &ID3D12PipelineState,
+) -> windows::core::Result<()> {
+    crate::host::with_pipeline_create_lock(|| {
+        // SAFETY: caller preconditions guarantee `pso` is live and `wide` outlives the call.
+        unsafe { library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }
+    })
 }
 
 fn library() -> Option<&'static Library> {
@@ -578,7 +593,7 @@ pub(crate) fn pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let Some((name, library)) = name.and_then(|name| library().map(|library| (name, library))) else {
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return crate::host::with_pipeline_create_lock(create);
     };
     let wide = HSTRING::from(name);
     let began = std::time::Instant::now();
@@ -586,7 +601,7 @@ pub(crate) fn pipeline(
         let _all = one_call();
         let _one = same_name(name);
         let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
+        crate::host::with_pipeline_create_lock(|| load(&library.library, PCWSTR(wide.as_ptr())))
     };
     // The load read the library's file (see `trim`).
     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
@@ -603,10 +618,11 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
+    // Compiled outside library locks: compiles take up to seconds, while the
+    // shared pipeline-creation lock still keeps `SetPipelineState` disjoint.
     let pso = {
         let _call = call("make", name);
-        create()?
+        crate::host::with_pipeline_create_lock(create)?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     crate::host::trail(|| {
@@ -621,7 +637,7 @@ pub(crate) fn pipeline(
     let _call = call("store", name);
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+    if unsafe { store_pipeline(&library.library, &wide, &pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
         LAST_KEPT.with(|kept| kept.set(true));
     }

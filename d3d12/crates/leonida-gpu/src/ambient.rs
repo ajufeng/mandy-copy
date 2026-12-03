@@ -699,7 +699,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
             };
-            device.CreateComputePipelineState(&desc)
+            crate::host::with_pipeline_create_lock(|| device.CreateComputePipelineState(&desc))
         }
     };
     let keep = pipeline("KEEP", s!("keep"))?;
@@ -830,7 +830,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.SetComputeRootDescriptorTable(4, depth);
         }
         let run = |pso: &ID3D12PipelineState, x, y, z| {
-            l.SetPipelineState(pso);
+            crate::host::set_pipeline_state(l, pso);
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };

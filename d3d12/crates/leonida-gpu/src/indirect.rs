@@ -456,11 +456,11 @@ fn ask_wide(device: &ID3D12Device, groups: u32) -> windows::core::Result<[u32; 4
         let code = code.ok_or_else(windows::core::Error::empty)?;
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        let pso: ID3D12PipelineState = crate::host::with_pipeline_create_lock(|| device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
             ..Default::default()
-        })?;
+        }))?;
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
@@ -491,7 +491,7 @@ fn ask_wide(device: &ID3D12Device, groups: u32) -> windows::core::Result<[u32; 4
         list.CopyBufferRegion(&seen, 0, &args, 16, 16);
         list.ResourceBarrier(&[transition(&seen, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         list.SetComputeRootSignature(&root);
-        list.SetPipelineState(&pso);
+        crate::host::set_pipeline_state(&list, &pso);
         list.SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress());
         list.ExecuteIndirect(&signature, 1, &args, 0, None, 0);
         list.ResourceBarrier(&[transition(&seen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -568,14 +568,14 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        let pso = crate::host::with_pipeline_create_lock(|| device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             },
             ..Default::default()
-        })?;
+        }))?;
         #[cfg(feature = "diagnostics")]
         crate::host::name(&pso, || crate::replay::play::CLAMP.into());
         Ok(Clamp { root, pso })
@@ -827,7 +827,7 @@ fn record_clamp_packed(
         l.ResourceBarrier(&first[skip..]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
-            l.SetPipelineState(&c.pso);
+            crate::host::set_pipeline_state(l, &c.pso);
             l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);

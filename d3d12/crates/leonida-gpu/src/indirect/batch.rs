@@ -413,7 +413,7 @@ pub(super) fn record(
     unsafe {
         l.ResourceBarrier(&first);
         l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
+        crate::host::set_pipeline_state(l, &c.pso);
         for (i, source) in sources.into_iter().enumerate() {
             l.SetComputeRootShaderResourceView(i as u32, source);
         }

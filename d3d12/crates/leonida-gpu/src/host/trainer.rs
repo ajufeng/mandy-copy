@@ -168,7 +168,7 @@ fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result
             },
             ..Default::default()
         };
-        let pso = device.CreateGraphicsPipelineState(&desc)?;
+        let pso = crate::host::with_pipeline_create_lock(|| device.CreateGraphicsPipelineState(&desc))?;
         Ok(Pipeline { root, pso, format })
     }
 }
@@ -558,7 +558,7 @@ impl Overlay {
                 band.1,
             ];
             list.SetGraphicsRootSignature(&pipeline.root);
-            list.SetPipelineState(&pipeline.pso);
+            crate::host::set_pipeline_state(list, &pipeline.pso);
             list.SetDescriptorHeaps(&[Some(picture.view.clone())]);
             list.SetGraphicsRootDescriptorTable(
                 1,

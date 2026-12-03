@@ -84,17 +84,18 @@ fn pass(host: &Host) -> Option<&'static Pass> {
         // inside it.
         unsafe {
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
-            let pso: ID3D12PipelineState = host
-                .device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
-                })
-                .ok()?;
+            let pso: ID3D12PipelineState = crate::host::with_pipeline_create_lock(|| {
+                host.device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+            })
+            .ok()?;
             Some(Pass { root, pso })
         }
     })
@@ -211,7 +212,7 @@ pub(super) fn record(
     unsafe {
         std::ptr::write_bytes(answers, 0, size as usize);
         list.SetComputeRootSignature(&pass.root);
-        list.SetPipelineState(&pass.pso);
+        crate::host::set_pipeline_state(list, &pass.pso);
         list.SetComputeRootShaderResourceView(2, bytes.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
         let mut at = 0usize;
@@ -640,7 +641,7 @@ fn look(host: &Host) -> Option<u64> {
         // SAFETY: an open list; live buffers (held by `pieces`).
         unsafe {
             list.SetComputeRootSignature(&pass.root);
-            list.SetPipelineState(&pass.pso);
+            crate::host::set_pipeline_state(list, &pass.pso);
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {

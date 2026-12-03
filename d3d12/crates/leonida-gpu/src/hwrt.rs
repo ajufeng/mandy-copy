@@ -2017,7 +2017,7 @@ impl HwRtManager {
         // SAFETY: compiled shader carries its own root signature.
         let (remap_root, remap_pso) = unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
-            let pso: ID3D12PipelineState =
+            let pso: ID3D12PipelineState = crate::host::with_pipeline_create_lock(|| {
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE {
@@ -2025,7 +2025,8 @@ impl HwRtManager {
                         BytecodeLength: code.len(),
                     },
                     ..Default::default()
-                })?;
+                })
+            })?;
             (root, pso)
         };
         let clamp_code = crate::host::compile(SANITIZE_HLSL, s!("clamp_ib"), s!("cs_5_1"))?;
@@ -2034,13 +2035,15 @@ impl HwRtManager {
         let (sanitize_root, clamp_ib_pso, copy_vb_pso) = unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &clamp_code)?;
             let pso = |code: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
+                crate::host::with_pipeline_create_lock(|| {
+                    device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
                 })
             };
             let clamp = pso(&clamp_code)?;
@@ -2417,7 +2420,7 @@ impl HwRtManager {
         // after it (`bound`).
         unsafe {
             list4.SetComputeRootSignature(&self.sanitize_root);
-            list4.SetPipelineState(pso);
+            crate::host::set_pipeline_state(list4, pso);
             list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
             list4.SetComputeRootShaderResourceView(1, src & !15);
             list4.SetComputeRootUnorderedAccessView(2, dst);
@@ -3750,7 +3753,7 @@ impl HwRtManager {
                 unsafe {
                     list4.ResourceBarrier(std::slice::from_ref(&uav_barrier));
                     list4.SetComputeRootSignature(&self.remap_root);
-                    list4.SetPipelineState(&self.remap_pso);
+                    crate::host::set_pipeline_state(&list4, &self.remap_pso);
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
                     list4.SetComputeRootShaderResourceView(1, src_aligned);
                     list4.SetComputeRootShaderResourceView(2, table_buf.GetGPUVirtualAddress());

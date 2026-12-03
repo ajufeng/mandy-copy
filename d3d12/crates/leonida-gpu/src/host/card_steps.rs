@@ -727,17 +727,18 @@ fn pass(host: &Host) -> Option<&'static Pass> {
         // inside it.
         let made = unsafe {
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
-            let pso: ID3D12PipelineState = host
-                .device
-                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: code.as_ptr().cast(),
-                        BytecodeLength: code.len(),
-                    },
-                    ..Default::default()
-                })
-                .ok()?;
+            let pso: ID3D12PipelineState = crate::host::with_pipeline_create_lock(|| {
+                host.device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+            })
+            .ok()?;
             name(&pso, || "leonida: pieces of host copies gathered for steps on the card".into());
             Pass { root, pso }
         };
@@ -868,7 +869,7 @@ fn record(
                 list.ResourceBarrier(&[opened]);
             }
             list.SetComputeRootSignature(&g.pass.root);
-            list.SetPipelineState(&g.pass.pso);
+            crate::host::set_pipeline_state(list, &g.pass.pso);
             list.SetComputeRootShaderResourceView(1, g.entries.GetGPUVirtualAddress());
             list.SetComputeRootUnorderedAccessView(3, between.GetGPUVirtualAddress());
             for &(number, from, count) in &parts {

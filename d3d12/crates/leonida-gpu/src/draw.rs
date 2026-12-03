@@ -3204,7 +3204,7 @@ impl State {
         };
         if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(pso) };
+            unsafe { crate::host::set_pipeline_state(l, pso) };
             self.host_pipeline = pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, pso, &p.root);

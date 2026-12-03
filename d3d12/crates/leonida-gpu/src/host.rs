@@ -1804,6 +1804,164 @@ mod tests {
             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
         );
     }
+
+    #[test]
+    fn serial_set_pipeline_policy_defaults_on_and_allows_zero_opt_out() {
+        assert!(serial_set_pipeline_enabled(None));
+        assert!(serial_set_pipeline_enabled(Some("")));
+        assert!(serial_set_pipeline_enabled(Some("1")));
+        assert!(!serial_set_pipeline_enabled(Some("0")));
+        assert!(!serial_set_pipeline_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn call_set_pipeline_state_serializes_concurrent_threads() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let lock = PipelineLock::new();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let lock = &lock;
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                let calls = Arc::clone(&calls);
+                scope.spawn(move || {
+                    for _ in 0..64 {
+                        lock.write(|| {
+                            let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                            max_active.fetch_max(now, Ordering::AcqRel);
+                            std::thread::yield_now();
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            calls.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                });
+            }
+        });
+
+        assert_eq!(calls.load(Ordering::Acquire), 8 * 64);
+        assert_eq!(max_active.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn pipeline_lock_excludes_create_during_set_and_allows_parallel_creates() {
+        use std::sync::{Arc, Barrier};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let lock = PipelineLock::new();
+
+        // Deterministically prove two `Create*` callers run concurrently.
+        let both_inside = Arc::new(Barrier::new(2));
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let lock = &lock;
+                let both_inside = Arc::clone(&both_inside);
+                scope.spawn(move || {
+                    lock.read(|| {
+                        both_inside.wait();
+                    });
+                });
+            }
+        });
+
+        let sets_active = Arc::new(AtomicUsize::new(0));
+        let creates_active = Arc::new(AtomicUsize::new(0));
+        let overlap_observed = Arc::new(AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            for i in 0..6 {
+                let lock = &lock;
+                let sets_active = Arc::clone(&sets_active);
+                let creates_active = Arc::clone(&creates_active);
+                let overlap_observed = Arc::clone(&overlap_observed);
+                scope.spawn(move || {
+                    for _ in 0..48 {
+                        if i < 3 {
+                            lock.read(|| {
+                                creates_active.fetch_add(1, Ordering::AcqRel);
+                                if sets_active.load(Ordering::Acquire) != 0 {
+                                    overlap_observed.store(true, Ordering::Release);
+                                }
+                                std::thread::yield_now();
+                                creates_active.fetch_sub(1, Ordering::AcqRel);
+                            });
+                        } else {
+                            lock.write(|| {
+                                sets_active.fetch_add(1, Ordering::AcqRel);
+                                if creates_active.load(Ordering::Acquire) != 0 {
+                                    overlap_observed.store(true, Ordering::Release);
+                                }
+                                std::thread::yield_now();
+                                sets_active.fetch_sub(1, Ordering::AcqRel);
+                            });
+                        }
+                    }
+                });
+            }
+        });
+
+        assert!(!overlap_observed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn pipeline_lock_prefers_waiting_set_over_new_creates() {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let lock = PipelineLock::new();
+        let first_create_entered = Arc::new(Barrier::new(2));
+        let release_first_create = Arc::new(Barrier::new(2));
+        let order = Arc::new(Mutex::new(Vec::new()));
+
+        std::thread::scope(|scope| {
+            let lock_ref = &lock;
+            let entered = Arc::clone(&first_create_entered);
+            let release = Arc::clone(&release_first_create);
+            let order1 = Arc::clone(&order);
+            let h1 = scope.spawn(move || {
+                lock_ref.read(|| {
+                    entered.wait();
+                    release.wait();
+                    order1.lock().unwrap().push("create1_done");
+                });
+            });
+
+            first_create_entered.wait();
+
+            let lock_set = &lock;
+            let order_set = Arc::clone(&order);
+            let h_set = scope.spawn(move || {
+                lock_set.write(|| {
+                    order_set.lock().unwrap().push("set");
+                });
+            });
+            while lock.state.lock().unwrap_or_else(|e| e.into_inner()).pending_writers == 0 {
+                std::thread::yield_now();
+            }
+
+            let lock_c2 = &lock;
+            let order_c2 = Arc::clone(&order);
+            let h_c2 = scope.spawn(move || {
+                lock_c2.read(|| {
+                    order_c2.lock().unwrap().push("create2");
+                });
+            });
+
+            release_first_create.wait();
+            h1.join().unwrap();
+            h_set.join().unwrap();
+            h_c2.join().unwrap();
+        });
+
+        let log = order.lock().unwrap();
+        let set_pos = log.iter().position(|&e| e == "set").unwrap();
+        let c2_pos = log.iter().position(|&e| e == "create2").unwrap();
+        assert!(set_pos < c2_pos, "expected waiting SetPipelineState before newly queued create: {log:?}");
+    }
 }
 
 /// The batches of clamped records in one scratch buffer
@@ -2124,7 +2282,7 @@ impl PlanePass {
                 },
                 ..Default::default()
             };
-            let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
+            let pipeline: ID3D12PipelineState = with_pipeline_create_lock(|| device.CreateGraphicsPipelineState(&desc))?;
             Ok((root, pipeline))
         }
     }
@@ -2263,7 +2421,7 @@ fn record_plane_pass(
                 host.device
                     .CreateShaderResourceView(plane, Some(&view), cpu);
                 list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
+                set_pipeline_state(list, &pipeline);
                 list.SetGraphicsRootDescriptorTable(0, gpu);
                 list.OMSetRenderTargets(0, None, false, Some(&target));
                 list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -2479,6 +2637,153 @@ fn timing() -> bool {
 fn timing_slow_ms() -> u64 {
     static MS: OnceLock<u64> = OnceLock::new();
     *MS.get_or_init(|| std::env::var("LEONIDA_GPU_TIMING_SLOW_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(50))
+}
+
+/// Whether `ID3D12GraphicsCommandList::SetPipelineState` calls are serialized
+/// against each other and against pipeline creation/library calls
+/// (`LEONIDA_SERIAL_SET_PIPELINE`, on unless `"0"`).
+fn serial_set_pipeline_enabled(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+fn serial_set_pipeline_on() -> bool {
+    static SERIAL: OnceLock<bool> = OnceLock::new();
+    *SERIAL.get_or_init(|| {
+        let env = std::env::var("LEONIDA_SERIAL_SET_PIPELINE").ok();
+        let on = serial_set_pipeline_enabled(env.as_deref());
+        tracing::info!(serial = on, "host SetPipelineState serialization (LEONIDA_SERIAL_SET_PIPELINE)");
+        on
+    })
+}
+
+struct PipelineLockState {
+    readers: usize,
+    writer: bool,
+    pending_writers: usize,
+}
+
+/// Writer-preferring read/write gate: multiple pipeline create/library readers
+/// proceed in parallel when idle, while any waiting `SetPipelineState` blocks
+/// newly arriving readers so rendering threads do not starve behind background
+/// shader compilations.
+struct PipelineLock {
+    state: Mutex<PipelineLockState>,
+    cvar: std::sync::Condvar,
+}
+
+impl PipelineLock {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(PipelineLockState {
+                readers: 0,
+                writer: false,
+                pending_writers: 0,
+            }),
+            cvar: std::sync::Condvar::new(),
+        }
+    }
+
+    fn read<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Guard<'a>(&'a PipelineLock);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.readers -= 1;
+                if s.readers == 0 {
+                    self.0.cvar.notify_all();
+                }
+            }
+        }
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while s.writer || s.pending_writers > 0 {
+                s = self.cvar.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            s.readers += 1;
+        }
+        let _guard = Guard(self);
+        f()
+    }
+
+    fn write<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct PendingGuard<'a>(&'a PipelineLock, bool);
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                    s.pending_writers -= 1;
+                    self.0.cvar.notify_all();
+                }
+            }
+        }
+        struct WriteGuard<'a>(&'a PipelineLock);
+        impl Drop for WriteGuard<'_> {
+            fn drop(&mut self) {
+                let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.writer = false;
+                self.0.cvar.notify_all();
+            }
+        }
+        let mut pending = PendingGuard(self, false);
+        {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.pending_writers += 1;
+            pending.1 = true;
+            while s.writer || s.readers > 0 {
+                s = self.cvar.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            s.pending_writers -= 1;
+            pending.1 = false;
+            s.writer = true;
+        }
+        let _guard = WriteGuard(self);
+        f()
+    }
+}
+
+static PIPELINE_LOCK: PipelineLock = PipelineLock::new();
+
+fn call_set_pipeline_state<R, F: FnOnce() -> R>(serial: bool, f: F) -> R {
+    if serial { PIPELINE_LOCK.write(f) } else { f() }
+}
+
+fn call_pipeline_create<R, F: FnOnce() -> R>(serial: bool, f: F) -> R {
+    if serial { PIPELINE_LOCK.read(f) } else { f() }
+}
+
+/// Runs `f` under the exclusive pipeline-state lock when
+/// `LEONIDA_SERIAL_SET_PIPELINE` is enabled (the default), serializing
+/// `SetPipelineState` callers and external passes (`dlss::record`,
+/// `fsr::before_present`, `fsr::generate`) against each other and against
+/// pipeline creation/library calls.
+pub(crate) fn with_pipeline_state_lock<R>(f: impl FnOnce() -> R) -> R {
+    call_set_pipeline_state(serial_set_pipeline_on(), f)
+}
+
+/// Runs `f` under the shared pipeline-creation lock when
+/// `LEONIDA_SERIAL_SET_PIPELINE` is enabled (the default), allowing parallel
+/// `Create*PipelineState` / `Load*Pipeline` / `StorePipeline` / `ffxCreateContext`
+/// work while keeping `SetPipelineState` disjoint.
+pub(crate) fn with_pipeline_create_lock<R>(f: impl FnOnce() -> R) -> R {
+    call_pipeline_create(serial_set_pipeline_on(), f)
+}
+
+/// Calls `ID3D12GraphicsCommandList::SetPipelineState` under [`PIPELINE_LOCK`]
+/// when `LEONIDA_SERIAL_SET_PIPELINE` is enabled (the default) to avoid a
+/// concurrent driver heap corruption (`0xC0000374` in `nvwgf2umx.dll`) when
+/// `SetPipelineState` races with other `SetPipelineState` calls or concurrent
+/// `Create*PipelineState` / `Load*Pipeline` / `StorePipeline` work.
+///
+/// # Safety
+/// `list` must be an open host command list and `pso` a live pipeline object.
+pub(crate) unsafe fn set_pipeline_state(
+    list: &ID3D12GraphicsCommandList,
+    pso: &ID3D12PipelineState,
+) {
+    call_set_pipeline_state(serial_set_pipeline_on(), || {
+        // SAFETY: forwarded from caller preconditions; lock serializes entry.
+        unsafe { list.SetPipelineState(pso) };
+    });
 }
 
 /// Names a host object for the device-removed report, which names the
@@ -3672,7 +3977,7 @@ unsafe fn record_compare_passes(
             },
         }]);
         list.SetComputeRootSignature(root);
-        list.SetPipelineState(pso);
+        set_pipeline_state(list, pso);
         list.SetComputeRootUnorderedAccessView(3, differs);
         for pass in passes {
             list.SetComputeRootShaderResourceView(1, pass.buffer);
@@ -6600,13 +6905,15 @@ impl Host {
         unsafe {
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
-            let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                },
-                ..Default::default()
+            let pso: ID3D12PipelineState = with_pipeline_create_lock(|| {
+                self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })
             })?;
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
@@ -6760,7 +7067,7 @@ impl Host {
                         list.ResourceBarrier(&sent);
                     }
                     list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
+                    set_pipeline_state(list, &work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {

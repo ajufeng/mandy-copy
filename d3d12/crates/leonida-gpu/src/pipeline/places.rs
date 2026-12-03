@@ -603,8 +603,9 @@ impl Places {
             }) {
                 Some(pso) => {
                     // SAFETY: as above.
-                    let made: ID3D12PipelineState =
-                        unsafe { device.CreateComputePipelineState(&desc(now)) }?;
+                    let made: ID3D12PipelineState = crate::host::with_pipeline_create_lock(|| unsafe {
+                        device.CreateComputePipelineState(&desc(now))
+                    })?;
                     runs.push(Run {
                         root: root.clone(),
                         pso: made,
@@ -619,8 +620,9 @@ impl Places {
                 }
                 None => {
                     // SAFETY: as above.
-                    let pso: ID3D12PipelineState =
-                        unsafe { device.CreateComputePipelineState(&desc(stored)) }?;
+                    let pso: ID3D12PipelineState = crate::host::with_pipeline_create_lock(|| unsafe {
+                        device.CreateComputePipelineState(&desc(stored))
+                    })?;
                     new.push((name, pso));
                 }
             }
@@ -1056,7 +1058,7 @@ impl Probe {
                     self.views.GetGPUDescriptorHandleForHeapStart(),
                 );
                 list.SetComputeRootUnorderedAccessView(2, wrote.GetGPUVirtualAddress());
-                list.SetPipelineState(&run.pso);
+                crate::host::set_pipeline_state(&list, &run.pso);
                 list.Dispatch(1, 1, 1);
             }
             list.ResourceBarrier(&[crate::host::transition(

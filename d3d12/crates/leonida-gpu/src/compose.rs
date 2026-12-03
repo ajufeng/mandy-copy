@@ -167,7 +167,7 @@ impl Composer {
             desc.RTVFormats[0] = format;
             desc.BlendState.RenderTarget[0].RenderTargetWriteMask =
                 D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-            let pso = device.CreateGraphicsPipelineState(&desc)?;
+            let pso = crate::host::with_pipeline_create_lock(|| device.CreateGraphicsPipelineState(&desc))?;
             Ok(Composer {
                 root,
                 pso,
@@ -233,7 +233,7 @@ impl Composer {
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
-            list.SetPipelineState(&self.pso);
+            crate::host::set_pipeline_state(list, &self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,

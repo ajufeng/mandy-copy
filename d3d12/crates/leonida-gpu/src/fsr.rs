@@ -492,7 +492,9 @@ pub(crate) fn swap_chain(
     create.header.next = (&raw mut version).cast();
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
-    let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+    let code = crate::host::with_pipeline_create_lock(|| unsafe {
+        (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null())
+    });
     if code != OK || made.is_null() {
         tracing::warn!(code, "FSR 3 frame generation: FidelityFX did not make the swap chain; made as before, generation off");
         return None;
@@ -574,7 +576,7 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
     let Some(ffx) = FFX.get() else { return 1 };
     // SAFETY: `user` is the boxed frame generation context the configuration named; `params` the swap chain's
     // dispatch description.
-    unsafe { (ffx.dispatch)(user.cast(), params) }
+    crate::host::with_pipeline_state_lock(|| unsafe { (ffx.dispatch)(user.cast(), params) })
 }
 
 /// Into `list` (the presenter's last list before `Present`, on the swap chain's queue): with a fresh upscale, the
@@ -683,7 +685,9 @@ pub(crate) fn before_present(
             camera_forward: [0.0, 0.0, 1.0],
         };
         // SAFETY: our context and a filled description of live textures in the states they are in when `list` runs.
-        let code = unsafe { (ffx.dispatch)(&mut **context, (&raw mut prepare).cast()) };
+        let code = crate::host::with_pipeline_state_lock(|| unsafe {
+            (ffx.dispatch)(&mut **context, (&raw mut prepare).cast())
+        });
         if code == OK {
             prepared = true;
             once!(
@@ -783,7 +787,9 @@ fn create_context(
     create.header.next = (&raw mut version).cast();
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
-    let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+    let code = crate::host::with_pipeline_create_lock(|| unsafe {
+        (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null())
+    });
     if code != OK || context.is_null() {
         tracing::warn!(code, display = ?size, max_render = ?render, format = format.0, "FSR 3 frame generation: its context was not made; presents stay plain");
         return None;

@@ -803,17 +803,19 @@ impl Rig {
             let code = code.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
-            let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                ..Default::default()
+            let pso = crate::host::with_pipeline_create_lock(|| {
+                self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                    ..Default::default()
+                })
             })?;
             (root, pso)
         };
         // SAFETY: an open list of ours; the view names a live buffer.
         self.run(|list| unsafe {
             list.SetComputeRootSignature(&root);
-            list.SetPipelineState(&pso);
+            crate::host::set_pipeline_state(list, &pso);
             list.SetComputeRootUnorderedAccessView(0, gpu);
             list.Dispatch(1, 1, 1);
         })
