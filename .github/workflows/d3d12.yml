@@ -18,12 +18,11 @@ on:
       # leonida-lua's tests read mods/example_lua.
       - "mods/**"
       - ".github/workflows/d3d12.yml"
+  # Pull requests and merge-queue groups run on every change, so the check always reports and can be required; the
+  # `scope` job below skips the Windows build when neither d3d12/, mods/ nor this file changed. Until 2026-12-03 the
+  # queue never ran this workflow (no merge_group trigger), and main failed it on five pushes in a row on 2026-12-02.
   pull_request:
-    paths:
-      - "d3d12/**"
-      # leonida-lua's tests read mods/example_lua.
-      - "mods/**"
-      - ".github/workflows/d3d12.yml"
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -35,8 +34,43 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      touched: ${{ steps.paths.outputs.touched }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check whether the D3D12 runtime changed
+        id: paths
+        shell: bash
+        env:
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          # A pull_request checkout is the test merge, whose first parent is the base; a merge-queue group is a chain
+          # of merges on top of merge_group.base_sha. Any doubt (missing history, a failed diff) runs the build.
+          touched=true
+          base="${GROUP_BASE:-${GITHUB_SHA}^1}"
+          if [ -n "${GROUP_BASE}" ]; then
+            git fetch --no-tags --depth=1 origin "${GROUP_BASE}" || base=""
+          fi
+          if [ -n "$base" ] && files=$(git diff --name-only --no-renames "$base" "$GITHUB_SHA" --); then
+            # A here-string, not a pipe: under pipefail an early match could kill the writer and skip the build.
+            if ! grep -qE '^(d3d12/|mods/|\.github/workflows/d3d12\.yml$)' <<<"$files"; then
+              touched=false
+            fi
+          fi
+          echo "touched=$touched" | tee -a "$GITHUB_OUTPUT"
+
   d3d12:
     name: d3d12 (windows-latest)
+    needs: scope
+    # Push and manual runs skip `scope` and always build; a skipped or failed `scope` also builds.
+    if: ${{ !cancelled() && needs.scope.outputs.touched != 'false' }}
     # The crates are Windows-only today (leonida-gpu does not build on macOS); Linux follows #2577 if it lands.
     runs-on: windows-latest
     timeout-minutes: 70

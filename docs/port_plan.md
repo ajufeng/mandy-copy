@@ -1,5 +1,8 @@
 # Port plan: what to take from VIctory into Leonida, in order
 
+> **Historical.** This page describes the earlier Vulkan base (`runtime/`, `gta6rt`) and the `victory/` subtree,
+> which no longer exists. The playable runtime is now `d3d12/`: start from [d3d12/README.md](../d3d12/README.md).
+
 Leonida's runtime is the base; VIctory (`victory/`) is the reference that has
 run the title. This plan lists what the title needs that Leonida's runtime does
 not do yet, in the order the title hits it, and where each fix lands.
