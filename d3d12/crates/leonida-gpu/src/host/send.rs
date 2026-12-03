@@ -22,6 +22,8 @@
 use super::*;
 use crate::shadow::Shadow;
 
+mod regions;
+
 pub(super) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_SEND_OWN").is_none_or(|v| v != "0"))
@@ -375,12 +377,30 @@ impl Own {
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
         let (mut first, mut last) = (Vec::new(), Vec::new());
+        // This prelude starts its own ExecuteCommandLists. The diagnostic
+        // readbacks are the only earlier accesses to its destination buffers.
+        let batched = !upcheck::on()
+            && regions::enabled(host)
+            && unsafe {
+                regions::record(
+                    list,
+                    &self.memory.buffer,
+                    dirty.iter().zip(&self.copies).map(|((shadow, _), copy)| (&shadow.buffer, copy.runs.as_slice())),
+                )
+            };
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
-            for &(a, from, n) in &copy.runs {
+            let legacy = regions::legacy_runs(&copy.runs, batched);
+            for &(a, from, n) in legacy {
                 // SAFETY: the caller's; live buffers, ranges inside them.
+                // The enhanced barrier completed any preceding native copy.
                 unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
             }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
+            let mut state = if !legacy.is_empty() || looked(shadow) {
+                Some(dest)
+            } else {
+                // Only a native head was written; its flush returned it to COMMON.
+                (!copy.runs.is_empty()).then_some(D3D12_RESOURCE_STATE_COMMON)
+            };
             if copy.pairs.1 > 0 {
                 if let Some(was) = state {
                     first.push(transition(&shadow.buffer, was, write));
