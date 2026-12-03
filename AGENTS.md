@@ -35,8 +35,8 @@ Follow the clean-room rules in [CONTRIBUTING.md](CONTRIBUTING.md) (no game data,
 workarounds, nothing online), plus these agent-specific rules:
 
 - **Never push directly to `main`.** Always create a separate branch and open a pull request so every change goes
-  through CI and review (agents may open, change, merge, and close pull requests on separate branches, but never push
-  directly to `main`).
+  through CI and review (agents may open, change, merge, and close pull requests on separate branches, but never merge their own
+  pull request (see CONTRIBUTING.md) and never push directly to `main`).
 - **Verify clean-room before every commit:** run `python -I scripts/check_no_game_data.py` (or pass explicit paths) —
   it inspects file header bytes and catches renamed files that CI's extension check misses. A test needing a shader
   builds its input by hand or reads from the user's work folder.
@@ -116,7 +116,7 @@ from `d3d12/`:
 
 ```powershell
 cargo build --workspace --all-targets --locked
-cargo test --workspace --exclude xtask --locked -- --skip depth_bounds_pipeline_loads_and_filters_draws
+cargo test --workspace --exclude xtask --locked
 cargo test -p leonida-gpu --features diagnostics --test replay --locked
 ```
 

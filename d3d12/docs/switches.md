@@ -1,12 +1,13 @@
 # The D3D12 runtime's `LEONIDA_*` variables
 
 Made by `python -I tools/d3d12_switches.py --out d3d12/docs/switches.md` from the sources of `d3d12/`; do not
-edit it by hand. No CI job keeps it up to date: run the command again, or `--check`, when you need it current.
+edit it by hand. CI fails when it is stale (`tests/test_d3d12_switches.py` runs `--check`): run the command again after adding or removing a switch.
 It says which names exist and what the code's own comments say of them. It is **not** a list of recommended
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-684 names; 644 have a sentence of a comment below, the others no comment or only a bare list.
+No total is given here, nor a count per section: a count changes with every addition, and a line that
+every pull request changes is a merge conflict for all the others. One name, one line.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -729,6 +730,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_NAN_SCRUB_STORE_INF` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | ...e scrub (`LEONIDA_NAN_SCRUB`) still makes NaN 0 there (on; `LEONIDA_NAN_SCRUB_STORE_INF=0`: as the colours, held at 65504 with its sign or 0 by [`nan_scrub_holds_infinity`], as before).... |
 | `LEONIDA_NULL_VIEW_SIZE` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | ...nd one level, as the console's empty descriptor reads (on; `LEONIDA_NULL_VIEW_SIZE=0`: the host's zeros less one, as before).... |
 | `LEONIDA_SCALAR_MINMAX_SCC` | see the code |  |  |  | `leonida-shader/emit/lower.rs` | `LEONIDA_SCALAR_MINMAX_SCC=0` restores the old lowering. |
+| `LEONIDA_SEPARATE_SIZE_HANDLES` | see the code |  |  |  | `leonida-shader/emit/lower.rs` |  |
 | `LEONIDA_SHADER_LOOP_LIMIT` | see the code |  |  |  | `leonida-shader/emit/mod.rs` | With the `diagnostics` feature, `LEONIDA_SHADER_LOOP_LIMIT` (decimal or `0x` hex, at least 1) sets it instead. |
 | `LEONIDA_SHADER_OPT` | see the code |  |  | yes | `leonida-shader/emit/bitcode/opt.rs` +2 | `LEONIDA_SHADER_OPT`: - unset: every pass but the wide loads (447). - `0`: none (the module as the lowering made it). - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants and identities, 4 one instruc... |
 | `LEONIDA_SHADER_SOURCE_HASH` | see the code |  |  |  | `leonida-shader/emit/mod.rs` +1 |  |
@@ -748,8 +750,54 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
 ## Only in tests
 
-Read by test code alone, or made up by it: `LEONIDA_A`, `LEONIDA_B`, `LEONIDA_BCPACK_CASES`, `LEONIDA_BCPACK_TABLES`, `LEONIDA_BENCH_CS`, `LEONIDA_BENCH_EXPECT_HEAP_SWEEP`, `LEONIDA_BENCH_FILE`, `LEONIDA_BENCH_HOLES`, `LEONIDA_BENCH_N`, `LEONIDA_BENCH_S`, `LEONIDA_BENCH_THREADS`, `LEONIDA_BENCH_WARP`, `LEONIDA_BLOCK_WAY`, `LEONIDA_CONSOLE_DXC`, `LEONIDA_DIFF_ONLY`, `LEONIDA_EXIT_CHILD`, `LEONIDA_HOST_LOCK_CHILD`, `LEONIDA_KNOWN_SHADERS`, `LEONIDA_LONG`, `LEONIDA_MENU_PREVIEW`, `LEONIDA_NONE_SUCH`, `LEONIDA_PC_DXC`, `LEONIDA_PLACES_DIR`, `LEONIDA_PLACES_RUN`, `LEONIDA_PROBE`, `LEONIDA_PROBE_STREAMLINE`, `LEONIDA_REF_PS`, `LEONIDA_REF_VS`, `LEONIDA_SAVE_CHILD`, `LEONIDA_SAVE_OP`, `LEONIDA_SAVE_STOP`, `LEONIDA_TEST_D3D_DEBUG`, `LEONIDA_TEST_FOLDER`, `LEONIDA_TEST_KEYS`, `LEONIDA_TEST_ROUNDS`, `LEONIDA_TILES_TEST_CARD`, `LEONIDA_TRAP_LOG`, `LEONIDA_XMA_REFERENCE`, `LEONIDA_XMA_STREAMS`.
+Read by test code alone, or made up by it, one per line:
+
+- `LEONIDA_A`
+- `LEONIDA_B`
+- `LEONIDA_BCPACK_CASES`
+- `LEONIDA_BCPACK_TABLES`
+- `LEONIDA_BENCH_CS`
+- `LEONIDA_BENCH_EXPECT_HEAP_SWEEP`
+- `LEONIDA_BENCH_FILE`
+- `LEONIDA_BENCH_HOLES`
+- `LEONIDA_BENCH_N`
+- `LEONIDA_BENCH_S`
+- `LEONIDA_BENCH_THREADS`
+- `LEONIDA_BENCH_WARP`
+- `LEONIDA_BLOCK_WAY`
+- `LEONIDA_CONSOLE_DXC`
+- `LEONIDA_DIFF_ONLY`
+- `LEONIDA_EXIT_CHILD`
+- `LEONIDA_HOST_LOCK_CHILD`
+- `LEONIDA_KNOWN_SHADERS`
+- `LEONIDA_LONG`
+- `LEONIDA_MENU_PREVIEW`
+- `LEONIDA_NONE_SUCH`
+- `LEONIDA_PC_DXC`
+- `LEONIDA_PLACES_DIR`
+- `LEONIDA_PLACES_RUN`
+- `LEONIDA_PROBE`
+- `LEONIDA_PROBE_STREAMLINE`
+- `LEONIDA_REF_PS`
+- `LEONIDA_REF_VS`
+- `LEONIDA_SAVE_CHILD`
+- `LEONIDA_SAVE_OP`
+- `LEONIDA_SAVE_STOP`
+- `LEONIDA_TEST_D3D_DEBUG`
+- `LEONIDA_TEST_FOLDER`
+- `LEONIDA_TEST_KEYS`
+- `LEONIDA_TEST_ROUNDS`
+- `LEONIDA_TILES_TEST_CARD`
+- `LEONIDA_TRAP_LOG`
+- `LEONIDA_XMA_REFERENCE`
+- `LEONIDA_XMA_STREAMS`
 
 ## Only in comments
 
-Named in a comment of `d3d12/` and read nowhere by that name: `LEONIDA_BVH_SIZE_ANSWER`, `LEONIDA_PLAYER_PROBE_MAX`, `LEONIDA_READ_WATCH`, `LEONIDA_REFRESH_NEXT`, `LEONIDA_SOFT_VIEWS`.
+Named in a comment of `d3d12/` and read nowhere by that name, one per line:
+
+- `LEONIDA_BVH_SIZE_ANSWER`
+- `LEONIDA_PLAYER_PROBE_MAX`
+- `LEONIDA_READ_WATCH`
+- `LEONIDA_REFRESH_NEXT`
+- `LEONIDA_SOFT_VIEWS`

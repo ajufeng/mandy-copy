@@ -399,5 +399,9 @@
   "AMD's FSR 3 files are not here yet: PLAY downloads them first (about 29 MB).": "Os arquivos FSR 3 da AMD ainda não estão aqui: o PLAY os baixa primeiro (cerca de 29 MB).",
   "AMD's FSR 3 files are not here, so FSR 3 stays off: Tools > Fetch AMD FidelityFX files.": "Os arquivos FSR 3 da AMD não estão aqui, então o FSR 3 fica desligado: Ferramentas > Obter os arquivos AMD FidelityFX.",
   "{path} is a drive's root.": "{path} é a raiz de uma unidade.",
-  "{path} holds or is inside {folder}: it is not deleted. Clear it by hand if you are sure.": "{path} contém {folder} ou está dentro dele: não é apagado. Limpe-o à mão se tiver certeza."
+  "{path} holds or is inside {folder}: it is not deleted. Clear it by hand if you are sure.": "{path} contém {folder} ou está dentro dele: não é apagado. Limpe-o à mão se tiver certeza.",
+  "Copy info for a bug report": "Copiar infos para um relatório de bug",
+  "Copied: paste it in Discord or in a GitHub issue": "Copiado: cole no Discord ou numa issue do GitHub",
+  "Reading the newest log ...": "Lendo o log mais recente ...",
+  "Version, card, settings and the last errors of the newest log, to paste in a report": "Versão, placa, configurações e últimos erros do log mais recente, para colar num relatório"
 }

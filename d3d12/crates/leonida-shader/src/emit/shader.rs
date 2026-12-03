@@ -446,6 +446,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Dedicated size-query handles counted before dead-code removal.
+    #[cfg(test)]
+    pub size_query_handles: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -508,6 +511,8 @@ impl Shader {
             root_tlas: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            #[cfg(test)]
+            size_query_handles: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -855,19 +860,19 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        self.heap_handle_at(block, index, sampler, nonuniform, props, false)
+        self.heap_handle_at(block, (index, false), sampler, nonuniform, props, false)
     }
 
-    /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
-    /// ([`raw_views`]).
+    /// [`Shader::heap_handle`]; `bounded` means the index is already inside the host's heap
+    /// ([`raw_views`]). `separate` protects a buffer size query from handle reuse.
     pub fn heap_handle_at(
         &mut self,
         block: usize,
-        index: V,
+        (index, bounded): (V, bool),
         sampler: bool,
         nonuniform: bool,
         props: (u32, u32),
-        bounded: bool,
+        separate: bool,
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
@@ -899,6 +904,10 @@ impl Shader {
             flags::RESOURCE_HEAP
         };
         self.nonuniform_handles += u32::from(nonuniform);
+        #[cfg(test)]
+        {
+            self.size_query_handles += u32::from(separate);
+        }
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
@@ -908,6 +917,9 @@ impl Shader {
             218,
             &[index, s, n],
         );
+        if separate {
+            self.m.tag(h, super::bitcode::Tag::SizeHandle);
+        }
         self.annotate(block, h, props.0, props.1)
     }
 

@@ -149,6 +149,18 @@ class PageTest(unittest.TestCase):
         found = ds.collect({GPU + "a.rs": SOURCE})
         self.assertEqual(ds.difference(found, ds.page(found)), ([], []))
 
+    def test_an_added_name_changes_only_its_own_line(self):
+        # ORG-SWITCHES-NO-CONFLICT: no total, no count per section, so that two pull requests which each add a
+        # switch do not both rewrite the same line of the page.
+        base = {GPU + "a.rs": 'v("LEONIDA_ONE")\nv("LEONIDA_TWO")'}
+        more = dict(base, **{GPU + "b.rs": 'v("LEONIDA_ONE_AND_A_HALF")'})
+        before, after = ds.page(ds.collect(base)).splitlines(), ds.page(ds.collect(more)).splitlines()
+        self.assertEqual([line for line in before if line not in after], [])
+        added = [line for line in after if line not in before]
+        self.assertEqual(len(added), 1, added)
+        self.assertIn("LEONIDA_ONE_AND_A_HALF", added[0])
+        self.assertFalse([line for line in after if re.search(r"\b\d+ names\b", line)])
+
     def test_a_name_added_or_gone_is_told(self):
         text = ds.page(ds.collect({GPU + "a.rs": 'v("LEONIDA_GONE")\nv("LEONIDA_KEPT")'}))
         now = ds.collect({GPU + "a.rs": 'v("LEONIDA_KEPT")\nv("LEONIDA_NEW")'})
