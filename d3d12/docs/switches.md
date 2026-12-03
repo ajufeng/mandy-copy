@@ -140,7 +140,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_AMBIENT_SHADE` | see the code |  |  |  | `leonida-gpu/ambient.rs` | `LEONIDA_AMBIENT_SHADE=&lt;strength&gt;,&lt;radius in metres&gt;` sets the creases. |
 | `LEONIDA_AMBIENT_TRUE_DEPTH` | see the code |  |  |  | `leonida-gpu/ambient.rs` +1 | Whether the resolve's depth is looked for at [`TRUE_DEPTH`] first (`LEONIDA_AMBIENT_TRUE_DEPTH=1`; off by default: [`DEPTH`] alone, as before). |
 | `LEONIDA_ASK_EARLY` | see the code |  |  |  | `leonida-gpu/watch.rs` | Whether a thread asks, between a submission's askings, about the memory they found written (`LEONIDA_ASK_EARLY=&lt;ms&gt;` between its rounds; off unless given: in run cpu-2 the submissions' own askings were none the cheaper f... |
-| `LEONIDA_ASK_GAP_KB` | see the code | yes |  |  | `leonida-gpu/watch.rs` | ...ritten pages costs 30-70 microseconds whatever the range). `LEONIDA_ASK_GAP_KB=&lt;KiB&gt;`, 8192 by default.... |
+| `LEONIDA_ASK_GAP_KB` | see the code | yes |  |  | `leonida-gpu/watch.rs` | ...ail of 2026-12-02, `ASKS[11]` 2.6-3.0 ms for 243 askings). `LEONIDA_ASK_GAP_KB=&lt;KiB&gt;`, 8192 by default.... |
 | `LEONIDA_ASK_GAP_KB_AB` | see the code |  |  | yes | `leonida-gpu/watch.rs` | Named in `LEONIDA_AB`, the gap asked for against `LEONIDA_ASK_GAP_KB_AB` (256 when not set). |
 | `LEONIDA_ASK_ONCE` | see the code |  |  |  | `leonida-gpu/host.rs` +1 | Whether a submission asks the kernel once, before its first refresh, about every range its lists refresh (`LEONIDA_ASK_ONCE=1`; off by default). |
 | `LEONIDA_ASK_RANGES` | on, `0` turns it off | yes |  |  | `leonida-gpu/watch.rs` | Whether an asking for a submission holds the page ranges it asks the kernel about and no others (`LEONIDA_ASK_RANGES=0`: all of memory, as before). [`ask_ahead`] and [`ask_rest`] held everything ([`Asking::hold_all`]) wh... |
@@ -429,6 +429,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PLACED_TITLE` | see the code | yes | yes |  | `leonida-gpu/host.rs` +1 | ...ad its destination on the CPU do not wait for the flights (`LEONIDA_PLACED_TITLE=1`; off by default).... |
 | `LEONIDA_PLACED_TWINS` | see the code |  |  |  | `leonida-gpu/resource.rs` | ...ee's search on most calls besides (with this on, only with `LEONIDA_PLACED_TWINS=1`).... |
 | `LEONIDA_PLACED_UNDECLARED` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | `LEONIDA_PLACED_UNDECLARED=0`: asked of every destination, as before. |
+| `LEONIDA_PLACEHOLDER_HOOK` | see the code |  |  |  | `leonida-gpu/watch.rs` | `LEONIDA_PLACEHOLDER_HOOK=0` turns the hook's word off entirely — this read seat is the one place that covers every set site — so a counters A/B can convict this lever's own numbers against the same exe (measured 2026-12... |
 | `LEONIDA_PLACE_TAKEN` | see the code |  |  |  | `leonida-gpu/memory.rs` | Whether a page given its place at a submission ([`Memory::place`]) remembers the write-watch asking it was taken at (on; `LEONIDA_PLACE_TAKEN=0`: it counts as never taken, as before). |
 | `LEONIDA_POOL_GROW_UNLOCKED` | see the code |  |  |  | `leonida-gpu/pool.rs` | Whether a new block is made with its pool's lock released (`LEONIDA_POOL_GROW_UNLOCKED`, on; `0`: under it, as before). |
 | `LEONIDA_POP_ALL` | see the code |  |  |  | `leonida-gpu/popwatch.rs` | `LEONIDA_POP_FOLDER=&lt;folder&gt;`: the three pictures around a frame with blips (at most 200 times) are saved there, 640 wide; with `LEONIDA_POP_ALL=1` every frame's is. |
@@ -800,3 +801,4 @@ Named in a comment of `d3d12/` and read nowhere by that name, one per line:
 - `LEONIDA_READ_WATCH`
 - `LEONIDA_REFRESH_NEXT`
 - `LEONIDA_SOFT_VIEWS`
+- `LEONIDA_WATCH_BACKOFF`
