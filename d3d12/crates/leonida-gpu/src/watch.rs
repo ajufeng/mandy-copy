@@ -2263,7 +2263,7 @@ fn published(start: usize, end: usize) -> bool {
 /// nanoseconds of changing protections (all threads); questions to Windows
 /// about holes; kernel askings refused; nanoseconds in kernel askings; the
 /// 4 KiB pages they found written; and the `VirtualQuery` callers pinned by
-/// name (the D0 storm attribution of 2026-12-01): [`is_view`], [`uncommitted_end`],
+/// name (the refresh-storm attribution of 2026-12-01): [`is_view`], [`uncommitted_end`],
 /// [`readable_view`], [`allocation_end`], [`rearm_guard`] and
 /// [`writable_region`], and in `inplace` the range [`kind_of`] and
 /// [`private_whole`] asks; and how many askings of cold copies the backoff
@@ -2273,12 +2273,12 @@ fn published(start: usize, end: usize) -> bool {
 /// [`protect_here`], one call for a whole run, plus its fallback: one call a
 /// block whenever the run's call fails), so since 2026-12-02 each site also books
 /// its own kind: the alias protections and their ns, the run protections, and
-/// how many runs fell back (R-P1a, the 2026-12-02 census: what of the census is
+/// how many runs fell back (the 2026-12-02 census: what of the census is
 /// the fan-out and what the fallback, and what of it is neither). The hole
 /// questions further split by SITE - the guards' `unsure` walk and
 /// `protect_here`'s fallback book a site counter and the walk's own
-/// `VirtualQuery` ns, while `hole_questions` stays their sum (R-N0,
-/// measured 2026-12-02: which of the two pays the tail's ~13 k questions a frame).
+/// `VirtualQuery` ns, while `hole_questions` stays their sum
+/// (measured 2026-12-02: which of the two pays the tail's ~13 k questions a frame).
 #[cfg(feature = "diagnostics")]
 static ASKS: [std::sync::atomic::AtomicU64; 31] = [const { std::sync::atomic::AtomicU64::new(0) }; 31];
 /// What of [`ASKS`] the frame line took.
@@ -3126,7 +3126,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             uncommitted_until = uncommitted_end(block);
             #[cfg(feature = "diagnostics")]
             {
-                // R-N0 (measured 2026-12-02): which site asks, and what the walk
+                // Measured 2026-12-02: which site asks, and what the walk
                 // itself costs - the question's own `VirtualQuery` time was
                 // booked nowhere. `hole_questions` stays the sum.
                 tally(9, 1);
@@ -3434,7 +3434,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
     #[cfg(feature = "diagnostics")]
     {
-        // R-P1a: this site's own kind, a protection of one other view of a
+        // Booked as this site's own kind, a protection of one other view of a
         // page (the alias fan-out), so the frame line can say what of the
         // commingled totals it is. The call and its time are booked whatever
         // came of it; the block only where it really went read-only (the 2026-12-02 census:
@@ -3507,7 +3507,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         note(g, from, to);
         return;
     }
-    // The run's one protection did not do it: it goes block by block. R-P1a:
+    // The run's one protection did not do it: it goes block by block. The fallback tally is
     // booked, so the frame line says how often the batched way fails (the
     // 2026-12-02 census: the per-block calls behind the census).
     #[cfg(feature = "diagnostics")]
@@ -3526,7 +3526,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             uncommitted_until = uncommitted_end(block);
             #[cfg(feature = "diagnostics")]
             {
-                // R-N0: this site is `protect_here`'s fallback walk (measured 2026-12-02).
+                // This site is `protect_here`'s fallback walk (measured 2026-12-02).
                 tally(9, 1);
                 tally(27, 1);
                 tally(29, started.elapsed().as_nanos() as u64);
@@ -5159,8 +5159,8 @@ mod tests {
             "the first refresh: one question about the range, one about each hole"
         );
         let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
-        println!("R-N0 split, first refresh: {walk} by the guards' walk, {fall} by the protection fallback");
-        assert_eq!((walk, fall), (0, 2), "R-N0: a range the guards do not know yet must be asked about by the protection fallback");
+        println!("split, first refresh: {walk} by the guards' walk, {fall} by the protection fallback");
+        assert_eq!((walk, fall), (0, 2), "a range the guards do not know yet must be asked about by the protection fallback");
         // Nothing was written and asked again, so the next refreshes find the
         // six blocks of the views clean by their bits and ask Windows nothing
         // about them; the holes are not clean, and are asked about again —
@@ -5176,8 +5176,8 @@ mod tests {
                 if named == 1 { "named" } else { "unnamed" }
             );
             let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
-            println!("R-N0 ask budget: refresh {pass} split: {walk} walk, {fall} fallback");
-            assert_eq!((walk, fall), (again, 0), "R-N0: a known hole is re-asked by the guards' walk, never by the fallback");
+            println!("ask budget: refresh {pass} split: {walk} walk, {fall} fallback");
+            assert_eq!((walk, fall), (again, 0), "a known hole is re-asked by the guards' walk, never by the fallback");
         }
         // The runtime's word before memory goes (the guards forget it). The
         // views and the placeholder stay, as they do in the tests above: this
@@ -5318,7 +5318,7 @@ mod tests {
             "hook ask budget: the hook names the two holes, the kernel {} them, so a refresh asks about them once and never again",
             if named_kernel == 1 { "names" } else { "does not name" }
         );
-        // The first refresh still pays once per hole run (the site law of CA102:
+        // The first refresh still pays once per hole run (the site law:
         // a range's first touch is the fallback's), and seats the holes held.
         let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
         let (walk0, fall0, named0) = (asked(26), asked(27), asked(30));
@@ -5336,7 +5336,7 @@ mod tests {
         assert_eq!(
             (asked(26) - walk0, asked(27) - fall0),
             (0, 2),
-            "R-N4a: a range the guards do not know yet is asked about by the protection fallback"
+            "a range the guards do not know yet is asked about by the protection fallback"
         );
         assert_eq!(asked(30) - named0, 2, "the two hole blocks were seated by the hook's word");
         {
@@ -5361,7 +5361,7 @@ mod tests {
             assert_eq!(
                 (asked(26) - walk0, asked(27) - fall0),
                 (0, 0),
-                "R-N4a payoff: a hole named by the hook is asked about never again"
+                "a hole named by the hook is asked about never again"
             );
         }
         // The rotation: at most a hundredth of the held holes looked at, and
@@ -5569,7 +5569,7 @@ mod tests {
             if named_kernel == 1 { "names" } else { "does not name" }
         );
         // The first refresh pays once per hole run by the fallback — exactly
-        // the CA102 child's shape with no hook at all — and the fallback's
+        // the same shape with no hook at all — and the fallback's
         // placeholder check fails the same way the walk's now does, so
         // nothing is held and nothing is seated by the hook's word.
         let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
@@ -5623,7 +5623,7 @@ mod tests {
     }
 
     /// The killer fixture for the correctness axis the payoff
-    /// depends on (the falsifier's R-N4b, assumptions A1+A2): a hole the
+    /// depends on (assumptions A1+A2): a hole the
     /// hook's own word names is SILENT to the guards' walk — so between a
     /// fill nobody mentions and a stale copy of it stands only the rotation
     /// [`look_at_holes`]. Seeds [`a_hole_that_ordinary_memory_fills_without_a_word_is_caught_and_asked_about`]'s
@@ -5744,7 +5744,7 @@ mod tests {
             (1, 1, 1),
             "the two blocks of hole are one region: one question"
         );
-        assert_eq!((asked(26) - walk0, asked(27) - fall0), (0, 1), "R-N4b: an unknown range is the fallback's");
+        assert_eq!((asked(26) - walk0, asked(27) - fall0), (0, 1), "an unknown range is the fallback's");
         assert_eq!(asked(30) - named0, 2, "both blocks of the hook's run were seated held by the hook's word");
         {
             let g = guards();
@@ -5756,7 +5756,7 @@ mod tests {
         assert!(!PUBLISHED.any(b1, b2 + 1), "a hole held by the hook's word was published");
         // The fill, with NO word of the runtime's anywhere near it: the run
         // reserved and committed privately and bytes put in — the way the
-        // title's heap grows, and the shape the falsifier convicted (A1):
+        // title's heap grows, and the shape this pin convicts (A1):
         // if nothing ever looked again, the copy would keep the old bytes.
         // SAFETY: our own address space.
         unsafe {
@@ -5808,7 +5808,7 @@ mod tests {
             (2, 2, 2),
             "the filled run was not asked about again after the rotation"
         );
-        assert_eq!((asked(26) - walk0, asked(27) - fall0), (2, 0), "R-N4b: the fill is SEEN by the walk, not the fallback");
+        assert_eq!((asked(26) - walk0, asked(27) - fall0), (2, 0), "the fill is SEEN by the walk, not the fallback");
         {
             let g = guards();
             assert!(!g.absent.contains(b1) && !g.absent.contains(b2), "a filled hole still known absent");
@@ -5955,8 +5955,8 @@ mod tests {
             "the two blocks of hole are one region: one question"
         );
         let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
-        println!("R-N0 fill child, first refresh split: {walk} walk, {fall} fallback");
-        assert_eq!((walk, fall), (0, 1), "R-N0: the unknown range is asked about by the fallback");
+        println!("fill child, first refresh split: {walk} walk, {fall} fallback");
+        assert_eq!((walk, fall), (0, 1), "the unknown range is asked about by the fallback");
         // While it stays a hole, every refresh asks that ONE question again
         // (or none, if Windows named it `held`: the walker's job instead).
         for pass in 1..=2 {
@@ -5970,8 +5970,8 @@ mod tests {
                 if named == 1 { "named" } else { "unnamed" }
             );
             let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
-            println!("R-N0 fill child, refresh {pass} split: {walk} walk, {fall} fallback");
-            assert_eq!((walk, fall), (1 - named, 0), "R-N0: the known hole is re-asked by the walk, never the fallback");
+            println!("fill child, refresh {pass} split: {walk} walk, {fall} fallback");
+            assert_eq!((walk, fall), (1 - named, 0), "the known hole is re-asked by the walk, never the fallback");
         }
         // The heap's, now: the gap reserved and committed privately, exactly
         // as a growing heap fills free space between the title's views, and
@@ -6009,8 +6009,8 @@ mod tests {
         let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
         let (fills9, fills14) = (asked(9) - hole0, asked(14) - end0);
         let (fillsWalk, fillsFall) = (asked(26) - walk0, asked(27) - fall0);
-        println!("R-N0 fill child, at the fill split: {fillsWalk} walk, {fillsFall} fallback");
-        assert_eq!((fillsWalk, fillsFall), (2, 0), "R-N0: the fill is SEEN by the guards' walk, not by the fallback");
+        println!("fill child, at the fill split: {fillsWalk} walk, {fillsFall} fallback");
+        assert_eq!((fillsWalk, fillsFall), (2, 0), "the fill is SEEN by the guards' walk, not by the fallback");
         assert_eq!(written, [first + 1, first + 2], "the filled blocks were not reported written");
         // Two questions about the run (one per block, which is no longer one
         // uncommitted region) and a look at each block that came: is_view.
@@ -6043,7 +6043,7 @@ mod tests {
         // the pin child above, and the point was made with no word given.
     }
 
-    /// A V1-candidate measurement (R1 of the falsifier passes): a refresh
+    /// A measurement for any edge-merge candidate: a refresh
     /// asks Windows about a hole ONE question per REGION, not per block —
     /// the killer fixture above shows two blocks of one run cost one question.
     /// Whether the title's holes are runs or single blocks is therefore the
@@ -6083,9 +6083,9 @@ mod tests {
     /// by TWO into adjacent placeholders of one block each (the shape
     /// [`placeholder`] makes and #2391's census says the title walks: each
     /// unmapped slot its own region). If the second shape asks twice a
-    /// refresh, merging adjacent runs at the edges (the V1 candidate) has an
+    /// refresh, merging adjacent runs at the edges (the candidate patch) has an
     /// offline lever to pull; if Windows — or Wine — answers the two as one,
-    /// the offline rig cannot see V1 at all and only a counters census can.
+    /// that at all and only a counters census can.
     #[cfg(feature = "diagnostics")]
     #[test]
     #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself; run by name: cargo test -p leonida-gpu --features diagnostics -- --ignored how_a_hole_splits_into_the_regions_windows_sees"]
@@ -6165,8 +6165,8 @@ mod tests {
                 (1, regions, regions)
             );
             let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
-            println!("R-N0 R1 child, {regions}-region first refresh split: {walk} walk, {fall} fallback");
-            assert_eq!((walk, fall), (0, regions), "R-N0: the unknown range is asked about by the fallback");
+            println!("{regions}-region first refresh split: {walk} walk, {fall} fallback");
+            assert_eq!((walk, fall), (0, regions), "the unknown range is asked about by the fallback");
             p
         };
         // The one-shape range, whose numbers the killer fixture already pins.
@@ -6199,8 +6199,8 @@ mod tests {
                 assert_eq!(guard(p, p + 4 * BLOCK), Some(Vec::new()), "{pass} found work");
                 let asks = (asked(13) - range0, asked(9) - hole0, asked(14) - end0);
                 let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
-                println!("R-N0 R1 child, {pass} split: {walk} walk, {fall} fallback");
-                assert_eq!((walk, fall), (asks.1, 0), "R-N0: {pass} known holes are re-asked by the walk only");
+                println!("{pass} split: {walk} walk, {fall} fallback");
+                assert_eq!((walk, fall), (asks.1, 0), "{pass} known holes are re-asked by the walk only");
                 asks
             }
         );
@@ -6222,8 +6222,8 @@ mod tests {
         // as in the other two children, and the count was the point.
     }
 
-    /// The R2 measurement, the correctness killer any V1-shaped edge-merge patch
-    /// must survive (rig of the falsifier pass 2): the split gap of R1 — TWO
+    /// The second geometry measurement, the correctness killer any edge-merge
+    /// patch must survive: the split gap of the first measurement — TWO
     /// adjacent one-block placeholder regions — with ONE of the two filled by
     /// an ordinary commit and NO word of the runtime's. A patch that merges
     /// adjacent absent runs and asks only at an edge hides that fill: the
@@ -6256,7 +6256,8 @@ mod tests {
     }
 
     /// The child of [`a_hole_beside_a_filled_hole_is_asked_about_apart`]: the
-    /// R1 shape (views at blocks 0 and 3, blocks 1 and 2 as TWO adjacent
+    /// The first measurement's shape (views at blocks 0 and 3, blocks 1 and 2
+    /// as TWO adjacent
     /// placeholder regions, quiet asks (0,2,2)), then block 1 alone taken
     /// back by private committed memory with 0xA7 written into it, the
     /// runtime saying nothing. The next refresh reports block 1 written (and
@@ -6276,7 +6277,7 @@ mod tests {
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let asked = |what: usize| ASKS[what].load(Relaxed);
-        // SAFETY (all of it): address space of our own, laid the R1 child's way.
+        // SAFETY (all of it): address space of our own, laid the first test's way.
         let p = unsafe {
             let p = VirtualAlloc2(
                 GetCurrentProcess(),
@@ -6335,14 +6336,14 @@ mod tests {
             let written = guard(p, p + 4 * BLOCK);
             let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
             let asks = (asked(13) - range0, asked(9) - hole0, asked(14) - end0);
-            println!("R-N0 R2 child split: {walk} walk, {fall} fallback, asks {asks:?}");
+            println!("split: {walk} walk, {fall} fallback, asks {asks:?}");
             (written, asks, (walk, fall))
         };
-        // Two regions, asked apart: (1,2,2) then (0,2,2), as R1 measured.
+        // Two regions, asked apart: (1,2,2) then (0,2,2), as the first test measured.
         let (written, asks, sites) = refresh();
         assert_eq!(written, Some((first..last).collect::<Vec<_>>()), "the first report missed a block");
         assert_eq!(asks, (1, 2, 2), "the split gap is not asked about by region");
-        assert_eq!(sites, (0, 2), "R-N0: the unknown range is asked about by the fallback");
+        assert_eq!(sites, (0, 2), "the unknown range is asked about by the fallback");
         for pass in 1..=2 {
             let (written, asks, sites) = refresh();
             assert_eq!(written, Some(Vec::new()), "hole pass {pass} found work");
@@ -6351,7 +6352,7 @@ mod tests {
                 (0, 2 - 2 * named, 2 - 2 * named),
                 "hole pass {pass} not asked about by region"
             );
-            assert_eq!(sites, (2 - 2 * named, 0), "R-N0: known holes re-asked by the walk only");
+            assert_eq!(sites, (2 - 2 * named, 0), "known holes re-asked by the walk only");
         }
         // Block 1 becomes the heap's, with bytes, and the runtime says nothing.
         // SAFETY: our own placeholder, replaced by committed private memory.
@@ -6383,7 +6384,7 @@ mod tests {
         // written alone, and looked at as a possible view.
         let (written, asks, sites) = refresh();
         assert_eq!(written, Some(vec![first + 1]), "the fill inside a run of holes was hidden");
-        assert_eq!(sites, (asks.1, 0), "R-N0: the fill is SEEN by the guards' walk, not the fallback");
+        assert_eq!(sites, (asks.1, 0), "the fill is SEEN by the guards' walk, not the fallback");
         // One look at the block that came, and one question each for the two
         // regions — a named hole's question is the walker's, not ours.
         assert_eq!(
@@ -6423,7 +6424,7 @@ mod tests {
             let (written, asks, sites) = refresh();
             assert_eq!(written, Some(vec![first + 1]), "after pass {pass} the fill stopped being reported");
             assert_eq!(asks, (0, 1, 1), "after pass {pass} the neighbours were not asked apart");
-            assert_eq!(sites, (1, 0), "R-N0: the lone neighbour is re-asked by the walk only");
+            assert_eq!(sites, (1, 0), "the lone neighbour is re-asked by the walk only");
         }
         println!(
             "partial fill: of two adjacent holes the heap took one; the refresh reports it ALONE and still asks the other 1 a pass"
@@ -6432,8 +6433,8 @@ mod tests {
         // other children, and the numbers were the point.)
     }
 
-    /// The R3 measurement, the cap evidence the falsifier pass 2 demands before any
-    /// V3-shaped per-frame ask budget: a range whose gap is FOUR separate
+    /// The third measurement, the evidence demanded before any per-frame
+    /// ask budget: a range whose gap is FOUR separate
     /// one-block placeholder regions (the per-block population #2391's census
     /// says the title walks) must be known WHOLE in every frame — one
     /// question per region per frame, every region known after every refresh,
@@ -6537,7 +6538,7 @@ mod tests {
             p
         };
         let (first, last) = (p / BLOCK, p / BLOCK + 6);
-        // As in R1: where Windows names the placeholders the walker owns the
+        // As in the first test: where Windows names the placeholders the walker owns the
         // notice and the refresh stops asking; today's Wine names nothing, so
         // the numbers below are the re-asked ones.
         let named = u64::from((1..5).all(|block| super::placeholder(first + block)));
@@ -6547,7 +6548,7 @@ mod tests {
             let written = guard(p, p + 6 * BLOCK);
             let asks = (asked(13) - range0, asked(9) - hole0, asked(14) - end0);
             let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
-            println!("R-N0 R3 child split: {walk} walk, {fall} fallback, asks {asks:?}");
+            println!("split: {walk} walk, {fall} fallback, asks {asks:?}");
             (written, asks, (walk, fall))
         };
         let whole = |g: &Guards| {
@@ -6572,7 +6573,7 @@ mod tests {
         let (written, asks, sites) = refresh();
         assert_eq!(written, Some((first..last).collect::<Vec<_>>()), "the first report missed a block");
         assert_eq!(asks, (1, 4, 4), "the four regions are not asked one question each");
-        assert_eq!(sites, (0, 4), "R-N0: the unknown range is asked about by the fallback");
+        assert_eq!(sites, (0, 4), "the unknown range is asked about by the fallback");
         // And it stays whole frame after frame: `frame::test_advance()` is the
         // seam a frame-keyed budget refills on; today nothing is keyed, and
         // every frame still pays for every region — the storm's number.
@@ -6585,7 +6586,7 @@ mod tests {
                 (0, 4 - 4 * named, 4 - 4 * named),
                 "frame {frame} not asked about by region"
             );
-            assert_eq!(sites, (4 - 4 * named, 0), "R-N0: known holes re-asked by the walk only");
+            assert_eq!(sites, (4 - 4 * named, 0), "known holes re-asked by the walk only");
             let g = guards();
             assert!(whole(&g), "frame {frame} knows the range only halfway");
             for block in 1..5 {
@@ -6625,7 +6626,7 @@ mod tests {
         let (written, asks, sites) = refresh();
         assert_eq!(written, Some(vec![first + 3]), "the fill-in waited or hid behind its neighbours");
         assert_eq!(asks, (1, 4 - named, 4 - named), "the fill-in cost a region its question");
-        assert_eq!(sites, (4 - named, 0), "R-N0: the fill and its neighbours are seen by the walk, not the fallback");
+        assert_eq!(sites, (4 - named, 0), "the fill and its neighbours are seen by the walk, not the fallback");
         {
             let g = guards();
             assert!(whole_but(&g, first + 3), "the range went unknown around the fill");
@@ -6640,7 +6641,7 @@ mod tests {
             let (written, asks, sites) = refresh();
             assert_eq!(written, Some(vec![first + 3]), "frame {frame} after the fill forgot it");
             assert_eq!(asks, (0, 3 - 3 * named, 3 - 3 * named), "frame {frame} after the fill not asked by region");
-            assert_eq!(sites, (3 - 3 * named, 0), "R-N0: after the fill the three holes are the walk's");
+            assert_eq!(sites, (3 - 3 * named, 0), "after the fill the three holes are the walk's");
             let g = guards();
             assert!(whole_but(&g, first + 3), "frame {frame} after the fill knows only half");
         }
@@ -6651,7 +6652,7 @@ mod tests {
         );
     }
 
-    /// The R-P1b split counters behind the biggest owned CPU line of the
+    /// The split counters behind the biggest owned CPU line of the
     /// floor (35.9 ms a frame of one-block protections, measured 2026-12-02): a range the
     /// title streams, mapped at its ends and placeholders in the middle, must
     /// be guarded with the LEAST number of protection calls the shape allows.
@@ -6718,8 +6719,8 @@ mod tests {
         assert_eq!(written, Some((0..6).map(|b| first + b).collect::<Vec<_>>()), "not all six reported");
         let (blocks, holes, ends) = (asked(5) - d5, asked(9) - d9, asked(14) - d14);
         let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
-        println!("R-N0 fallback child split: {walk} walk, {fall} fallback, {holes} hole questions");
-        assert_eq!(walk + fall, holes, "R-N0: fallback-child questions not booked at a site");
+        println!("fallback child split: {walk} walk, {fall} fallback, {holes} hole questions");
+        assert_eq!(walk + fall, holes, "fallback-child questions not booked at a site");
         let (aliases, calls, fell) = (asked(22) - d22, asked(24) - d24, asked(25) - d25);
         assert_eq!(fell, 1, "the run's one protection did not fail and fall back");
         assert_eq!(holes, 4, "the four split placeholders were not four regions: {holes}");
@@ -6739,11 +6740,11 @@ mod tests {
         for block in 1..5 {
             assert_ne!(protection(p + block * BLOCK), PAGE_READONLY, "a placeholder protected");
         }
-        // R-N2 (measured 2026-12-02): the guards' final word, block by block —
+        // Measured 2026-12-02: the guards' final word, block by block —
         // the state equality any re-batch of the fallback must keep while it
         // cuts calls. The mapped blocks noted guarded; the holes known holes,
         // never noted guarded. A fallback that skips its question and marks
-        // its way through (the R3-convicted shape) breaks this, not just the
+        // its way through (the capped-walk shape) breaks this, not just the
         // counts above.
         {
             let g = guards();
@@ -6892,7 +6893,7 @@ mod tests {
             across[0] + 4 * hole[0] + 2 * one[0],
             2 * one[0],
         );
-        // R-N0 (measured 2026-12-02): the question itself. Both sites - the guards'
+        // Measured 2026-12-02: the question itself. Both sites - the guards'
         // walk and the protection fallback - ask Windows the same way, one
         // `VirtualQuery` through `uncommitted_end`; the tail books ~13.7k of
         // them a frame (ASKS[9]) with no time ever booked. Price the unit here
