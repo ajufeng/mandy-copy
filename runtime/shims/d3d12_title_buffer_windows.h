@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <utility>
 #include <chrono>
@@ -10,6 +9,8 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -37,6 +38,7 @@ class TitleBufferWindows {
         VkBuffer staging_buffer{};
         VkDeviceMemory staging_memory{};
         std::unique_ptr<StagedSlot> staged;
+        std::size_t published_id{};
         VkDeviceAddress address{};
         VkDeviceSize capacity{}, used{}, reserved_bytes{};
         std::uint8_t* mapped{};
@@ -69,13 +71,13 @@ class TitleBufferWindows {
     int system_memory_ = 0;
     bool system_memory_logged_ = false;
     std::uint64_t quick_refusals_ = 0;
-    // The blocks' (device address, capacity), readable without the owner's lock: published in order, a slot never
-    // reused before release(). A destroyed block's slot keeps its other fields and only its address goes to 0 (the
-    // readers skip it), so a reader never sees a slot half rewritten. Blocks are destroyed only once their last
-    // range was freed, which GeometryViews does after the GPU work that used them completed.
-    static constexpr std::size_t kPublished = 4096;
+    // The blocks' live metadata, readable from any thread without the owner's lock via `published_mutex_` (shared for
+    // readers, unique only on block creation, destruction, or release). Each block gets a monotonic non-zero `id` so
+    // stale slot tokens passed to readback helpers never alias a later block, and `destroy_block` unpublishes the
+    // entry (folding its staging stats into `retired_stats_`) before releasing Vulkan handles or freeing `StagedSlot`.
     struct Published {
-        std::atomic<VkDeviceAddress> address{0};
+        std::size_t id{};
+        VkDeviceAddress address{};
         VkDeviceSize capacity{};
         std::uint8_t* mapped{};
         VkBuffer buffer{};
@@ -83,19 +85,43 @@ class TitleBufferWindows {
         StagedSlot* staged{};
         bool host_cached{false};
     };
-    std::array<Published, kPublished> published_{};
+    mutable std::shared_mutex published_mutex_;
+    std::vector<Published> published_;
     std::atomic<std::size_t> published_count_{0};
+    std::size_t next_block_id_{1};
+    leonida::ArenaStaging::Stats retired_stats_{};
     std::atomic<std::uint64_t> layout_generation_{0};  // bumped by every block made or destroyed
+
+    const Published* find_published_locked(std::size_t id) const {
+        for (const Published& b : published_)
+            if (b.id == id) return &b;
+        return nullptr;
+    }
 
     template<class Device>
     void destroy_block(Device& d, std::vector<Block>::iterator it) {
-        // Unpublished first, so no lock-free reader picks it up again; then the owner is told, so tables built from
-        // for_each_block (the console heap pass's backed table) cut it before the next submission.
-        for (std::size_t i = 0, n = published_count_.load(std::memory_order_relaxed); i < n; ++i)
-            if (published_[i].buffer == it->buffer && published_[i].address.load(std::memory_order_relaxed)) {
-                published_[i].address.store(0, std::memory_order_release);
-                break;
+        // Unpublished first under unique_lock, so every in-flight reader finishes and no future reader picks it up or
+        // touches its StagedSlot/buffers; fold its staging stats atomically so cumulative counts stay accurate.
+        {
+            std::unique_lock lock(published_mutex_);
+            if (it->staged) {
+                const auto st = it->staged->staging.stats();
+                retired_stats_.flushes += st.flushes;
+                retired_stats_.regions += st.regions;
+                retired_stats_.bytes += st.bytes;
+                retired_stats_.readbacks += st.readbacks;
+                retired_stats_.readback_regions += st.readback_regions;
+                retired_stats_.readback_bytes += st.readback_bytes;
             }
+            for (std::size_t i = 0; i < published_.size(); ++i) {
+                if (published_[i].id == it->published_id) {
+                    published_[i] = published_.back();
+                    published_.pop_back();
+                    break;
+                }
+            }
+            published_count_.store(published_.size(), std::memory_order_release);
+        }
         layout_generation_.fetch_add(1, std::memory_order_release);
         if constexpr (requires { d.title_block_gone(VkDeviceAddress{}, VkDeviceSize{}); })
             d.title_block_gone(it->address, it->capacity);
@@ -163,23 +189,29 @@ public:
     // f(device address, capacity) for each live block; from any thread.
     template <class F>
     void for_each_block(F&& f) const {
-        const std::size_t n = published_count_.load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < n; ++i)
-            if (const VkDeviceAddress address = published_[i].address.load(std::memory_order_acquire))
-                f(address, published_[i].capacity);
+        if (published_count_.load(std::memory_order_acquire) == 0) return;
+        std::vector<std::pair<VkDeviceAddress, VkDeviceSize>> snapshot;
+        {
+            std::shared_lock lock(published_mutex_);
+            snapshot.reserve(published_.size());
+            for (const Published& b : published_)
+                if (b.address) snapshot.emplace_back(b.address, b.capacity);
+        }
+        for (const auto& [address, capacity] : snapshot) f(address, capacity);
     }
     // Changes whenever a block is made or destroyed; from any thread.
     std::uint64_t layout_generation() const { return layout_generation_.load(std::memory_order_acquire); }
     // The block whose mapping holds [p, p + bytes): its buffer and the offset of p in it. From any thread.
     bool find_mapped(const std::uint8_t* p, std::size_t bytes, VkBuffer& buffer, VkDeviceSize& offset) const {
-        const std::size_t n = published_count_.load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < n; ++i) {
-            const Published& b = published_[i];
-            if (!b.address.load(std::memory_order_acquire)) continue;
-            if (p >= b.mapped && p - b.mapped < std::ptrdiff_t(b.capacity) &&
-                bytes <= std::size_t(b.capacity) - std::size_t(p - b.mapped)) {
+        if (!p || published_count_.load(std::memory_order_acquire) == 0) return false;
+        const auto addr = reinterpret_cast<std::uintptr_t>(p);
+        std::shared_lock lock(published_mutex_);
+        for (const Published& b : published_) {
+            if (!b.address || !b.mapped) continue;
+            const auto lo = reinterpret_cast<std::uintptr_t>(b.mapped);
+            if (addr >= lo && addr - lo < b.capacity && bytes <= b.capacity - (addr - lo)) {
                 buffer = b.buffer;
-                offset = VkDeviceSize(p - b.mapped);
+                offset = static_cast<VkDeviceSize>(addr - lo);
                 return true;
             }
         }
@@ -398,26 +430,32 @@ public:
                     b.staged = std::make_unique<StagedSlot>();
                     b.staged->staging.init(b.capacity);
                 }
-                if (const std::size_t n = published_count_.load(std::memory_order_relaxed); n < kPublished) {
-                    published_[n].capacity = b.capacity;
-                    published_[n].mapped = b.mapped;
-                    published_[n].buffer = b.buffer;
-                    published_[n].staging_buffer = b.staging_buffer;
-                    published_[n].staged = b.staged.get();
-                    published_[n].host_cached = block_host_cached;
-                    published_[n].address.store(b.address, std::memory_order_relaxed);
-                    published_count_.store(n + 1, std::memory_order_release);
+                b.published_id = next_block_id_++;
+                blocks_.push_back(std::move(b));
+                Block& inserted = blocks_.back();
+                {
+                    std::unique_lock lock(published_mutex_);
+                    published_.push_back(Published{
+                        inserted.published_id,
+                        inserted.address,
+                        inserted.capacity,
+                        inserted.mapped,
+                        inserted.buffer,
+                        inserted.staging_buffer,
+                        inserted.staged.get(),
+                        block_host_cached,
+                    });
+                    published_count_.store(published_.size(), std::memory_order_release);
                 }
                 layout_generation_.fetch_add(1, std::memory_order_release);
-                blocks_.push_back(std::move(b));
-                reserved_ += blocks_.back().reserved_bytes;
+                reserved_ += inserted.reserved_bytes;
                 if (blocks_.size() == 1 || !(blocks_.size() & (blocks_.size() - 1)))
                     std::fprintf(stderr, "[rt] d3d12: title buffer shadows outside the arena%s: %zu blocks, "
                                          "new block %llu KiB at shader VA 0x%llx\n",
                                  block_staged ? " (DEVICE_LOCAL VRAM)" : "", blocks_.size(),
-                                 static_cast<unsigned long long>(blocks_.back().capacity >> 10),
+                                 static_cast<unsigned long long>(inserted.capacity >> 10),
                                  static_cast<unsigned long long>(biased));
-                return take(blocks_.back());
+                return take(inserted);
             }
             if (!address_logged_) {
                 address_logged_ = true;
@@ -485,16 +523,16 @@ public:
     // Allocations refused at once because a new block failed less than kRetryAfter ago.
     std::uint64_t quick_refusals() const { return quick_refusals_; }
 
-    // Lock-free dirty marking for CPU writes into a staged block's mapped staging mirror.
+    // Thread-safe dirty marking for CPU writes into a staged block's mapped staging mirror.
     bool mark_dirty_ptr(const void* ptr, std::size_t bytes) const {
-        if (!staged_ || !ptr || !bytes) return false;
-        const auto* p = static_cast<const std::uint8_t*>(ptr);
-        const std::size_t n = published_count_.load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < n; ++i) {
-            const Published& b = published_[i];
-            if (!b.staged || !b.address.load(std::memory_order_acquire)) continue;
-            if (p >= b.mapped && p - b.mapped < std::ptrdiff_t(b.capacity)) {
-                const VkDeviceSize off = static_cast<VkDeviceSize>(p - b.mapped);
+        if (!staged_ || !ptr || !bytes || published_count_.load(std::memory_order_acquire) == 0) return false;
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        std::shared_lock lock(published_mutex_);
+        for (const Published& b : published_) {
+            if (!b.staged || !b.address || !b.mapped) continue;
+            const auto lo = reinterpret_cast<std::uintptr_t>(b.mapped);
+            if (addr >= lo && addr - lo < b.capacity) {
+                const VkDeviceSize off = static_cast<VkDeviceSize>(addr - lo);
                 const VkDeviceSize clamped = std::min<VkDeviceSize>(bytes, b.capacity - off);
                 b.staged->staging.mark(off, clamped);
                 return true;
@@ -503,19 +541,20 @@ public:
         return false;
     }
 
-    // Locates [ptr, ptr + bytes) in a staged block's mapped staging mirror, returning its published slot index and
-    // buffer-relative VkBufferCopy range. Lock-free.
+    // Locates [ptr, ptr + bytes) in a staged block's mapped staging mirror, returning its published block id and
+    // buffer-relative VkBufferCopy range. Thread-safe.
     bool find_staged_range(const std::uint8_t* ptr, std::size_t bytes, std::size_t& slot_index,
                            VkBufferCopy& region) const {
-        if (!staged_ || !ptr || !bytes) return false;
-        const std::size_t n = published_count_.load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < n; ++i) {
-            const Published& b = published_[i];
-            if (!b.staged || !b.address.load(std::memory_order_acquire)) continue;
-            if (ptr >= b.mapped && ptr - b.mapped < std::ptrdiff_t(b.capacity)) {
-                const VkDeviceSize off = static_cast<VkDeviceSize>(ptr - b.mapped);
+        if (!staged_ || !ptr || !bytes || published_count_.load(std::memory_order_acquire) == 0) return false;
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        std::shared_lock lock(published_mutex_);
+        for (const Published& b : published_) {
+            if (!b.staged || !b.address || !b.mapped) continue;
+            const auto lo = reinterpret_cast<std::uintptr_t>(b.mapped);
+            if (addr >= lo && addr - lo < b.capacity) {
+                const VkDeviceSize off = static_cast<VkDeviceSize>(addr - lo);
                 const VkDeviceSize clamped = std::min<VkDeviceSize>(bytes, b.capacity - off);
-                slot_index = i;
+                slot_index = b.id;
                 region = {off, off, clamped};
                 return true;
             }
@@ -527,12 +566,11 @@ public:
     // caller's arena upload mutex. Returns true if at least one copy was recorded.
     template<class Vk>
     bool record_uploads(VkCommandBuffer cmd, const Vk& vk) {
-        if (!staged_) return false;
+        if (!staged_ || published_count_.load(std::memory_order_acquire) == 0) return false;
         bool any = false;
-        const std::size_t n = published_count_.load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < n; ++i) {
-            const Published& b = published_[i];
-            if (!b.staged || !b.address.load(std::memory_order_acquire)) continue;
+        std::shared_lock lock(published_mutex_);
+        for (const Published& b : published_) {
+            if (!b.staged || !b.address) continue;
             if (!b.staged->staging.drain(b.staged->last_upload)) continue;
             vk.vkCmdCopyBuffer(cmd, b.staging_buffer, b.buffer,
                                static_cast<std::uint32_t>(b.staged->last_upload.size()),
@@ -543,11 +581,10 @@ public:
     }
 
     void commit_uploads(bool submitted) {
-        if (!staged_) return;
-        const std::size_t n = published_count_.load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < n; ++i) {
-            const Published& b = published_[i];
-            if (!b.staged) continue;
+        if (!staged_ || published_count_.load(std::memory_order_acquire) == 0) return;
+        std::shared_lock lock(published_mutex_);
+        for (const Published& b : published_) {
+            if (!b.staged || !b.address) continue;
             if (!b.staged->last_upload.empty()) {
                 if (!submitted) b.staged->staging.requeue(b.staged->last_upload);
                 b.staged->last_upload.clear();
@@ -560,29 +597,28 @@ public:
     template<class Batch>
     void collect_host_readbacks(std::map<std::size_t, std::vector<VkBufferCopy>>& per_slot,
                                 std::vector<Batch>& batches, std::vector<std::size_t>& slots) {
-        if (!staged_ || per_slot.empty()) return;
-        const std::size_t n = published_count_.load(std::memory_order_acquire);
+        if (!staged_ || per_slot.empty() || published_count_.load(std::memory_order_acquire) == 0) return;
+        std::shared_lock lock(published_mutex_);
         for (auto& [slot, copies] : per_slot) {
-            if (slot >= n || copies.empty()) continue;
-            const Published& b = published_[slot];
-            if (!b.staged || !b.address.load(std::memory_order_acquire)) continue;
-            b.staged->staging.subtract_dirty(copies);
             if (copies.empty()) continue;
-            batches.push_back(Batch{b.buffer, b.staging_buffer, copies});
+            const Published* b = find_published_locked(slot);
+            if (!b || !b->staged || !b->address) continue;
+            b->staged->staging.subtract_dirty(copies);
+            if (copies.empty()) continue;
+            batches.push_back(Batch{b->buffer, b->staging_buffer, copies});
             slots.push_back(slot);
         }
     }
 
     void note_host_readbacks(const std::vector<std::size_t>& slots,
                              const std::map<std::size_t, std::vector<VkBufferCopy>>& per_slot) {
-        if (!staged_ || slots.empty()) return;
-        const std::size_t n = published_count_.load(std::memory_order_acquire);
+        if (!staged_ || slots.empty() || published_count_.load(std::memory_order_acquire) == 0) return;
+        std::shared_lock lock(published_mutex_);
         for (const std::size_t slot : slots) {
-            if (slot >= n) continue;
             const auto it = per_slot.find(slot);
             if (it == per_slot.end() || it->second.empty()) continue;
-            const Published& b = published_[slot];
-            if (b.staged) b.staged->staging.note_readback(it->second);
+            const Published* b = find_published_locked(slot);
+            if (b && b->staged && b->address) b->staged->staging.note_readback(it->second);
         }
     }
 
@@ -590,18 +626,15 @@ public:
     // and byte offset so callers can DMA-read it into a HOST_CACHED scratch buffer instead of doing slow WC reads.
     bool find_uncached_buffer(const std::uint8_t* ptr, std::size_t len, VkBuffer& out_buffer,
                               VkDeviceSize& out_offset) const {
-        if (staged_ || !ptr || !len) return false;
-        const auto p = reinterpret_cast<std::uintptr_t>(ptr);
-        const std::size_t n = published_count_.load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < n; ++i) {
-            const Published& b = published_[i];
-            if (b.host_cached || b.staged || !b.mapped || !b.buffer || !b.address.load(std::memory_order_acquire))
-                continue;
+        if (staged_ || !ptr || !len || published_count_.load(std::memory_order_acquire) == 0) return false;
+        const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+        std::shared_lock lock(published_mutex_);
+        for (const Published& b : published_) {
+            if (b.host_cached || b.staged || !b.mapped || !b.buffer || !b.address) continue;
             const auto lo = reinterpret_cast<std::uintptr_t>(b.mapped);
-            const auto hi = lo + static_cast<std::uintptr_t>(b.capacity);
-            if (p >= lo && p < hi && len <= hi - p) {
+            if (addr >= lo && addr - lo < b.capacity && len <= b.capacity - (addr - lo)) {
                 out_buffer = b.buffer;
-                out_offset = static_cast<VkDeviceSize>(p - lo);
+                out_offset = static_cast<VkDeviceSize>(addr - lo);
                 return true;
             }
         }
@@ -626,10 +659,10 @@ public:
     leonida::ArenaStaging::Stats staging_stats() const {
         leonida::ArenaStaging::Stats total{};
         if (!staged_) return total;
-        const std::size_t n = published_count_.load(std::memory_order_acquire);
-        for (std::size_t i = 0; i < n; ++i) {
-            const Published& b = published_[i];
-            if (!b.staged) continue;
+        std::shared_lock lock(published_mutex_);
+        total = retired_stats_;
+        for (const Published& b : published_) {
+            if (!b.staged || !b.address) continue;
             const auto st = b.staged->staging.stats();
             total.flushes += st.flushes;
             total.regions += st.regions;
@@ -656,6 +689,13 @@ public:
     // Device idle. No tracker writes into the blocks after this point.
     template<class Device>
     void release(Device& d) {
+        {
+            std::unique_lock lock(published_mutex_);
+            published_.clear();
+            published_count_.store(0, std::memory_order_release);
+            retired_stats_ = {};
+        }
+        layout_generation_.fetch_add(1, std::memory_order_release);
         for (auto& b : blocks_) {
             if (b.staged) {
                 d.context->vk.vkUnmapMemory(d.info.device, b.staging_memory);
@@ -668,13 +708,6 @@ public:
             d.context->vk.vkFreeMemory(d.info.device, b.memory, nullptr);
         }
         blocks_.clear();
-        for (std::size_t i = 0, n = published_count_.load(std::memory_order_relaxed); i < n; ++i) {
-            published_[i].staged = nullptr;
-            published_[i].staging_buffer = VK_NULL_HANDLE;
-            published_[i].address.store(0, std::memory_order_relaxed);
-        }
-        published_count_.store(0, std::memory_order_release);
-        layout_generation_.fetch_add(1, std::memory_order_release);
         reserved_ = 0;
     }
 };

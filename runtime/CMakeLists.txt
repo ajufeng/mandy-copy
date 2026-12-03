@@ -5364,7 +5364,7 @@ if(TARGET Vulkan::Headers)
     add_test(NAME arena_size COMMAND arena_size_test)
     # Staged DEVICE_LOCAL GPU address arena policy and exact byte-range dirty tracker (src/arena_staging.h).
     add_executable(arena_staging_test test/arena_staging_test.cpp)
-    target_link_libraries(arena_staging_test PRIVATE Vulkan::Headers)
+    target_link_libraries(arena_staging_test PRIVATE Vulkan::Headers Threads::Threads)
     if(WIN32 AND MSVC)
       target_compile_options(arena_staging_test PRIVATE /W4 /permissive- /utf-8)
     endif()
