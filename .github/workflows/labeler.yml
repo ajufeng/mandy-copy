@@ -4,25 +4,89 @@ name: Area labels
 # a run in the game for) to a pull request from the paths it changes. It only adds labels: a label a person set stays,
 # and one the paths no longer match stays too (sync-labels is off).
 #
-# pull_request_target runs this file from main with a token that can write to pull requests, which is what lets it
-# label a pull request from a fork. That is only safe because the job never checks out or runs pull request code:
-# there is no checkout step, the action reads .github/labeler.yml from main through the API and the list of changed
-# files from the API, and nothing here uses the pull request's branch, title or body. Keep it that way.
+# This ran on pull_request_target, which runs this file from main with a token that can write to pull requests — what
+# lets it label a pull request from a fork. GitHub's default has blocked that event on public repositories since
+# 2026-12-02, so every run ended in startup_failure instead (run 47109744557). The labeling now runs on a schedule
+# from main, one actions/labeler run for every open pull request that may need a label through its pr-number input
+# (it takes several numbers, one per line), which keeps the same property: the job runs from main with a token that
+# can write to pull requests, and it never checks out or runs pull request code — the action reads
+# .github/labeler.yml from main through the API and the list of changed files from the API, and nothing here uses a
+# pull request's branch, title or body. Keep it that way.
+#
+# There is no push trigger: a push to main changes no pull request's file list, so there is nothing new to label
+# (unlike conflicts, which a merge can create — see conflict-label.yml). The hourly run labels a pull request opened
+# or pushed since the last run; workflow_dispatch with label_all re-labels every open pull request, for example after
+# .github/labeler.yml itself changes.
+#
+# The list job only hands the label job the pull requests that may need a label — opened or updated in the last 25
+# hours, or carrying no `area:` label yet and updated in the last 7 days — because a full pass over every open pull
+# request would spend most of the token's 1,000 requests an hour on pull requests whose labels are already right
+# (see tools/pr_conflict_label.py). A pull request that matches no rule in .github/labeler.yml never gains a label,
+# so the 7-day bound keeps such a pull request from being re-checked every hour forever; label_all still covers it.
+# A label_all pass is a manual, on-demand run for that reason: at ~215 open pull requests it costs roughly three
+# requests each, most of the hourly budget, so run it when the other workflows are quiet, and split it if the
+# open-pull-request count grows much past that.
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: '37 * * * *'
+  workflow_dispatch:
+    inputs:
+      label_all:
+        description: 'Label every open pull request, not just the ones updated recently or without an area label'
+        type: boolean
+        default: false
 
 permissions: {}
 
 concurrency:
-  # A newer push to the same pull request replaces the run in progress; each run labels from the full file list.
-  group: labeler-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  # One run at a time; a newer run waits, since each run labels from the same list of open pull requests.
+  group: area-labels
+  cancel-in-progress: false
 
 jobs:
-  label:
+  list:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      numbers: ${{ steps.list.outputs.numbers }}
+    steps:
+      - name: List the pull requests that may need a label
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          LABEL_ALL: ${{ inputs.label_all }}
+        run: |
+          set -euo pipefail
+          prs=$(gh pr list --state open --limit 1000 --repo "$GH_REPO" --json number,updatedAt,labels)
+          if [ "$(printf '%s' "$prs" | jq 'length')" -ge 1000 ]; then
+            echo "::warning::at the 1000-PR list limit; the selection may miss some"
+          fi
+          cutoff25=$(date -u -d '25 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          cutoff7d=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          numbers=$(printf '%s' "$prs" | jq -r --arg cutoff25 "$cutoff25" --arg cutoff7d "$cutoff7d" \
+              --argjson all "${LABEL_ALL:-false}" \
+              '.[] | select($all or (.updatedAt >= $cutoff25)
+                or ((.updatedAt >= $cutoff7d)
+                  and ([.labels[].name | startswith("area:")] | any | not))) | .number')
+          if [ -z "$numbers" ]; then
+            echo "numbers=" >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "numbers<<EOF"
+              printf '%s\n' "$numbers"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+          echo "Pull requests to label: $(printf '%s' "$numbers" | tr '\n' ' ')"
+
+  label:
+    needs: list
+    if: ${{ needs.list.outputs.numbers != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
       pull-requests: write
@@ -32,3 +96,4 @@ jobs:
           repo-token: ${{ github.token }}
           configuration-path: .github/labeler.yml
           sync-labels: false
+          pr-number: ${{ needs.list.outputs.numbers }}
