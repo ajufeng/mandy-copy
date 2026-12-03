@@ -4,13 +4,18 @@
 
 A fake GitHub API stands in for the network, so this checks the calls the tool makes: which pull requests get the
 label, that one whose merge GitHub has not computed yet is asked again and otherwise left alone, that the label is
-created only when it is first needed, that `--dry-run` writes nothing, and that the workflow runs the tool without
-checking out pull request code. Standard library only; no network, no game files.
+created only when it is first needed, that `--dry-run` writes nothing, that a run over every open pull request stays
+under the hourly request limit of the workflow's token, and that the workflow runs the tool without checking out
+pull request code. Standard library only; no network, no game files.
 """
+import contextlib
+import functools
+import io
 import os
 import re
 import sys
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -22,22 +27,40 @@ REPO = "owner/name"
 class FakeApi:
     """Pull requests as {number: [mergeable answers in order, the last one repeating]} plus their labels."""
 
-    def __init__(self, prs, labeled=(), label_exists=False, closed=()):
+    def __init__(self, prs, labeled=(), label_exists=False, closed=(), limit=None):
         self.answers = {n: list(a) for n, a in prs.items()}
         self.labels = {n: ({pcl.LABEL} if n in labeled else set()) for n in prs}
         self.closed = set(closed)
         self.label_exists = label_exists
+        self.limit = limit      # requests this token may make, as GitHub counts them per hour
         self.calls = []
+
+    def mergeable(self, n):
+        answers = self.answers[n]
+        return answers.pop(0) if len(answers) > 1 else answers[0]
 
     def __call__(self, method, path, body=None):
         self.calls.append((method, path, body))
+        if self.limit is not None and len(self.calls) > self.limit:
+            raise pcl.ApiError(403, "API rate limit exceeded for installation")
+        if method == "POST" and path == "/graphql":
+            self.assert_query(body)
+            numbers = sorted(n for n in self.answers if n not in self.closed)
+            start = int(body["variables"]["after"] or 0)
+            names = {True: "MERGEABLE", False: "CONFLICTING", None: "UNKNOWN"}
+            nodes = [{"number": n, "mergeable": names[self.mergeable(n)],
+                      "labels": {"nodes": [{"name": name} for name in sorted(self.labels[n])]}}
+                     for n in numbers[start:start + 100]]
+            more = start + 100 < len(numbers)
+            return {"data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": more, "endCursor": str(start + 100) if more else None}, "nodes": nodes}}}}
         m = re.fullmatch(rf"/repos/{REPO}/pulls/(\d+)", path)
         if method == "GET" and m:
             n = int(m.group(1))
-            answers = self.answers[n]
-            mergeable = answers.pop(0) if len(answers) > 1 else answers[0]
-            return {"number": n, "state": "closed" if n in self.closed else "open", "mergeable": mergeable,
+            return {"number": n, "state": "closed" if n in self.closed else "open", "mergeable": self.mergeable(n),
                     "labels": [{"name": name} for name in sorted(self.labels[n])]}
+        # How the tool listed them before the GraphQL listing: kept so that these tests, run against that version,
+        # end in its HTTP 403 rather than in "unexpected call".
         if method == "GET" and path.startswith(f"/repos/{REPO}/pulls?"):
             page = int(re.search(r"[?&]page=(\d+)", path).group(1))
             numbers = sorted(self.answers)
@@ -60,8 +83,15 @@ class FakeApi:
             return None
         raise AssertionError(f"unexpected call {method} {path}")
 
+    def assert_query(self, body):
+        owner, name = REPO.split("/")
+        assert (body["variables"]["owner"], body["variables"]["name"]) == (owner, name), body["variables"]
+        for part in ("states: OPEN", "first: 100", "after: $after", "hasNextPage", "endCursor", "number", "mergeable",
+                     "labels(first: 100)"):
+            assert part in body["query"], part
+
     def writes(self):
-        return [c for c in self.calls if c[0] != "GET"]
+        return [c for c in self.calls if c[0] != "GET" and c[1] != "/graphql"]
 
 
 def run(api, numbers, **kw):
@@ -127,9 +157,60 @@ class RunTest(unittest.TestCase):
         self.assertEqual((done["add"], done["remove"]), ([1], [2]))
         self.assertEqual(api.writes(), [])
 
-    def test_open_pull_numbers_follows_pages(self):
-        api = FakeApi({n: [True] for n in range(1, 251)})
-        self.assertEqual(pcl.open_pull_numbers(api, REPO), list(range(1, 251)))
+    def test_open_pulls_follows_pages(self):
+        api = FakeApi({n: [n % 3 != 0 if n % 5 else None] for n in range(1, 251)}, labeled={4, 250}, closed={8})
+        pulls = pcl.open_pulls(api, REPO)
+        self.assertEqual(sorted(pulls), [n for n in range(1, 251) if n != 8])
+        self.assertEqual((pulls[1], pulls[3], pulls[4], pulls[5], pulls[250]),
+                         ((True, False), (False, False), (True, True), (None, False), (None, True)))
+        self.assertEqual(len(api.calls), 3)
+
+    def test_a_graphql_error_is_not_read_as_no_pull_requests(self):
+        def api(method, path, body=None):
+            return {"data": {"repository": None}, "errors": [{"type": "NOT_FOUND", "message": "no such repository"}]}
+        with self.assertRaisesRegex(pcl.ApiError, "no such repository"):
+            pcl.open_pulls(api, REPO)
+
+
+class AllOpenTest(unittest.TestCase):
+    """A run over every open pull request, as the workflow starts it."""
+
+    def main(self, api, *args):
+        out = io.StringIO()
+        self.waits = []
+        no_wait = functools.partial(pcl.run, sleep=self.waits.append)
+        with mock.patch.object(pcl, "github_api", lambda token: api), mock.patch.object(pcl, "run", no_wait), \
+                mock.patch.dict(os.environ, {"GITHUB_TOKEN": "t"}), contextlib.redirect_stdout(out):
+            status = pcl.main(["--repo", REPO, *args])
+        return status, out.getvalue()
+
+    def test_1500_open_pull_requests_stay_under_the_token_limit(self):
+        # The workflow's GITHUB_TOKEN gets 1,000 requests an hour for the repository, shared by every run. One GET
+        # per pull request and attempt spends them: with 1,500 open a single run ended in HTTP 403 before the last.
+        prs = {n: [True] for n in range(1, 1501)}
+        prs.update({7: [False], 1200: [False], 1400: [None, False], 1499: [True], 1500: [None]})
+        api = FakeApi(prs, labeled={1499, 1500}, limit=1000)
+        status, text = self.main(api)
+        self.assertEqual(status, 0)
+        self.assertEqual(sorted(n for n, names in api.labels.items() if names), [7, 1200, 1400, 1500])
+        self.assertIn("1500 checked: 3 labeled, 1 unlabeled, 1 not computed yet", text)
+        self.assertLessEqual(len(api.calls), 4 * 15 + 5)    # 15 pages an attempt, then the label and four changes
+        self.assertEqual(self.waits, [pcl.LIST_WAIT] * 3)   # a listing is cheap: GitHub gets longer between attempts
+
+    def test_a_pull_request_closed_between_two_listings_is_skipped(self):
+        api = FakeApi({1: [None, False], 2: [None, False]})
+        pulls = pcl.open_pulls(api, REPO)
+        api.closed.add(2)
+        done = run(api, sorted(pulls), pulls=pulls)
+        self.assertEqual(done, {"add": [1], "remove": [], "unknown": []})
+        self.assertEqual(api.labels, {1: {pcl.LABEL}, 2: set()})
+
+    def test_one_named_pull_request_is_one_request(self):
+        api = FakeApi({n: [True] for n in range(1, 301)}, labeled={5})
+        status, text = self.main(api, "--pr", "5")
+        self.assertEqual(status, 0)
+        self.assertEqual([c[:2] for c in api.calls], [("GET", f"/repos/{REPO}/pulls/5"),
+                                                      ("DELETE", f"/repos/{REPO}/issues/5/labels/needs%20rebase")])
 
 
 class WorkflowTest(unittest.TestCase):
