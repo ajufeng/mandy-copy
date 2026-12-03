@@ -7711,15 +7711,21 @@ mod tests {
         const SIZE: usize = 2 * BLOCK;
         let (section, guarded, other) = two_views(SIZE);
         let pages = |block: usize| (guarded + block * BLOCK) / PAGE;
-        // R-P1a (the 2026-12-02 census): the two places that change a protection
-        // book their own kind, so the frame line's "blocks made read-only"
-        // reads as runs and as the fan-out over a page's other views. The
-        // first check of these pages does both: a run over the guarded view
-        // and one protection a block for the other view of the same pages.
+        // The two places that change a protection book their own kind, so the
+        // frame line's "blocks made read-only" reads as runs and as the
+        // fan-out over a page's other views. The first check of these pages
+        // does both: a run over the guarded view and one protection a block
+        // for the other view of the same pages. The tallies are only built
+        // under `diagnostics` — like every other census in this module, these
+        // readings go behind the same feature, so a plain `cargo build
+        // --all-targets` still compiles this test.
+        #[cfg(feature = "diagnostics")]
         let asked = |what: usize| ASKS[what].load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
         let (alias0, alias_ns0, run0) = (asked(22), asked(23), asked(24));
         // The first check takes it in (and every view of its pages).
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
+        #[cfg(feature = "diagnostics")]
         assert!(
             asked(24) > run0 && asked(22) > alias0 && asked(23) >= alias_ns0,
             "the check booked {} run protection(s) and {} protection(s) of the other \
