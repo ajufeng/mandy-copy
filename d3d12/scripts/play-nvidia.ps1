@@ -38,6 +38,7 @@
 #                  first time, and DLSS frame generation is left off with it (the two together do not work yet).
 # -HardwareRT      a trial: the title's rays on the card's ray-tracing cores (DXR 1.1, LEONIDA_HW_RT=1), in place of
 #                  -RayTracing. The ray-tracing shaders are translated again the first time.
+# -SkipNoHitRayPasses  skip the ray-resolve and ray-activation passes when ray tracing is off (see docs/running.md)
 # -Resolution      the older path: the game renders at this height (2160, 1440, 1080, 720, 540 or 480) and the
 #                  title's own upscaler does the rest, without DLSS. The play-S-*.ps1 and play-X-*.ps1 scripts use it.
 # -Lowest          as -Resolution, but the title's own dynamic resolution picks the height as on the console, from
@@ -72,6 +73,7 @@ param(
     [switch]$Quality,
     [switch]$RayTracing,
     [switch]$HardwareRT,
+    [switch]$SkipNoHitRayPasses,
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
     [ValidateSet('1440', '1080', '720', '540', '480')][string]$Lowest,
     [ValidateSet('quality', 'balanced', 'performance', 'ultra')][string]$Dlss,
@@ -656,6 +658,12 @@ if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 # -More wins over the menu, except on a SAVE AND RESTART: there it is the start before's -More again, and a value
 # the menu saved for the same setting was chosen after it.
 foreach ($k in $More.Keys) { if (-not ($MenuRestart -and $menu.Contains($k))) { $settings[$k] = $More[$k] } }
+# Apply the preset after resolving ray tracing, including a choice saved in F1.
+if ($SkipNoHitRayPasses -and $settings.LEONIDA_HW_RT -ne '1' -and $settings.LEONIDA_BVH_BUILDER -ne '1') {
+    foreach ($k in 'LEONIDA_RT_RESOLVE', 'LEONIDA_ACTIVATE_RAYS') {
+        if (-not ($More.ContainsKey($k) -or ($MenuRestart -and $menu.Contains($k)))) { $settings[$k] = '0' }
+    }
+}
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
@@ -741,6 +749,7 @@ foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX'
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 if ($precompileUsedOnly) { $again += '-PrecompileUsed' }
+if ($SkipNoHitRayPasses) { $again += '-SkipNoHitRayPasses' }
 foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }

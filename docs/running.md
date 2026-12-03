@@ -229,6 +229,24 @@ Windows 11). Not run by us.
   (`CRITICAL_PROCESS_DIED`) before a world frame. With the KICK values: TBD.
 - **Known problems:** TBD.
 
+### Device removal with ray tracing off
+
+A player reported that skipping the ray-resolve and ray-activation passes avoided a recurring
+`0x887A0005` device removal with ray tracing off. The launcher normally runs these passes even when
+every ray misses. Add `-SkipNoHitRayPasses` to a Windows launch to try the workaround. It applies
+only while hardware ray tracing and the software BVH builder are both off, including after F1 Save
+and Restart.
+
+For a launch with ray tracing off, the equivalent PowerShell override is:
+
+```powershell
+-More @{ LEONIDA_RT_RESOLVE = '0'; LEONIDA_ACTIVATE_RAYS = '0' }
+```
+
+Add these entries to the existing `-More` table if the command already has one. Explicit entries take
+precedence over the switch. Skipping the passes has previously produced magenta blocks and bars in
+foliage and shading. The device-removal cause is still unknown.
+
 ## Windows, AMD
 
 TBD: no public report of a game run on Windows with an AMD GPU is known to us. What the code does: on RDNA1 and RDNA2

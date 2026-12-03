@@ -191,6 +191,65 @@ if ($again -contains "LEONIDA_TEST_QUOTED=$quoted") { 'again quoted value kept' 
             self.assertIn("again LEONIDA_FG_LIMIT_FPS=90", lines, result.stdout)
             self.assertIn("again quoted value kept", lines, result.stdout + result.stderr)
 
+    @unittest.skipUnless(os.name == "nt" and POWERSHELL, "requires Windows PowerShell")
+    def test_skip_no_hit_ray_passes_is_opt_in_and_follows_rt_on_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            launcher = root / "scripts" / "play-d3d12.ps1"
+            nvidia = root / "d3d12" / "scripts" / NVIDIA_LAUNCHER.name
+            game = root / "synthetic title"
+            for folder in (launcher.parent, nvidia.parent, game):
+                folder.mkdir(parents=True)
+            shutil.copyfile(ROOT / "scripts" / launcher.name, launcher)
+            shutil.copyfile(NVIDIA_LAUNCHER, nvidia)
+            (game / "game_scarlett_master.exe").touch()
+            env = {key: value for key, value in os.environ.items() if not key.upper().startswith("LEONIDA_")}
+            env.update(TEST_LAUNCHER=str(launcher), TEST_NVIDIA_LAUNCHER=str(nvidia), TEST_GAME=str(game),
+                       TEST_DATA=str(root / "data"), TEST_MENU=str(root / "d3d12" / "leonida-settings.txt"),
+                       LOCALAPPDATA=td)
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') { [pscustomobject]@{ BuildNumber = '26100' } }
+}
+function Show-Passes($label, $lines) {
+    $passes = $lines | Where-Object { $_ -match '^LEONIDA_(ACTIVATE_RAYS|RT_RESOLVE)=' }
+    "${label}: $($passes -join ' ')"
+}
+$options = @{ Game = $env:TEST_GAME; Data = $env:TEST_DATA; DryRun = $true; NoDlss = $true }
+$launcher = $env:TEST_LAUNCHER
+Show-Passes default (& $launcher @options)
+Show-Passes hardware (& $launcher @options -HardwareRT -SkipNoHitRayPasses)
+Show-Passes software (& $launcher @options -RayTracing -SkipNoHitRayPasses)
+Show-Passes overlay (& $launcher @options -SkipNoHitRayPasses -More @{LEONIDA_HW_RT='1'})
+Show-Passes explicit (& $launcher @options -SkipNoHitRayPasses -More @{LEONIDA_RT_RESOLVE='1'})
+$first = & $launcher @options -SkipNoHitRayPasses
+Show-Passes opt-in $first
+$replay = ($first | Where-Object { $_ -like 'LEONIDA_MENU_ARGS=*' }) -replace '^LEONIDA_MENU_ARGS=', ''
+$restart = [scriptblock]::Create("& '$($env:TEST_NVIDIA_LAUNCHER -replace "'", "''")' $replay -DryRun")
+[IO.File]::WriteAllText($env:TEST_MENU, "LEONIDA_HW_RT=1`n")
+Show-Passes restart-rt-on (& $restart)
+[IO.File]::WriteAllText($env:TEST_MENU, "LEONIDA_HW_RT=0`n")
+Show-Passes restart-rt-off (& $restart)
+"""
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, capture_output=True, text=True, errors="replace", timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = result.stdout.splitlines()
+            on = "LEONIDA_ACTIVATE_RAYS=1 LEONIDA_RT_RESOLVE=1"
+            off = "LEONIDA_ACTIVATE_RAYS=0 LEONIDA_RT_RESOLVE=0"
+            self.assertIn(f"default: {on}", lines)
+            self.assertIn(f"hardware: {on}", lines)
+            self.assertIn("software: ", lines)
+            self.assertIn(f"overlay: {on}", lines)
+            self.assertIn("explicit: LEONIDA_ACTIVATE_RAYS=0 LEONIDA_RT_RESOLVE=1", lines)
+            self.assertIn(f"opt-in: {off}", lines)
+            self.assertIn(f"restart-rt-on: {on}", lines)
+            self.assertIn(f"restart-rt-off: {off}", lines)
+
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")
         mods_txt = MODS_BAT.read_text(encoding="utf-8")

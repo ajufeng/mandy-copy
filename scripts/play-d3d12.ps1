@@ -35,6 +35,7 @@
 #                two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080 there.
 # -RayTracing    the title's real ray tracing (slower; shaders build for minutes the first time)
 # -HardwareRT   a trial: the title's rays on the card's ray-tracing cores (DXR 1.1), in place of -RayTracing
+# -SkipNoHitRayPasses  skip the ray-resolve and ray-activation passes when ray tracing is off (see docs/running.md)
 # -Capture       F9 in the game saves that frame and the pictures it drew
 # -NoPrecompile  skip shader translation and pipeline warming before starting
 # -PrecompileUsed translate all shaders and warm only the pipelines earlier runs drew with
@@ -72,6 +73,7 @@ param(
     [switch]$NoDlss,
     [switch]$RayTracing,
     [switch]$HardwareRT,
+    [switch]$SkipNoHitRayPasses,
     [switch]$Capture,
     [switch]$NoPrecompile,
     [switch]$PrecompileAll,
@@ -114,6 +116,7 @@ if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
+if ($SkipNoHitRayPasses) { $launch.SkipNoHitRayPasses = $true }
 foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'HardwareRT', 'Capture', 'NoPrecompile', 'PrecompileUsed', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }
