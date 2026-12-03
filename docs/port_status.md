@@ -1,5 +1,8 @@
 # Port status: Leonida, patched from VIctory
 
+> **Historical.** This page describes the earlier Vulkan base (`runtime/`, `gta6rt`) and the `victory/` subtree,
+> which no longer exists. The playable runtime is now `d3d12/`: start from [d3d12/README.md](../d3d12/README.md).
+
 Leonida is the base: its runtime (`runtime/`: the `gta6rt` PE loader, the GDK
 shims and the D3D12.X-on-Vulkan layer) is what runs the title, and its shader
 pipeline (`tools/rdna2spirv.py`, RDNA2 → SPIR-V) is what translates the
