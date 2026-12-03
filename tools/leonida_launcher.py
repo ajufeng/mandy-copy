@@ -1870,7 +1870,7 @@ def shader_cache_entries(path: str, windows: bool = WINDOWS) -> list[str]:
     precompile's notes, the title's prepared images), the record of earlier runs' pipelines (KEPT_RECORD) excepted.
     A folder that cannot be read raises OSError: nothing is then deleted, since what it holds is not known (a failed
     listing of pipelines/ taken for "delete it whole" lost the record, review of #3310). Windows: names are matched
-    whatever their case, as the runtime's lowercase paths open `Pipelines\Known-Pipelines.bin` too (review of #3310).
+    whatever their case, as the runtime's lowercase paths open `Pipelines/Known-Pipelines.bin` too (review of #3310).
     """
     fold = str.casefold if windows else str
     kept = {fold(n) for n in KEPT_RECORD}
