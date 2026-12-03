@@ -1495,7 +1495,7 @@ pub(crate) fn log(frames: f64) {
         // Asked of the page, not of `VirtualQuery`: its walk to the end of the run of pages took 21-28 ms for
         // one of these ten in the title's pools, every five seconds, and the submitting thread's write-watch
         // askings stood behind it for as long (a frame of 62 ms among frames of 44).
-        let kind = match crate::texture::shared(src as usize) {
+        let kind = match crate::texture::shared(src) {
             Some(true) => "shareable",
             Some(false) => "private or untouched",
             None => "not said",

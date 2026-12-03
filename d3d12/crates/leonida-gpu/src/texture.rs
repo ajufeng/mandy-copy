@@ -2865,7 +2865,7 @@ pub(crate) fn shared(at: usize) -> Option<bool> {
     let asked = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), (&raw mut info).cast(), size_of_val(&info) as u32) } != 0;
     // Bit 15 of the answer, whether the page is in the working set or not: it can be shared.
     // SAFETY: plain data the query filled in.
-    asked.then(|| unsafe { info.VirtualAttributes.Flags } & (1 << 15) != 0)
+    asked.then_some(unsafe { info.VirtualAttributes.Flags } & (1 << 15) != 0)
 }
 
 /// How many bytes from `at` on can be read without a gap, `len` at most: [`readable`]'s answer in bytes, for
