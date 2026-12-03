@@ -102,6 +102,18 @@ int test_external_windows_budget() {
     CHECK(parse_external_windows_budget("99999999999999999999") == UINT64_MAX);
     CHECK(parse_external_windows_budget("2048") == 2 * GiB);
     CHECK(parse_external_windows_budget("8192") == 8 * GiB);
+    CHECK(parse_external_windows_budget("64 ") == 64 * MiB);
+    CHECK(parse_external_windows_budget("\t64\n") == 64 * MiB);
+    CHECK(parse_external_windows_budget("17592186044415") == 17592186044415ull << 20);
+    bool rejected = true;
+    CHECK(parse_external_windows_budget(nullptr, &rejected) == UINT64_MAX && !rejected);
+    CHECK(parse_external_windows_budget("  ", &rejected) == UINT64_MAX && !rejected);
+    CHECK(parse_external_windows_budget("0", &rejected) == UINT64_MAX && !rejected);
+    CHECK(parse_external_windows_budget("64 ", &rejected) == 64 * MiB && !rejected);
+    for (const char* junk : {"64MB", "1.5", "1e3", "0x10", "-1", "+2048", "6 4", "17592186044416"}) {
+        rejected = false;
+        CHECK(parse_external_windows_budget(junk, &rejected) == UINT64_MAX && rejected);
+    }
     return 0;
 }
 

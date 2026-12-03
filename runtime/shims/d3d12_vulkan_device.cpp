@@ -4600,7 +4600,13 @@ struct DeviceState {
         static const VkDeviceSize cap = [] {
             char text[32] = {};
             const DWORD n = GetEnvironmentVariableA("LEONIDA_EXTERNAL_WINDOWS_MB", text, sizeof(text));
-            return leonida::parse_external_windows_budget(n > 0 && n < sizeof(text) ? text : nullptr);
+            bool rejected = n >= sizeof(text);
+            const VkDeviceSize budget =
+                rejected ? UINT64_MAX : leonida::parse_external_windows_budget(n ? text : nullptr, &rejected);
+            if (rejected)
+                std::fprintf(stderr, "[rt] d3d12: LEONIDA_EXTERNAL_WINDOWS_MB is not a whole number of MiB; ignored, "
+                                     "so the windows outside the arena have no budget\n");
+            return budget;
         }();
         return cap;
     }

@@ -1921,7 +1921,8 @@ The runtime allocates image keys from `0x100000000` (4 GiB) in 256-byte steps, a
     GPUs with Resizable BAR or unified memory, `auto` keeps the zero-copy single buffer; `LEONIDA_DEVICE_LOCAL_ARENA=1`
     forces the staged path for testing, and `LEONIDA_DEVICE_LOCAL_ARENA=0` keeps the single host-visible arena.
   - Overflow `TitleBufferWindows` slabs outside the main arena have no budget unless `LEONIDA_EXTERNAL_WINDOWS_MB`
-    sets one (a staged slab counts both its VRAM and its host staging mirror). A window refused at a budget leaves its
+    sets one: a whole number of MiB, surrounding whitespace allowed (a staged slab counts both its VRAM and its host
+    staging mirror). Any other value is ignored with one `[rt] d3d12:` line, so the windows have no budget. A window refused at a budget leaves its
     title memory without a GPU copy, so the draws reading it lose geometry: at world load on an RTX 3090 with a full
     4094 MiB arena the overflow took more than 2 GiB unstaged and more than 4 GiB staged, and the former defaults
     (2048 and 4096 MiB) refused about 50 and 33 windows. Empty slabs beyond one spare are reclaimed.
