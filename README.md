@@ -223,6 +223,19 @@ The biggest open pieces:
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first: work is claimed before a pull request is opened. Never attach game
 files, extracted assets, generated shaders or logs that quote them to issues or pull requests.
 
+## Contributors
+
+Thank you to everyone who has contributed to Leonida Continued!
+
+<a href="https://github.com/ProjectLeonida/mandy/graphs/contributors">
+  <img
+    src="https://contrib.rocks/image?repo=ProjectLeonida/mandy&max=1000&columns=20"
+    alt="Leonida Continued contributors"
+  />
+</a>
+
+[View the contributor graph on GitHub](https://github.com/ProjectLeonida/mandy/graphs/contributors)
+
 ## Credits
 
 - Leonida (`ItsNotRexed/Leonida`, now private) by NotRexed and contributors: the original project, which this
