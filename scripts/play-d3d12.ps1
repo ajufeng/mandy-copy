@@ -22,7 +22,7 @@
 #                Series X it needs the DLSS upscale and turns -Dlss quality on unless a mode is given. Without it, on
 #                RTX 40 and 50 cards with NVIDIA's files there, d3d12\scripts\play-nvidia.ps1 turns 2x on by itself
 #                on the title's own upscaler, held to 28 shown frames a second.
-# -NoFrameGen    no DLSS frame generation at all, the frames the game renders only
+# -NoFrameGen    no frame generation at all (DLSS or FSR 3, saved or not), the frames the game renders only
 # -MotionBlur    the game's own motion blur (left out by default: at this frame rate it smears in blocks on turns)
 # -FsrFrameGen   AMD's FSR 3 frame generation instead (2x), for cards without DLSS frame generation (RTX 20 and 30):
 #                needs AMD's two signed FidelityFX DLLs in d3d12\amd-sdk\FidelityFX\bin
