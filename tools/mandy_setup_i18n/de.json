@@ -79,5 +79,12 @@
   "The launcher offers {tools} again when Play needs them.": "Der Launcher bietet {tools} erneut an, wenn Spielen sie braucht.",
   "The C++ Build Tools are large: this step can take several minutes.": "Die C++ Build Tools sind groß: dieser Schritt kann einige Minuten dauern.",
   "Everything Mandy needs is on this PC.": "Alles, was Mandy braucht, ist auf diesem PC.",
-  "Not started": "Nicht gestartet"
+  "Not started": "Nicht gestartet",
+  "Invalid signature: the file was not run. Trying again downloads a fresh copy.": "Ungültige Signatur: Die Datei wurde nicht gestartet. Erneut versuchen lädt eine frische Kopie herunter.",
+  "Windows did not start the installer.": "Windows hat das Installationsprogramm nicht gestartet.",
+  "No connection: try again when you are online.": "Keine Verbindung: Versuchen Sie es erneut, wenn Sie online sind.",
+  "The installer stopped with code {code}.": "Das Installationsprogramm wurde mit Code {code} beendet.",
+  "Downloading {name}…": "{name} wird heruntergeladen…",
+  "Checking {name}'s signature…": "Signatur von {name} wird geprüft…",
+  "winget is not on this PC: Mandy downloads each tool's official installer and checks its signature before running it.": "winget ist nicht auf diesem PC: Mandy lädt das offizielle Installationsprogramm jedes Werkzeugs herunter und prüft seine Signatur, bevor es gestartet wird."
 }

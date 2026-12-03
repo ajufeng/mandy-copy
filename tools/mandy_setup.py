@@ -46,6 +46,8 @@ UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Mandy"
 SETUP_EXE = "Mandy-Setup.exe"           # the copy of this installer kept in the install folder, for the uninstall
 APP_ZIP = "mandy-app.zip"
 PREVIEW_FAIL = False                    # --preview-fail: the pretend install ends with Rust not installed
+PREVIEW_NO_WINGET = False               # --preview-no-winget: the pretend install as without winget (direct steps)
+PREVIEW_SIG_FAIL = False                # --preview-sig-fail: without winget, Rust's check refuses the file
 PREVIEW_STEP_TICKS: dict = {}           # --preview-slow: the pretend Build Tools step lasts long enough to show time               # the frozen launcher's folder, zipped by the release workflow
 CREATE_NO_WINDOW = 0x08000000
 SHOW_NORMAL = 1                         # Mandy.exe is a window: its shortcut opens it normally
@@ -332,7 +334,10 @@ def shortcut_target(lnk: str) -> str:
 
 
 def norm(path: str) -> str:
-    return os.path.normcase(os.path.abspath(path))
+    """A Windows path folded for comparing (case and separators), the same on every OS: ntpath, not os.path, whose
+    normcase does not fold case on posix (the tests run there too)."""
+    import ntpath
+    return ntpath.normcase(ntpath.abspath(path))
 
 
 def same_path(a: str, b: str) -> bool:
@@ -373,8 +378,10 @@ def run_streaming(args, on_line) -> int:
     return proc.wait()
 
 
-def install_dependencies(dependencies, winget: str, runner, report, should_stop=None, recheck=None) -> dict:
-    """winget each tool in `dependencies`, in order. key -> {"state": "done" | "failed" | "skipped", "cause": text,
+def install_dependencies(dependencies, winget: str, runner, report, should_stop=None, recheck=None, direct=None,
+                         workdir=None) -> dict:
+    """Each tool in `dependencies`, in order: with winget, or without it from its official installer, downloaded and
+    checked first (deps.direct_install; report("phase", key, "download" | "verify" | "install") names each step). key -> {"state": "done" | "failed" | "skipped", "cause": text,
     "retry": whether trying again can help}. A failure is reported and the next tool goes on: Mandy's install never
     fails on a dependency (the launcher offers the tools again). `should_stop()` true between two tools ends the run
     there, keeping what is done (the rest is "skipped"). `recheck(key)` true after a non-zero exit counts the tool as
@@ -389,16 +396,30 @@ def install_dependencies(dependencies, winget: str, runner, report, should_stop=
             report("skipped", dep.key, "")
             continue
         report("start", dep.key, "")
-        if not winget:
-            cause, retry = failure_cause(None, "", winget_present=False)
-            results[dep.key] = {"state": "failed", "cause": cause, "retry": retry}
-            report("failed", dep.key, cause)
-            continue
         last = [""]
 
         def on_line(line, key=dep.key):
             last[0] = line
             report("log", key, line)
+        if not winget:
+            import tempfile
+            try:
+                code = (direct or deps.direct_install)(
+                    dep.key, workdir or os.path.join(tempfile.gettempdir(), "Mandy-tools"), runner, on_line,
+                    lambda phase, key=dep.key: report("phase", key, phase))
+            except deps.DirectFailure as e:
+                cause, retry = direct_failure_cause(e.kind)
+                results[dep.key] = {"state": "failed", "cause": cause, "retry": retry}
+                report("failed", dep.key, cause)
+                continue
+            if code == 0 or (recheck and recheck(dep.key)):
+                results[dep.key] = {"state": "done", "cause": "", "retry": False}
+                report("done", dep.key, "")
+            else:
+                cause, retry = failure_cause(code, last[0], direct=True)
+                results[dep.key] = {"state": "failed", "cause": cause, "retry": retry}
+                report("failed", dep.key, cause)
+            continue
         try:
             code = runner(winget_command(winget, dep), on_line)
         except OSError:
@@ -413,11 +434,26 @@ def install_dependencies(dependencies, winget: str, runner, report, should_stop=
     return results
 
 
-def failure_cause(code, last_line: str, winget_present: bool = True) -> tuple[str, bool]:
-    """A failed tool in plain words, and whether trying again can help, from winget's exit code and its last line."""
+def direct_failure_cause(kind: str) -> tuple[str, bool]:
+    """Without winget, a tool whose official installer did not run (deps.DirectFailure): in plain words, and
+    whether trying again can help."""
+    if kind == "signature":
+        return t("Invalid signature: the file was not run. Trying again downloads a fresh copy."), True
+    if kind == "start":
+        return t("Windows did not start the installer."), True
+    return t("No connection: try again when you are online."), True
+
+
+def failure_cause(code, last_line: str, winget_present: bool = True, direct: bool = False) -> tuple[str, bool]:
+    """A failed tool in plain words, and whether trying again can help, from the exit code (winget's, or `direct`:
+    the official installer's) and its last line."""
     line = (last_line or "").lower()
     if not winget_present:
         return t("winget is not on this PC: the launcher offers this tool again later."), False
+    if direct:
+        if code in (1223, 1602) or "1223" in line or "cancel" in line:
+            return t("Windows' administrator prompt was declined."), True
+        return t("The installer stopped with code {code}.", code=code), True
     if code is None:
         return t("winget could not be started."), False
     if "1223" in line or "cancel" in line or "denied" in line:
@@ -427,6 +463,17 @@ def failure_cause(code, last_line: str, winget_present: bool = True) -> tuple[st
     if "0x8007" in line or "download" in line or "network" in line or "internet" in line:
         return t("The download failed: check the connection."), True
     return t("winget stopped with code {code}.", code=code), True
+
+
+def phase_text(key: str, phase: str) -> str:
+    """Without winget, the step running named by its phase: download, signature check, install."""
+    dep = next((d for d in DEPENDENCIES if d.key == key), None)
+    if not dep:
+        return ""
+    texts = {"download": t("Downloading {name}…", name=dep.name),
+             "verify": t("Checking {name}'s signature…", name=dep.name),
+             "install": t("Installing {name}…", name=dep.name)}
+    return texts.get(phase, "")
 
 
 def step_text(key: str) -> str:
@@ -584,14 +631,19 @@ def version() -> str:
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "-h" in argv or "--help" in argv:   # before any window: the usage, then out (no Tk on a headless runner)
+        print(__doc__)
+        return 0
     STRINGS.update(load_strings(system_language()))
     if FROZEN:
         clean_leftover(sys.executable)
     preview = "--preview" in argv
     if "--uninstall" in argv:
         return uninstall_main(quiet="--quiet" in argv, preview=preview)
-    global PREVIEW_FAIL
+    global PREVIEW_FAIL, PREVIEW_NO_WINGET, PREVIEW_SIG_FAIL
     PREVIEW_FAIL = "--preview-fail" in argv
+    PREVIEW_NO_WINGET = "--preview-no-winget" in argv or "--preview-sig-fail" in argv
+    PREVIEW_SIG_FAIL = "--preview-sig-fail" in argv
     if "--preview-slow" in argv:
         PREVIEW_STEP_TICKS[deps.BUILD_TOOLS] = 60
     missing_all = "--preview-missing" in argv   # the preview as on a PC that has none of the tools
@@ -711,7 +763,13 @@ class Window:
 
         canvas.bind("<Enter>", lambda _e: hover(True))
         canvas.bind("<Leave>", lambda _e: hover(False))
-        canvas.bind("<Button-1>", lambda _e: state["enabled"] and command())
+        def release(event):
+            # On the release, inside the pill: a first click works even when the window did not have the focus
+            # (the end screen's Launch Mandy needed two clicks when the press only focused the window).
+            inside = 0 <= event.x <= canvas.winfo_width() and 0 <= event.y <= canvas.winfo_height()
+            if state["enabled"] and inside:
+                command()
+        canvas.bind("<ButtonRelease-1>", release)
         canvas.set_enabled = lambda on: (state.update(enabled=on), paint(),
                                          canvas.configure(cursor="hand2" if on else ""))
         paint()
@@ -800,7 +858,7 @@ class SetupWindow(Window):
         self.install_dir = tk.StringVar(value=read_install_dir() or default_install_dir())
         self.desktop = tk.BooleanVar(value=True)
         self.found = {dep.key: False for dep in DEPENDENCIES} if missing_all else detect()
-        self.winget = deps.find_winget() or ("winget" if preview else "")
+        self.winget = "" if PREVIEW_NO_WINGET else (deps.find_winget() or ("winget" if preview else ""))
         self.build()
 
     # -- the page
@@ -839,8 +897,9 @@ class SetupWindow(Window):
             t("About {size} to download. Only the Build Tools ask Windows for administrator rights.",
               size=self.size_text(total))
         if total and not self.winget:
-            note = t("winget is not on this PC: Mandy installs, and the launcher offers the tools later.")
-        self.label(deps, note, fg=WARN if (total and not self.winget) else MUTED, size=9,
+            note = t("winget is not on this PC: Mandy downloads each tool's official installer and checks its "
+                     "signature before running it.")
+        self.label(deps, note, fg=MUTED, size=9,
                    wraplength=px(520)).pack(anchor="w", pady=(px(8), 0))
         self.changes = self.label(self.body, "", fg=MUTED, size=9, wraplength=px(560))
         self.changes.pack(anchor="w", pady=(0, px(8)))
@@ -985,15 +1044,23 @@ class SetupWindow(Window):
                 self.post("skipped", key)
                 continue
             self.post("start", key)
+            direct = PREVIEW_NO_WINGET and key in [dep.key for dep in self.todo]
             for i in range(PREVIEW_STEP_TICKS.get(key, 3)):
+                if direct:
+                    self.post("phase", key, ("download", "verify", "install")[min(i, 2)])
                 time.sleep(0.4)
                 self.post("log", key, "preview: %s %d" % (key, i + 1))
-            if key == deps.RUST and PREVIEW_FAIL and not self.retrying:
+            if key == deps.RUST and PREVIEW_SIG_FAIL and not self.retrying:
+                self.post("failed", key, direct_failure_cause("signature")[0])
+            elif key == deps.RUST and PREVIEW_FAIL and not self.retrying:
                 self.post("failed", key, failure_cause(1, "download failed: 0x80072efd")[0])
             else:
                 self.post("done", key)
         self.results = {dep.key: {"state": "done", "cause": "", "retry": False} for dep in self.todo}
-        if PREVIEW_FAIL and not self.retrying and deps.RUST in self.results:
+        if PREVIEW_SIG_FAIL and not self.retrying and deps.RUST in self.results:
+            cause, retry = direct_failure_cause("signature")
+            self.results[deps.RUST] = {"state": "failed", "cause": cause, "retry": retry}
+        elif PREVIEW_FAIL and not self.retrying and deps.RUST in self.results:
             cause, retry = failure_cause(1, "download failed: 0x80072efd")
             self.results[deps.RUST] = {"state": "failed", "cause": cause, "retry": retry}
         self.post("finished")
@@ -1030,6 +1097,9 @@ class SetupWindow(Window):
             self.hint.configure(text=t("The C++ Build Tools are large: this step can take several minutes.")
                                 if key == deps.BUILD_TOOLS else "")
             self.fit()
+        elif kind == "phase" and row:
+            self.now.configure(text=phase_text(key, text))
+            self.fit()
         elif kind == "log":
             self.log.insert("end", text + "\n")
             self.log.see("end")
@@ -1062,6 +1132,11 @@ class SetupWindow(Window):
         RETRY those only (never on its own), Launch Mandy as the second choice."""
         tk, px = self.tk, self.px
         self.clear_body()
+        try:   # the end screen's buttons answer the first click: the window has the focus (it may have lost it)
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
         self.previous = {**getattr(self, "previous", {}), **self.results}
         done = summary(self.previous)
         if not done["failed"]:
@@ -1181,4 +1256,8 @@ class UninstallWindow(Window):
 
 
 if __name__ == "__main__":
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     sys.exit(main())

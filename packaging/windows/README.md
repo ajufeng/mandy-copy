@@ -44,9 +44,16 @@ the launcher (English, French, Spanish, Portuguese, German, from the Windows dis
   Each winget runs with the package and source agreements accepted and without a console window; its output goes
   to the window's "Show details" log. Only the Build Tools ask Windows for administrator rights (UAC), for that
   package alone.
+
+  Without winget (debloated Windows, LTSC, a Store-less PC), each tool comes from its official installer instead,
+  downloaded over https and checked before it runs. Git for Windows' latest 64-bit installer (GitHub API) and
+  `vs_BuildTools.exe` (aka.ms) must carry a Valid Authenticode signature from Johannes Schindelin or Microsoft
+  Corporation respectively. `rustup-init.exe` is not Authenticode-signed, so it is checked against the SHA-256
+  rust-lang publishes beside it. A file that fails its check is deleted, not run, and shown in red with a retry.
+  The launcher's banner uses the same code (`tools/mandy_deps.py --install`).
 - **Install**: copies Mandy, makes the shortcuts, registers Mandy in Windows' installed apps
   (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Mandy`), then installs the missing tools. A tool that
-  does not install (no winget, a failed download) is shown in red and does not fail the install: the launcher offers
+  does not install (a refused file, a failed download) is shown in red and does not fail the install: the launcher offers
   the build tools again when Play needs them.
 - **Launch Mandy** at the end.
 

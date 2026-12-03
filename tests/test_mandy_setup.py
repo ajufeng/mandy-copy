@@ -128,11 +128,25 @@ class Dependencies(unittest.TestCase):
         self.assertIn(("failed", deps.BUILD_TOOLS), events)
         self.assertIn(("log", deps.GIT), events)
 
-    def test_no_winget_fails_each_tool_without_running_anything(self):
-        done, events, calls = self.run_install([], winget="")
-        self.assertEqual(calls, [])
+    def test_no_winget_offline_fails_each_tool_and_retry_can_help(self):
+        events = []
+
+        def direct(name, workdir, runner, on_line, on_phase):
+            raise deps.DirectFailure("network", "offline")
+        done = setup.install_dependencies(list(setup.DEPENDENCIES), "", never,
+                                          lambda kind, key, text: events.append((kind, key)), direct=direct)
         self.assertEqual(set(states(done).values()), {"failed"})
-        self.assertFalse(any(info["retry"] for info in done.values()))
+        self.assertTrue(all(info["retry"] for info in done.values()))
+
+    def test_no_winget_cancel_keeps_what_is_done(self):
+        ran = []
+
+        def direct(name, workdir, runner, on_line, on_phase):
+            ran.append(name)
+            return 0
+        done = setup.install_dependencies(list(setup.DEPENDENCIES), "", never, lambda *a: None,
+                                          should_stop=lambda: len(ran) >= 1, direct=direct)
+        self.assertEqual(states(done), {deps.GIT: "done", deps.RUST: "skipped", deps.BUILD_TOOLS: "skipped"})
 
     def test_cancel_keeps_what_is_done_and_skips_the_rest(self):
         done, events, calls = self.run_install([0, 0, 0], stop_after=1)
@@ -444,6 +458,120 @@ class Translations(unittest.TestCase):
         self.assertEqual(setup.load_strings("en", I18N), {})
         self.assertEqual(setup.load_strings("fr", I18N)["Install"], "Installer")
         self.assertEqual(setup.load_strings("fr", "/nowhere"), {})
+
+
+class WithoutWinget(unittest.TestCase):
+    """No winget: each tool from its official installer, downloaded, checked, then run (deps.direct_install)."""
+
+    RELEASE = {"assets": [{"name": "Git-2.56.1.2-32-bit.exe", "browser_download_url": "https://x/32"},
+                          {"name": "PortableGit-2.56.1.2-64-bit.7z.exe", "browser_download_url": "https://x/p"},
+                          {"name": "Git-2.56.1.2-64-bit.exe", "browser_download_url": "https://x/64"}]}
+
+    def test_the_plan_without_winget_is_direct_steps_in_order(self):
+        self.assertEqual(deps.install_plan([deps.BUILD_TOOLS, deps.GIT], None),
+                         [[deps.DIRECT, deps.GIT], [deps.DIRECT, deps.BUILD_TOOLS]])
+
+    def test_the_winget_plan_is_unchanged(self):
+        self.assertEqual(deps.install_plan([deps.RUST], "C:/w/winget.exe"),
+                         [["C:/w/winget.exe", "install", "--id", "Rustlang.Rustup", *deps.WINGET_COMMON]])
+
+    def test_the_64_bit_git_installer_is_picked(self):
+        self.assertEqual(deps.git_asset_url(self.RELEASE), "https://x/64")
+        self.assertIsNone(deps.git_asset_url({"assets": [{"name": "Git-2.0-32-bit.exe"}]}))
+
+    def test_the_commands(self):
+        self.assertEqual(deps.direct_command(deps.RUST, "r.exe"),
+                         ["r.exe", "-y", "--default-toolchain", "stable", "--profile", "minimal"])
+        self.assertEqual(deps.direct_command(deps.GIT, "g.exe")[1:], ["/VERYSILENT", "/NORESTART", "/NOCANCEL", "/SP-"])
+        admin = deps.direct_command(deps.BUILD_TOOLS, "C:/t/vs_BuildTools.exe")
+        self.assertEqual(admin[0], "powershell")
+        self.assertIn("-Verb RunAs", admin[-1])
+        self.assertIn("'Microsoft.VisualStudio.Workload.VCTools'", admin[-1])
+
+    def _install(self, name, verdict, code=0):
+        """direct_install with the download, the check and the run stood in; what ran."""
+        ran = []
+        saved = deps.direct_url, deps.download, deps.verify
+        deps.direct_url = lambda n, urlopen=None: "https://x/" + n
+        deps.download = lambda url, dest, urlopen=None, on_progress=None: open(dest, "wb").close() or dest
+        deps.verify = lambda n, path, run=None, urlopen=None: verdict
+        phases = []
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                result = deps.direct_install(name, work, lambda args, on_line: ran.append(args) or code,
+                                             on_phase=phases.append)
+        finally:
+            deps.direct_url, deps.download, deps.verify = saved
+        return result, ran, phases
+
+    def test_a_genuine_file_runs(self):
+        result, ran, phases = self._install(deps.GIT, (True, "Valid: CN=Johannes Schindelin"))
+        self.assertEqual(result, 0)
+        self.assertEqual(len(ran), 1)
+        self.assertEqual(phases, ["download", "verify", "install"])
+
+    def test_a_bad_signature_is_not_run(self):
+        with self.assertRaises(deps.DirectFailure) as caught:
+            self._install(deps.BUILD_TOOLS, (False, "NotSigned: no signer"))
+        self.assertEqual(caught.exception.kind, "signature")
+
+    def test_verify_wants_valid_and_the_publisher(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "x.exe")
+            open(path, "wb").close()
+            good = lambda *a, **k: type("R", (), {"stdout": "Valid\nCN=Microsoft Corporation, O=Microsoft"})()
+            other = lambda *a, **k: type("R", (), {"stdout": "Valid\nCN=Someone Else"})()
+            unsigned = lambda *a, **k: type("R", (), {"stdout": "NotSigned\n"})()
+            self.assertTrue(deps.verify(deps.BUILD_TOOLS, path, run=good)[0])
+            self.assertFalse(deps.verify(deps.BUILD_TOOLS, path, run=other)[0])
+            self.assertFalse(deps.verify(deps.GIT, path, run=unsigned)[0])
+
+    def test_rustup_is_checked_against_its_published_sha256(self):
+        import hashlib
+        import io
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "rustup-init.exe")
+            with open(path, "wb") as f:
+                f.write(b"rustup")
+            right = hashlib.sha256(b"rustup").hexdigest()
+
+            def opener(text):
+                return lambda request, timeout=60: io.BytesIO(text.encode("ascii"))
+            self.assertTrue(deps.verify(deps.RUST, path, urlopen=opener(right + " *rustup-init.exe\n"))[0])
+            self.assertFalse(deps.verify(deps.RUST, path, urlopen=opener("0" * 64 + "\n"))[0])
+
+    def test_the_setup_reports_a_refused_file_and_goes_on(self):
+        events = []
+
+        def direct(name, workdir, runner, on_line, on_phase):
+            on_phase("download")
+            if name == deps.RUST:
+                raise deps.DirectFailure("signature", "NotSigned")
+            return 0
+        done = setup.install_dependencies(list(setup.DEPENDENCIES), "", lambda *a: 0,
+                                          lambda kind, key, text: events.append((kind, key, text)), direct=direct)
+        self.assertEqual(done[deps.GIT]["state"], "done")
+        self.assertEqual(done[deps.RUST]["state"], "failed")
+        self.assertTrue(done[deps.RUST]["retry"])
+        self.assertEqual(done[deps.BUILD_TOOLS]["state"], "done")
+        self.assertIn(("phase", deps.RUST, "download"), events)
+        self.assertEqual(setup.retry_plan(done), [dep for dep in setup.DEPENDENCIES if dep.key == deps.RUST])
+
+    def test_no_connection_says_so(self):
+        cause, retry = setup.direct_failure_cause("network")
+        self.assertTrue(retry)
+        self.assertIn("online", cause)
+
+    def test_named_phases(self):
+        self.assertTrue(setup.phase_text(deps.RUST, "verify").startswith("Checking Rust"))
+        self.assertTrue(setup.phase_text(deps.GIT, "download").startswith("Downloading Git"))
+
+
+class Pill(unittest.TestCase):
+    def test_the_pill_acts_on_the_release_inside_it(self):
+        source = open(os.path.join(REPO, "tools", "mandy_setup.py"), encoding="utf-8").read()
+        self.assertIn('canvas.bind("<ButtonRelease-1>", release)', source)
+        self.assertIn("focus_force()", source)
 
 
 if __name__ == "__main__":
