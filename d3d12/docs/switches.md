@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-684 names; 644 have a sentence of a comment below, the others no comment or only a bare list.
+687 names; 647 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -313,7 +313,10 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_HURRY` | on, `0` turns it off | yes |  | yes | `leonida-gpu/list/thin.rs` | Whether what the thread that prepares submissions stands at is translated first, and above normal priority while it is (`LEONIDA_HURRY`, on unless `0`: in turn, as before; `LEONIDA_AB` can flip it while the title runs). |
 | `LEONIDA_HW_RT` | see the code |  | yes |  | `leonida-gpu/descriptor/host.rs` +19 | Hardware ray-tracing support (DXR 1.1: native BLAS/TLAS builds via `ID3D12Device5` / `ID3D12GraphicsCommandList4` and SM 6.6 `RayQuery` execution on the host GPU's RT cores). Gated behind `LEONIDA_HW_RT=1`. |
 | `LEONIDA_HW_RT_COPY_BACK` | see the code |  |  |  | `leonida-gpu/shadow.rs` | With hardware ray tracing and `LEONIDA_HW_RT_COPY_BACK=1`: off, every shader write is copied back (trustno1-coder/VIctory-NVIDIA 9a427c14 did so always: with writes left on the card its lighting swapped between two state... |
+| `LEONIDA_HW_RT_MESHLET_CACHE_MB` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | The budget of the cached upload buffers of decoded meshlet indices, in bytes: 256 MB, or `LEONIDA_HW_RT_MESHLET_CACHE_MB` (0: no bound, every buffer kept for good, as before). |
 | `LEONIDA_HW_RT_REFIT` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | Whether per-frame dynamic BLAS `PERFORM_UPDATE` refits are enabled (on by default when `LEONIDA_HW_RT=1`; set `LEONIDA_HW_RT_REFIT=0` to force full BLAS rebuilds). |
+| `LEONIDA_HW_RT_SHOWN` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | `LEONIDA_HW_RT_SHOWN=1` (off by default, a trial): a top level's instances are given only the bottom structures whose build or copy lies in lists already submitted ([`HwRtManager::shown`]); unset: what is recorded so far... |
+| `LEONIDA_HW_RT_TX_COPY` | see the code |  |  |  | `leonida-gpu/hwrt.rs` | `LEONIDA_HW_RT_TX_COPY=1` (off by default, a trial): deferred builds take the transforms recorded with them ([`OwnedGeometry::Triangles::tx_copy`]); unset: the title's memory at build time, as before. |
 | `LEONIDA_INDEX_HEAP_SPANS` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/draw.rs` +1 |  |
 | `LEONIDA_INDIRECT_BATCH_2` | see the code | yes |  |  | `leonida-gpu/draw.rs` | (`LEONIDA_AB=&lt;s&gt;,LEONIDA_INDIRECT_BATCH_2`, `..._3` or `..._4`: that setting while the switch is on, so that one run measures it against the setting in one scene.) |
 | `LEONIDA_INDIRECT_BATCH_3` | see the code | yes |  |  | `leonida-gpu/draw.rs` |  |

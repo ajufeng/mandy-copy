@@ -10563,6 +10563,13 @@ impl HostList {
         self.deferred().prelude_uploads.iter().filter_map(crate::texture::PreludeUpload::claim).collect()
     }
 
+    /// `work` runs as the list is submitted, at this place among its submission-time steps (in
+    /// the order of the lists, on the submitting thread). (From Darner 79548f7, host.rs, via
+    /// tomk134's branch.)
+    pub(crate) fn at_submit(&self, work: impl Fn() + Send + 'static) {
+        self.deferred().copies.push(Step::Plane((0, 0), Box::new(work)));
+    }
+
     /// A copy source owned exclusively by this list until reset after its
     /// last execution. A different list can prepare its movie plane concurrently.
     pub(crate) fn plane_upload(

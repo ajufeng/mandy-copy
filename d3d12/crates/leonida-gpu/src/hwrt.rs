@@ -220,6 +220,13 @@ pub(crate) enum OwnedGeometry {
         index_buffer: u64,
         vertex_buffer: u64,
         vertex_stride: u64,
+        /// Leonida (local, 2026-12-03; Darner 6a5f7eeb, CodeFloe #294 by cafe): the transform's 12
+        /// floats as the title left them when it recorded the build, and the frame it did. A build the
+        /// budget defers to a later frame takes these: the title has used that memory for something
+        /// else since (there, 63 of 690 deferred builds read garbage, 2e18 and up: kilometre-wide
+        /// triangles that shadowed and mirrored what is not there; none of 217 built at once).
+        tx_copy: Option<[u32; 12]>,
+        asked: u64,
     },
     Aabbs {
         flags: u32,
@@ -228,6 +235,37 @@ pub(crate) enum OwnedGeometry {
         stride: u64,
     },
 }
+
+/// `LEONIDA_HW_RT_TX_COPY=1` (off by default, a trial): deferred builds take the transforms
+/// recorded with them ([`OwnedGeometry::Triangles::tx_copy`]); unset: the title's memory at
+/// build time, as before. (Darner 6a5f7eeb, via tomk134's branch.)
+fn tx_copy_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LEONIDA_HW_RT_TX_COPY").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("hardware RT: deferred builds take the transform recorded with them (LEONIDA_HW_RT_TX_COPY=1)");
+        }
+        on
+    })
+}
+
+/// `LEONIDA_HW_RT_SHOWN=1` (off by default, a trial): a top level's instances are given only the
+/// bottom structures whose build or copy lies in lists already submitted ([`HwRtManager::shown`]);
+/// unset: what is recorded so far (`as_map`), as before. (Darner 79548f7, via tomk134's branch.)
+fn shown_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LEONIDA_HW_RT_SHOWN").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("hardware RT: top levels name only structures already submitted (LEONIDA_HW_RT_SHOWN=1)");
+        }
+        on
+    })
+}
+
+/// Deferred triangle builds that took the transform recorded with them, since the start.
+static TX_COPIED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 pub(crate) struct OwnedBuild {
@@ -277,6 +315,8 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                     index_buffer: 0,
                     vertex_buffer: 0,
                     vertex_stride: 0,
+                    tx_copy: None,
+                    asked: 0,
                 });
                 continue;
             }
@@ -295,6 +335,10 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
             let index_buffer = g.data[3];
             let vertex_buffer = g.data[4];
             let vertex_stride = g.data[5];
+            let tx_copy = (transform3x4 != 0 && title_readable(transform3x4, 48)).then(|| {
+                // SAFETY: `title_readable(transform3x4, 48)` verified.
+                unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() }
+            });
             out.push(OwnedGeometry::Triangles {
                 flags: g.flags & 0x3,
                 transform3x4,
@@ -305,6 +349,8 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
                 index_buffer,
                 vertex_buffer,
                 vertex_stride,
+                tx_copy,
+                asked: crate::frame::current(),
             });
         } else {
             out.push(OwnedGeometry::Aabbs {
@@ -1675,6 +1721,7 @@ struct PreparedBlas<'a> {
 }
 
 struct ReadyBlas<'a> {
+    dest_va: u64,
     was_update_req: bool,
     is_refit: bool,
     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
@@ -1685,6 +1732,123 @@ struct ReadyBlas<'a> {
     scratch_off: u64,
     postbuild: &'a [(u64, u32)],
 }
+
+impl HostAs {
+    fn shown(&self) -> Shown {
+        Shown { gpu_va: self.gpu_va, buffer: self.buffer.clone(), memory: self.memory.clone() }
+    }
+}
+
+type MeshletKey = (u64, u32, u32, bool);
+
+/// The budget of the cached upload buffers of decoded meshlet indices, in bytes: 256 MB, or
+/// `LEONIDA_HW_RT_MESHLET_CACHE_MB` (0: no bound, every buffer kept for good, as before). Below the
+/// bound the cache keeps what it kept before; past it the least recently used go (Darner
+/// 79548f7, via tomk134's branch).
+fn meshlet_cache_bytes() -> u64 {
+    meshlet_cache_limit(std::env::var("LEONIDA_HW_RT_MESHLET_CACHE_MB").ok().as_deref())
+}
+
+/// [`meshlet_cache_bytes`] from the switch's text: unset or unreadable, 256 MB; 0, no bound.
+fn meshlet_cache_limit(text: Option<&str>) -> u64 {
+    match text.and_then(|t| t.trim().parse::<u64>().ok()) {
+        Some(0) => u64::MAX,
+        Some(mb) => mb.saturating_mul(1 << 20),
+        None => 256 << 20,
+    }
+}
+
+struct MeshletCacheEntry<T> {
+    value: T,
+    bytes: u64,
+    used_at: AtomicU64,
+}
+
+struct MeshletCache<T> {
+    entries: HashMap<MeshletKey, MeshletCacheEntry<T>>,
+    bytes: u64,
+    limit: u64,
+    /// Frees may happen while a cache miss is being decoded outside the lock.
+    generation: u64,
+}
+
+impl<T> MeshletCache<T> {
+    fn new(limit: u64) -> Self {
+        Self { entries: HashMap::new(), bytes: 0, limit, generation: 0 }
+    }
+
+    fn get(&self, key: &MeshletKey, frame: u64) -> Option<&T> {
+        let entry = self.entries.get(key)?;
+        entry.used_at.fetch_max(frame, Ordering::Relaxed);
+        Some(&entry.value)
+    }
+
+    /// Keep a new entry and give back anything to release outside the lock.
+    /// At the limit, leave room for more misses before another walk.
+    fn insert(&mut self, key: MeshletKey, value: T, bytes: u64, frame: u64, generation: u64) -> Vec<T> {
+        if bytes > self.limit || generation != self.generation {
+            return vec![value];
+        }
+        let mut retired = Vec::new();
+        if self.bytes > self.limit - bytes {
+            let target = (self.limit - self.limit / 4).min(self.limit - bytes);
+            let mut oldest: Vec<_> = self
+                .entries
+                .iter()
+                .filter_map(|(&key, entry)| {
+                    let used_at = entry.used_at.load(Ordering::Relaxed);
+                    (used_at < frame).then_some((used_at, key))
+                })
+                .collect();
+            oldest.sort_unstable();
+            for (_, key) in oldest {
+                if self.bytes <= target {
+                    break;
+                }
+                if let Some(entry) = self.entries.remove(&key) {
+                    self.bytes -= entry.bytes;
+                    retired.push(entry.value);
+                }
+            }
+            // A frame whose working set fills the cache uses this buffer
+            // for its recording without displacing buffers it already used.
+            if self.bytes > self.limit - bytes {
+                retired.push(value);
+                return retired;
+            }
+        }
+        self.bytes += bytes;
+        self.entries.insert(key, MeshletCacheEntry { value, bytes, used_at: AtomicU64::new(frame) });
+        retired
+    }
+
+    fn forget(&mut self, lo: u64, hi: u64) -> Vec<T> {
+        self.generation = self.generation.wrapping_add(1);
+        let keys: Vec<MeshletKey> = self.entries.keys().copied().filter(|&(va, ..)| lo <= va && va < hi).collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(entry) = self.entries.remove(&k) {
+                self.bytes -= entry.bytes;
+                out.push(entry.value);
+            }
+        }
+        out
+    }
+}
+
+/// A bottom structure as the instances of a top level may name it ([`HwRtManager::shown`]).
+/// (From Darner 79548f7, hwrt.rs.)
+#[derive(Clone)]
+struct Shown {
+    gpu_va: u64,
+    buffer: ID3D12Resource,
+    memory: Option<Arc<BlasMemory>>,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Shown {}
+// SAFETY: as above.
+unsafe impl Sync for Shown {}
 
 struct HostAs {
     kind: AsKind,
@@ -1780,9 +1944,15 @@ struct HwRtManager {
     /// mapping is inserted, replaced with a new GPU VA, copied, or evicted.
     as_map_version: AtomicU64,
     blas_table: Mutex<CachedBlasTable>,
+    /// Per console address, the bottom structure whose build or copy lies in lists submitted so
+    /// far: what a top level's instances are given. `as_map` is written as lists are recorded,
+    /// up to a frame ahead of the submitting thread, and a top level's table is filled as its
+    /// list is submitted: filled from `as_map` it named structures the card had not built yet,
+    /// whose memory rays then walked. (Darner 79548f7.) Lock order: after `as_map`.
+    shown: RwLock<HashMap<u64, Shown>>,
     /// Cache of decoded title meshlet index buffers (`(ib_va, icount, vcount, flip)` -> UPLOAD buffer).
     /// Skinned dynamic BLAS updates reuse the same immutable meshlet IB every frame.
-    decoded_ibs: RwLock<HashMap<(u64, u32, u32, bool), Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<MeshletCache<Arc<DecodedIb>>>,
     /// Cache of scanned `max_idx` for standard (non-meshlet) index buffers so
     /// per-frame dynamic BLAS updates skip `VirtualQuery` + linear CPU scans.
     /// Only a hint for widening `VertexCount`: every build's indices are
@@ -2155,7 +2325,8 @@ impl HwRtManager {
             as_map: RwLock::new(HashMap::new()),
             as_map_version: AtomicU64::new(1),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(HashMap::new()),
+            shown: RwLock::new(HashMap::new()),
+            decoded_ibs: RwLock::new(MeshletCache::new(meshlet_cache_bytes())),
             validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool {
                 postbuild,
@@ -2352,8 +2523,10 @@ impl HwRtManager {
         }
         let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
         let mut gone = Vec::new();
+        let mut victim_keys = Vec::new();
         for i in victims {
             let b = &live[i];
+            victim_keys.extend(b.keys.iter().copied());
             let mut bytes = 0;
             for &key in &b.keys {
                 if let Some(entry) = map.get(&key)
@@ -2372,6 +2545,8 @@ impl HwRtManager {
         }
         drop(map);
         drop(lru);
+        let keys: std::collections::HashSet<u64> = victim_keys.into_iter().collect();
+        self.hide(|k| keys.contains(&k));
         self.as_map_version.fetch_add(1, Ordering::Release);
         // (Dropped out of the locks: each structure retires past the fences.)
         drop(gone);
@@ -2549,26 +2724,38 @@ impl HwRtManager {
             let mut waiting: std::collections::HashSet<u64> = queue.waiting.keys().collect();
             waiting.extend(self.lru.lock().unwrap_or_else(|e| e.into_inner()).evicted.keys().copied());
             drop(queue);
-            let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
-            let mut live = Vec::new();
-            let mut entries_of = Vec::new();
-            for (&c_va, entry) in map.iter() {
-                if entry.kind == AsKind::Blas && c_va != 0 {
-                    live.push((c_va, entry.gpu_va));
-                    entries_of.push(entry);
+            // `LEONIDA_HW_RT_SHOWN=1`: what lists submitted so far built (Darner 79548f7), not
+            // what is recorded ahead (`as_map`, as before).
+            let (entries, held, memory) = {
+                let shown_map;
+                let as_map;
+                let entries_of: Vec<(u64, u64, &ID3D12Resource, Option<&Arc<BlasMemory>>)> = if shown_on() {
+                    shown_map = self.shown.read().unwrap_or_else(|e| e.into_inner());
+                    shown_map
+                        .iter()
+                        .filter(|&(&c_va, _)| c_va != 0)
+                        .map(|(&c_va, e)| (c_va, e.gpu_va, &e.buffer, e.memory.as_ref()))
+                        .collect()
+                } else {
+                    as_map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
+                    as_map
+                        .iter()
+                        .filter(|&(&c_va, e)| e.kind == AsKind::Blas && c_va != 0)
+                        .map(|(&c_va, e)| (c_va, e.gpu_va, &e.buffer, e.memory.as_ref()))
+                        .collect()
+                };
+                let live: Vec<(u64, u64)> = entries_of.iter().map(|e| (e.0, e.1)).collect();
+                let (entries, named) = table_entries(cap, &live, &waiting);
+                let mut held = Vec::with_capacity(named.len());
+                let mut memory = Vec::with_capacity(named.len());
+                for i in named {
+                    held.push(entries_of[i].2.clone());
+                    if let Some(m) = entries_of[i].3 {
+                        memory.push(m.clone());
+                    }
                 }
-            }
-            let (entries, named) = table_entries(cap, &live, &waiting);
-            let mut held = Vec::with_capacity(named.len());
-            let mut memory = Vec::with_capacity(named.len());
-            for i in named {
-                held.push(entries_of[i].buffer.clone());
-                if let Some(m) = &entries_of[i].memory {
-                    memory.push(m.clone());
-                }
-            }
-            drop(entries_of);
-            drop(map);
+                (entries, held, memory)
+            };
             let slots = entries.iter().map(|e| e[0]).collect();
             cached.entries = entries;
             cached.version = ver;
@@ -2589,6 +2776,71 @@ impl HwRtManager {
     /// Looks up or decodes a title meshlet index buffer (`IndexFormat == 53`)
     /// into a cached host `UPLOAD` buffer (in system RAM under `no_upload_hvv`),
     /// avoiding repeated CPU decodes on per-frame skinned BLAS updates.
+    /// What top levels submitted from `list` on may name at these console addresses: from when
+    /// `list` is submitted, behind what is recorded in it so far. (Darner 79548f7.)
+    fn show(&self, list: &HostList, items: Vec<(u64, Shown)>) {
+        if items.is_empty() || !shown_on() {
+            return;
+        }
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let mut old = Vec::new();
+            let mut changed = false;
+            {
+                let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
+                for (va, new) in &items {
+                    if shown.get(va).is_some_and(|s| s.gpu_va == new.gpu_va) {
+                        continue;
+                    }
+                    changed = true;
+                    old.extend(shown.insert(*va, new.clone()));
+                }
+            }
+            if changed {
+                mgr.as_map_version.fetch_add(1, Ordering::Release);
+            }
+            if !old.is_empty() {
+                retire(old);
+            }
+        });
+    }
+
+    /// From when `list` is submitted, top levels are given for `dest` what they are for `src`
+    /// then. (Darner 79548f7.)
+    fn show_copy(&self, list: &HostList, dest: u64, src: u64) {
+        if !shown_on() {
+            return;
+        }
+        list.at_submit(move || {
+            let Some(mgr) = manager() else { return };
+            let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
+            let Some(new) = shown.get(&src).cloned() else { return };
+            if shown.get(&dest).is_some_and(|s| s.gpu_va == new.gpu_va) {
+                return;
+            }
+            let old = shown.insert(dest, new);
+            drop(shown);
+            mgr.as_map_version.fetch_add(1, Ordering::Release);
+            if let Some(old) = old {
+                retire(old);
+            }
+        });
+    }
+
+    /// No top level names these addresses any more. (Darner 79548f7.)
+    fn hide(&self, gone: impl Fn(u64) -> bool) {
+        if !shown_on() {
+            return;
+        }
+        let mut shown = self.shown.write().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<u64> = shown.keys().copied().filter(|&k| gone(k)).collect();
+        let old: Vec<Shown> = keys.iter().filter_map(|k| shown.remove(k)).collect();
+        drop(shown);
+        if !old.is_empty() {
+            retire(old);
+        }
+    }
+
     fn cached_meshlet_ib(
         &self,
         list: &HostList,
@@ -2598,13 +2850,15 @@ impl HwRtManager {
         flip_winding: bool,
     ) -> Option<(u64, u32)> {
         let key = (ib_va & !3, icount, vertex_count, flip_winding);
-        {
+        let frame = crate::frame::current();
+        let generation = {
             let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.get(&key) {
+            if let Some(entry) = cache.get(&key, frame) {
                 list.keep(&entry.buffer);
                 return Some((entry.gpu_va, entry.icount));
             }
-        }
+            cache.generation
+        };
         let mut bytes = Vec::new();
         let (_, decoded_icount) =
             decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, &mut bytes)?;
@@ -2647,12 +2901,23 @@ impl HwRtManager {
                 icount: decoded_icount,
             })
         };
+        // A committed buffer uses a whole D3D12 placement unit even when
+        // its useful data is only a few hundred bytes.
+        let charge = width.next_multiple_of(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64);
+        let (entry, retired) = {
+            let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cache.get(&key, frame) {
+                (existing.clone(), vec![entry])
+            } else {
+                let retired = cache.insert(key, entry.clone(), charge, frame, generation);
+                (entry, retired)
+            }
+        };
         list.keep(&entry.buffer);
-        let ret = (entry.gpu_va, entry.icount);
-        let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        cache.insert(key, entry);
+        // (Released past the lists that may still read them: their lists keep them.)
+        drop(retired);
         STATS[9].fetch_add(1, Ordering::Relaxed);
-        Some(ret)
+        Some((entry.gpu_va, entry.icount))
     }
 
     fn emit_blas_wave(
@@ -2710,6 +2975,9 @@ impl HwRtManager {
         unsafe { list4.ResourceBarrier(&[uav_barrier]) };
         STATS[11].fetch_add(1, Ordering::Relaxed);
 
+        if shown_on() {
+            self.show(list, wave.iter().map(|r| (r.dest_va, r.dest_as.shown())).collect());
+        }
         let mut builds = 0u64;
         let mut refits = 0u64;
         let mut fallbacks = 0u64;
@@ -2997,6 +3265,7 @@ impl HwRtManager {
             let scratch_off = wave_scratch;
             wave_scratch += need_aligned;
             wave.push(ReadyBlas {
+                dest_va: pb.dest_va,
                 was_update_req: pb.was_update_req,
                 is_refit,
                 flags: ready_flags,
@@ -3331,6 +3600,8 @@ impl HwRtManager {
             index_buffer,
             vertex_buffer,
             vertex_stride,
+            tx_copy,
+            asked,
         } = *g
         else {
             return None;
@@ -3576,7 +3847,24 @@ impl HwRtManager {
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
         }
 
-        let host_tx = if transform3x4 != 0 {
+        // Leonida (local, 2026-12-03; Darner 6a5f7eeb): a build deferred past the frame the title
+        // recorded it in takes the transform as it was then ([`OwnedGeometry::Triangles::tx_copy`]).
+        let deferred_tx = (tx_copy_on() && crate::frame::current() != asked).then_some(tx_copy).flatten();
+        let host_tx = if let Some(words) = deferred_tx {
+            let tx_off = align_stage(stage);
+            for w in words {
+                stage.extend_from_slice(&w.to_le_bytes());
+            }
+            staged |= 4;
+            let n = TX_COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    n,
+                    "hardware RT: deferred triangle builds that took the transform recorded with them (LEONIDA_HW_RT_TX_COPY), so far"
+                );
+            }
+            tx_off
+        } else if transform3x4 != 0 {
             if let Some(sh) = crate::shadow::find(transform3x4, 48) {
                 sh.refresh(list, transform3x4, 48);
                 list.keep(&sh.buffer);
@@ -4014,7 +4302,7 @@ impl HwRtManager {
         }
     }
 
-    fn execute_copy(&self, dest: u64, src: u64, _mode: u32) {
+    fn execute_copy(&self, list: &HostList, dest: u64, src: u64, _mode: u32) {
         if dest == 0 || src == 0 || dest == src {
             return;
         }
@@ -4032,6 +4320,9 @@ impl HwRtManager {
                 // mutating `dest`!
                 map.insert(dest, existing);
                 STATS[4].fetch_add(1, Ordering::Relaxed);
+                if is_blas {
+                    self.show_copy(list, dest, src);
+                }
             }
         }
         if is_blas {
@@ -4436,7 +4727,7 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
         }
         HwRtOp::Copy { dest, src, mode } => {
             mgr.copy_waiting(list, &mut bound, dest, src);
-            mgr.execute_copy(dest, src, mode);
+            mgr.execute_copy(list, dest, src, mode);
         }
     }
     bound
@@ -4495,9 +4786,10 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
     // Nor are those evicted built again.
     mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
+    mgr.hide(|va| lo <= va && va < hi);
     {
-        let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+        let stale = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
+        drop(stale);
     }
     {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
@@ -4512,6 +4804,80 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 
 #[cfg(test)]
 mod tests {
+    use super::{MeshletCache, meshlet_cache_limit};
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn the_meshlet_cache_bound_reads_its_switch() {
+        assert_eq!(meshlet_cache_limit(None), 256 * MB);
+        assert_eq!(meshlet_cache_limit(Some("64")), 64 * MB);
+        assert_eq!(meshlet_cache_limit(Some("0")), u64::MAX, "0: no bound, as before");
+        assert_eq!(meshlet_cache_limit(Some("lots")), 256 * MB);
+    }
+
+    #[test]
+    fn below_the_bound_the_meshlet_cache_keeps_everything() {
+        let mut c = MeshletCache::new(10 * MB);
+        for i in 0..9u64 {
+            assert!(c.insert((i, 1, 1, false), i, MB, i, c.generation).is_empty());
+        }
+        for i in 0..9u64 {
+            assert_eq!(c.get(&(i, 1, 1, false), 100), Some(&i));
+        }
+        // Unbounded (0): never gives anything back.
+        let mut u = MeshletCache::new(u64::MAX);
+        for i in 0..1000u64 {
+            assert!(u.insert((i, 1, 1, false), i, 64 * MB, i, u.generation).is_empty());
+        }
+        assert_eq!(u.entries.len(), 1000);
+    }
+
+    #[test]
+    fn past_the_bound_the_least_recently_used_go_down_to_three_quarters() {
+        let mut c = MeshletCache::new(8 * MB);
+        for i in 0..8u64 {
+            c.insert((i, 1, 1, false), i, MB, i, c.generation);
+        }
+        // Frame 20 uses entries 0 and 1 again: they are kept.
+        c.get(&(0, 1, 1, false), 20);
+        c.get(&(1, 1, 1, false), 20);
+        let retired = c.insert((100, 1, 1, false), 100, MB, 21, c.generation);
+        assert!(!retired.is_empty());
+        assert!(c.bytes <= 8 * MB);
+        assert!(c.bytes <= 6 * MB + MB, "down to three quarters, then the new one");
+        assert!(c.get(&(0, 1, 1, false), 21).is_some() && c.get(&(1, 1, 1, false), 21).is_some());
+        assert!(c.get(&(2, 1, 1, false), 21).is_none(), "the oldest went first");
+        assert!(c.get(&(100, 1, 1, false), 21).is_some());
+    }
+
+    #[test]
+    fn entries_used_this_frame_are_not_displaced() {
+        let mut c = MeshletCache::new(2 * MB);
+        c.insert((1, 1, 1, false), 1, MB, 5, c.generation);
+        c.insert((2, 1, 1, false), 2, MB, 5, c.generation);
+        // Same frame: nothing older to drop, the new buffer is used once and given back.
+        let retired = c.insert((3, 1, 1, false), 3, MB, 5, c.generation);
+        assert_eq!(retired, vec![3]);
+        assert_eq!(c.entries.len(), 2);
+        // Larger than the whole bound: never kept.
+        assert_eq!(c.insert((4, 1, 1, false), 4, 3 * MB, 6, c.generation), vec![4]);
+    }
+
+    #[test]
+    fn freed_title_memory_forgets_its_entries_and_a_racing_decode() {
+        let mut c = MeshletCache::new(8 * MB);
+        c.insert((0x1000, 1, 1, false), 1, MB, 1, c.generation);
+        c.insert((0x9000, 1, 1, false), 2, MB, 1, c.generation);
+        let before = c.generation;
+        assert_eq!(c.forget(0x0, 0x2000), vec![1]);
+        assert_eq!(c.bytes, MB);
+        assert!(c.get(&(0x9000, 1, 1, false), 2).is_some());
+        // A decode that began before the free is not cached.
+        assert_eq!(c.insert((0x1000, 1, 1, false), 3, MB, 2, before), vec![3]);
+        assert!(c.get(&(0x1000, 1, 1, false), 2).is_none());
+    }
+
     #[test]
     fn an_aabb_range_ends_with_its_last_box() {
         use super::aabb_span;
