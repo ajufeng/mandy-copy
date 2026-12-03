@@ -87,23 +87,21 @@ fn require(lua: &Lua, env: &Table, folder: &Path) -> Result<Function> {
         let mut refusal = None;
         let found = [format!("{path}.lua"), format!("{path}/init.lua")]
             .into_iter()
-            .filter_map(|rel| match manifest::inside(&folder, &rel) {
-                Ok(p) => Some(p),
+            .find(|rel| match manifest::inside(&folder, rel) {
+                Ok(p) => p.is_file(),
                 Err(why) => {
                     refusal.get_or_insert(why);
-                    None
+                    false
                 }
-            })
-            .find(|p| p.is_file());
+            });
         let result = (|| {
-            let file = found.ok_or_else(|| {
-                err(refusal.unwrap_or_else(|| format!("module `{name}` not found in the mod's folder")))
+            let rel = found.ok_or_else(|| {
+                err(refusal
+                    .unwrap_or_else(|| format!("module `{name}` not found in the mod's folder")))
             })?;
-            let size = std::fs::metadata(&file).map_err(err)?.len();
-            if size > crate::manifest::MAX_SCRIPT {
-                return Err(err(format!("module `{name}` is too large")));
-            }
-            let code = std::fs::read(&file).map_err(err)?;
+            let (file, len) =
+                manifest::open_inside(&folder, &rel, manifest::MAX_SCRIPT).map_err(err)?;
+            let code = manifest::read_capped(file, len, manifest::MAX_SCRIPT).map_err(err)?;
             let value: Value = lua
                 .load(code)
                 .set_name(format!("={name}.lua"))
@@ -491,44 +489,8 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
 }
 
 fn read_file(root: &Path, name: &str) -> std::result::Result<Vec<u8>, String> {
-    use std::io::Read;
-    let path = manifest::inside(root, name)?;
-    let mut file = std::fs::File::open(&path).map_err(|e| format!("{name}: {e}"))?;
-    let meta = file.metadata().map_err(|e| format!("{name}: {e}"))?;
-    if !meta.is_file() || meta.len() > MAX_READ {
-        return Err(format!("{name} is not a file of at most {MAX_READ} bytes"));
-    }
-    // A hard link is another name for a file that may live outside the mod's
-    // folder, and `inside()` cannot see it: refuse it (`write_file` replaces it).
-    if link_count(&file).map_err(|e| format!("{name}: {e}"))? > 1 {
-        return Err(format!("{name} is a hard link and cannot be read by a mod"));
-    }
-    let mut data = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut data)
-        .map_err(|e| format!("{name}: {e}"))?;
-    Ok(data)
-}
-
-/// How many directory entries name the file `file` is open on.
-#[cfg(unix)]
-fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(file.metadata()?.nlink())
-}
-
-#[cfg(windows)]
-fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    // SAFETY: the handle stays open for the lifetime of `file`, and `info` is
-    // a plain-data out parameter.
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(u64::from(info.nNumberOfLinks))
+    let (file, len) = manifest::open_inside(root, name, MAX_READ)?;
+    manifest::read_capped(file, len, MAX_READ).map_err(|e| format!("{name}: {e}"))
 }
 
 fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), String> {

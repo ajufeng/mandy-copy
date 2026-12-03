@@ -93,6 +93,70 @@ pub fn inside(root: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Open the regular file `name` of the mod's folder `root` for reading, with
+/// its length. Refused: a path that leaves the folder (`inside`), anything but
+/// a regular file, one longer than `max` bytes, and one with more than one
+/// link: a hard link is another name for a file that may live outside the
+/// folder, which `inside` cannot see. The file is checked on the open handle,
+/// so it cannot change between the check and the read.
+pub fn open_inside(root: &Path, name: &str, max: u64) -> Result<(std::fs::File, u64), String> {
+    let path = inside(root, name)?;
+    let not_file = || format!("{name} is not a file of at most {max} bytes");
+    // Before opening: opening a FIFO without a writer would block.
+    if !std::fs::metadata(&path)
+        .map_err(|e| format!("{name}: {e}"))?
+        .is_file()
+    {
+        return Err(not_file());
+    }
+    let file = std::fs::File::open(&path).map_err(|e| format!("{name}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{name}: {e}"))?;
+    if !meta.is_file() || meta.len() > max {
+        return Err(not_file());
+    }
+    if link_count(&file).map_err(|e| format!("{name}: {e}"))? > 1 {
+        return Err(format!("{name} is a hard link and cannot be read by a mod"));
+    }
+    Ok((file, meta.len()))
+}
+
+/// Read what `file` holds, at most `max` bytes: more is refused, a file that
+/// grew after the check included.
+pub fn read_capped(file: std::fs::File, len: u64, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::with_capacity(len as usize);
+    file.take(max + 1).read_to_end(&mut data)?;
+    if data.len() as u64 > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("longer than {max} bytes"),
+        ));
+    }
+    Ok(data)
+}
+
+/// How many directory entries name the file `file` is open on.
+#[cfg(unix)]
+fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+
+#[cfg(windows)]
+fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    // SAFETY: the handle stays open for the lifetime of `file`, and `info` is
+    // a plain-data out parameter.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(u64::from(info.nNumberOfLinks))
+}
+
 /// Whether `path` is a plain relative path of ordinary names (no `..`, no
 /// root, no drive, no stream or reserved device syntax): what a mod may name
 /// inside its folder.

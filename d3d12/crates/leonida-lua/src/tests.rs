@@ -1038,6 +1038,33 @@ fn read_file_refuses_hard_link_to_a_file_outside_the_folder() {
 }
 
 #[test]
+fn require_and_the_manifest_script_refuse_a_hard_link() {
+    let dir = folder(&[
+        ("a", JSON, r#"leonida.log("req", pcall(require, "h"))"#),
+        ("b", JSON, "-- replaced below"),
+    ]);
+    let outside = dir.path().join("outside.lua");
+    std::fs::write(&outside, "SECRET = = 1").unwrap();
+    std::fs::hard_link(&outside, dir.path().join("a/h.lua")).unwrap();
+    std::fs::remove_file(dir.path().join("b/main.lua")).unwrap();
+    std::fs::hard_link(&outside, dir.path().join("b/main.lua")).unwrap();
+
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+
+    let log = fake.of("a");
+    assert!(log[0].starts_with("req false"), "{log:?}");
+    assert!(log[0].contains("hard link"), "{log:?}");
+    assert!(!log[0].contains("SECRET"), "{log:?}");
+    assert!(!format!("{:?}", fake.of("b")).contains("SECRET"));
+    assert!(
+        matches!(status(&rt, "b"), Status::Failed(w) if w.contains("hard link")),
+        "the manifest script was not refused for its link"
+    );
+}
+
+#[test]
 fn require_loads_the_mods_own_modules_once() {
     let dir = folder(&[(
         "a",

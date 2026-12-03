@@ -253,17 +253,9 @@ impl Runtime {
     fn run_script(&mut self, idx: usize, folder: &Path, script: &str) -> Result<(), String> {
         // The script is a file of the mod's own folder: a link that leads out
         // of it is refused, like the files the mod reads.
-        let path = manifest::inside(folder, script)?;
-        let len = std::fs::metadata(&path)
-            .map_err(|e| format!("cannot read {script}: {e}"))?
-            .len();
-        if len > manifest::MAX_SCRIPT {
-            return Err(format!(
-                "{script} is larger than {} bytes",
-                manifest::MAX_SCRIPT
-            ));
-        }
-        let code = std::fs::read(&path).map_err(|e| format!("cannot read {script}: {e}"))?;
+        let (file, len) = manifest::open_inside(folder, script, manifest::MAX_SCRIPT)?;
+        let code = manifest::read_capped(file, len, manifest::MAX_SCRIPT)
+            .map_err(|e| format!("cannot read {script}: {e}"))?;
         let lua =
             sandbox::new_lua(&self.guard).map_err(|e| format!("cannot set the mod up: {e}"))?;
         let env = api::build_env(&lua, &self.guard, &self.shared, idx, folder)

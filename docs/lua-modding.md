@@ -166,7 +166,9 @@ require("helper")         -- helper.lua (or helper/init.lua; dots are folders) o
 Files: only the mod's own folder, plain relative paths (no `..`, drive letters, streams or reserved device names; a
 link that leads out of it, or to nothing, is refused), reads up to 4 MiB, writes up to 1 MiB, never `mod.json` or a
 program (`.exe`, `.dll`, `.bat`, ...). There is no `io`. The rule holds for `require` and for the script the manifest
-names, too.
+names, too. A file with more than one link (a hard link) is refused when read: `read_file`, `require` and the manifest
+script all refuse it, since it may be another name for a file outside the folder, so a mod manager that deploys by
+hard link must copy instead. `write_file` replaces such a file with a new one rather than writing through the link.
 
 ## The sandbox
 
