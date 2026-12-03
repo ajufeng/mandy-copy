@@ -20,6 +20,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import platform
 import queue
 import re
 import shutil
@@ -1720,6 +1721,37 @@ def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python
     return "\n".join(lines) + "\n"
 
 
+def _bug_report_module():
+    """tools/bug_report_info.py, loaded by path (`python -I` leaves this folder off sys.path)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bug_report_info.py")
+    spec = importlib.util.spec_from_file_location("bug_report_info", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("bug_report_info", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, windows: bool = WINDOWS,
+                    git=_git, system: str | None = None) -> str:
+    """What "Copy info for a bug report" puts on the clipboard (tools/bug_report_info.py): the commit (leonida_version),
+    Windows, the card the runtime's newest play log in the logs folder names, the play settings in effect (the profile
+    the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
+    No game data, no folder names. Reads a log and runs git: not on the window's thread."""
+    info = _bug_report_module()
+    menu = read_menu_settings(repo) if windows else {}
+    values = launch_values(settings, menu, windows)
+    variables = {k: v for k, v in values.items() if k not in ("console", "from")}
+    variables.update(extra_variables(settings))
+    path = info.newest_play_log(logs if logs is not None else logs_dir())
+    head, tail = info.read_log_ends(path) if path else (None, None)
+    if path and head == "" and tail == "":
+        head = tail = None
+    return info.build_report(
+        leonida_version(repo, git),
+        system or f"{platform.system()} {platform.release()} ({platform.version()})",
+        values["console"], switch_args(settings), variables, head, tail)
+
+
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
     """Tells Windows the window draws at the screen's own scale, so its text is not a blurred, stretched bitmap.
     System-wide awareness: Tk does not follow a window moved to a monitor of another scale."""
@@ -3098,6 +3130,8 @@ def run_gui() -> int:
             buttons.grid(row=0, column=1, sticky="e", padx=px(16), pady=(px(12), 0))
             ttk.Button(buttons, text=t("Run in diagnostic mode"), command=self.play_diagnostic).pack(side="left")
             ttk.Button(buttons, text=t("Copy my info"), command=self.copy_info).pack(side="left", padx=(px(8), 0))
+            ttk.Button(buttons, text=t("Copy info for a bug report"), command=self.copy_report).pack(
+                side="left", padx=(px(8), 0))
             box = tk.Frame(out, bg=PANEL)
             box.grid(row=out.next_row, column=0, columnspan=2, sticky="nsew", padx=px(16), pady=(px(8), px(16)))
             out.rowconfigure(out.next_row, weight=1)
@@ -3603,6 +3637,9 @@ def run_gui() -> int:
                 if kind == "info":
                     self.show_info(value)
                     continue
+                if kind == "report":
+                    self.show_report(value)
+                    continue
                 if kind == "rail":
                     self.rail_seen = value
                     self.rail_info.set(value)
@@ -3669,6 +3706,26 @@ def run_gui() -> int:
                 self.lines.put(("info", None, text))
             self.set_status_note(t("Reading the graphics card ..."))
             threading.Thread(target=work, daemon=True).start()
+
+        def copy_report(self):
+            self.collect_settings()
+            settings = dict(self.settings)
+
+            def work():
+                try:
+                    text = bug_report_text(settings)
+                except Exception as exc:   # a broken git or an unreadable log must not take the launcher down
+                    text = "Leonida bug report info\n(could not be read: " + info.scrub_line(str(exc)) + ")\n"
+                self.lines.put(("report", None, text))
+            self.set_status_note(t("Reading the newest log ..."))
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_report(self, text):
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.status_var.set(t("Copied: paste it in Discord or in a GitHub issue"))
+            messagebox.showinfo(t("Copy info for a bug report"),
+                                t("Copied: paste it in Discord or in a GitHub issue") + "\n\n" + text)
 
         def set_status_note(self, text):
             self.status_var.set(text)
@@ -4925,6 +4982,9 @@ def run_gui() -> int:
                       self.play_diagnostic),
                      (t("Copy my info"), t("Your card, driver, Mandy version and options, to paste in a report"),
                       self.copy_info),
+                     (t("Copy info for a bug report"),
+                      t("Version, card, settings and the last errors of the newest log, to paste in a report"),
+                      self.copy_report),
                      (t("Clear shader cache"), t("Deletes the shaders and pipelines made so far; your saves stay"),
                       self.clear_cache),
                      (t("Open the logs folder"), t("The files -Log and the diagnostic mode write"),
