@@ -2,6 +2,29 @@ use super::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
 
+/// Several pieces can land in the same block far apart in a job. Only one
+/// non-null owner across *all* its pieces can be credited. Build the index
+/// in the job's existing storage, including for already ordered jobs.
+#[test]
+fn landed_owners_are_unique_per_block_and_keep_conflicts() {
+    let a = std::ptr::without_provenance::<crate::shadow::Shadow>(16);
+    let b = std::ptr::without_provenance::<crate::shadow::Shadow>(32);
+    let none = std::ptr::null();
+    let pieces = [(7, a), (2, b), (9, none), (4, b), (5, none), (4, a), (2, b),
+                  (7, none), (4, b), (9, a), (11, a)];
+    let expected = [(2, b), (4, none), (5, none), (7, none), (9, none), (11, a)];
+    for reversed in [false, true] {
+        let mut job = pieces.to_vec();
+        if reversed {
+            job.reverse();
+        }
+        index_landed(&mut job);
+        assert_eq!(job, expected);
+        index_landed(&mut job);
+        assert_eq!(job, expected);
+    }
+}
+
 struct Random(u64);
 
 impl Random {
