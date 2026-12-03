@@ -298,17 +298,143 @@ pub(crate) fn was_taken(taken: &[(u32, u32)], index: u32) -> bool {
     }
 }
 
+/// Maximum number of `descriptor_sites` stub ranges tracked lock-free for VEH
+/// fault attribution (`SITES` has 6).
+const MAX_STUBS: usize = 16;
+static STUBS: [(AtomicUsize, AtomicUsize); MAX_STUBS] = [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; MAX_STUBS];
+static STUB_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Depth of tracked copy wrappers (`copy`, `shift`, `rtl_copy`, `rtl_move`,
+    /// `copy_s`, `shift_s`, and `descriptor::copy_simple`) active on this thread.
+    /// Read lock-free inside the VEH fault handler so faults inside our own
+    /// tracked copies never misattribute a 64 KiB block in `a.writers`.
+    static IN_TRACKED_COPY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct TrackedCopyGuard;
+
+impl Drop for TrackedCopyGuard {
+    #[inline]
+    fn drop(&mut self) {
+        IN_TRACKED_COPY.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Runs `f` while marking this thread as executing a tracked descriptor copy so
+/// any write fault on a guarded heap block does not pollute `a.writers`.
+#[inline]
+pub(crate) fn in_tracked_copy<R>(f: impl FnOnce() -> R) -> R {
+    IN_TRACKED_COPY.with(|depth| depth.set(depth.get().saturating_add(1)));
+    let _guard = TrackedCopyGuard;
+    f()
+}
+
+/// Records the `[start, end)` address ranges of patched `descriptor_sites`
+/// stubs so [`faulted`] ignores faults from our own marking stubs. Called once
+/// during launcher startup before title threads start executing.
+pub fn register_stubs(ranges: &[(usize, usize)]) {
+    let n = ranges.len().min(MAX_STUBS);
+    STUB_COUNT.store(0, Release);
+    for (i, &(start, end)) in ranges.iter().take(n).enumerate() {
+        STUBS[i].0.store(start, Relaxed);
+        STUBS[i].1.store(end, Relaxed);
+    }
+    STUB_COUNT.store(n, Release);
+}
+
+/// Whether `rip` lies inside one of our registered `descriptor_sites` stubs.
+#[inline]
+fn is_descriptor_stub(rip: usize) -> bool {
+    let n = STUB_COUNT.load(Acquire).min(MAX_STUBS);
+    for s in &STUBS[..n] {
+        let start = s.0.load(Relaxed);
+        let end = s.1.load(Relaxed);
+        if rip >= start && rip < end {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a write fault at `rip` on this thread comes from a writer that
+/// already marks its own view records (a `descriptor_sites` stub or a tracked
+/// copy wrapper).
+#[inline]
+fn is_tracked_writer(rip: usize) -> bool {
+    IN_TRACKED_COPY.with(|depth| depth.get() > 0) || is_descriptor_stub(rip)
+}
+
 /// A write fault of the title's at `at` (from its instruction at `rip`),
 /// if in the marked heap: who wrote its block last, for [`missed`].
+///
+/// Faults from writers we already track (`descriptor_sites` stubs, wrapped
+/// memory copies, and our own `CopyDescriptors*` copies) are ignored so they
+/// neither falsely blame themselves nor overwrite an unmarked writer on the
+/// same 64 KiB block.
 pub(crate) fn faulted(at: usize, rip: usize) {
-    if MARKS.len.load(Relaxed) == 0 {
+    if MARKS.len.load(Relaxed) == 0 || is_tracked_writer(rip) {
         return;
     }
     let Ok(adopted) = ADOPTED.try_read() else { return };
     if let Some(a) = adopted.as_ref() {
         let off = (at as u64).wrapping_sub(a.start);
-        if let Some(w) = a.writers.get((off >> 16) as usize) {
+        if off < (a.count as u64).saturating_mul(32)
+            && let Some(w) = a.writers.get((off >> 16) as usize)
+        {
             w.store(rip, Relaxed);
+        }
+    }
+}
+
+/// Called by `titlewrite::store` (`LEONIDA_STORE_BESIDE=1`) right after it
+/// executes a faulting store of `size` bytes at `at` (from `rip`) beside the
+/// guards: records unmarked writers in `a.writers` and marks any touched view
+/// slot in the adopted heap whose first dword now holds [`crate::descriptor::VIEW_TAG`].
+///
+/// # Safety
+/// The store to `[at, at + size)` has just completed on committed, readable
+/// memory inside a single guarded block.
+pub(crate) unsafe fn note_store(at: usize, size: usize, rip: usize) {
+    let len = MARKS.len.load(Acquire);
+    if len == 0 || size == 0 {
+        return;
+    }
+    let start = MARKS.start.load(Relaxed);
+    let (Some(store_end), Some(heap_end)) = ((at as u64).checked_add(size as u64), start.checked_add(len)) else {
+        return;
+    };
+    let (lo, hi) = ((at as u64).max(start), store_end.min(heap_end));
+    if lo >= hi {
+        return;
+    }
+    faulted(lo as usize, rip);
+    if start & 31 == 0 {
+        let first_slot = (lo - start) / 32;
+        let last_slot = (hi - 1 - start) / 32;
+        for slot in first_slot..=last_slot {
+            let Some(slot_off) = slot.checked_mul(32) else { break };
+            if slot_off.checked_add(32).is_none_or(|end| end > len) {
+                break;
+            }
+            let Some(slot_addr) = start.checked_add(slot_off) else { break };
+            // SAFETY: `start` is 32-byte aligned (dividing a 4 KiB OS page), so
+            // `slot_addr` lies in the same committed, readable page as `[lo, hi)`.
+            if unsafe { (slot_addr as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
+                mark_slot(slot as usize);
+            }
+        }
+    } else {
+        let mut slot = (lo - start).div_ceil(32);
+        while let Some(slot_addr) = slot.checked_mul(32).and_then(|off| start.checked_add(off)) {
+            if slot_addr.checked_add(4).is_none_or(|end| end > hi) {
+                break;
+            }
+            // SAFETY: `[slot_addr, slot_addr + 4)` lies inside `[lo, hi)`.
+            if unsafe { (slot_addr as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
+                mark_slot(slot as usize);
+            }
+            slot += 1;
         }
     }
 }
@@ -389,13 +515,14 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         CHECKED[2].fetch_add(1, Relaxed);
         return;
     }
-    if tabled {
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = adopted.as_ref() else { return };
+    let pending = marked(a, index);
+    if tabled && !pending {
         // A draw read it through a table lately: the draw makes it anyway.
         CHECKED[4].fetch_add(1, Relaxed);
     }
-    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
-    let Some(a) = adopted.as_ref() else { return };
-    if marked(a, index) {
+    if pending {
         // Told, not taken yet.
         CHECKED[3].fetch_add(1, Relaxed);
         return;
@@ -419,39 +546,130 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     }
 }
 
-/// The functions the title's `memcpy` and `memmove` imports were bound to
-/// before ([`import`]).
-static REAL: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// The functions the title's memory-copy imports were bound to before
+/// ([`import`]): `memcpy`, `memmove`, `RtlCopyMemory`/`CopyMemory`,
+/// `RtlMoveMemory`/`MoveMemory`, `memcpy_s`, `memmove_s`.
+static REAL: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
 
 /// Since the last line: the title's copies into the marked heap, records they marked.
 static COPIES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the title's import of `name` (bound to `address`, which may be
-/// `titlewrite`'s) is bound to: with the switch asked for, its `memcpy` and
-/// `memmove` mark the view records they copy into the heap.
+/// `titlewrite`'s) is bound to: with the switch asked for, its memory-copy
+/// imports (`memcpy`, `memmove`, `RtlCopyMemory`/`CopyMemory`,
+/// `RtlMoveMemory`/`MoveMemory`, `memcpy_s`, `memmove_s`) mark the view
+/// records they copy into the heap.
 pub fn import(name: &str, address: usize) -> usize {
+    import_with(name, address, wanted())
+}
+
+fn import_with(name: &str, address: usize, enabled: bool) -> usize {
     let (which, ours) = match name {
         "memcpy" => (0, copy as *const () as usize),
         "memmove" => (1, shift as *const () as usize),
+        "RtlCopyMemory" | "CopyMemory" => (2, rtl_copy as *const () as usize),
+        "RtlMoveMemory" | "MoveMemory" => (3, rtl_move as *const () as usize),
+        "memcpy_s" => (4, copy_s as *const () as usize),
+        "memmove_s" => (5, shift_s as *const () as usize),
         _ => return address,
     };
-    if !wanted() {
+    if !enabled || address == 0 || address == ours {
         return address;
     }
-    REAL[which].store(address, Relaxed);
+    let _ = REAL[which].compare_exchange(0, address, Release, Acquire);
     ours
 }
 
 type Copy = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize) -> *mut u8;
+type CopyVoid = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize);
+type CopySafe = unsafe extern "system-unwind" fn(*mut u8, usize, *const u8, usize) -> i32;
 
 unsafe extern "system-unwind" fn copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: the title's copy, by the function it asked for.
-    unsafe { copied(to, from, n, REAL[0].load(Relaxed)) }
+    in_tracked_copy(|| unsafe { copied(to, from, n, REAL[0].load(Acquire)) })
 }
 
 unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: as above.
-    unsafe { copied(to, from, n, REAL[1].load(Relaxed)) }
+    in_tracked_copy(|| unsafe { copied(to, from, n, REAL[1].load(Acquire)) })
+}
+
+unsafe extern "system-unwind" fn rtl_copy(to: *mut u8, from: *const u8, n: usize) {
+    // SAFETY: the function noted by `import` before the title ran.
+    let real: CopyVoid = unsafe { std::mem::transmute(REAL[2].load(Acquire)) };
+    // SAFETY: by the caller.
+    in_tracked_copy(|| unsafe { real(to, from, n) });
+    // SAFETY: `[to, to + n)` was just copied by `real`.
+    unsafe { scan_copied_range(to, n) };
+}
+
+unsafe extern "system-unwind" fn rtl_move(to: *mut u8, from: *const u8, n: usize) {
+    // SAFETY: the function noted by `import` before the title ran.
+    let real: CopyVoid = unsafe { std::mem::transmute(REAL[3].load(Acquire)) };
+    // SAFETY: by the caller.
+    in_tracked_copy(|| unsafe { real(to, from, n) });
+    // SAFETY: `[to, to + n)` was just copied by `real`.
+    unsafe { scan_copied_range(to, n) };
+}
+
+unsafe extern "system-unwind" fn copy_s(to: *mut u8, dst_max: usize, from: *const u8, n: usize) -> i32 {
+    // SAFETY: the function noted by `import` before the title ran.
+    let real: CopySafe = unsafe { std::mem::transmute(REAL[4].load(Acquire)) };
+    // SAFETY: by the caller.
+    let err = in_tracked_copy(|| unsafe { real(to, dst_max, from, n) });
+    if err == 0 {
+        // SAFETY: `memcpy_s` returned 0, so `[to, to + n)` was just written.
+        unsafe { scan_copied_range(to, n) };
+    }
+    err
+}
+
+unsafe extern "system-unwind" fn shift_s(to: *mut u8, dst_max: usize, from: *const u8, n: usize) -> i32 {
+    // SAFETY: the function noted by `import` before the title ran.
+    let real: CopySafe = unsafe { std::mem::transmute(REAL[5].load(Acquire)) };
+    // SAFETY: by the caller.
+    let err = in_tracked_copy(|| unsafe { real(to, dst_max, from, n) });
+    if err == 0 {
+        // SAFETY: `memmove_s` returned 0, so `[to, to + n)` was just written.
+        unsafe { scan_copied_range(to, n) };
+    }
+    err
+}
+
+/// Scans `[to, to + n)` after a copy completes and marks every 32-byte view
+/// slot whose first word lies in the copied span inside the adopted heap.
+///
+/// # Safety
+/// `[to, to + n)` was just written and is readable where it overlaps the heap.
+#[inline]
+unsafe fn scan_copied_range(to: *const u8, n: usize) {
+    let len = MARKS.len.load(Acquire);
+    if len == 0 || n < 4 {
+        return;
+    }
+    let start = MARKS.start.load(Relaxed);
+    let (Some(copy_end), Some(heap_end)) = ((to as u64).checked_add(n as u64), start.checked_add(len)) else {
+        return;
+    };
+    let (lo, hi) = ((to as u64).max(start), copy_end.min(heap_end));
+    if lo >= hi {
+        return;
+    }
+    COPIES[0].fetch_add(1, Relaxed);
+    let mut slot = (lo - start).div_ceil(32);
+    let mut marked = 0u64;
+    while let Some(at) = slot.checked_mul(32).and_then(|off| start.checked_add(off)) {
+        if at.checked_add(4).is_none_or(|end| end > hi) {
+            break;
+        }
+        // SAFETY: `[at, at + 4)` lies inside `[lo, hi)`, just written inside the heap.
+        if unsafe { (at as *const u32).read_unaligned() } == crate::descriptor::VIEW_TAG {
+            mark_slot(slot as usize);
+            marked += 1;
+        }
+        slot += 1;
+    }
+    COPIES[1].fetch_add(marked, Relaxed);
 }
 
 /// # Safety
@@ -563,11 +781,15 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Marks, chunks), 24);
     }
 
+    /// Serializes tests that mutate process-wide `ADOPTED`/`MARKS`/`REAL`/`STUBS`.
+    static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Slots marked as the stores mark them, by our calls and by a title
     /// `memcpy`, come out once each, as runs; outside the heap nothing is
     /// marked. (One test: the maps are statics.)
     #[test]
     fn marked_slots_are_taken_once_as_runs() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let start = 0x1000_0000u64;
         assert!(adopt_now(start, 1000));
         assert!(!adopt_now(start + 0x10_0000, 10), "the first heap only");
@@ -663,5 +885,288 @@ mod tests {
             assert_eq!(was_taken(&taken, index), yes, "{index}");
         }
         assert!(!was_taken(&[], 0));
+    }
+
+    unsafe extern "system-unwind" fn fake_memcpy_faulting(
+        to: *mut u8,
+        from: *const u8,
+        n: usize,
+    ) -> *mut u8 {
+        faulted(to as usize, 0x7ffc_dead_af97);
+        // SAFETY: test-owned buffers.
+        unsafe { std::ptr::copy(from, to, n) };
+        to
+    }
+
+    unsafe extern "system-unwind" fn fake_rtl_copy_faulting(to: *mut u8, from: *const u8, n: usize) {
+        // Simulate a write fault inside host `ntdll!RtlCopyMemory` while our
+        // tracked wrapper is active on this thread.
+        faulted(to as usize, 0x7ffc_dead_b043);
+        // SAFETY: test-owned buffers.
+        unsafe { std::ptr::copy(from, to, n) };
+    }
+
+    unsafe extern "system-unwind" fn fake_memcpy_s(to: *mut u8, dst_max: usize, from: *const u8, n: usize) -> i32 {
+        if to.is_null() || from.is_null() || n > dst_max {
+            return 22; // EINVAL/ERANGE
+        }
+        faulted(to as usize, 0x7ffc_dead_b07c);
+        // SAFETY: test-owned buffers, bounds checked above.
+        unsafe { std::ptr::copy(from, to, n) };
+        0
+    }
+
+    /// Releases an adopted test heap even if an assertion panics.
+    struct AdoptedGuard(u64);
+    impl Drop for AdoptedGuard {
+        fn drop(&mut self) {
+            let_go(self.0);
+        }
+    }
+
+    #[test]
+    fn fault_inside_wrapped_memcpy_does_not_blame_block_writer() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut heap = vec![0u8; 256 * 32];
+        let base = heap.as_mut_ptr() as u64;
+        assert!(adopt_now(base, 256));
+        let _adopted = AdoptedGuard(base);
+
+        let mut view_rec = [0u8; 32];
+        view_rec[..4].copy_from_slice(&crate::descriptor::VIEW_TAG.to_le_bytes());
+        REAL[0].store(fake_memcpy_faulting as *const () as usize, Release);
+
+        // SAFETY: copying a view record into `heap` via our `memcpy` wrapper.
+        unsafe { copy(heap.as_mut_ptr().add(4 * 32), view_rec.as_ptr(), 32) };
+        assert_eq!(take(base).unwrap(), [(4, 1)]);
+        // A fault inside our own tracked `memcpy` must not blame `writers[0]`.
+        assert_eq!(ADOPTED.read().unwrap().as_ref().unwrap().writers[0].load(Relaxed), 0);
+
+        // And it must not overwrite a real unmarked writer already recorded on that block.
+        let real_unmarked = 0x7ffb_9ed0_f264usize;
+        faulted(base as usize + 64, real_unmarked);
+        // SAFETY: as above.
+        unsafe { copy(heap.as_mut_ptr().add(8 * 32), view_rec.as_ptr(), 32) };
+        assert_eq!(ADOPTED.read().unwrap().as_ref().unwrap().writers[0].load(Relaxed), real_unmarked);
+        assert_eq!(take(base).unwrap(), [(8, 1)]);
+    }
+
+    #[test]
+    fn pending_marked_view_does_not_inflate_tabled_count() {
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = 0x2000_0000u64;
+        assert!(adopt_now(base, 128));
+        let _adopted = AdoptedGuard(base);
+        mark(base + 5 * 32);
+
+        let before_missed = CHECKED[1].load(Relaxed);
+        let before_pending = CHECKED[3].load(Relaxed);
+        let before_tabled = CHECKED[4].load(Relaxed);
+        missed(5, base + 5 * 32, true, true);
+        assert_eq!(CHECKED[1].load(Relaxed), before_missed);
+        assert_eq!(CHECKED[3].load(Relaxed), before_pending + 1);
+        assert_eq!(CHECKED[4].load(Relaxed), before_tabled);
+
+        assert_eq!(take(base).unwrap(), [(5, 1)]);
+    }
+
+    #[test]
+    fn rtl_and_safe_copy_imports_mark_views_and_suppress_writer_blame() {
+        const CHILD: &str = "PORT_DESCRIPTORS_RTL_COPY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "port_descriptors::tests::rtl_and_safe_copy_imports_mark_views_and_suppress_writer_blame",
+                ])
+                .env(CHILD, "1")
+                .env("LEONIDA_PORT_DESCRIPTORS", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        type RtlCopyFn = unsafe extern "system-unwind" fn(*mut u8, *const u8, usize);
+        type SafeCopyFn = unsafe extern "system-unwind" fn(*mut u8, usize, *const u8, usize) -> i32;
+
+        let rtl_real = fake_rtl_copy_faulting as *const () as usize;
+        let safe_real = fake_memcpy_s as *const () as usize;
+
+        assert_eq!(import("RtlMoveMemory", 0), 0);
+        assert_eq!(import("unknown_sym", rtl_real), rtl_real);
+
+        let wrapped_rtl_copy = import("RtlCopyMemory", rtl_real);
+        let wrapped_rtl_move = import("RtlMoveMemory", rtl_real);
+        let wrapped_copy_s = import("memcpy_s", safe_real);
+        let wrapped_shift_s = import("memmove_s", safe_real);
+        assert_ne!(wrapped_rtl_copy, rtl_real);
+        assert_ne!(wrapped_rtl_move, rtl_real);
+        assert_ne!(wrapped_copy_s, safe_real);
+        assert_ne!(wrapped_shift_s, safe_real);
+        // Re-passing our own wrapper or a later address must not clobber the bound REAL target.
+        assert_eq!(import("RtlCopyMemory", wrapped_rtl_copy), wrapped_rtl_copy);
+        assert_eq!(import("RtlCopyMemory", 0xdead_beef), wrapped_rtl_copy);
+
+        let mut heap = vec![0u8; 256 * 32];
+        let base = heap.as_mut_ptr() as u64;
+        assert!(adopt_now(base, 256));
+        let _adopted = AdoptedGuard(base);
+
+        let mut view_rec = [0u8; 32];
+        view_rec[..4].copy_from_slice(&crate::descriptor::VIEW_TAG.to_le_bytes());
+        let non_view = [0x11u8; 32];
+
+        // SAFETY: transmuting our own wrappers and copying into `heap`.
+        unsafe {
+            let f_rtl_copy: RtlCopyFn = std::mem::transmute(wrapped_rtl_copy);
+            let f_rtl_move: RtlCopyFn = std::mem::transmute(wrapped_rtl_move);
+            let f_copy_s: SafeCopyFn = std::mem::transmute(wrapped_copy_s);
+            let f_shift_s: SafeCopyFn = std::mem::transmute(wrapped_shift_s);
+
+            f_rtl_copy(heap.as_mut_ptr().add(10 * 32), view_rec.as_ptr(), 32);
+            f_rtl_move(heap.as_mut_ptr().add(11 * 32), non_view.as_ptr(), 32);
+            f_rtl_move(heap.as_mut_ptr().add(12 * 32), view_rec.as_ptr(), 32);
+            assert_eq!(f_copy_s(heap.as_mut_ptr().add(20 * 32), 32, view_rec.as_ptr(), 32), 0);
+            // Failing `memcpy_s` (dst_max < n) must not mark the slot.
+            assert_ne!(f_copy_s(heap.as_mut_ptr().add(21 * 32), 16, view_rec.as_ptr(), 32), 0);
+            assert_eq!(f_shift_s(heap.as_mut_ptr().add(22 * 32), 32, view_rec.as_ptr(), 32), 0);
+        }
+
+        assert_eq!(take(base).unwrap(), [(10, 1), (12, 1), (20, 1), (22, 1)]);
+        // Simulated faults inside the tracked copy wrappers must not pollute `writers`.
+        assert_eq!(ADOPTED.read().unwrap().as_ref().unwrap().writers[0].load(Relaxed), 0);
+    }
+
+    #[test]
+    fn store_beside_marks_view_record_and_records_unmarked_writer() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            PAGE_READWRITE, UnmapViewOfFile,
+        };
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const SIZE: usize = crate::watch::PAGE;
+        // SAFETY: a fresh pagefile section mapped into our process and cleaned up on Drop.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            assert_ne!(view, 0);
+            crate::title_memory_view(view, SIZE, section as usize, 0);
+            crate::title_memory_section(section as usize, SIZE as u64, true);
+            (section as usize, view)
+        };
+        struct Cleanup(usize, usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::titlewrite::ON_IN_TEST.set(false);
+                let_go(self.1 as u64);
+                crate::watch::title_memory_unmapping(self.1, SIZE);
+                // SAFETY: matches `MapViewOfFile` and `CreateFileMappingW` above.
+                unsafe {
+                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.1 as *mut _ });
+                    CloseHandle(self.0 as *mut std::ffi::c_void);
+                }
+                crate::title_memory_section_gone(self.0);
+            }
+        }
+        let _cleanup = Cleanup(section, view);
+        let tracked = crate::watch::track(view, SIZE, true).expect("view tracked");
+        let _ = tracked.take(view, view + SIZE);
+        assert!(adopt_now(view as u64, (SIZE / 32) as u32));
+
+        crate::titlewrite::ON_IN_TEST.set(true);
+        // SAFETY: writes into our guarded 64 KiB section view handled by `titlewrite::store`.
+        unsafe {
+            // Unpatched store writing a view record at slot 0, then a non-view at slot 1.
+            (view as *mut u32).write_volatile(crate::descriptor::VIEW_TAG);
+            ((view + 32) as *mut u32).write_volatile(0x1234_5678);
+        }
+        crate::titlewrite::ON_IN_TEST.set(false);
+
+        let writer = ADOPTED.read().unwrap().as_ref().unwrap().writers[0].load(Relaxed);
+        assert_ne!(writer, 0, "beside-guard store must record unmarked writer RIP");
+        assert_eq!(take(view as u64).unwrap(), [(0, 1)]);
+        // A second split store updating bytes +4..+8 of slot 0 (which already holds VIEW_TAG)
+        // must also mark slot 0 when handled beside the guard.
+        let _ = tracked.take(view, view + SIZE);
+        crate::titlewrite::ON_IN_TEST.set(true);
+        // SAFETY: as above.
+        unsafe {
+            ((view + 4) as *mut u32).write_volatile(0xCAFE_BABE);
+        }
+        crate::titlewrite::ON_IN_TEST.set(false);
+        assert_eq!(take(view as u64).unwrap(), [(0, 1)]);
+        drop(tracked);
+    }
+
+    #[test]
+    fn create_cbv_into_guarded_heap_does_not_blame_block_writer() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            PAGE_READWRITE, UnmapViewOfFile,
+        };
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const SIZE: usize = crate::watch::PAGE;
+        // SAFETY: a fresh pagefile section mapped into our process and cleaned up on Drop.
+        let (section, view) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                SIZE as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, SIZE).Value as usize;
+            assert_ne!(view, 0);
+            crate::title_memory_view(view, SIZE, section as usize, 0);
+            crate::title_memory_section(section as usize, SIZE as u64, true);
+            (section as usize, view)
+        };
+        struct Cleanup(usize, usize);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::titlewrite::ON_IN_TEST.set(false);
+                let_go(self.1 as u64);
+                crate::watch::title_memory_unmapping(self.1, SIZE);
+                // SAFETY: matches `MapViewOfFile` and `CreateFileMappingW` above.
+                unsafe {
+                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.1 as *mut _ });
+                    CloseHandle(self.0 as *mut std::ffi::c_void);
+                }
+                crate::title_memory_section_gone(self.0);
+            }
+        }
+        let _cleanup = Cleanup(section, view);
+        let tracked = crate::watch::track(view, SIZE, true).expect("view tracked");
+        let _ = tracked.take(view, view + SIZE);
+        assert!(adopt_now(view as u64, (SIZE / 32) as u32));
+
+        // Direct `CreateConstantBufferView` (`descriptor::record`) write into a guarded block
+        // must not pollute `writers[0]` with our own runtime RIP.
+        crate::titlewrite::ON_IN_TEST.set(false);
+        crate::descriptor::create_cbv(std::ptr::null_mut(), std::ptr::null(), view as u64);
+        assert_eq!(ADOPTED.read().unwrap().as_ref().unwrap().writers[0].load(Relaxed), 0);
+
+        // Nor may it overwrite a real unmarked writer on either the fault or store-beside path.
+        let real_unmarked = 0x7ffb_9ed0_f264usize;
+        faulted(view + 64, real_unmarked);
+        let _ = tracked.take(view, view + SIZE);
+        crate::titlewrite::ON_IN_TEST.set(true);
+        crate::descriptor::create_cbv(std::ptr::null_mut(), std::ptr::null(), (view + 32) as u64);
+        crate::titlewrite::ON_IN_TEST.set(false);
+        assert_eq!(ADOPTED.read().unwrap().as_ref().unwrap().writers[0].load(Relaxed), real_unmarked);
+        drop(tracked);
     }
 }

@@ -27,7 +27,7 @@
 mod decode;
 
 use crate::watch::Beside;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// Diagnostics, since the start: copies of the title's that put bytes beside
 /// the guards, blocks they did so in, blocks they opened instead; stores done
@@ -103,16 +103,16 @@ pub fn import(name: &str, address: usize) -> usize {
     let on = crate::ab::bit("LEONIDA_COPY_BESIDE").is_some() || copies_on();
     #[cfg(not(feature = "diagnostics"))]
     let on = copies_on();
-    if !on {
+    if !on || address == 0 || address == ours {
         return address;
     }
-    REAL[which].store(address, Relaxed);
+    let _ = REAL[which].compare_exchange(0, address, Release, Acquire);
     ours
 }
 
 #[cfg(test)]
 pub(crate) fn copy_for_test(real: usize) -> usize {
-    REAL[0].store(real, Relaxed);
+    REAL[0].store(real, std::sync::atomic::Ordering::Release);
     copy as *const () as usize
 }
 
@@ -123,12 +123,12 @@ const A_STORE: u32 = 8;
 
 unsafe extern "system-unwind" fn copy(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: the title's copy, as it asked for it, by the function it asked.
-    unsafe { copied(to, from, n, REAL[0].load(Relaxed)) }
+    unsafe { copied(to, from, n, REAL[0].load(Acquire)) }
 }
 
 unsafe extern "system-unwind" fn shift(to: *mut u8, from: *const u8, n: usize) -> *mut u8 {
     // SAFETY: as above.
-    unsafe { copied(to, from, n, REAL[1].load(Relaxed)) }
+    unsafe { copied(to, from, n, REAL[1].load(Acquire)) }
 }
 
 /// # Safety
@@ -156,7 +156,7 @@ unsafe fn copied(to: *mut u8, from: *const u8, n: usize, real: usize) -> *mut u8
 
 unsafe extern "system-unwind" fn set(to: *mut u8, byte: i32, n: usize) -> *mut u8 {
     // SAFETY: as in `copied`.
-    let real: Set = unsafe { std::mem::transmute(REAL[2].load(Relaxed)) };
+    let real: Set = unsafe { std::mem::transmute(REAL[2].load(Acquire)) };
     if n == 0 || !crate::watch::guards_any(to as usize, n) || !copies_on() {
         // SAFETY: the title's, as it asked for it.
         return unsafe { real(to, byte, n) };
@@ -389,6 +389,10 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
         add(4);
         return false;
     }
+    // Renderer port #2: an unpatched store done beside the guard would otherwise
+    // bypass `port_descriptors::faulted` and leave a written view unmarked.
+    // SAFETY: `store.run` just completed on committed memory in one guarded block.
+    unsafe { crate::port_descriptors::note_store(store.at, store.size, rip) };
     context.Rip += store.len as u64;
     site.fetch_add(1, Relaxed);
     add(3);

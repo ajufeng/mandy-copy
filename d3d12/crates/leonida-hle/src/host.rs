@@ -81,10 +81,10 @@ impl HostPolicy {
         let address = imp::resolve(dll, symbol)?;
         // The title's copies of memory look where they write.
         #[cfg(windows)]
-        if let ImportSymbol::Name { name, .. } = symbol {
-            let ours = leonida_gpu::titlewrite::import(name, address);
-            // Renderer port #2 (`LEONIDA_PORT_DESCRIPTORS`): copies into the heap mark the view records they hold.
-            let ours = leonida_gpu::port_descriptors::import(name, ours);
+        if let ImportSymbol::Name { name, .. } = symbol
+            && is_system_copy_dll(dll)
+        {
+            let ours = wrap_copy_import(name, address);
             if ours != address {
                 return Some(ours);
             }
@@ -96,6 +96,48 @@ impl HostPolicy {
         }
         Some(address)
     }
+}
+
+/// Host DLLs whose standard memory-copy exports have known C/NT ABIs and may
+/// safely be bound into process-wide copy wrappers. Restricting to these
+/// prevents third-party or unloadable DLLs from hijacking wrapper slots or
+/// mismatching calling conventions.
+#[cfg(windows)]
+pub(crate) fn is_system_copy_dll(file: &str) -> bool {
+    let file = file.to_ascii_lowercase();
+    matches!(
+        file.as_str(),
+        "ntdll.dll" | "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcrt.dll"
+    ) || file.starts_with("vcruntime140")
+        || file.starts_with("api-ms-win-crt-")
+        || file.starts_with("api-ms-win-core-")
+}
+
+/// Export names that `titlewrite::import` or `port_descriptors::import` may wrap.
+#[cfg(windows)]
+pub(crate) fn is_copy_export_name(name: &str) -> bool {
+    matches!(
+        name,
+        "memcpy"
+            | "memmove"
+            | "memset"
+            | "RtlCopyMemory"
+            | "CopyMemory"
+            | "RtlMoveMemory"
+            | "MoveMemory"
+            | "memcpy_s"
+            | "memmove_s"
+    )
+}
+
+/// Wraps host memory-copy exports (`titlewrite` and renderer port #2
+/// `port_descriptors`) so both static import binding and dynamic
+/// `GetProcAddress` lookups go through the same tracking chain.
+#[cfg(windows)]
+pub(crate) fn wrap_copy_import(name: &str, address: usize) -> usize {
+    let ours = leonida_gpu::titlewrite::import(name, address);
+    // Renderer port #2 (`LEONIDA_PORT_DESCRIPTORS`): copies into the heap mark the view records they hold.
+    leonida_gpu::port_descriptors::import(name, ours)
 }
 
 /// The host's own `name` from the System32 DLL `dll`: what a title import

@@ -240,16 +240,17 @@ pub fn run(
     // slots. Only the 1.0.2.1 executable, each store's bytes checked as well.
     #[cfg(windows)]
     if execute && leonida_gpu::port_descriptors::wanted() {
-        use leonida_loader::descriptor_sites::{Hooked, SITES, apply};
+        use leonida_loader::descriptor_sites::{Hooked, SITES, apply_with_stubs};
         if image.is_build_1_0_2_1() {
             let size = image.info().size_of_image as usize;
             // SAFETY: the image stays mapped, nothing of it has run yet, and the marks are a static.
-            let done = unsafe { apply(image.base(), size, leonida_gpu::port_descriptors::marks_address(), &SITES) };
+            let (done, stubs) = unsafe { apply_with_stubs(image.base(), size, leonida_gpu::port_descriptors::marks_address(), &SITES) };
             let patched = done.iter().filter(|d| **d == Hooked::Done).count();
             println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
             // A store left unpatched is a writer nothing tells of: then the page route stays, as before.
             if patched == SITES.len() {
                 leonida_gpu::port_descriptors::hooked(image.base(), size, patched);
+                leonida_gpu::port_descriptors::register_stubs(&stubs);
             } else {
                 println!("renderer port 2: not every store was patched; the heap's changed pages are looked at as before");
             }

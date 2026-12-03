@@ -128,12 +128,25 @@ pub enum Hooked {
 /// The image stays mapped and no thread runs its code yet; `marks` stays
 /// valid for as long as the image runs.
 pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> Vec<Hooked> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_with_stubs(base, size, marks, sites) }.0
+}
+
+/// Like [`apply`], also returning the `[start, end)` address range of each
+/// installed stub so `leonida-gpu` knows faults inside those stubs are its own
+/// marked stores rather than unknown external writers.
+///
+/// # Safety
+/// As [`apply`].
+pub unsafe fn apply_with_stubs(base: usize, size: usize, marks: usize, sites: &[Site]) -> (Vec<Hooked>, Vec<(usize, usize)>) {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut room: Option<(usize, usize)> = None;
     let mut out = Vec::new();
+    let mut stubs = Vec::new();
     for site in sites {
+        let mut placed: Option<(usize, usize)> = None;
         let done = (|| {
             if site.window.checked_add(site.bytes.len()).is_none_or(|end| end > size) || site.store + site.len > site.bytes.len() {
                 return Hooked::Failed("outside the image");
@@ -173,9 +186,13 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
                 VirtualProtect(at as *const _, site.len, old, &mut old);
                 FlushInstructionCache(GetCurrentProcess(), at as *const _, site.len);
             }
+            placed = Some((to, to + body.len()));
             *used += body.len().next_multiple_of(16);
             Hooked::Done
         })();
+        if let Some(range) = placed {
+            stubs.push(range);
+        }
         let offset = format_args!("{:#x}", site.window + site.store);
         match done {
             Hooked::Done => tracing::info!(site = %offset, "renderer port 2: the title's descriptor record store at title+site patched to tell the layer its slot (LEONIDA_PORT_DESCRIPTORS)"),
@@ -184,7 +201,7 @@ pub unsafe fn apply(base: usize, size: usize, marks: usize, sites: &[Site]) -> V
         }
         out.push(done);
     }
-    out
+    (out, stubs)
 }
 
 #[cfg(test)]

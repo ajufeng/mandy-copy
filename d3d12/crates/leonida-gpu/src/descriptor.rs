@@ -137,6 +137,11 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
 fn mirror(handle: u64) {
+    mirror_inner(handle, true);
+}
+
+#[cfg(windows)]
+fn mirror_inner(handle: u64, mark_port: bool) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -151,7 +156,9 @@ fn mirror(handle: u64) {
         return;
     };
     // Renderer port #2: its record is looked at again with the title's own.
-    crate::port_descriptors::mark(handle);
+    if mark_port {
+        crate::port_descriptors::mark(handle);
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -2059,8 +2066,14 @@ fn record(handle: u64, view: View) {
         return;
     }
     let [i, generation] = words_for(view);
-    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
-    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    let write = || {
+        // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+        unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    };
+    #[cfg(windows)]
+    crate::port_descriptors::in_tracked_copy(write);
+    #[cfg(not(windows))]
+    write();
     #[cfg(windows)]
     mirror(handle);
 }
@@ -2324,17 +2337,28 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
     if dst != 0 && src != 0 {
         // SAFETY: both ranges are descriptor slots the title owns.
         #[cfg(windows)]
-        unsafe {
+        crate::port_descriptors::in_tracked_copy(|| unsafe {
             crate::titlewrite::put(dst as *mut u8, src as *const u8, len as usize)
-        };
+        });
         // SAFETY: as above.
         #[cfg(not(windows))]
         unsafe {
             std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
         };
         #[cfg(windows)]
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+        {
+            // Mark every destination view slot before the per-slot host mirror
+            // loop so a concurrent `sync_heaps` fallback pass never observes
+            // newly copied records before their port #2 marks are set.
+            let pre_marked = kind == VIEWS_KIND;
+            if pre_marked {
+                for i in 0..u64::from(count) {
+                    crate::port_descriptors::mark(dst.wrapping_add(i * step));
+                }
+            }
+            for i in 0..u64::from(count) {
+                mirror_inner(dst.wrapping_add(i * step), !pre_marked);
+            }
         }
     }
 }

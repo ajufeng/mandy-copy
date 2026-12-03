@@ -158,7 +158,12 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        return host_override(module, name).unwrap_or_else(|| {
+            let found = host::get_proc_address(module, name);
+            #[cfg(windows)]
+            let found = wrap_host_copy_proc(module, name, found);
+            found
+        });
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
@@ -178,6 +183,45 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
             std::ptr::null_mut()
         }
     }
+}
+
+/// Base filename of a loaded host module handle, if resolvable.
+#[cfg(windows)]
+fn module_file_name(module: *mut c_void) -> Option<String> {
+    let mut path = [0u16; 512];
+    let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
+    if len == 0 || len >= path.len() {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&path[..len]);
+    let file = path.rsplit('\\').next()?;
+    (!file.is_empty()).then(|| file.to_owned())
+}
+
+/// Wraps a host `GetProcAddress` result when it resolves a standard copy export
+/// from an allow-listed OS/CRT DLL, pinning the backing module (including
+/// forwarder targets such as `kernel32!RtlMoveMemory` -> `ntdll`) so a later
+/// `FreeLibrary` cannot unload a function stored in process-wide wrapper slots.
+#[cfg(windows)]
+fn wrap_host_copy_proc(module: *mut c_void, name: *const u8, found: *mut c_void) -> *mut c_void {
+    if found.is_null()
+        || module.is_null()
+        || (name as usize) < 0x1_0000
+        || runtime::image_path(module as usize).is_some()
+    {
+        return found;
+    }
+    let symbol = narrow(name);
+    if !crate::host::is_copy_export_name(&symbol) {
+        return found;
+    }
+    if !module_file_name(module).is_some_and(|file| crate::host::is_system_copy_dll(&file)) {
+        return found;
+    }
+    if !host::pin_system_code_module(found, crate::host::is_system_copy_dll) {
+        return found;
+    }
+    crate::host::wrap_copy_import(&symbol, found as usize) as *mut c_void
 }
 
 /// What a host module's `name` (or ordinal) is bound to at import binding
@@ -486,8 +530,9 @@ mod host {
     use windows_sys::Win32::Foundation::{FreeLibrary, SetLastError};
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
     use windows_sys::Win32::System::LibraryLoader::{
-        DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
-        GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
+        DisableThreadLibraryCalls, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
+        GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
     use windows_sys::Win32::System::Threading::TerminateProcess;
 
@@ -543,6 +588,46 @@ mod host {
     pub(super) fn get_proc_address(module: *mut c_void, name: *const u8) -> *mut c_void {
         // SAFETY: see above.
         unsafe { GetProcAddress(module, name) }.map_or(std::ptr::null_mut(), |f| f as *mut c_void)
+    }
+
+    /// Resolves `address` to its containing loaded PE module under a temporary
+    /// reference, checks `allow` against its filename, and pins it for the
+    /// process lifetime if allowed so `FreeLibrary` cannot unload cached copy
+    /// wrapper targets.
+    pub(super) fn pin_system_code_module(
+        address: *mut c_void,
+        allow: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        let mut backing = std::ptr::null_mut();
+        // SAFETY: acquires a temporary reference on the module containing `address`.
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                address.cast(),
+                &mut backing,
+            )
+        };
+        if ok == 0 || backing.is_null() {
+            return false;
+        }
+        let pinned = if super::module_file_name(backing).is_some_and(|file| allow(&file)) {
+            let mut pinned_mod = std::ptr::null_mut();
+            // SAFETY: `backing` is referenced by us, so `address` stays mapped while pinning.
+            unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    address.cast(),
+                    &mut pinned_mod,
+                ) != 0
+                    && !pinned_mod.is_null()
+            }
+        } else {
+            false
+        };
+        // Release the temporary reference acquired above (a no-op once pinned).
+        // SAFETY: matches `GetModuleHandleExW` above.
+        unsafe { FreeLibrary(backing) };
+        pinned
     }
 
     pub(super) fn free_library(module: *mut c_void) -> i32 {
@@ -827,5 +912,72 @@ mod tests {
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn get_proc_address_wraps_host_copy_exports_for_port_descriptors() {
+        const CHILD: &str = "PORT_DESCRIPTORS_GETPROC_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "modules::kernel::tests::get_proc_address_wraps_host_copy_exports_for_port_descriptors",
+                ])
+                .env(CHILD, "1")
+                .env("LEONIDA_PORT_DESCRIPTORS", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let ntdll = GetModuleHandleW(w("ntdll.dll").as_ptr());
+        assert!(!ntdll.is_null());
+        let raw_rtl = host::get_proc_address(ntdll, c"RtlMoveMemory".as_ptr().cast());
+        assert!(!raw_rtl.is_null());
+        let wrapped_rtl = GetProcAddress(ntdll, c"RtlMoveMemory".as_ptr().cast());
+        assert!(!wrapped_rtl.is_null());
+        assert_ne!(wrapped_rtl, raw_rtl);
+
+        // Calling the wrapped `RtlMoveMemory` pointer must still copy bytes faithfully.
+        let src = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut dst = [0u8; 8];
+        // SAFETY: `wrapped_rtl` is our `RtlMoveMemory` wrapper (`CopyVoid`).
+        unsafe {
+            let f: unsafe extern "system-unwind" fn(*mut u8, *const u8, usize) =
+                std::mem::transmute(wrapped_rtl);
+            f(dst.as_mut_ptr(), src.as_ptr(), src.len());
+        }
+        assert_eq!(dst, src);
+
+        // Forwarded system copy exports (`kernel32!RtlMoveMemory` -> `ntdll`) must also wrap.
+        let kernel32 = GetModuleHandleW(w("kernel32.dll").as_ptr());
+        assert!(!kernel32.is_null());
+        let raw_k32_rtl = host::get_proc_address(kernel32, c"RtlMoveMemory".as_ptr().cast());
+        assert!(!raw_k32_rtl.is_null());
+        let wrapped_k32_rtl = GetProcAddress(kernel32, c"RtlMoveMemory".as_ptr().cast());
+        assert_eq!(wrapped_k32_rtl, wrapped_rtl);
+        // Non-copy exports on system DLLs remain unwrapped.
+        let raw_tick = host::get_proc_address(kernel32, c"GetTickCount".as_ptr().cast());
+        assert_eq!(GetProcAddress(kernel32, c"GetTickCount".as_ptr().cast()), raw_tick);
+
+        let ucrt = LoadLibraryW(w("ucrtbase.dll").as_ptr());
+        assert!(!ucrt.is_null());
+        let raw_s = host::get_proc_address(ucrt, c"memcpy_s".as_ptr().cast());
+        assert!(!raw_s.is_null());
+        let wrapped_s = GetProcAddress(ucrt, c"memcpy_s".as_ptr().cast());
+        assert!(!wrapped_s.is_null());
+        assert_ne!(wrapped_s, raw_s);
+        // Dropping our LoadLibrary reference must not unload the pinned backing module.
+        assert_ne!(FreeLibrary(ucrt), 0);
+        let mut dst2 = [0u8; 8];
+        // SAFETY: `wrapped_s` is our `memcpy_s` wrapper (`CopySafe`).
+        let err = unsafe {
+            let f: unsafe extern "system-unwind" fn(*mut u8, usize, *const u8, usize) -> i32 =
+                std::mem::transmute(wrapped_s);
+            f(dst2.as_mut_ptr(), dst2.len(), src.as_ptr(), src.len())
+        };
+        assert_eq!(err, 0);
+        assert_eq!(dst2, src);
     }
 }
