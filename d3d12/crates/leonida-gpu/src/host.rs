@@ -1850,23 +1850,35 @@ mod tests {
 
     #[test]
     fn pipeline_lock_excludes_create_during_set_and_allows_parallel_creates() {
-        use std::sync::{Arc, Barrier};
+        use std::sync::{Arc, mpsc};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
 
         let lock = PipelineLock::new();
 
-        // Deterministically prove two `Create*` callers run concurrently.
-        let both_inside = Arc::new(Barrier::new(2));
+        // Deterministically prove two `Create*` callers run concurrently, using a bounded wait so
+        // a regression to exclusive reads fails cleanly instead of hanging.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (peer_tx, peer_rx) = mpsc::channel();
         std::thread::scope(|scope| {
-            for _ in 0..2 {
-                let lock = &lock;
-                let both_inside = Arc::clone(&both_inside);
-                scope.spawn(move || {
-                    lock.read(|| {
-                        both_inside.wait();
-                    });
+            let lock_ref = &lock;
+            let h1 = scope.spawn(move || {
+                lock_ref.read(|| {
+                    entered_tx.send(()).unwrap();
+                    assert!(
+                        peer_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                        "second read() blocked while first read() was held"
+                    );
                 });
-            }
+            });
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let h2 = scope.spawn(move || {
+                lock_ref.read(|| {
+                    peer_tx.send(()).unwrap();
+                });
+            });
+            h1.join().unwrap();
+            h2.join().unwrap();
         });
 
         let sets_active = Arc::new(AtomicUsize::new(0));
@@ -1911,11 +1923,13 @@ mod tests {
     #[test]
     fn pipeline_lock_prefers_waiting_set_over_new_creates() {
         use std::sync::{Arc, Barrier, Mutex};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let lock = PipelineLock::new();
         let first_create_entered = Arc::new(Barrier::new(2));
         let release_first_create = Arc::new(Barrier::new(2));
         let order = Arc::new(Mutex::new(Vec::new()));
+        let create2_entered = Arc::new(AtomicBool::new(false));
 
         std::thread::scope(|scope| {
             let lock_ref = &lock;
@@ -1945,11 +1959,21 @@ mod tests {
 
             let lock_c2 = &lock;
             let order_c2 = Arc::clone(&order);
+            let create2_entered_c2 = Arc::clone(&create2_entered);
             let h_c2 = scope.spawn(move || {
                 lock_c2.read(|| {
+                    create2_entered_c2.store(true, Ordering::Release);
                     order_c2.lock().unwrap().push("create2");
                 });
             });
+
+            // Wait until the second reader reaches the lock decision (either blocked on
+            // `pending_writers` or wrongly allowed in immediately) before releasing `h1`.
+            while lock.state.lock().unwrap_or_else(|e| e.into_inner()).waiting_readers == 0
+                && !create2_entered.load(Ordering::Acquire)
+            {
+                std::thread::yield_now();
+            }
 
             release_first_create.wait();
             h1.join().unwrap();
@@ -2660,6 +2684,8 @@ struct PipelineLockState {
     readers: usize,
     writer: bool,
     pending_writers: usize,
+    #[cfg(test)]
+    waiting_readers: usize,
 }
 
 /// Writer-preferring read/write gate: multiple pipeline create/library readers
@@ -2678,6 +2704,8 @@ impl PipelineLock {
                 readers: 0,
                 writer: false,
                 pending_writers: 0,
+                #[cfg(test)]
+                waiting_readers: 0,
             }),
             cvar: std::sync::Condvar::new(),
         }
@@ -2697,7 +2725,15 @@ impl PipelineLock {
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             while s.writer || s.pending_writers > 0 {
+                #[cfg(test)]
+                {
+                    s.waiting_readers += 1;
+                }
                 s = self.cvar.wait(s).unwrap_or_else(|e| e.into_inner());
+                #[cfg(test)]
+                {
+                    s.waiting_readers -= 1;
+                }
             }
             s.readers += 1;
         }
