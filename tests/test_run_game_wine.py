@@ -12,12 +12,14 @@ extra gta6rt arguments passed. PATH holds only the stubs and the few real comman
 own Wine and KWin are never started. POSIX only; no game files.
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "run_game_wine.sh"
@@ -37,6 +39,25 @@ exit 0
 """
 WINESERVER_STUB = "#!/bin/sh\nexit 0\n"
 SETSID_STUB = '#!/bin/sh\nexec "$@"\n'
+# Room above the script's own bound for its teardown and summary.
+TEARDOWN_ROOM = 60
+
+
+def run_timeout(args) -> int:
+    """How long one run of the script may take. Its own watchdog ends a run --seconds (else its default) plus a margin
+    later (run_game_wine.sh `LIMIT=` and `sleep $((LIMIT + ...))`); the test's timeout stands above that, so a broken
+    run reaches the script's own error path. Arguments after `--` are the game's, not the script's."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    default = re.search(r"^SRC=.* LIMIT=(\d+) ", text, re.M)
+    margin = re.search(r"sleep \$\(\(LIMIT \+ (\d+)\)\)", text)
+    assert default and margin, "run_game_wine.sh: its default LIMIT= or its watchdog's sleep was not found"
+    head = list(args[:args.index("--")] if "--" in args else args)
+    seconds = int(default.group(1))
+    # As the script's parser, the last --seconds counts.
+    given = [head[i + 1] for i, a in enumerate(head[:-1]) if a == "--seconds"]
+    if given and given[-1].isdigit():
+        seconds = int(given[-1])
+    return seconds + int(margin.group(1)) + TEARDOWN_ROOM
 
 
 @unittest.skipIf(os.name == "nt" or not shutil.which("bash"), "a POSIX bash launcher")
@@ -91,7 +112,20 @@ class RunGameWineTest(unittest.TestCase):
         if display:
             env["DISPLAY"] = display
         return subprocess.run([str(self.bin / "bash"), str(SCRIPT), *args], cwd=self.tmp, env=env, capture_output=True, text=True,
-                              timeout=120)
+                              timeout=run_timeout(args))
+
+    def test_a_runs_timeout_stands_above_the_scripts_own_watchdog(self):
+        # The full runs pass --seconds 30, which the script's watchdog ends 30 + 180 s later; the others run with its
+        # default of 600 s. A shorter test timeout would fire before the script could report a broken run.
+        self.assertGreater(run_timeout(["--visible", "--seconds", "30"]), 30 + 180)
+        self.assertGreater(run_timeout(["--visible"]), 600 + 180)
+        self.assertGreater(run_timeout(["--seconds", "ten"]), 600 + 180)
+        self.assertEqual(run_timeout(["--seconds", "30", "--", "--seconds", "5"]), run_timeout(["--seconds", "30"]))
+        # And each run is really given it: a run_script that went back to a fixed bound would pass the checks above.
+        with mock.patch.object(subprocess, "run") as run:
+            for args in (["--visible", "--seconds", "30"], ["--visible"]):
+                self.run_script(*args)
+                self.assertEqual(run.call_args.kwargs["timeout"], run_timeout(args), args)
 
     def test_the_script_parses_is_executable_and_lf(self):
         p = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True, timeout=60)
@@ -218,6 +252,16 @@ class RunGameWineTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertFalse((self.out / "memory_peak").exists())
         self.assertNotIn("memory peak", p.stdout)
+
+    def test_a_run_is_torn_down_once(self):
+        # The inner run ends its wineserver when the title returns, and the outer half's teardown once more before
+        # the summary. The EXIT trap would do that teardown a second time: a wineserver that is gone killed again
+        # and a folder that is gone removed again, two more spawns at the end of every run.
+        self.stub("wineserver", '#!/bin/sh\necho "$*" >> "$STUB_LOG/wineserver.calls"\nexit 0\n')
+        p = self.run_script(*self.inputs(), "--visible", "--seconds", "30")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls = (self.log / "wineserver.calls").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(calls.count("-k"), 2, f"the inner run's and the teardown's, once each: {calls}")
 
     def test_without_a_device_it_warns(self):
         p = self.run_script(*self.inputs(), "--visible", "--seconds", "30")

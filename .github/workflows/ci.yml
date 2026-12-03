@@ -83,12 +83,69 @@ jobs:
             PreflightPrerequisiteTest.test_ensure_submodule_names_the_clone_command_the_readme_gives || exit 1
           python3 -I tests/test_progress_dashboard.py Github.test_default_repo_is_the_one_the_readme_clones || exit 1
 
+  # `check` is the required status check (repository ruleset), so it keeps its name and becomes the gate over the
+  # Windows jobs below. The work used to run in one job: the standard-library loop took 548 to 719 s of a 513 to
+  # 841 s job (runs 47129160272, 47128361842, 47131878072 and 47131320827, on 4 cores), the rpf9dump and texture
+  # steps about 100 s. Three loop shards and the .NET steps now run side by side, about 290 s each.
   check:
+    needs: [change-scope, check-stdlib, check-dotnet]
+    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every Windows job to pass
+        env:
+          # change-scope is skipped outside pull requests, so only the two Windows jobs are judged.
+          RESULTS: ${{ needs.check-stdlib.result }} ${{ needs.check-dotnet.result }}
+        run: |
+          echo "needs: $RESULTS"
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "::error::a job check depends on ended as $r"; exit 1; }
+          done
+
+  check-stdlib:
     needs: change-scope
     if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
     runs-on: windows-latest
-    # The standard-library loop takes about 20 minutes on this runner (486 files in 20 min 15 s, the whole job
-    # 21 min 20 s, on 24 November 2026). At 15 the job was cancelled on every run and reported nothing.
+    # One third of the loop (the whole loop took about 20 minutes on this runner on 24 November 2026, 9 to 12
+    # minutes in the runs above). At 15 minutes the single job was once cancelled on every run.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "8.0.x"
+          cache: true
+          cache-dependency-path: "**/packages.lock.json"
+      - name: Tests (standard library only, no game data)
+        shell: bash
+        env:
+          # K/N: this job runs every N-th file of the sorted list; the three shards cover it exactly once.
+          STDLIB_SHARD: ${{ matrix.shard }}/3
+        run: |
+          # Keep the pytest selection predicate, but run the selected files eight at a time (one short Python process each).
+          # The runner reports every failure instead of stopping at the first one.
+          while IFS= read -r t; do
+            if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
+              continue
+            fi
+            printf '%s\n' "$t"
+          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8 --shard "${STDLIB_SHARD:-0/1}"
+
+  check-dotnet:
+    needs: change-scope
+    if: ${{ !cancelled() && needs.change-scope.outputs.docs-only != 'true' }}
+    runs-on: windows-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -107,17 +164,6 @@ jobs:
         run: python -m compileall -q make_game.py tools tests
       - name: make_game.py help
         run: python -I make_game.py --help
-      - name: Tests (standard library only, no game data)
-        shell: bash
-        run: |
-          # Keep the pytest selection predicate, but run the selected files eight at a time (one short Python process each).
-          # The runner reports every failure instead of stopping at the first one.
-          while IFS= read -r t; do
-            if grep -Eq "$PYTEST_FILE_MARKERS" "$t" || ! grep -q '__main__' "$t"; then
-              continue
-            fi
-            printf '%s\n' "$t"
-          done < <(find tests -path 'tests/semantic' -prune -o -type f -name 'test_*.py' -print | LC_ALL=C sort) | python -I scripts/run_standalone_tests.py -j 8
       - name: Build rpf9dump
         run: dotnet build tools/rpf9dump/rpf9dump.csproj -c Release
       - name: Test TTPF export retry

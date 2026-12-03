@@ -14,8 +14,8 @@ The red side comes from the pull request's diff against its merge base with the 
   `tests.rs`;
 - in other Rust files, the hunks that change only `#[cfg(test)]` items (a `#[cfg(test)] mod x { ... }` block, a
   `#[cfg(test)] mod x_tests;` line, a `#[cfg(test)]` function), blank lines and comments around them allowed.
-That change is committed on the merge base, then cherry-picked onto the base. A conflict, or a pull request with no
-test, is "red not constructible".
+That change is committed on the merge base, then cherry-picked onto the base. A conflict, a head already included
+in the base, or a pull request with no test is "red not constructible".
 
 It runs `cargo test --no-fail-fast` for the D3D12 crates the pull request touches (from `d3d12/`, so the pinned
 toolchain applies) and the changed `tests/**/test*.py` files with unittest, on both sides, in one worktree and one
@@ -24,8 +24,8 @@ second run on the same crates builds only what changed. C++ `runtime/` tests are
 the fork-CI way). A side whose compiler crashed (a Windows crash status of rustc or a build script, an internal
 compiler error, a failed allocation) builds again once; a second crash is the verdict `compiler crashed`.
 
-Exit 0: at least one test went from red to green and no test that passes on red fails on green. 1: any other
-verdict. 2: a usage or git error.
+Exit 0: at least one test went from red to green and there are no new failures on green. 1: any other verdict.
+2: a usage or git error.
 """
 from __future__ import annotations
 
@@ -179,15 +179,53 @@ def is_test_file(path: str) -> bool:
 
 
 CFG = re.compile(r"^\s*#\[cfg\((.*)\)\]\s*$")
+CFG_TOKEN = re.compile(r'r(?P<hashes>#{0,255})".*?"(?P=hashes)|"(?:[^"\\]|\\.)*"|/\*|\w+|\S')
+CFG_COMMENT_MARKER = re.compile(r"/\*|\*/")
 RAW_OPEN = re.compile(r'b?r(#*)"')
 CHAR = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'])'")
 
 
 def is_test_cfg(expr: str) -> bool:
-    expr = expr.replace(" ", "")
-    if "not(test" in expr:
+    """Recognize predicates that structurally require the bare 'test' option."""
+    tokens = []
+    end = 0
+    while token := CFG_TOKEN.search(expr, end):
+        end = token.end()
+        if token[0] != "/*":
+            tokens.append(token[0])
+            continue
+        # Rust permits nested block comments, with no special treatment of quotes inside them.
+        depth = 1
+        while depth and (marker := CFG_COMMENT_MARKER.search(expr, end)):
+            end = marker.end()
+            depth += 1 if marker[0] == "/*" else -1
+        if depth:
+            return False
+    return cfg_requires_test(tokens)
+
+
+def cfg_requires_test(tokens: list[str]) -> bool:
+    if tokens == ["test"]:
+        return True
+    if len(tokens) < 3 or tokens[0] not in ("all", "any") or tokens[1] != "(" or tokens[-1] != ")":
         return False
-    return expr == "test" or (expr.startswith("all(") and re.search(r"[(,]test[,)]", expr) is not None)
+    body = tokens[2:-1]
+    operands = []
+    start = depth = 0
+    for i, token in enumerate(body):
+        match token:
+            case "(":
+                depth += 1
+            case ")":
+                depth -= 1
+            case "," if depth == 0:
+                operands.append(body[start:i])
+                start = i + 1
+    if start < len(body):
+        operands.append(body[start:])
+    requires_test = map(cfg_requires_test, operands)
+    # One required conjunct suffices. For alternatives, each must require test.
+    return any(requires_test) if tokens[0] == "all" else bool(operands) and all(requires_test)
 
 
 def item_end(lines: list[str], start: int) -> int | None:
@@ -354,8 +392,16 @@ def checkout(repo: Path, tree: Path, base: str) -> None:
     git(tree, "checkout", "--detach", "--force", "-q", base)
 
 
-def conflicts(tree: Path) -> list[str]:
-    return [p for p in git(tree, "diff", "--name-only", "--diff-filter=U").splitlines() if p]
+def apply_without_commit(tree: Path, *args: str, env: dict) -> list[str]:
+    """Apply a merge or cherry-pick, returning conflicting paths or propagating the Git error."""
+    try:
+        git(tree, *args, env=env)
+    except Failure:
+        stuck = git(tree, "diff", "--name-only", "--diff-filter=U").splitlines()
+        if stuck:
+            return stuck
+        raise
+    return []
 
 
 # --- running the tests --------------------------------------------------------------------------------------------
@@ -424,8 +470,11 @@ def cargo_tests(tree: Path, crates: list[str], cargo: str, target: Path, timeout
     return result
 
 
-PY_TEST = re.compile(r"^(\w+) \(([\w.]+)\)(?:\n[^\n]*?)? \.\.\. (ok|FAIL|ERROR|skipped|expected failure|unexpected success)",
+PY_TEST = re.compile(r"^(\w+) \(([\w.]+)\)(?:\r?\n[^\n]*?)? \.\.\. (ok|FAIL|ERROR|skipped|expected failure|unexpected success)",
                      re.M)
+# A failed subtest leaves its parent's verbose line unfinished. The failure summary names the parent
+# after unittest's separator, regardless of whether the test has a docstring.
+PY_SUBTEST_FAILURE = re.compile(r"^={70}\r?\n(?:FAIL|ERROR): (\w+) \(([\w.]+)\) (?:\[|\()", re.M)
 
 
 def drop_bytecode(tree: Path) -> None:
@@ -466,7 +515,10 @@ def python_tests(tree: Path, files: list[str], timeout: float | None) -> dict:
         if code is None:
             timed_out = "running"
         found = 0
-        for name, where, status in PY_TEST.findall(out):
+        subtest_failures = PY_SUBTEST_FAILURE.findall(out) if code not in (0, None) else []
+        # A complete verbose method result is authoritative if it was also named in the footer.
+        reports = [(name, where, "FAIL") for name, where in subtest_failures] + PY_TEST.findall(out)
+        for name, where, status in reports:
             if "_FailedTest" in where:
                 no_build.append(f"{f}: does not import")
                 continue
@@ -508,7 +560,7 @@ def compare(red: dict | None, green: dict | None) -> dict:
         a, b = r.get(key), g.get(key)
         if a == "failed" and b == "ok":
             rows["red_to_green"].append(key)
-        elif a == "ok" and b == "failed":
+        elif a in ("ok", "ignored") and b == "failed":
             rows["regressions"].append(key)
         elif a == "failed" and b == "failed":
             rows["fail_on_both"].append(key)
@@ -557,7 +609,7 @@ def report(r: dict) -> str:
         elif s and s.get("rerun_after"):
             out.append(f"{name}: the compiler crashed once ({s['rerun_after']}), the second build is the one shown")
     rows = r["rows"]
-    labels = {"red_to_green": "red then green", "regressions": "pass on red, FAIL on green",
+    labels = {"red_to_green": "red then green", "regressions": "pass or skip on red, FAIL on green",
               "fail_on_both": "fail on both (failing on the base too?)", "only_on_green": "only on green",
               "only_on_red": "only on red"}
     for key, label in labels.items():
@@ -662,11 +714,12 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
 
     red, red_why = None, None
     commit, red_files = red_commit(repo, merge_base, head)
-    if commit is None:
+    if head == merge_base:
+        red_why = "not constructible: the head is already included in the base"
+    elif commit is None:
         red_why = "not constructible: the pull request changes no test"
     else:
-        git(tree, "cherry-pick", "--no-commit", commit, env=env, check=False)
-        stuck = conflicts(tree)
+        stuck = apply_without_commit(tree, "cherry-pick", "--no-commit", commit, env=env)
         if stuck:
             red_why = "not constructible: the tests conflict with the base in " + ", ".join(stuck)
         else:
@@ -675,8 +728,7 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
 
     green, green_why, green_commit = None, None, None
     checkout(repo, tree, base_commit)
-    git(tree, "merge", "--no-commit", "--no-ff", head, env=env, check=False)
-    stuck = conflicts(tree)
+    stuck = apply_without_commit(tree, "merge", "--no-commit", "--no-ff", head, env=env)
     if stuck:
         green_why = "not constructible: the pull request conflicts with the base in " + ", ".join(stuck)
     else:
@@ -694,7 +746,7 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
             not_run = "not run: there is no green side"
         elif not hunks:
             not_run = ("nothing to undo in the files it modifies: its code changes are in files it adds" if added else
-                       "nothing to undo: the diff changes no Rust or Python code outside its tests")
+                       "nothing to undo: the diff changes no Rust, Python or PowerShell code outside its tests")
         elif not rows["red_to_green"]:
             not_run = "not run: no test went red then green, so none can catch a hunk"
         else:
@@ -712,11 +764,11 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
 
 
 def code_files(repo: Path, merge_base: str, head: str, status: str) -> list[str]:
-    """The Rust and Python files outside the tests that the pull request changes with git status `status` (M
-    modified, A added). Added files are not mutated: undoing one deletes it, which only shows that something uses it."""
+    """The Rust, Python and PowerShell files outside the tests with git status `status` (M modified, A added).
+    Added files are not mutated: undoing one deletes it, which only shows that something uses it."""
     paths = git(repo, "diff", "--name-only", "--no-renames", f"--diff-filter={status}", merge_base, head).splitlines()
     return [p for p in paths if not is_test_file(p)
-            and (p.endswith(".rs") or (p.endswith(".py") and not p.startswith("tests/")))]
+            and (p.endswith(".rs") or (p.endswith((".py", ".ps1")) and not p.startswith("tests/")))]
 
 
 def code_hunks(repo: Path, merge_base: str, head: str) -> list[tuple[str, int, str]]:

@@ -29,7 +29,7 @@ the running title**. What that leaves open is listed at the end.
    which (`Lua mods` line, target `lua`).
 3. Set `"enabled": true` in `mods\example_lua\mod.json` (it ships disabled), start the title, and look at the lower
    left corner: a frame-rate line. F4 opens the trainer menu; the last item, Mods, has the example's page.
-   After editing a script, F4, Mods, Reload Lua mods loads them all again (a fresh Lua state).
+   After editing a script, F4, Mods, Reload Lua mods loads them all again (each in a fresh Lua state).
 
 `LEONIDA_LUA=0` turns it off completely: no thread, nothing per frame but one atomic load at present, no Mods page.
 
@@ -164,8 +164,9 @@ require("helper")         -- helper.lua (or helper/init.lua; dots are folders) o
 ```
 
 Files: only the mod's own folder, plain relative paths (no `..`, drive letters, streams or reserved device names; a
-link that leads out is refused), reads up to 4 MiB, writes up to 1 MiB, never `mod.json` or a program (`.exe`, `.dll`,
-`.bat`, ...). There is no `io`. The rule holds for `require` and for the script the manifest names, too.
+link that leads out of it, or to nothing, is refused), reads up to 4 MiB, writes up to 1 MiB, never `mod.json` or a
+program (`.exe`, `.dll`, `.bat`, ...). There is no `io`. The rule holds for `require` and for the script the manifest
+names, too.
 
 ## The sandbox
 
@@ -183,7 +184,9 @@ runtime offers none and the standard libraries that could reach one are not load
 
 Limits: a call into a mod (loading it, a handler, a menu callback) may run for 200 ms (the load 2 s) of Lua; a loop
 that does not end stops with an error, also inside `pcall`, `xpcall` and `coroutine.resume`, which hand that error
-back instead of swallowing it. The whole Lua state may use 128 MiB. A coroutine can still yield through `pcall`.
+back instead of swallowing it. Each mod has a Lua state of its own and may use 128 MiB: a mod that holds memory leaves
+the others theirs (all the mods together may use 128 MiB times their number), and `collectgarbage("count")` counts
+its own. A coroutine can still yield through `pcall`.
 
 An error anywhere (the script's own, a handler, a menu callback, a bad argument, an exceeded limit) is logged with
 the mod's name and **disables that mod only**: its handlers, its menu pages and the keys it holds go, the other mods

@@ -13,10 +13,13 @@ if TOOLS not in sys.path:
 
 try:
     import numpy as np
+except ModuleNotFoundError as exc:
+    if exc.name != "numpy":
+        raise
+    HAVE_NUMPY = False
+else:
     import bc_feature
     HAVE_NUMPY = True
-except ImportError:
-    HAVE_NUMPY = False
 
 
 @unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
@@ -50,6 +53,7 @@ class BcFeatureValidationTests(unittest.TestCase):
             self.assertEqual(out.shape, (0, 3))
 
 
+@unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
 class SmoothnessAndDtypeSafetyTests(unittest.TestCase):
     def test_non_uint8_blocks_raise_value_error(self):
         for dtype in (np.int32, np.float32):

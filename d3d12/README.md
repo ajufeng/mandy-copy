@@ -83,6 +83,13 @@ RAM. On NVIDIA, set Shader Cache Size to Unlimited.
    `LEONIDA_PIPELINE_BOOK=1` to record the title's pipelines, so the first session in a place still makes that
    place's pipelines as it meets them; from the next start on they are made ahead.
 
+On a Radeon RX 9070 XT with driver 32.0.32029.2010, some compute pipelines fault in
+`amdxc64.dll` while the driver compiles DXIL. Starting Leonida with
+`LEONIDA_SEPARATE_SIZE_HANDLES=1` gives buffer size queries their own heap handles.
+The shader cache distinguishes this setting and rebuilds translations on the next run.
+A prior warm run can leave failed keys in `pipelines/warm-bad.txt` under the cache directory.
+With Leonida closed, move that file aside to retry those pipelines with the new setting.
+
 ---
 
 > **Before you play**
@@ -348,12 +355,12 @@ still reaches.
 - **DLSS frame generation** (NVIDIA Streamline), 2x to 6x, from the menu. The
   amount changes while playing. Frames are only generated while the game's
   window has the focus.
-- **Frame rate cap**: the title asks for 30 frames a second on its own; the
-  loader's frame-rate patch, always on, makes that 60
-  ([docs/vi_patch.md](../docs/vi_patch.md)), and the menu's FRAME RATE CAP
-  changes it (30, 60, 120 or none).
+- **Frame rate cap** lets you choose the title's 60 FPS interval, 30, 60,
+  120 or `NONE` in F1. On 1.0.2.1 the runtime handles pacing and the game
+  and camera clocks use the measured frame duration.
+  [Frame timing details](../docs/vi_patch.md#uncapped-rendering-and-simulation-time)
 - **Game patches after VI-Patch** ([docs/vi_patch.md](../docs/vi_patch.md)):
-  60 frames a second always; no vignette by `LEONIDA_VIPATCH_NO_VIGNETTE=1`
+  60 FPS title-requested interval, and no vignette by `LEONIDA_VIPATCH_NO_VIGNETTE=1`
   or the menu.
 - **Real ray tracing**, off by default: `-RayTracing` or the menu. On this
   renderer the title's structure builder runs on NVIDIA (53 programs), and
@@ -491,8 +498,9 @@ stops it reading and leaves the switch to Caps Lock.
 
 Not bound, because it is not known yet which controller button does it in this game: V (camera), G (grenade), the
 number keys and the mouse wheel (weapons), aiming from a vehicle. A controller keeps working beside the keyboard at
-all times. `LEONIDA_KBM=classic` (with `-More @{LEONIDA_KBM='classic'}`) brings back the keys of before; the
-details, the mouse settings and the other switches are in [docs/gameinput.md](../docs/gameinput.md).
+all times. `LEONIDA_KBM=classic` (with `-More @{LEONIDA_KBM='classic'}`) brings back the keys of before, and
+`LEONIDA_KBM_BINDS` moves keys of your own (`-More @{LEONIDA_KBM_BINDS='both:R=none;both:G=Square'}` puts Square, the
+reload, on G); the details, the mouse settings and the other switches are in [docs/gameinput.md](../docs/gameinput.md).
 
 ### Picking a resolution
 
