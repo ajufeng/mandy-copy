@@ -168,6 +168,16 @@ fn judge(left: Option<Left>, looked: usize, there: usize) -> (bool, Left) {
     }
 }
 
+/// How a step that was to be let go is left once `VirtualUnlock` returned (`left`: as judged): what was not let go
+/// is judged anew at the next turn (`None`), not as a step that came back; what was locked rests.
+fn after(unlocked: bool, error: u32, left: Option<Left>) -> Option<Left> {
+    match (unlocked, error) {
+        (true, _) => Some(Left::Rests(REST)),
+        (false, ERROR_NOT_LOCKED) => left,
+        (false, _) => None,
+    }
+}
+
 /// How long to sleep after a bundle, and when the next is due: late, a least pause and no catching up.
 fn next_due(
     due: std::time::Instant,
@@ -207,13 +217,19 @@ fn one_turn(seconds: u64, turn: u64, steps_before: &mut HashMap<usize, Left>) {
             Some((looked, inside, false)) => judge(before, looked, inside),
             None => (false, before.unwrap_or(Left::Empty)),
         };
-        states.insert(at, left);
+        let mut left = Some(left);
         if go {
             // SAFETY: unlocking pages that are not locked fails, as expected, and takes them out of the working set;
             // memory that went meanwhile is an error code.
             let unlocked = unsafe { VirtualUnlock(at as *const _, len) } != 0;
             // SAFETY: the calling thread's own last error.
-            if !unlocked && unsafe { GetLastError() } == ERROR_NOT_LOCKED {
+            let error = if unlocked {
+                0
+            } else {
+                unsafe { GetLastError() }
+            };
+            left = after(unlocked, error, left);
+            if !unlocked && error == ERROR_NOT_LOCKED {
                 went += 1;
             } else {
                 failed += 1;
@@ -226,6 +242,10 @@ fn one_turn(seconds: u64, turn: u64, steps_before: &mut HashMap<usize, Left>) {
                     });
                 }
             }
+        }
+        // (A step with no state is new at the next turn.)
+        if let Some(left) = left {
+            states.insert(at, left);
         }
         spent += asked.elapsed().as_micros() as u64;
         bytes += len as u64;
@@ -331,6 +351,35 @@ mod tests {
             (left, rested) = (next, rested + 1);
         }
         assert_eq!(rested, REST);
+    }
+
+    #[test]
+    fn what_was_not_let_go_is_tried_again() {
+        use windows_sys::Win32::Foundation::ERROR_INVALID_ADDRESS;
+        let left = judge(None, 64, 64).1;
+        assert_eq!(left, Left::Went);
+        assert_eq!(
+            after(false, ERROR_NOT_LOCKED, Some(left)),
+            Some(Left::Went),
+            "let go"
+        );
+        let failed = after(false, ERROR_INVALID_ADDRESS, Some(left));
+        assert_eq!(failed, None);
+        assert_eq!(
+            judge(failed, 64, 64),
+            (true, Left::Went),
+            "still there because it never went: tried again"
+        );
+        assert_eq!(
+            judge(after(false, ERROR_NOT_LOCKED, Some(left)), 64, 64),
+            (false, Left::Rests(REST)),
+            "came back"
+        );
+        assert_eq!(
+            after(true, 0, Some(left)),
+            Some(Left::Rests(REST)),
+            "locked: left alone"
+        );
     }
 
     #[test]
