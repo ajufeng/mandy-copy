@@ -4391,7 +4391,6 @@ mod alias_cast_tests {
         use windows::Win32::Graphics::Dxgi::Common::*;
         let _factory = crate::test_agility_621();
         let host = crate::host::host().expect("D3D12 device");
-        let setting = std::env::var_os("LEONIDA_NATIVE_DEPTH_UAV");
         let writer = compile_cs(
             "RWTexture2D<float> depth : register(u0);
              [numthreads(1,1,1)] void main() { depth[uint2(0,0)] += 0.5; }",
@@ -4425,7 +4424,7 @@ mod alias_cast_tests {
             (39, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, false),
             (39, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, true),
         ] {
-            let native = setting.as_deref().is_some_and(|v| v == "1");
+            let native = host.supports_native_depth_uav(guest);
             let resource = make_source_at(pages.0.as_mut_ptr() as u64, &tex_words(3, 4, 4, 1, 1, guest, 6));
             let texture = crate::resource::host_resource(resource).expect("guest depth resource");
             assert_eq!(crate::resource::native_depth_uav_format(texture), native.then_some(plane));
@@ -4476,7 +4475,7 @@ mod alias_cast_tests {
             crate::object::release(resource);
         }
         heap.release(slot, 2);
-        if setting.as_deref().is_some_and(|v| v == "1") {
+        if host.supports_native_depth_uav(DXGI_FORMAT_D16_UNORM.0 as u32) {
             crate::descriptor::host::check_mixed_depth_uav_table(host);
         }
         check_depth_array_slices(host);
