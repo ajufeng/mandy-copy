@@ -147,6 +147,60 @@ class Installer(unittest.TestCase):
             self.assertNotIn(name, code)
 
 
+class DlssBuildTools(unittest.TestCase):
+    """NVIDIA players get DLSS from a local build: the installer offers Rust and the C++ Build Tools."""
+
+    def setUp(self):
+        self.text = read(ISS)
+        self.code = self.text[self.text.index("[Code]"):]
+
+    def test_nvidia_is_found_through_wmi(self):
+        self.assertIn("WbemScripting.SWbemLocator", self.code)
+        self.assertIn("FROM Win32_VideoController", self.code)
+        self.assertIn("AdapterCompatibility", self.code)
+        self.assertIn("Pos('NVIDIA', Uppercase(Text))", self.code)
+
+    def test_the_task_is_unticked_unless_an_nvidia_card_is_found(self):
+        task = re.search(r'(?m)^Name: "dlsstools";.*$', self.text).group(0)
+        self.assertIn("Flags: unchecked", task)
+        self.assertIn("about 5 GB", task)
+        self.assertIn("can't be redistributed", task)
+        self.assertIn("administrator rights", task)
+        wizard = self.code[self.code.index("procedure InitializeWizard"):]
+        wizard = wizard[:wizard.index("end;") + 4]
+        self.assertIn("if HasNvidiaGpu then", wizard)
+        self.assertIn("WizardSelectTasks('dlsstools')", wizard)
+
+    def test_winget_installs_rustup_and_the_vc_build_tools(self):
+        self.assertIn("RustupId = 'Rustlang.Rustup';", self.code)
+        self.assertIn("BuildToolsId = 'Microsoft.VisualStudio.2022.BuildTools';", self.code)
+        self.assertIn("'Microsoft.VisualStudio.Workload.VCTools --includeRecommended", self.code)
+        self.assertIn("--accept-package-agreements --accept-source-agreements", self.code)
+        self.assertIn("SW_SHOW", self.code[self.code.index("function WingetInstall"):])
+
+    def test_each_tool_is_skipped_when_present(self):
+        self.assertIn(r"{%USERPROFILE}\.cargo\bin\cargo.exe", self.code)
+        self.assertIn(r"Microsoft Visual Studio\Installer\vswhere.exe", self.code)
+        self.assertIn("Microsoft.VisualStudio.Component.VC.Tools.x86.x64", self.code)
+        install = self.code[self.code.index("procedure InstallDlssTools"):]
+        self.assertLess(install.index("if CargoPresent then"), install.index("WingetInstall('--id ' + RustupId"))
+        self.assertLess(install.index("if VCToolsPresent then"), install.index("WingetInstall('--id ' + BuildToolsId"))
+
+    def test_a_missing_or_failing_winget_does_not_fail_the_install(self):
+        install = self.code[self.code.index("procedure InstallDlssTools"):]
+        self.assertIn("if not WingetPresent then", install)
+        self.assertIn("LaterNote", install)
+        self.assertNotIn("Abort", install)
+        self.assertNotIn("RaiseException", install)
+        self.assertIn("Mandy still runs without DLSS", self.code)
+
+    def test_runs_after_the_install_and_only_when_ticked(self):
+        self.assertRegex(self.code, r"CurStep = ssPostInstall\) and WizardIsTaskSelected\('dlsstools'\)")
+
+    def test_mandy_itself_stays_per_user(self):
+        self.assertRegex(self.text, r"(?m)^PrivilegesRequired=lowest$")
+
+
 class AssetCheck(unittest.TestCase):
     def setUp(self):
         self.checker = load_checker()

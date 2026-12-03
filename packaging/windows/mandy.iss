@@ -46,6 +46,12 @@ WizardStyle=modern
 ; Opt-in, ticked by default (no "unchecked" flag).
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
+; DLSS cannot be redistributed: leonida.exe in the release is built without it, and a DLSS build is made on the
+; player's PC (d3d12/scripts/build-nvidia.ps1), which needs Rust and the MSVC build tools. Ticked by default only when
+; an NVIDIA card is found (see InitializeWizard below). Mandy itself stays a per-user install: only the Build Tools
+; ask Windows for administrator rights (UAC), through winget.
+Name: "dlsstools"; Description: "Build tools for DLSS (NVIDIA, about 5 GB): DLSS can't be redistributed, so Mandy builds it on this PC. Installs Rust and the Visual Studio 2022 C++ Build Tools with winget; the Build Tools ask for administrator rights."; GroupDescription: "NVIDIA DLSS:"; Flags: unchecked
+
 [Files]
 Source: "{#LauncherDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Mandy's icon (assets/mandy.png, converted at build time): the shortcuts and the uninstall entry show it.
@@ -64,3 +70,120 @@ Filename: "{app}\Mandy.exe"; Description: "{cm:LaunchProgram,Mandy}"; Flags: now
 [UninstallDelete]
 ; Only what the installer put there; the repository the launcher cloned and its settings are the player's.
 Type: filesandordirs; Name: "{app}\_internal"
+
+[Code]
+const
+  RustupId = 'Rustlang.Rustup';
+  BuildToolsId = 'Microsoft.VisualStudio.2022.BuildTools';
+  VCToolsComponent = 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64';
+  LaterNote = 'Mandy still runs without DLSS, and its launcher offers these build tools again.';
+
+// True when a display adapter's Name or AdapterCompatibility names NVIDIA (WMI Win32_VideoController). Any WMI
+// failure counts as "no NVIDIA card": the task is then simply not ticked.
+function HasNvidiaGpu: Boolean;
+var
+  Locator, Service, Items, Item: Variant;
+  I: Integer;
+  Text: String;
+begin
+  Result := False;
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Service := Locator.ConnectServer('.', 'root\CIMV2');
+    Items := Service.ExecQuery('SELECT Name, AdapterCompatibility FROM Win32_VideoController');
+    for I := 0 to Items.Count - 1 do
+    begin
+      Item := Items.ItemIndex(I);
+      Text := '';
+      if not VarIsNull(Item.Name) then
+        Text := Text + ' ' + Item.Name;
+      if not VarIsNull(Item.AdapterCompatibility) then
+        Text := Text + ' ' + Item.AdapterCompatibility;
+      if Pos('NVIDIA', Uppercase(Text)) > 0 then
+      begin
+        Result := True;
+        Exit;
+      end;
+    end;
+  except
+    Result := False;
+  end;
+end;
+
+procedure InitializeWizard;
+begin
+  // The DLSS build tools: ticked by default with an NVIDIA card, left unticked otherwise.
+  if HasNvidiaGpu then
+    WizardSelectTasks('dlsstools');
+end;
+
+function CargoPresent: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{%USERPROFILE}\.cargo\bin\cargo.exe'));
+end;
+
+// vswhere (installed with any Visual Studio product) lists an instance that has the C++ build tools.
+function VCToolsPresent: Boolean;
+var
+  VsWhere, Output: String;
+  Lines: TArrayOfString;
+  Code: Integer;
+begin
+  Result := False;
+  VsWhere := ExpandConstant('{commonpf32}\Microsoft Visual Studio\Installer\vswhere.exe');
+  if not FileExists(VsWhere) then
+    Exit;
+  Output := ExpandConstant('{tmp}\vswhere.txt');
+  if Exec(ExpandConstant('{cmd}'), '/c ""' + VsWhere + '" -products * -requires ' + VCToolsComponent +
+          ' -property installationPath > "' + Output + '""', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    if LoadStringsFromFile(Output, Lines) then
+      Result := (GetArrayLength(Lines) > 0) and (Trim(Lines[0]) <> '');
+end;
+
+function WingetPresent: Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec('winget.exe', '--version', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+// One winget install in a visible window, so its progress shows. False when it could not run or failed.
+function WingetInstall(const Args: String): Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec('winget.exe', 'install ' + Args + ' --accept-package-agreements --accept-source-agreements',
+                 '', SW_SHOW, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+procedure InstallDlssTools;
+var
+  Failed: String;
+begin
+  if not WingetPresent then
+  begin
+    SuppressibleMsgBox('winget (the Windows package manager) was not found, so Rust and the C++ Build Tools ' +
+      'were not installed. ' + LaterNote, mbInformation, MB_OK, IDOK);
+    Exit;
+  end;
+  Failed := '';
+  if CargoPresent then
+    Log('Rust is already installed (cargo.exe found): skipped.')
+  else if not WingetInstall('--id ' + RustupId + ' -e') then
+    Failed := Failed + #13#10 + '- Rust (rustup)';
+  if VCToolsPresent then
+    Log('The C++ build tools are already installed (vswhere): skipped.')
+  // --passive shows the Visual Studio installer's progress without asking anything; it asks for administrator
+  // rights (UAC) itself, for this package only.
+  else if not WingetInstall('--id ' + BuildToolsId + ' -e --override "--passive --wait --add ' +
+                            'Microsoft.VisualStudio.Workload.VCTools --includeRecommended"') then
+    Failed := Failed + #13#10 + '- Visual Studio 2022 C++ Build Tools';
+  if Failed <> '' then
+    SuppressibleMsgBox('These did not install:' + Failed + #13#10#13#10 + LaterNote, mbInformation, MB_OK, IDOK);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('dlsstools') then
+    InstallDlssTools;
+end;
