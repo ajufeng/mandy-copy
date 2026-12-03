@@ -554,6 +554,11 @@ inline void write_vec(CONTEXT* c, unsigned r, const Ymm& v, bool full256) {
     std::memcpy(&hi[r], &v.u8[16], 16);
 }
 
+constexpr uint32_t pmaddwd_pair(int16_t a0, int16_t a1, int16_t b0, int16_t b1) {
+    // Each product fits int32_t; the pair sum must wrap for four INT16_MIN operands.
+    return uint32_t(int32_t(a0) * int32_t(b0)) + uint32_t(int32_t(a1) * int32_t(b1));
+}
+
 // Executes one 128-bit lane (`lane` in {0, 1}) of a lane-wise 256-bit integer op (map 1 or map 2).
 inline void exec_lane128_map1(uint8_t op, uint8_t pp, uint8_t imm, const uint8_t* a8, const uint8_t* b8, uint8_t* out8) {
     Ymm a{}, b{}, r{};
@@ -632,8 +637,7 @@ inline void exec_lane128_map1(uint8_t op, uint8_t pp, uint8_t imm, const uint8_t
         break;
     case 0xF5:
         for (int k = 0; k < 4; ++k)
-            r.i32[k] = int32_t(a.i16[2 * k]) * int32_t(b.i16[2 * k]) +
-                       int32_t(a.i16[2 * k + 1]) * int32_t(b.i16[2 * k + 1]);
+            r.u32[k] = pmaddwd_pair(a.i16[2 * k], a.i16[2 * k + 1], b.i16[2 * k], b.i16[2 * k + 1]);
         break;
     case 0xF6: {
         uint64_t s0 = 0, s1 = 0;

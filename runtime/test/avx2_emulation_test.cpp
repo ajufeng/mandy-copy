@@ -24,6 +24,9 @@ namespace ae = rt::avx2_emulation;
 
 namespace {
 
+// Constant evaluation rejects signed overflow even when a runtime compiler happens to wrap it.
+static_assert(ae::detail::pmaddwd_pair(-32768, -32768, -32768, -32768) == 0x80000000u);
+
 int failures = 0;
 int checks = 0;
 
@@ -151,6 +154,35 @@ void test_xstate_and_maskmov() {
     }
 }
 
+void test_pmaddwd_wrap() {
+    XContextBuf xb;
+    check(xb.ctx != nullptr, "InitializeContext for vpmaddwd");
+    if (!xb.ctx) return;
+    CONTEXT* c = xb.ctx;
+    SetXStateFeaturesMask(c, 0);
+
+    // Only the all-INT16_MIN pair overflows: 2 * 32768^2 wraps to 0x80000000.
+    // Distinct near-boundary, mixed-sign and ordinary results also check both 128-bit halves.
+    const int16_t a[16] = {-32768, -32768, -32768, -32768, 32767, 32767, -32768, -32768,
+                          -32768, 32767, -32768, 32767, 0, -1, 123, -456};
+    const int16_t b[16] = {-32768, -32768, -32768, -32767, 32767, 32767, 32767, 32767,
+                          32767, -32768, -32768, 32767, 32767, -32768, -789, 321};
+    const uint32_t expected[8] = {0x80000000u, 2147450880u, 2147352578u, uint32_t(-2147418112),
+                                  uint32_t(-2147418112), 2147418113u, 32768u, uint32_t(-243423)};
+    ae::Ymm lhs{}, rhs{};
+    std::memcpy(lhs.i16, a, sizeof a);
+    std::memcpy(rhs.i16, b, sizeof b);
+    ae::detail::write_vec(c, 0, lhs, true);
+    ae::detail::write_vec(c, 1, rhs, true);
+    c->Rip = 0x5000;
+    // vpmaddwd ymm2, ymm0, ymm1: C5 FD F5 D1
+    check(ae::apply(dec({0xC5, 0xFD, 0xF5, 0xD1}), c), "apply vpmaddwd ymm2, ymm0, ymm1");
+    const ae::Ymm result = ae::detail::read_ymm(c, 2);
+    check(std::memcmp(result.u32, expected, sizeof expected) == 0,
+          "vpmaddwd wraps INT16_MIN products and preserves non-overflow sums in both halves");
+    check(c->Rip == 0x5004, "vpmaddwd advances RIP by instruction length");
+}
+
 void test_live_256bit_execution() {
     check(ae::install(), "install avx2_emulation VEH");
     const auto host = ae::detect_host();
@@ -229,6 +261,7 @@ int main() {
     test_f16c_math();
     test_decode();
     test_xstate_and_maskmov();
+    test_pmaddwd_wrap();
     test_live_256bit_execution();
     std::printf("avx2_emulation_test: %s (%d checks)\n", failures ? "FAILED" : "OK", checks);
     return failures ? 1 : 0;
