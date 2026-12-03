@@ -227,10 +227,11 @@ struct CreateUpscale {
 /// `FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE`.
 const CREATE_UPSCALE: u64 = 0x0001_0000;
 
-/// The one pair of sizes (render, upscale) the console's upscaler makes a context for: it
+/// The fixed sizes (render, upscale) the console's upscaler makes a context for: it
 /// ships the tables of its fixed 1.5x mode only, and says so of any other ("Shipping FSR4
 /// configuration mismatch: maxUpscaleSize must be 1920x1080; received 3840x2160", run of
-/// 2026-11-27 with `LEONIDA_FSR_UPSCALER=1` on the Series X profile).
+/// 2026-11-27 with `LEONIDA_FSR_UPSCALER=1` on the Series X profile). Its legacy allocation
+/// also accepts max_render equal to the output size.
 const SHIPPED: ([u32; 2], [u32; 2]) = ([1280, 720], [1920, 1080]);
 
 type Create = extern "system" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
@@ -239,7 +240,9 @@ type Create = extern "system" fn(*mut *mut c_void, *mut Header, *const c_void) -
 /// DLL takes as they are, and for what does not read as two sizes.
 fn sizes_to_stand_in(render: [u32; 2], upscale: [u32; 2]) -> Option<([u32; 2], [u32; 2])> {
     let size = |s: [u32; 2]| (1..=16384).contains(&s[0]) && (1..=16384).contains(&s[1]);
-    (size(render) && size(upscale) && upscale != SHIPPED.1).then_some(SHIPPED)
+    let accepted_render = render == SHIPPED.0 || render == SHIPPED.1;
+    (size(render) && size(upscale) && (upscale != SHIPPED.1 || !accepted_render))
+        .then_some(SHIPPED)
 }
 
 /// The two sizes of the title's own creation description, written where the
@@ -259,7 +262,9 @@ fn write_sizes(desc: *mut Header, sizes: ([u32; 2], [u32; 2])) {
 /// On the Series X profile the title asks for a context of 2560x1440 to 3840x2160; the DLL
 /// refuses it, the title goes on without one, its query of the jitter phase count answers
 /// nothing, and its frame counter is divided by that zero right after the first upscale
-/// (0xC0000094 at title+0x28f03e8). The context passes are never run here, only its queries
+/// (0xC0000094 at title+0x28f03e8). Series S at 960x540 to 1920x1080 has the same failure:
+/// a shipped output size alone does not make its smaller render allocation valid.
+/// The context passes are never run here, only its queries
 /// (the jitter sequence, which is arithmetic on the sizes each query names), so the DLL is
 /// asked for the context it does make and the description of the title is put back.
 extern "system" fn create(
@@ -378,7 +383,9 @@ mod tests {
         assert_eq!(offset_of!(CreateUpscale, max_upscale), 28);
         assert_eq!(sizes_to_stand_in([2560, 1440], [3840, 2160]), Some(SHIPPED));
         assert_eq!(sizes_to_stand_in([1280, 720], [1920, 1080]), None);
-        assert_eq!(sizes_to_stand_in([960, 540], [1920, 1080]), None);
+        assert_eq!(sizes_to_stand_in([960, 540], [1920, 1080]), Some(SHIPPED));
+        assert_eq!(sizes_to_stand_in([1152, 648], [1920, 1080]), Some(SHIPPED));
+        assert_eq!(sizes_to_stand_in([1920, 1080], [1920, 1080]), None);
         // not sizes: left as it is
         assert_eq!(sizes_to_stand_in([0, 0], [3840, 2160]), None);
         assert_eq!(sizes_to_stand_in([2560, 1440], [0x7fff_0000, 2160]), None);

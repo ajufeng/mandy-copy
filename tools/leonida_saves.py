@@ -1,4 +1,5 @@
-"""Leonida's save folders: list, back up, restore, duplicate, delete, import and export blobs, look at bytes.
+"""Leonida's save folders: list, back up, restore, import saves from elsewhere, duplicate, delete, import and export
+blobs, look at bytes.
 
 The layout is the D3D12 runtime's (d3d12/crates/leonida-hle/src/modules/xgamesave.rs):
 
@@ -233,6 +234,11 @@ def list_backups(backup_folder: str) -> list[str]:
                   reverse=True)
 
 
+def unsafe_part(part: str) -> bool:
+    """A ZIP entry's path part that could leave the folder it is extracted to (or name a drive or a stream)."""
+    return part in ("", ".", "..") or ":" in part or "\\" in part
+
+
 def zip_containers(zip_path: str) -> set[str]:
     """The `<user>/<config>/<container folder>` prefixes inside a backup; SaveError when it is not a backup."""
     prefixes = set()
@@ -240,7 +246,7 @@ def zip_containers(zip_path: str) -> set[str]:
         with zipfile.ZipFile(zip_path) as z:
             for name in z.namelist():
                 parts = name.split("/")
-                if len(parts) < 5 or any(p in ("", ".", "..") or ":" in p or "\\" in p for p in parts):
+                if len(parts) < 5 or any(unsafe_part(p) for p in parts):
                     raise SaveError(f"Not a save backup: unexpected entry {name!r}.")
                 prefixes.add("/".join(parts[:3]))
     except zipfile.BadZipFile as exc:
@@ -272,6 +278,239 @@ def restore(root: str, backup_folder: str, zip_path: str) -> str:
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     return before
+
+
+# ---------------------------------------------------------------- importing saves from elsewhere
+
+# xuser::XUID (d3d12/crates/leonida-hle/src/modules/xuser.rs) as Provider::open names its folder ({:016X}): a
+# constant, so every player's saves are in the same user folder.
+XUID_DIR = "0009000000000001"
+HEX16 = re.compile(r"[0-9A-Fa-f]{16}")
+CONTAINER_DIR = re.compile(r".+~[0-9A-Fa-f]{16}")
+IMPORT_DEPTH = 8          # folder levels looked into below the chosen folder
+IMPORT_FOLDERS = 20000    # folders looked at before giving up (a whole drive chosen by mistake)
+
+
+class NeedsConfiguration(SaveError):
+    """The source does not say which configuration folder its saves belong to, and this PC has none or several.
+    The runtime names that folder after the id the title passes (Provider::open), so there is no constant to use."""
+
+    def __init__(self, message: str, several: bool = False):
+        super().__init__(message)
+        self.several = several
+
+
+@dataclass
+class ImportItem:
+    container: Container  # read where it was found (the source folder, or the ZIP extracted to staging)
+    config: str           # the configuration folder it goes to
+    from_source: bool     # that folder came from the source's own path (else: this PC's only one)
+    target: str           # <root>/<XUID>/<config>/<container folder>
+    replaces: bool        # a container with that folder is already there
+
+
+@dataclass
+class ImportPlan:
+    source: str
+    items: list[ImportItem]
+    skipped: list[tuple[str, str]]  # (path inside the source, why)
+    staging: str = ""               # the extracted ZIP, removed by apply_import or discard_import
+
+
+def _config_of(parts: list[str]) -> str:
+    """The configuration a container's path names, `.../<16 hex user>/<config>/<container>`, else ''."""
+    if len(parts) >= 3 and HEX16.fullmatch(parts[-3]) and not unsafe_part(parts[-2]):
+        return parts[-2]
+    return ""
+
+
+def _extract_zip(zip_path: str, folder: str) -> None:
+    """Every entry of the ZIP into `folder` (modified times kept); SaveError, extracting nothing, when an entry
+    would leave it (the checks of zip_containers)."""
+    try:
+        with zipfile.ZipFile(zip_path) as z:
+            infos = z.infolist()
+            for info in infos:
+                name = info.filename[:-1] if info.is_dir() else info.filename
+                if any(unsafe_part(p) for p in name.split("/")):
+                    raise SaveError(f"Unsafe entry in the ZIP: {info.filename!r}. Nothing was imported.")
+            for info in infos:
+                out = z.extract(info, folder)
+                if not info.is_dir():
+                    when = time.mktime(info.date_time + (0, 0, -1))
+                    os.utime(out, (when, when))
+    except zipfile.BadZipFile as exc:
+        raise SaveError(f"Not a ZIP file: {exc}") from exc
+
+
+def _start_of_saves(folder: str) -> str:
+    """The saves folder inside a whole data folder or a 7952987A folder; `folder` itself otherwise."""
+    for inner in (("data", TITLE_DIR, "saves"), (TITLE_DIR, "saves")):
+        path = os.path.join(folder, *inner)
+        if os.path.isdir(path):
+            return path
+    return folder
+
+
+def _is_link(path: str) -> bool:
+    return os.path.islink(path) or getattr(os.path, "isjunction", lambda _p: False)(path)
+
+
+def find_containers(folder: str, lead: list[str] | None = None
+                    ) -> tuple[list[tuple[Container, str]], list[tuple[str, str]]]:
+    """Every container (a folder `<Name>~<16 hex>` with a version holding a readable manifest) at or under
+    `folder`, at any level: ([(container, the configuration its path names or '')], [(path, why skipped)]).
+    `lead` is the path down to `folder` that counts for the configuration: a folder's own absolute path; nothing
+    for an extracted ZIP, where only the path inside the ZIP counts. Other folders and files are ignored."""
+    start = os.path.abspath(folder)
+    found: list[tuple[Container, str]] = []
+    skipped: list[tuple[str, str]] = []
+
+    def take(path: str, parts: list[str]) -> None:
+        c = read_container("", "", path)
+        if c.version:
+            found.append((c, _config_of(parts)))
+        else:
+            skipped.append((os.path.relpath(path, os.path.dirname(start)).replace(os.sep, "/"), c.problem))
+
+    lead = list(lead or [])
+    if CONTAINER_DIR.fullmatch(os.path.basename(start)):
+        take(start, lead or [os.path.basename(start)])
+        return found, skipped
+    stack, seen = [(start, lead, 0)], 0
+    while stack:
+        base, parts, depth = stack.pop()
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(base, name)
+            if not os.path.isdir(path) or _is_link(path):
+                continue
+            seen += 1
+            if seen > IMPORT_FOLDERS:
+                raise SaveError("This folder holds too many folders to look through. Choose the saves folder, the "
+                                "old data folder or a ZIP instead.")
+            if CONTAINER_DIR.fullmatch(name):
+                take(path, parts + [name])
+            elif depth + 1 < IMPORT_DEPTH and not name.endswith((".new", ".gone")):
+                stack.append((path, parts + [name], depth + 1))
+    found.sort(key=lambda item: item[0].path)
+    return found, skipped
+
+
+def this_pc_configs(root: str) -> list[str]:
+    """The configuration folders in this PC's user folder."""
+    user = os.path.join(root, XUID_DIR)
+    if not os.path.isdir(user):
+        return []
+    return sorted(n for n in os.listdir(user)
+                  if os.path.isdir(os.path.join(user, n)) and not n.endswith((".new", ".gone")))
+
+
+def plan_import(root: str, source: str) -> ImportPlan:
+    """What importing `source` would do, writing nothing in the saves. The source is a ZIP (a launcher backup or any
+    ZIP holding saves) or a folder (a whole old data folder, its 7952987A or saves folder, a user or configuration
+    folder, one container). A ZIP is extracted to a staging folder beside `root` first: call apply_import or
+    discard_import afterwards. Each container goes to this PC's user folder, in the configuration its source path
+    names, else this PC's only one; NeedsConfiguration when neither says."""
+    staging = ""
+    if os.path.isfile(source):
+        staging = os.path.join(os.path.dirname(root), "import.new")
+        shutil.rmtree(staging, ignore_errors=True)
+        os.makedirs(staging)
+        try:
+            _extract_zip(source, os.path.join(staging, "zip"))
+            found, skipped = find_containers(_start_of_saves(os.path.join(staging, "zip")))
+        except BaseException:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+    elif os.path.isdir(source):
+        start = os.path.abspath(_start_of_saves(source))
+        found, skipped = find_containers(start, start.replace("\\", "/").split("/"))
+    else:
+        raise SaveError(f"{source} is neither a ZIP file nor a folder.")
+    plan = ImportPlan(source, [], skipped, staging)
+    try:
+        if not found:
+            raise SaveError("No saves found there. A save is a folder named <Name>~<16 hex digits> holding a v<N> "
+                            "folder with a manifest.")
+        mine = this_pc_configs(root)
+        by_target: dict[str, ImportItem] = {}
+        for c, config in found:
+            if not config and len(mine) != 1:
+                if mine:
+                    raise NeedsConfiguration("The source does not say which configuration folder its saves belong "
+                                             "to, and this PC has several.", several=True)
+                raise NeedsConfiguration("The source does not say which configuration folder its saves belong to, "
+                                         "and this PC has none yet. Start the game once, then import again.")
+            config_dir = config or mine[0]
+            target = os.path.join(root, XUID_DIR, config_dir, c.folder)
+            if os.path.normcase(os.path.abspath(target)) == os.path.normcase(os.path.abspath(c.path)):
+                plan.skipped.append((c.folder, "already in this PC's saves"))
+                continue
+            item = ImportItem(c, config_dir, bool(config), target, os.path.isdir(target))
+            key = os.path.normcase(target)
+            other = by_target.get(key)
+            if other is not None:
+                if other.container.modified >= c.modified:
+                    item, other = other, item
+                plan.skipped.append((other.container.folder, "an older copy of the same container"))
+            by_target[key] = item
+        if not by_target:
+            raise SaveError("Nothing to import: the saves found there are this PC's own.")
+        plan.items = sorted(by_target.values(), key=lambda i: (i.config, i.container.folder))
+    except BaseException:
+        discard_import(plan)
+        raise
+    return plan
+
+
+def discard_import(plan: ImportPlan) -> None:
+    """Removes what plan_import extracted (nothing for a folder source)."""
+    if plan.staging:
+        shutil.rmtree(plan.staging, ignore_errors=True)
+
+
+def apply_import(root: str, backup_folder: str, plan: ImportPlan) -> str:
+    """Puts the plan's containers in place. When one replaces a container already there, all the current saves are
+    backed up first ('before-import'); returns that backup's path ('' if none was needed). Each container is copied
+    to a staging folder beside `root` and moved in with one rename; a container it replaces is set aside first and
+    removed once the new one is in (put back if the rename fails)."""
+    staging = plan.staging or os.path.join(os.path.dirname(root), "import.new")
+    try:
+        if not plan.items:
+            raise SaveError("Nothing to import.")
+        before = ""
+        if any(i.replaces for i in plan.items) and scan(root):
+            before = backup(root, backup_folder, label="before-import")
+        if not plan.staging:
+            shutil.rmtree(staging, ignore_errors=True)
+        copies = os.path.join(staging, "copy")
+        os.makedirs(copies, exist_ok=True)
+        staged = []
+        for n, item in enumerate(plan.items):
+            copy = os.path.join(copies, str(n))
+            shutil.copytree(item.container.path, copy, ignore=shutil.ignore_patterns("*.new"))
+            staged.append(copy)
+        for item, copy in zip(plan.items, staged):
+            os.makedirs(os.path.dirname(item.target), exist_ok=True)
+            old = ""
+            if os.path.isdir(item.target):
+                old = unique_path(os.path.dirname(item.target), item.container.folder, ".gone")
+                os.replace(item.target, old)
+            try:
+                os.replace(copy, item.target)
+            except BaseException:
+                if old:
+                    os.replace(old, item.target)
+                raise
+            if old:
+                shutil.rmtree(old, ignore_errors=True)
+        return before
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- changing saves

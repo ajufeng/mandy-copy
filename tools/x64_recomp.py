@@ -148,7 +148,7 @@ PRIMARY.update({
     0xD0: ("grp2", "Eb 1"), 0xD1: ("grp2", "Ev 1"), 0xD2: ("grp2", "Eb c"), 0xD3: ("grp2", "Ev c"),
     0xD4: ("aam", "invalid"), 0xD5: ("aad", "invalid"), 0xD6: ("salc", "invalid"), 0xD7: ("xlat", ""),
     0xE0: ("loopne", "Jb"), 0xE1: ("loope", "Jb"), 0xE2: ("loop", "Jb"), 0xE3: ("jcxz", "Jb"),
-    0xE4: ("in", "sys"), 0xE5: ("in", "sys"), 0xE6: ("out", "sys"), 0xE7: ("out", "sys"),
+    0xE4: ("in", "Ab Ib"), 0xE5: ("in", "Av Ib"), 0xE6: ("out", "Ib Ab"), 0xE7: ("out", "Ib Av"),
     0xE8: ("call", "Jz"), 0xE9: ("jmp", "Jz"), 0xEA: ("jmpf", "invalid"), 0xEB: ("jmp", "Jb"),
     0xEC: ("in", "sys"), 0xED: ("in", "sys"), 0xEE: ("out", "sys"), 0xEF: ("out", "sys"),
     0xF1: ("int1", ""), 0xF4: ("hlt", ""), 0xF5: ("cmc", ""),
@@ -206,10 +206,13 @@ for _i in range(8):
     OF[0xC8 + _i] = ("bswap", "Ov")
 
 _OF_SIMD_IMM8 = {0x70, 0x71, 0x72, 0x73, 0xC2, 0xC4, 0xC5, 0xC6}
+# 7C/7D (haddp*/hsubp*), D0 (addsubp*), D7 (pmovmskb), E6 (cvt*dq2pd/pd2dq), E7 (movntdq),
+# F0 (lddqu) and F7 (maskmovdqu) are ModRM forms the ranges below skip.
 _OF_SIMD_NORM = (list(range(0x10, 0x18)) + list(range(0x28, 0x30)) + [0x50] +
-                 list(range(0x51, 0x6E)) + [0x6E, 0x6F, 0x74, 0x75, 0x76, 0x7E, 0x7F, 0xD6] +
-                 list(range(0xD1, 0xD6)) + list(range(0xD8, 0xE0)) + list(range(0xE0, 0xE6)) +
-                 list(range(0xE8, 0xF0)) + list(range(0xF1, 0xF7)) + list(range(0xF8, 0xFF)))
+                 list(range(0x51, 0x6E)) + [0x6E, 0x6F, 0x74, 0x75, 0x76, 0x7C, 0x7D, 0x7E, 0x7F, 0xD6] +
+                 list(range(0xD1, 0xD6)) + [0xD0, 0xD7] + list(range(0xD8, 0xE0)) +
+                 list(range(0xE0, 0xE6)) + [0xE6, 0xE7] + list(range(0xE8, 0xF0)) +
+                 [0xF0] + list(range(0xF1, 0xF7)) + [0xF7] + list(range(0xF8, 0xFF)))
 for _op in _OF_SIMD_NORM:
     OF.setdefault(_op, ("simd", "V W"))
 for _op in _OF_SIMD_IMM8:
@@ -687,6 +690,12 @@ def decode_one(buf, pos, end, addr):
                 ins.unknown, ins.mnem = True, f"op0f_{op:02x}"
                 ins.size = pos - start
                 return ins
+            if op == 0x78 and (rep == "f2" or opsize):
+                # SSE4a: F2 0F 78 /r ib ib (insertq) and 66 0F 78 /0 ib ib (extrq) each
+                # read two imm8 bytes, not the one the 0F entry gives.  Without a
+                # mandatory prefix 0F 78 is Intel VMREAD, which this decoder does not
+                # model anyway, so it keeps the entry.
+                spec = spec[0], "Ev Ib Ib"
         mnem, opspec = spec
     else:
         spec = PRIMARY.get(op)

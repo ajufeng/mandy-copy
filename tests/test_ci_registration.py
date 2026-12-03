@@ -800,6 +800,8 @@ class StdlibLoopTest(unittest.TestCase):
                 f.write("#!/bin/sh\nexec '%s' \"$@\"\n" % sys.executable.replace("'", "'\\''"))
             os.chmod(shim, 0o755)
             env = dict(os.environ, PYTEST_FILE_MARKERS=markers, PATH=bindir + os.pathsep + os.environ.get("PATH", ""))
+            # This checks the whole loop: the job's own shard (check-stdlib sets STDLIB_SHARD) must not cut this list.
+            env.pop("STDLIB_SHARD", None)
             # GitHub runs `shell: bash` as `bash --noprofile --norc -eo pipefail {0}`.
             result = subprocess.run([git_bash(), "--noprofile", "--norc", "-eo", "pipefail", "step.sh"], cwd=tmp,
                                     env=env, capture_output=True, text=True, timeout=120)

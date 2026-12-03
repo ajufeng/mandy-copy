@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
@@ -258,10 +258,17 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
         } else {
+            // An address range that is refused (ERROR_NOT_ENOUGH_MEMORY) holds no aligned free run
+            // of `size`: say how large the largest one is, to tell a fragmented range from a full one.
+            let largest = constrained.then(|| largest_free_in(lowest, highest));
             tracing::warn!(
                 size,
+                alignment = requirements.Alignment,
                 kind = format_args!("{kind:#x}"),
                 flags = format_args!("{flags:#x}"),
+                lowest = format_args!("{lowest:#x}"),
+                highest = format_args!("{highest:#x}"),
+                largest_free = format_args!("{largest:x?}"),
                 %error,
                 "XMemVirtualAlloc refused"
             );
@@ -298,6 +305,63 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// The largest run of free address space inside `lowest..=highest` among `regions` (base, size,
+/// free), in address order, as `(base, size)`; `None` with no free run. Regions are clamped to the
+/// bounds and free neighbours join.
+fn largest_free_run(
+    regions: impl Iterator<Item = (usize, usize, bool)>,
+    lowest: usize,
+    highest: usize,
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut run: Option<(usize, usize)> = None; // (start, end exclusive)
+    for (base, size, free) in regions {
+        let start = base.max(lowest);
+        let end = base.saturating_add(size).min(highest.saturating_add(1));
+        if !free || start >= end {
+            run = None;
+            continue;
+        }
+        let from = match run {
+            Some((from, last)) if last == start => from,
+            _ => start,
+        };
+        run = Some((from, end));
+        if best.is_none_or(|(_, len)| end - from > len) {
+            best = Some((from, end - from));
+        }
+    }
+    best
+}
+
+/// [`largest_free_run`] over the host's regions in `lowest..=highest` (`VirtualQueryEx`, at most
+/// `MAX_REGIONS` of them: the walk is for a refusal's log, not a hot path).
+fn largest_free_in(lowest: usize, highest: usize) -> Option<(usize, usize)> {
+    const MAX_REGIONS: usize = 1 << 16;
+    let mut next = Some(lowest);
+    let regions = std::iter::from_fn(|| {
+        let at = next.filter(|&at| at <= highest)?;
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: the buffer and size describe a writable MEMORY_BASIC_INFORMATION.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 {
+            next = None;
+            return None;
+        }
+        let base = info.BaseAddress as usize;
+        next = base.checked_add(info.RegionSize);
+        Some((base, info.RegionSize, info.State == MEM_FREE))
+    });
+    largest_free_run(regions.take(MAX_REGIONS), lowest, highest)
 }
 
 /// What the title asks its memory to be (the console's protection, with the
@@ -2533,6 +2597,22 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn largest_free_run_clamps_and_joins() {
+        let r = [
+            (0, 10, true),
+            (10, 5, false),
+            (15, 20, true),
+            (35, 10, true),
+            (45, 100, false),
+        ];
+        assert_eq!(largest_free_run(r.into_iter(), 0, 200), Some((15, 30)));
+        // Bounds cut the regions; the run starting before them counts from the bound.
+        assert_eq!(largest_free_run(r.into_iter(), 5, 19), Some((5, 5)));
+        assert_eq!(largest_free_run([(0, 8, false)].into_iter(), 0, 7), None);
+        assert_eq!(largest_free_run(std::iter::empty(), 0, 7), None);
+    }
 
     const G: usize = 1 << 30;
 
