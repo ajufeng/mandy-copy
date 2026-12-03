@@ -238,7 +238,8 @@ pub(crate) enum OwnedGeometry {
 
 /// `LEONIDA_HW_RT_TX_COPY=1` (off by default, a trial): deferred builds take the transforms
 /// recorded with them ([`OwnedGeometry::Triangles::tx_copy`]); unset: the title's memory at
-/// build time, as before. (Darner 6a5f7eeb, via tomk134's branch.)
+/// build time, as before. (Darner 6a5f7eeb, via tomk134's branch.) Rehydrations always take
+/// the transform recorded with them, whatever this switch says ([`transform_source`]).
 fn tx_copy_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -266,6 +267,40 @@ fn shown_on() -> bool {
 
 /// Deferred triangle builds that took the transform recorded with them, since the start.
 static TX_COPIED: AtomicU64 = AtomicU64::new(0);
+/// Rehydrated triangle geometries given inactive because their transform could not be read
+/// when the title asked for them ([`TxSource::Inactive`]), since the start.
+static TX_UNREADABLE: AtomicU64 = AtomicU64::new(0);
+
+/// Where a triangle geometry's transform comes from when it is built ([`transform_source`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TxSource {
+    /// The 12 words recorded when the title asked for the build.
+    Recorded([u32; 12]),
+    /// The title's memory at build time (or none, for a geometry without a transform).
+    Title,
+    /// None that can be trusted: the geometry is given inactive.
+    Inactive,
+}
+
+/// Where the transform of a triangle geometry comes from (review of #3297 by rockcabbage).
+/// A rehydration (`rehydrate`) always takes the transform recorded at the title's call: it has
+/// no card-side copy refreshed later, and the title reuses the transform's memory within frames
+/// (on an RTX 4090, 2,838 of 3,780 transforms held other bytes by capture time, which drew
+/// shaded surfaces black). One recorded without a readable transform is given inactive rather
+/// than built from whatever that memory holds by then. Other builds take the recorded
+/// transform only with `LEONIDA_HW_RT_TX_COPY` on (`copy_on`) and when deferred past the frame
+/// they were asked in (`deferred`), as before.
+fn transform_source(rehydrate: bool, transform3x4: u64, tx_copy: Option<[u32; 12]>, copy_on: bool, deferred: bool) -> TxSource {
+    if transform3x4 == 0 {
+        TxSource::Title
+    } else if rehydrate {
+        tx_copy.map_or(TxSource::Inactive, TxSource::Recorded)
+    } else if copy_on && deferred {
+        tx_copy.map_or(TxSource::Title, TxSource::Recorded)
+    } else {
+        TxSource::Title
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct OwnedBuild {
@@ -287,7 +322,7 @@ pub(crate) enum HwRtOp {
 
 /// Whether a triangle geometry's transform is captured now
 /// ([`OwnedGeometry::Triangles::tx_copy`]): only for a recorded build
-/// (`record`) with `LEONIDA_HW_RT_TX_COPY` on (`on`), a nonzero transform,
+/// (`record`) that is a rehydration or has `LEONIDA_HW_RT_TX_COPY` on (`on`), a nonzero transform,
 /// and title memory that reads (`readable`, asked last). Off, or for the
 /// prebuild sizing query, nothing is queried or copied (review of #3297).
 fn capture_transform(on: bool, record: bool, transform3x4: u64, readable: impl FnOnce() -> bool) -> bool {
@@ -298,15 +333,17 @@ fn capture_transform(on: bool, record: bool, transform3x4: u64, readable: impl F
 /// owned geometry descriptions. `record`: the geometries of a build being
 /// recorded (their transforms may be captured, [`capture_transform`]); false
 /// for the prebuild sizing query, which needs only whether one is set.
+/// `rehydrate`: the geometries of a rehydration, whose transforms are always
+/// captured ([`transform_source`]).
 ///
 /// # Safety
 /// `inputs` must point to valid geometry descriptors for `inputs.num_descs`.
-unsafe fn read_geometries(inputs: &XboxBuildInputs, record: bool) -> Vec<OwnedGeometry> {
+unsafe fn read_geometries(inputs: &XboxBuildInputs, record: bool, rehydrate: bool) -> Vec<OwnedGeometry> {
     if inputs.kind != 1 || inputs.num_descs == 0 || inputs.descs == 0 {
         return Vec::new();
     }
     // Asked once per call, not per geometry.
-    let on = record && tx_copy_on();
+    let on = record && (rehydrate || tx_copy_on());
     let n = inputs.num_descs as usize;
     let mut out = Vec::with_capacity(n);
     // A null pointer keeps its place (`GeometryIndex`): it becomes an
@@ -3629,6 +3666,26 @@ impl HwRtManager {
         if vertex_buffer == 0 || vertex_count == 0 {
             return None;
         }
+        // Leonida (local, 2026-12-03; Darner 6a5f7eeb, review of #3297 by rockcabbage): a build
+        // deferred past the frame the title recorded it in, with `LEONIDA_HW_RT_TX_COPY`, and every
+        // rehydration take the transform as it was then ([`transform_source`]).
+        let tx_source = transform_source(
+            b.is_rehydrate,
+            transform3x4,
+            tx_copy,
+            tx_copy_on(),
+            crate::frame::current() != asked,
+        );
+        if tx_source == TxSource::Inactive {
+            let n = TX_UNREADABLE.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    n,
+                    "hardware RT: rehydrated geometries given inactive, their transform unreadable when asked, so far"
+                );
+            }
+            return None;
+        }
         let mut staged = 0u8;
         // Bit 15 of StrideInBytes is title's winding-flip flag
         // for meshlet index buffers (`LoadTriangles`: `s14 >> 15`).
@@ -3867,10 +3924,7 @@ impl HwRtManager {
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
         }
 
-        // Leonida (local, 2026-12-03; Darner 6a5f7eeb): a build deferred past the frame the title
-        // recorded it in takes the transform as it was then ([`OwnedGeometry::Triangles::tx_copy`]).
-        let deferred_tx = (tx_copy_on() && crate::frame::current() != asked).then_some(tx_copy).flatten();
-        let host_tx = if let Some(words) = deferred_tx {
+        let host_tx = if let TxSource::Recorded(words) = tx_source {
             let tx_off = align_stage(stage);
             for w in words {
                 stage.extend_from_slice(&w.to_le_bytes());
@@ -3880,7 +3934,7 @@ impl HwRtManager {
             if n.is_power_of_two() {
                 tracing::info!(
                     n,
-                    "hardware RT: deferred triangle builds that took the transform recorded with them (LEONIDA_HW_RT_TX_COPY), so far"
+                    "hardware RT: triangle builds (rehydrations, or deferred with LEONIDA_HW_RT_TX_COPY) that took the transform recorded with them, so far"
                 );
             }
             tx_off
@@ -4422,7 +4476,7 @@ pub fn prebuild_info(
         }
     } else {
         // SAFETY: title passed valid geometry descriptors for `num_descs`.
-        let geoms = unsafe { read_geometries(&inp, false) };
+        let geoms = unsafe { read_geometries(&inp, false, false) };
         host_geoms.reserve(geoms.len());
         for g in geoms {
             match g {
@@ -4609,7 +4663,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
             continue;
         }
         // SAFETY: valid geometry array when BLAS.
-        let geometries = unsafe { read_geometries(&d.desc.inputs, true) };
+        let geometries = unsafe { read_geometries(&d.desc.inputs, true, false) };
         let mut postbuild = Vec::new();
         if d.num_postbuild_info_descs > 0 && !d.postbuild_info_descs.is_null() {
             for j in 0..d.num_postbuild_info_descs as usize {
@@ -4673,7 +4727,7 @@ pub fn rehydrate_batched2(
         // SAFETY: title passed `num_descs` descriptors.
         let d = unsafe { descs.add(i).read_unaligned() };
         // SAFETY: rehydration descriptors contain full `D3D12_RAYTRACING_GEOMETRY_DESC` buffers!
-        let geometries = unsafe { read_geometries(&d.inputs, true) };
+        let geometries = unsafe { read_geometries(&d.inputs, true, true) };
         builds.push(OwnedBuild {
             dest_va: d.dest_va,
             source_va: 0,
@@ -4847,6 +4901,33 @@ mod tests {
         assert!(!super::capture_transform(true, true, 0, readable));
         assert_eq!(asked.get(), 1);
         assert!(!super::capture_transform(true, true, 0x1000, || false));
+    }
+
+    #[test]
+    fn rehydrations_always_take_the_transform_recorded_with_them() {
+        use super::{TxSource, transform_source};
+        let words = [7u32; 12];
+        // A rehydration takes the recorded transform even in the frame it was asked in,
+        // and with LEONIDA_HW_RT_TX_COPY off (review of #3297 by rockcabbage).
+        assert_eq!(transform_source(true, 0x1000, Some(words), false, false), TxSource::Recorded(words));
+        assert_eq!(transform_source(true, 0x1000, Some(words), true, true), TxSource::Recorded(words));
+        // One whose transform could not be read when asked is given inactive, not built from
+        // whatever that memory holds later.
+        assert_eq!(transform_source(true, 0x1000, None, false, false), TxSource::Inactive);
+        assert_eq!(transform_source(true, 0x1000, None, true, true), TxSource::Inactive);
+        // Without a transform there is nothing to take.
+        assert_eq!(transform_source(true, 0, None, false, false), TxSource::Title);
+    }
+
+    #[test]
+    fn other_builds_take_the_recorded_transform_only_deferred_with_the_switch_on() {
+        use super::{TxSource, transform_source};
+        let words = [7u32; 12];
+        assert_eq!(transform_source(false, 0x1000, Some(words), true, true), TxSource::Recorded(words));
+        assert_eq!(transform_source(false, 0x1000, Some(words), true, false), TxSource::Title);
+        assert_eq!(transform_source(false, 0x1000, Some(words), false, true), TxSource::Title);
+        // Not captured: the title's memory, as before, never inactive.
+        assert_eq!(transform_source(false, 0x1000, None, true, true), TxSource::Title);
     }
 
     use super::{MeshletCache, meshlet_cache_limit};
