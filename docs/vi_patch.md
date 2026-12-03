@@ -13,8 +13,8 @@ written are Leonida's own. The idea of each patch is ZiZc3's.
 
 None of the eight is a protection, licence or online patch: they change the frame rate, the picture and the game.
 
-**Not run in the game.** The places were checked offline only (below). Nothing here has been seen working in a
-run yet.
+The original VI-Patch port was checked offline. The measured simulation step is described in
+[Uncapped rendering and simulation time](#uncapped-rendering-and-simulation-time).
 
 ## The list
 
@@ -69,14 +69,18 @@ Untouched, the title asks for 33 333 microseconds: 30 frames a second. The patch
 executable twice, these two places; the interval global has one more writer, a start-up initialiser that stores
 1000 (no limit) before the settings are applied.
 
-What can still hold the rate under 60:
+## Uncapped rendering and simulation time
 
-- `LEONIDA_FPS_CAP` (the F1 menu's FRAME RATE CAP, the F4 menu's frame-rate cap): unset, the frame clock of
-  `leonida-gpu/src/frame.rs` ticks at the title's interval, now 60 a second (the menu's `GAME (60)`); a value
-  saved there replaces it, and `30` is how to have the old pace back. The play scripts do not set it.
-- The present itself does not wait: `Present(0, 0)` on a flip-discard swap chain, no vertical sync.
-- The PC: the title waits for a tick before each present, and a frame that takes longer than 16.7 ms is simply
-  late.
+On 1.0.2.1 the loader skips the title's own deadline wait and lets that function finish its normal timestamp
+update. The runtime's frame events then do the pacing. The F1 and F4 frame-rate cap settings take effect live.
+`GAME (60)` uses the title's requested interval, a numeric `LEONIDA_FPS_CAP` uses that rate, and `NONE`
+(`LEONIDA_FPS_CAP=0`) lets frame events complete immediately. Frame generation has independent pacing.
+
+The game and camera timers use the measured frame duration. The loader redirects both reads of the nominal
+frame duration to the timer's own minimum, initialized to 1/3000 s. The existing upper bound still limits a
+step during a hitch to 1/15 s by default, or the value selected by `LEONIDA_SIM_MAX_STEP_MS`. This fixes the
+clock's speedup at high frame rates. Systems that count rendered frames directly can still vary with FPS.
+See the earlier timing measurements in [port_status.md](port_status.md#leonida-on-this-machine).
 
 ## No Vignette
 

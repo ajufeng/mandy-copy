@@ -689,6 +689,35 @@ class Hunks(unittest.TestCase):
         new = old.replace("    fn x() {}\n}", "    fn x() {}\n    fn y() { let _ = '}'; }\n}")
         self.assertEqual(self.diff(old, new).decode(), new)
 
+    def test_feature_gated_code_is_not_carried_into_red(self):
+        old = (
+            '#[cfg(all(windows, any(test, feature = "host")))]\n'
+            'fn normal_code() -> u32 { 1 }\n\n'
+            '#[cfg(all(windows, all(not(unix), test)))]\n'
+            'fn test_helper() -> u32 { 1 }\n'
+        )
+        new = old.replace("{ 1 }", "{ 2 }")
+        self.assertEqual(self.diff(old, new).decode(),
+                         old.replace("test_helper() -> u32 { 1 }", "test_helper() -> u32 { 2 }"))
+
+    def test_cfg_classification_respects_grouping_and_literals(self):
+        for expr in ('all(test, any(windows, not(test)))',
+                     'any(all(test, windows), all(test, unix),)',
+                     'all(feature = r#"a,(b,c)"#, test)'):
+            with self.subTest(expr=expr):
+                self.assertTrue(rg.is_test_cfg(expr))
+        for expr in ('any(test, windows)', 'any()',
+                     'all(feature = "a,test,b", windows)',
+                     'all(feature = r#"a",test,"b"#, windows)',
+                     'all(windows /* ,test, */)'):
+            with self.subTest(expr=expr):
+                self.assertFalse(rg.is_test_cfg(expr))
+
+    def test_cfg_block_comments_are_whitespace(self):
+        self.assertTrue(rg.is_test_cfg('all(test, windows /* platform note */)'))
+        self.assertTrue(rg.is_test_cfg('all(test /* " /* nested */ */ , windows)'))
+        self.assertFalse(rg.is_test_cfg('all(windows /* /* nested */ ,test, */)'))
+
     def test_all_with_test_counts_and_test_files_are_whole(self):
         self.assertTrue(rg.is_test_cfg("all(test, windows)"))
         self.assertFalse(rg.is_test_cfg("all(not(test), windows)"))
