@@ -3,7 +3,6 @@
   "Add Mandy to Windows' apps": "Adicionar o Mandy aos aplicativos do Windows",
   "Install {name}": "Instalar {name}",
   "Uninstall Mandy": "Desinstalar o Mandy",
-  "Also delete my Mandy folder (repo, settings)?\n{folder}\n\nYour game is never touched.": "Apagar também a minha pasta do Mandy (repositório, configurações)?\n{folder}\n\nO seu jogo nunca é tocado.",
   "Mandy Setup": "Instalação do Mandy",
   "Install folder": "Pasta de instalação",
   "What this PC needs": "O que este PC precisa",
@@ -14,7 +13,6 @@
   "Desktop and Start menu shortcuts": "Atalhos da área de trabalho e do menu Iniciar",
   "Start menu shortcut": "Atalho do menu Iniciar",
   "winget is not on this PC: install {name} later from the launcher.": "O winget não está neste PC: instale {name} depois pelo launcher.",
-  "Remove Mandy from this PC?": "Remover o Mandy deste PC?",
   "Mandy is removed, but these could not be deleted:\n{paths}": "O Mandy foi removido, mas isto não pôde ser apagado:\n{paths}",
   "Mandy is removed.": "O Mandy foi removido.",
   "Desktop shortcut": "Atalho na área de trabalho",
@@ -43,5 +41,14 @@
   "Builds Mandy's runtime (Windows asks for administrator rights)": "Compila o runtime do Mandy (o Windows pede permissões de administrador)",
   "{n} GB": "{n} GB",
   "{n} MB": "{n} MB",
-  "a shortcut named Mandy that starts something else was left as it is": "um atalho chamado Mandy que abre outra coisa foi deixado como estava"
+  "a shortcut named Mandy that starts something else was left as it is": "um atalho chamado Mandy que abre outra coisa foi deixado como estava",
+  "Removes Mandy from this PC.": "Remove o Mandy deste PC.",
+  "What is removed": "O que é removido",
+  "Shortcuts and the entry in Windows' apps": "Os atalhos e a entrada nos aplicativos do Windows",
+  "Your Mandy folder": "A sua pasta do Mandy",
+  "Also delete my Mandy folder (repo, settings)": "Apagar também a minha pasta do Mandy (repositório, configurações)",
+  "Your game is never touched.": "O seu jogo nunca é tocado.",
+  "Uninstall": "Desinstalar",
+  "Cancel": "Cancelar",
+  "Uninstalling": "Desinstalando"
 }

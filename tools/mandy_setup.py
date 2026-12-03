@@ -286,20 +286,34 @@ def delete_registry() -> None:
         pass
 
 
+SHORTCUT_TARGET_SCRIPT = "(New-Object -ComObject WScript.Shell).CreateShortcut($env:MANDY_LNK).TargetPath"
+
+
+def shortcut_target_command(lnk: str) -> tuple[list[str], dict]:
+    """The PowerShell run that prints the program `lnk` starts. The path goes in MANDY_LNK: words after -Command are
+    pasted into the command text, so $args stays empty there (the uninstall then saw no shortcut as ours)."""
+    env = dict(os.environ)
+    env["MANDY_LNK"] = lnk
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", SHORTCUT_TARGET_SCRIPT], env
+
+
 def shortcut_target(lnk: str) -> str:
     """The program a .lnk starts ("" when it does not read)."""
-    script = "(New-Object -ComObject WScript.Shell).CreateShortcut($args[0]).TargetPath"
+    command, env = shortcut_target_command(lnk)
     try:
-        done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script, lnk],
-                              capture_output=True, text=True, timeout=60, check=False, stdin=subprocess.DEVNULL,
-                              creationflags=CREATE_NO_WINDOW if WINDOWS else 0)
+        done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60, check=False,
+                              stdin=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW if WINDOWS else 0)
     except (OSError, subprocess.SubprocessError):
         return ""
     return done.stdout.strip()
 
 
+def norm(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
 def same_path(a: str, b: str) -> bool:
-    return bool(a) and bool(b) and os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+    return bool(a) and bool(b) and norm(a) == norm(b)
 
 
 def place_shortcut(lnk: str, exe: str, icon: str, create=None, target_of=None) -> str:
@@ -374,6 +388,69 @@ def uninstall_targets(install_dir: str, shortcuts: list[str], delete_data: bool,
     return targets
 
 
+def uninstall(install_dir: str, candidates, delete_data: bool, target_of=None, remove=None,
+              environ=os.environ) -> tuple[list[str], list[str]]:
+    """Mandy off this PC: (the shortcuts removed, the paths that could not be removed). The shortcuts that start our
+    Mandy.exe are found FIRST, while the install folder is still there, then everything goes."""
+    exe = os.path.join(install_dir, "Mandy.exe")
+    shortcuts = our_shortcuts(candidates, exe, target_of)
+    left = (remove or remove_paths)(uninstall_targets(install_dir, shortcuts, delete_data, environ))
+    return shortcuts, left
+
+
+def shortcut_candidates() -> list[str]:
+    """Where the install puts Mandy.lnk: the Start menu's Programs and the desktop."""
+    found = []
+    if WINDOWS:
+        try:
+            found.append(os.path.join(shell_folder(CSIDL_PROGRAMS), deps.SHORTCUT_NAME))
+        except OSError:
+            pass
+        found.append(os.path.join(deps.desktop_dir(), deps.SHORTCUT_NAME))
+    return found
+
+
+TEMP_UNINSTALLER = "Mandy-Uninstall.exe"
+DETACHED_PROCESS = 0x00000008
+
+
+def temp_uninstaller(environ=os.environ) -> str:
+    """The copy of the installer the uninstall runs from (the install folder cannot remove the exe it runs)."""
+    return os.path.join(environ.get("TEMP") or os.path.expanduser("~"), TEMP_UNINSTALLER)
+
+
+def delete_later_command(path: str) -> str:
+    """cmd's line that waits ~2 s (the exe has exited by then) and deletes `path`."""
+    return 'cmd /c ping -n 3 127.0.0.1 >nul & del /f /q "%s"' % path
+
+
+def delete_later(path: str) -> None:
+    """Delete `path` (this running exe) once it has exited: a detached cmd, else at the next reboot."""
+    try:
+        subprocess.Popen(delete_later_command(path), creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS,
+                         close_fds=True)
+        return
+    except OSError:
+        pass
+    try:
+        import ctypes
+        ctypes.windll.kernel32.MoveFileExW(path, None, 4)   # MOVEFILE_DELAY_UNTIL_REBOOT
+    except (OSError, AttributeError):
+        pass
+
+
+def clean_leftover(running: str, environ=os.environ) -> bool:
+    """An old temp uninstaller a past run left: removed, unless it is the exe running now. True when removed."""
+    old = temp_uninstaller(environ)
+    if not os.path.exists(old) or same_path(old, running):
+        return False
+    try:
+        os.remove(old)
+        return True
+    except OSError:
+        return False
+
+
 def remove_paths(paths) -> list[str]:
     """Remove each path; the ones that could not be removed."""
     left = []
@@ -401,60 +478,44 @@ def version() -> str:
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     STRINGS.update(load_strings(system_language()))
+    if FROZEN:
+        clean_leftover(sys.executable)
+    preview = "--preview" in argv
     if "--uninstall" in argv:
-        return uninstall_main(quiet="--quiet" in argv)
+        return uninstall_main(quiet="--quiet" in argv, preview=preview)
     missing_all = "--preview-missing" in argv   # the preview as on a PC that has none of the tools
-    window = SetupWindow(preview="--preview" in argv or missing_all, missing_all=missing_all)
+    window = SetupWindow(preview=preview or missing_all, missing_all=missing_all)
     if window.preview and "--preview-start" in argv:   # the pretend install shown at once (screenshots)
         window.root.after(500, window.start)
     return window.run()
 
 
-def uninstall_main(quiet: bool) -> int:
+def uninstall_main(quiet: bool, preview: bool = False) -> int:
     install_dir = read_install_dir() or default_install_dir()
+    temp = temp_uninstaller()
     # The running exe sits in the folder it removes: run from a copy in %TEMP% instead.
-    if FROZEN and os.path.dirname(os.path.realpath(sys.executable)).lower() == os.path.realpath(install_dir).lower():
-        temp = os.path.join(os.environ.get("TEMP") or os.path.expanduser("~"), "Mandy-Uninstall.exe")
+    if FROZEN and not preview and same_path(os.path.dirname(sys.executable), install_dir):
         shutil.copy2(sys.executable, temp)
         subprocess.Popen([temp, "--uninstall"] + (["--quiet"] if quiet else []), close_fds=True)
         return 0
-    delete_data = False
-    if not quiet:
-        import tkinter as tk
-        from tkinter import messagebox
-        root = tk.Tk()
-        root.withdraw()
-        if not messagebox.askyesno(t("Uninstall Mandy"), t("Remove Mandy from this PC?")):
-            return 1
-        delete_data = messagebox.askyesno(
-            t("Uninstall Mandy"),
-            t("Also delete my Mandy folder (repo, settings)?\n{folder}\n\nYour game is never touched.",
-              folder=user_data_dir()))
-    candidates = []
-    if WINDOWS:
-        try:
-            candidates.append(os.path.join(shell_folder(CSIDL_PROGRAMS), deps.SHORTCUT_NAME))
-        except OSError:
-            pass
-        candidates.append(os.path.join(deps.desktop_dir(), deps.SHORTCUT_NAME))
-    # Only the shortcuts that start our Mandy.exe: one the user made to something else stays.
-    shortcuts = our_shortcuts(candidates, os.path.join(install_dir, "Mandy.exe"))
-    left = remove_paths(uninstall_targets(install_dir, shortcuts, delete_data))
-    delete_registry()
-    if not quiet:
-        from tkinter import messagebox
-        if left:
-            messagebox.showwarning(t("Uninstall Mandy"), t("Mandy is removed, but these could not be deleted:\n{paths}",
-                                                           paths="\n".join(left)))
-        else:
-            messagebox.showinfo(t("Uninstall Mandy"), t("Mandy is removed."))
-    return 0
+    try:
+        if quiet:
+            uninstall(install_dir, shortcut_candidates(), False)
+            delete_registry()
+            return 0
+        window = UninstallWindow(install_dir, preview=preview)
+        if preview and "--preview-start" in sys.argv:
+            window.root.after(500, window.start)
+        return window.run()
+    finally:
+        if FROZEN and same_path(sys.executable, temp):
+            delete_later(temp)
 
 
-class SetupWindow:
-    """The one-page installer. Built only when shown: the pure functions above are what the tests read."""
+class Window:
+    """A window in the launcher's look: its root, Mandy's icon and logo, and the widgets both pages use."""
 
-    def __init__(self, preview: bool = False, missing_all: bool = False):
+    def __init__(self, title: str, preview: bool = False):
         import tkinter as tk
         from tkinter import ttk
         self.tk, self.ttk, self.preview = tk, ttk, preview
@@ -466,7 +527,7 @@ class SetupWindow:
             except (OSError, AttributeError):
                 pass
         self.root = tk.Tk()
-        self.root.title(t("Mandy Setup"))
+        self.root.title(title)
         self.root.configure(bg=BG)
         self.root.resizable(False, False)
         self.scale = self.root.winfo_fpixels("1i") / 96.0
@@ -483,11 +544,6 @@ class SetupWindow:
         except (tk.TclError, OSError):
             self.logo = None
         self.events: queue.Queue = queue.Queue()
-        self.install_dir = tk.StringVar(value=read_install_dir() or default_install_dir())
-        self.desktop = tk.BooleanVar(value=True)
-        self.found = {dep.key: False for dep in DEPENDENCIES} if missing_all else detect()
-        self.winget = deps.find_winget() or ("winget" if preview else "")
-        self.build()
 
     def px(self, n: float) -> int:
         return int(round(n * getattr(self, "scale", 1.0)))
@@ -550,24 +606,6 @@ class SetupWindow:
         c.item = c.create_oval(1, 1, self.px(9), self.px(9), fill=colour, outline="")
         return c
 
-    # -- the page
-
-    def build(self):
-        tk, px = self.tk, self.px
-        self.root.geometry("%dx%d" % (px(620), px(640)))
-        head = tk.Frame(self.root, bg=BG, padx=px(28), pady=px(22))
-        head.pack(fill="x")
-        if self.logo is not None:
-            tk.Label(head, image=self.logo, bg=BG).pack(side="left", padx=(0, px(14)))
-        titles = tk.Frame(head, bg=BG)
-        titles.pack(side="left", fill="x")
-        self.label(titles, t("Install Mandy"), size=18, bold=True).pack(anchor="w")
-        self.label(titles, t("The launcher for your own copy. Unofficial."), fg=MUTED, size=9).pack(anchor="w")
-
-        self.body = tk.Frame(self.root, bg=BG, padx=px(28))
-        self.body.pack(fill="both", expand=True)
-        self.show_choices()
-
     def panel(self, parent, title):
         tk, px = self.tk, self.px
         outer = tk.Frame(parent, bg=LINE, padx=1, pady=1)
@@ -581,6 +619,47 @@ class SetupWindow:
         for child in self.body.winfo_children():
             child.destroy()
 
+    def header(self, title: str, subtitle: str, size=(620, 640)):
+        tk, px = self.tk, self.px
+        self.root.geometry("%dx%d" % (px(size[0]), px(size[1])))
+        head = tk.Frame(self.root, bg=BG, padx=px(28), pady=px(22))
+        head.pack(fill="x")
+        if self.logo is not None:
+            tk.Label(head, image=self.logo, bg=BG).pack(side="left", padx=(0, px(14)))
+        titles = tk.Frame(head, bg=BG)
+        titles.pack(side="left", fill="x")
+        self.label(titles, title, size=18, bold=True).pack(anchor="w")
+        self.label(titles, subtitle, fg=MUTED, size=9).pack(anchor="w")
+        self.body = tk.Frame(self.root, bg=BG, padx=px(28))
+        self.body.pack(fill="both", expand=True)
+
+    def check(self, parent, text, variable):
+        return self.tk.Checkbutton(parent, text=text, variable=variable, bg=parent["bg"], fg=TEXT, selectcolor=PANEL2,
+                                   activebackground=parent["bg"], activeforeground=TEXT, font=(FONT, 10),
+                                   anchor="w", highlightthickness=0, bd=0)
+
+    def run(self) -> int:
+        self.root.mainloop()
+        return 0
+
+class SetupWindow(Window):
+    """The one-page installer. Built only when shown: the pure functions above are what the tests read."""
+
+    def __init__(self, preview: bool = False, missing_all: bool = False):
+        super().__init__(t("Mandy Setup"), preview)
+        tk = self.tk
+        self.install_dir = tk.StringVar(value=read_install_dir() or default_install_dir())
+        self.desktop = tk.BooleanVar(value=True)
+        self.found = {dep.key: False for dep in DEPENDENCIES} if missing_all else detect()
+        self.winget = deps.find_winget() or ("winget" if preview else "")
+        self.build()
+
+    # -- the page
+
+    def build(self):
+        self.header(t("Install Mandy"), t("The launcher for your own copy. Unofficial."))
+        self.show_choices()
+
     def show_choices(self):
         tk, px = self.tk, self.px
         self.clear_body()
@@ -589,10 +668,7 @@ class SetupWindow:
         row.pack(fill="x")
         self.label(row, "", fg=MUTED, size=9, textvariable=self.install_dir).pack(side="left", fill="x", expand=True)
         self.secondary(row, t("Change"), self.choose_folder).pack(side="right")
-        box = tk.Checkbutton(where, text=t("Desktop shortcut"), variable=self.desktop, bg=PANEL, fg=TEXT,
-                             selectcolor=PANEL2, activebackground=PANEL, activeforeground=TEXT, font=(FONT, 10),
-                             anchor="w", highlightthickness=0, bd=0)
-        box.pack(anchor="w", pady=(px(10), 0))
+        self.check(where, t("Desktop shortcut"), self.desktop).pack(anchor="w", pady=(px(10), 0))
 
         deps = self.panel(self.body, t("What this PC needs"))
         self.label(deps, t("Mandy builds its runtime on your PC: it needs these tools once."), fg=MUTED, size=9
@@ -782,9 +858,69 @@ class SetupWindow:
             subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True)
         self.root.destroy()
 
-    def run(self) -> int:
-        self.root.mainloop()
-        return 0
+
+
+class UninstallWindow(Window):
+    """Uninstall in the same look: what goes, the box for the launcher's own folder (unticked), Uninstall/Cancel,
+    then the result and Close."""
+
+    def __init__(self, install_dir: str, preview: bool = False):
+        super().__init__(t("Uninstall Mandy"), preview)
+        self.install_dir = install_dir
+        self.delete_data = self.tk.BooleanVar(value=False)
+        self.header(t("Uninstall Mandy"), t("Removes Mandy from this PC."), size=(620, 520))
+        self.show_choices()
+
+    def show_choices(self):
+        tk, px = self.tk, self.px
+        self.clear_body()
+        what = self.panel(self.body, t("What is removed"))
+        self.label(what, self.install_dir, fg=MUTED, size=9).pack(anchor="w")
+        self.label(what, t("Shortcuts and the entry in Windows' apps"), fg=MUTED, size=9).pack(anchor="w",
+                                                                                               pady=(px(2), 0))
+        mine = self.panel(self.body, t("Your Mandy folder"))
+        self.check(mine, t("Also delete my Mandy folder (repo, settings)"), self.delete_data).pack(anchor="w")
+        self.label(mine, user_data_dir(), fg=FAINT, size=8).pack(anchor="w", padx=(px(22), 0))
+        self.label(self.body, t("Your game is never touched."), fg=OK, size=9).pack(anchor="w", pady=(0, px(14)))
+        buttons = tk.Frame(self.body, bg=BG)
+        buttons.pack(fill="x")
+        self.pill(buttons, t("Uninstall"), self.start, width=220).pack(side="left")
+        self.secondary(buttons, t("Cancel"), self.root.destroy).pack(side="left", padx=(px(16), 0))
+
+    def start(self):
+        self.clear_body()
+        box = self.panel(self.body, t("Uninstalling"))
+        self.status = self.label(box, t("Working"), fg=TEXT, size=10)
+        self.status.pack(anchor="w")
+        threading.Thread(target=self.work, args=(self.delete_data.get(),), daemon=True).start()
+        self.root.after(50, self.pump)
+
+    def work(self, delete_data: bool):
+        if self.preview:
+            import time
+            time.sleep(1.0)
+            self.events.put(([], []))
+            return
+        try:
+            result = uninstall(self.install_dir, shortcut_candidates(), delete_data)
+        except OSError as e:
+            result = ([], [str(e)])
+        delete_registry()
+        self.events.put(result)
+
+    def pump(self):
+        try:
+            _shortcuts, left = self.events.get_nowait()
+        except queue.Empty:
+            self.root.after(50, self.pump)
+            return
+        px = self.px
+        if left:
+            self.status.configure(text=t("Mandy is removed, but these could not be deleted:\n{paths}",
+                                         paths="\n".join(left)), fg=WARN, wraplength=px(520))
+        else:
+            self.status.configure(text=t("Mandy is removed."), fg=OK)
+        self.pill(self.body, t("Close"), self.root.destroy, width=200).pack(anchor="w", pady=(px(4), 0))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@
   "Add Mandy to Windows' apps": "Mandy zu den Windows-Apps hinzufügen",
   "Install {name}": "{name} installieren",
   "Uninstall Mandy": "Mandy deinstallieren",
-  "Also delete my Mandy folder (repo, settings)?\n{folder}\n\nYour game is never touched.": "Auch meinen Mandy-Ordner (Repository, Einstellungen) löschen?\n{folder}\n\nDein Spiel wird nie angerührt.",
   "Mandy Setup": "Mandy-Setup",
   "Install folder": "Installationsordner",
   "What this PC needs": "Was dieser PC braucht",
@@ -14,7 +13,6 @@
   "Desktop and Start menu shortcuts": "Verknüpfungen auf dem Desktop und im Startmenü",
   "Start menu shortcut": "Verknüpfung im Startmenü",
   "winget is not on this PC: install {name} later from the launcher.": "winget ist nicht auf diesem PC: installiere {name} später über den Launcher.",
-  "Remove Mandy from this PC?": "Mandy von diesem PC entfernen?",
   "Mandy is removed, but these could not be deleted:\n{paths}": "Mandy ist entfernt, aber dies konnte nicht gelöscht werden:\n{paths}",
   "Mandy is removed.": "Mandy ist entfernt.",
   "Desktop shortcut": "Verknüpfung auf dem Desktop",
@@ -43,5 +41,14 @@
   "Builds Mandy's runtime (Windows asks for administrator rights)": "Baut die Laufzeit von Mandy (Windows fragt nach Administratorrechten)",
   "{n} GB": "{n} GB",
   "{n} MB": "{n} MB",
-  "a shortcut named Mandy that starts something else was left as it is": "eine Verknüpfung namens Mandy, die etwas anderes startet, wurde unverändert gelassen"
+  "a shortcut named Mandy that starts something else was left as it is": "eine Verknüpfung namens Mandy, die etwas anderes startet, wurde unverändert gelassen",
+  "Removes Mandy from this PC.": "Entfernt Mandy von diesem PC.",
+  "What is removed": "Was entfernt wird",
+  "Shortcuts and the entry in Windows' apps": "Die Verknüpfungen und der Eintrag in den Windows-Apps",
+  "Your Mandy folder": "Dein Mandy-Ordner",
+  "Also delete my Mandy folder (repo, settings)": "Auch meinen Mandy-Ordner löschen (Repository, Einstellungen)",
+  "Your game is never touched.": "Dein Spiel wird nie angerührt.",
+  "Uninstall": "Deinstallieren",
+  "Cancel": "Abbrechen",
+  "Uninstalling": "Deinstallation läuft"
 }

@@ -237,6 +237,85 @@ class Shortcuts(unittest.TestCase):
         self.assertEqual(setup.shortcut_paths(False, "P", "D"), [os.path.join("P", deps.SHORTCUT_NAME)])
 
 
+class Uninstall(unittest.TestCase):
+    """The order the real uninstall runs in: find our shortcuts while the install folder is there, then remove."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = self.tmp.name
+        self.install = os.path.join(root, "Programs", "Mandy")
+        os.makedirs(os.path.join(self.install, "_internal"))
+        open(os.path.join(self.install, "Mandy.exe"), "w").close()
+        self.start_menu = os.path.join(root, "Start", "Mandy.lnk")
+        self.desktop = os.path.join(root, "Desktop", "Mandy.lnk")
+        self.other = os.path.join(root, "Other", "Mandy.lnk")
+        for lnk in (self.start_menu, self.desktop, self.other):
+            os.makedirs(os.path.dirname(lnk))
+            open(lnk, "w").close()
+        exe = os.path.join(self.install, "Mandy.exe")
+        # Windows hands targets back in its own spelling: other case, forward slashes.
+        upper = exe.upper() if os.name == "nt" else exe
+        self.targets = {self.start_menu: upper, self.desktop: exe.replace(os.sep, "/"),
+                        self.other: os.path.join(root, "Elsewhere", "Mandy.exe")}
+
+    def test_our_shortcuts_go_with_the_folder_and_someone_elses_stays(self):
+        install = self.install
+
+        def target_of(lnk):
+            self.assertTrue(os.path.isdir(install), "a shortcut was read after the install folder went")
+            return self.targets[lnk]
+        shortcuts, left = setup.uninstall(self.install, [self.start_menu, self.desktop, self.other], False,
+                                          target_of=target_of, environ={"LOCALAPPDATA": self.tmp.name})
+        self.assertEqual(sorted(shortcuts), sorted([self.start_menu, self.desktop]))
+        self.assertEqual(left, [])
+        self.assertFalse(os.path.exists(self.install))
+        self.assertFalse(os.path.exists(self.start_menu))
+        self.assertFalse(os.path.exists(self.desktop))
+        self.assertTrue(os.path.exists(self.other))
+
+    def test_the_users_folder_stays_unless_ticked(self):
+        data = os.path.join(self.tmp.name, "Mandy")
+        os.makedirs(os.path.join(data, "repo"))
+        env = {"LOCALAPPDATA": self.tmp.name}
+        setup.uninstall(self.install, [], False, target_of=self.targets.get, environ=env)
+        self.assertTrue(os.path.isdir(data))
+        os.makedirs(self.install)
+        setup.uninstall(self.install, [], True, target_of=self.targets.get, environ=env)
+        self.assertFalse(os.path.exists(data))
+
+    def test_the_target_is_read_through_an_environment_variable(self):
+        lnk = os.path.join("C:" + os.sep, "Users", "u", "Desktop", "Mandy.lnk")
+        command, env = setup.shortcut_target_command(lnk)
+        self.assertEqual(env["MANDY_LNK"], lnk)
+        self.assertIn("$env:MANDY_LNK", command[-1])
+        self.assertNotIn("$args", " ".join(command))
+
+    def test_same_path_ignores_case_and_slashes_on_windows(self):
+        if os.name == "nt":
+            self.assertTrue(setup.same_path("C:/A/Mandy.exe", "c:\\a\\MANDY.EXE"))
+        self.assertFalse(setup.same_path("", "x"))
+
+
+class TempUninstaller(unittest.TestCase):
+    def test_it_deletes_itself_after_it_exits(self):
+        path = os.path.join("C:" + os.sep, "T", "Mandy-Uninstall.exe")
+        line = setup.delete_later_command(path)
+        self.assertTrue(line.startswith("cmd /c ping -n 3 127.0.0.1 >nul & del /f /q "))
+        self.assertTrue(line.endswith('"%s"' % path))
+
+    def test_an_old_leftover_is_removed_at_the_next_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"TEMP": tmp}
+            old = setup.temp_uninstaller(env)
+            open(old, "w").close()
+            self.assertFalse(setup.clean_leftover(old, env))   # the one running is never removed
+            self.assertTrue(os.path.exists(old))
+            self.assertTrue(setup.clean_leftover(os.path.join(tmp, "Mandy-Setup.exe"), env))
+            self.assertFalse(os.path.exists(old))
+            self.assertFalse(setup.clean_leftover(os.path.join(tmp, "Mandy-Setup.exe"), env))
+
+
 class Look(unittest.TestCase):
     def test_palette_matches_the_launcher(self):
         with open(LAUNCHER, encoding="utf-8") as f:
