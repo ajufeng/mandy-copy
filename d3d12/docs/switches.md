@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-684 names; 644 have a sentence of a comment below, the others no comment or only a bare list.
+685 names; 645 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -532,6 +532,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_SUBMIT_FRAMES` | see the code | yes |  | yes | `leonida-gpu/queue/behind.rs` | How many presents may be in the line when a present call returns (`LEONIDA_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be; 0: both are). |
 | `LEONIDA_SUBMIT_SENDER` | off unless set and not `0` | yes | yes |  | `leonida-gpu/host.rs` +1 | Whether anything was ever published ([`publish`]); until then [`wait_sent`] has nothing to wait for and does not take [`SENDS`], so a run without `LEONIDA_SUBMIT_SENDER` never touches it. |
 | `LEONIDA_SWEEP` | see the code |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_SWEEP=0` keeps everything, as before. |
+| `LEONIDA_SWEEP_MB` | see the code |  |  |  | `leonida-gpu/resource.rs` | `LEONIDA_SWEEP_MB` in bytes: the most [`let_go_idle`] lets go in one look when the keep rule asks for room (twice that where its idle time is its shortest, 1.5 s or less), the rest at the next looks; such a look also sto... |
 | `LEONIDA_SWEEP_SPANS` | on, `0` turns it off | yes |  |  | `leonida-gpu/draw.rs` | ...n the part cover, and joins those for the spans of a pass (`LEONIDA_SWEEP_SPANS=0`: the spans are made from every slot's range at every pass, as before, and a written slot that is also of the pass's part is looked at twi... |
 | `LEONIDA_SWEEP_WRAP` | on, `0` turns it off | yes |  |  | `leonida-gpu/resource.rs` | ...s released) starts again at the first address when `wrap` (`LEONIDA_SWEEP_WRAP=0`: it stayed past the end, as before, and the sweep looked at nothing).... |
 | `LEONIDA_TABLED_TEXTURES` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_TABLED_TEXTURES=1` keeps them in it as before. |

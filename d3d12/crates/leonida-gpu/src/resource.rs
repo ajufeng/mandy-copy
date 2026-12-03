@@ -2626,6 +2626,48 @@ fn sweep_batch(all: &std::collections::BTreeSet<usize>, from: usize, limit: usiz
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `LEONIDA_TEXTURE_SWEEP=0` lets nothing go.
+/// `LEONIDA_SWEEP_MB` in bytes: the most [`let_go_idle`] lets go in one look
+/// when the keep rule asks for room (twice that where its idle time is its
+/// shortest, 1.5 s or less), the rest at the next looks; such a look also stops
+/// after 4 ms. Unset or 0: no bound, as before (off by default). The keep rule
+/// asks for all of what is over its line at once: tomk134 measured a look that
+/// let go of over a gigabyte of host copies on the submitting thread, a 2.4 s
+/// freeze, when Windows cut the card's budget from 15.2 to 14.3 GB. Read once.
+/// Ported from tomk134's local branch (github.com/tomk134/mandy, local/2026-12-03,
+/// 844265408; GPL-3.0-or-later, as this tree).
+#[cfg(windows)]
+fn sweep_bytes_per_look() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mb = std::env::var("LEONIDA_SWEEP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if mb != 0 {
+            tracing::info!(mb, "texture sweeps let go of at most this much a look when room is asked (LEONIDA_SWEEP_MB)");
+        }
+        mb.saturating_mul(1 << 20)
+    })
+}
+
+/// [`let_go_idle`]'s `most` with the bound of [`sweep_bytes_per_look`] (`cap`,
+/// in bytes; 0: none): `most` itself without a bound, or when no room is asked
+/// (`u64::MAX`, the ten-minute rule's part at a time, left as it is); else at
+/// most `cap`, twice that when the keep rule's idle time is 1.5 s or less.
+#[cfg(any(windows, test))]
+fn sweep_bound(most: u64, idle_ms: u64, cap: u64) -> u64 {
+    match cap {
+        0 => most,
+        _ if most == u64::MAX => most,
+        cap => most.min(if idle_ms <= 1_500 { cap.saturating_mul(2) } else { cap }),
+    }
+}
+
+/// Whether a bounded look of [`let_go_idle`] stops here: with a bound asked
+/// (`cap` not 0) and room asked (`most` not `u64::MAX`), after 4 ms, checked
+/// every 256 textures looked at. The next look goes on from the then longest idle.
+#[cfg(any(windows, test))]
+fn sweep_time_up(most: u64, cap: u64, looked: usize, elapsed: std::time::Duration) -> bool {
+    cap != 0 && most != u64::MAX && looked.is_multiple_of(256) && elapsed.as_millis() >= 4
+}
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2665,6 +2707,9 @@ pub(crate) fn let_go_idle() {
         policy = tighter_keep(policy, crate::host::vram_keep(limit, filled));
     }
     let (idle_ms, most) = policy;
+    // `LEONIDA_SWEEP_MB` (off unless set): a bound on one look's part.
+    let cap = sweep_bytes_per_look();
+    let most = sweep_bound(most, idle_ms, cap);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2710,6 +2755,9 @@ pub(crate) fn let_go_idle() {
     };
     for at in sweep_batch(&all, from, part, crate::toggled!("LEONIDA_SWEEP_WRAP")).chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
+            break;
+        }
+        if sweep_time_up(most, cap, looked, began.elapsed()) {
             break;
         }
         looked += 1;
@@ -4328,6 +4376,32 @@ mod idle_rank_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_sweep_bound_caps_a_look_only_when_set_and_room_is_asked() {
+        const MB: u64 = 1 << 20;
+        // Unset (0): today's `most`, whatever it is.
+        assert_eq!(super::sweep_bound(3 << 30, 10_000, 0), 3 << 30);
+        assert_eq!(super::sweep_bound(u64::MAX, 10_000, 0), u64::MAX);
+        // Set: at most the bound; twice it where the idle time is 1.5 s or less.
+        assert_eq!(super::sweep_bound(3 << 30, 10_000, 256 * MB), 256 * MB);
+        assert_eq!(super::sweep_bound(3 << 30, 1_500, 256 * MB), 512 * MB);
+        assert_eq!(super::sweep_bound(100 * MB, 10_000, 256 * MB), 100 * MB);
+        // No room asked (the ten-minute rule's part at a time): left as it is.
+        assert_eq!(super::sweep_bound(u64::MAX, 10_000, 256 * MB), u64::MAX);
+    }
+
+    #[test]
+    fn a_bounded_look_stops_after_4_ms_and_only_then() {
+        use std::time::Duration;
+        let late = Duration::from_millis(5);
+        let early = Duration::from_millis(1);
+        assert!(super::sweep_time_up(1 << 30, 256 << 20, 256, late));
+        assert!(!super::sweep_time_up(1 << 30, 256 << 20, 256, early));
+        assert!(!super::sweep_time_up(1 << 30, 256 << 20, 255, late)); // checked every 256 looks
+        assert!(!super::sweep_time_up(1 << 30, 0, 256, late)); // unset: never
+        assert!(!super::sweep_time_up(u64::MAX, 256 << 20, 256, late)); // no room asked: never
+    }
+
     #[test]
     fn idle_sweep_restarts_past_the_last_texture() {
         let mut all = std::collections::BTreeSet::from([1usize, 3, 5, 7]);
