@@ -400,6 +400,11 @@ card. It does not take the two programs of 256 threads (`CS_AlphTransmissionPref
 `...DepthTileGenerationMip1`: its host waves would have to meet), which keep their form.
 For the water: `...GenerateTiles` named, with `LEONIDA_WATER_TRANSMISSION=1` in the window's
 environment so that the family runs.
+Done (RTX 5070, 2026-11-29 and 30): in its own form the tile list left 8 x 8 groups of the volumetrics' output
+unwritten at random, black blocks that moved over the water from frame to frame; named, none. With the loop
+convergence on 32-lane hosts on by default (`LEONIDA_LOOPS_WAVE`, #2662) its own form has none either, unnamed
+(Series X, 1440 lines, under the water and seen from above), so it is not named. The launcher runs the family by
+default (`LEONIDA_WATER_TRANSMISSION=0` drops it).
 
 **Every compute program of that run by form, and the approximate ones by name
 (2026-11-27).** `translate_cdxil --census` with `LEONIDA_WAVE_WHY=1` (the host settings of
@@ -643,7 +648,7 @@ and 82.1 ms). "A/B" means the switch turned every 20 s inside one run (`LEONIDA_
 | What | How measured | Result |
 |---|---|---|
 | `LEONIDA_PLACED_UNDECLARED` (a copy at its place whose destination no flight declares is the title's own) | A/B, 8 phases | 73.9 ms median with it, 88.5 without; the submitting thread's wait for flights 2 to 4 ms a frame against 6 to 21. On by default. |
-| `LEONIDA_PORT_GUARD`, `LEONIDA_PORT_JOURNAL` | A/B, 22 phases | 83.7 ms with neither, 87.4 with the guard, 91.4 with the journal, 88.9 with both. No gain here; off. (The guard measured again on 2026-11-29 in 147 phases: -0.47 +-0.18 ms; on in the launcher since.) |
+| `LEONIDA_PORT_GUARD`, `LEONIDA_PORT_JOURNAL` | A/B, 22 phases | 83.7 ms with neither, 87.4 with the guard, 91.4 with the journal, 88.9 with both. No gain here; off. (The guard measured again on 2026-11-29 in 147 phases: -0.47 +-0.18 ms; on in the launcher since. The journal measured again on 2026-12-02, RTX 4070 Laptop, Series S, walking, two runs of 38 pairs in turns of 8 s: the frame's median -1.43 +-1.96 and -1.38 +-1.29 ms; on in the launcher since.) |
 | `LEONIDA_JOIN_PARTS` (8 against 1), with thin lists off | A/B, 11 phases | 112.3 against 114.0 ms: none. |
 | `LEONIDA_THIN=0` | one run | 117.1 ms at 9,500 draws, against 95 to 104 at 9,000 to 11,000 with thin lists. Worse; the launcher keeps them on. |
 | `LEONIDA_D3D12_BACKGROUND=0` (the driver's background shader work off) | one run | 118.6 ms at 7,200 draws against about 80. Worse: the card keeps the shaders' first versions. |
@@ -1803,3 +1808,22 @@ container 19).
   818, 820 and 821 s.
 - Left: the `ite` itself (`masks_in_order`, `paths`, `finish`: 232 s), lowering of the compute programs (167 s) and
   `spill::build` (98 s).
+
+## Table constant buffers filled once per list (2026-12-01)
+
+RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in the world (from #2850).
+
+- **A table that holds a constant buffer view is made afresh on every draw, and each such view got a scratch piece and a
+  fill of its own at submission.** A diagnostics count (`constants_line`, the frame meter's lines): 11,578 fills a frame
+  (5.8 MB), of which 3,327 (28.7 % of fills; 1.6 MB) were the first of their bytes in their list; the others copied bytes
+  the same list had already filled, with no write of title memory between.
+- **`LEONIDA_CONSTANTS_ONCE`** (`HostList::constants`, on by default): the same (source, bytes) asked again before the list
+  next writes title memory gets the first fill's memory, and its slot joins that fill (`FillTo::Slots`: with
+  `LEONIDA_CARD_STEPS=2` the card re-points every slot of a fill it takes). Switched every 20 s in one run (on minus off,
+  13 pairs of phases): the lists' steps on the submitting thread -0.99 ms a frame (+-0.07), its copies and fills -0.85 ms
+  (+-0.02), steps done on the card -0.16 ms, the frame's median -0.39 ms (+-0.14). Per-arm means (14 phases each): card
+  idle 7.21 ms off to 6.44 ms on (-0.77 ms), card busy unchanged (30.49 ms off vs 30.48 ms on).
+- Independent check on RTX 5070 12 GB, driver 621.40, Windows 10 22H2, Series S settings, `-NoFrameGen`, switched every
+  20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
+  `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
+  median -0.175 +- 0.411 ms (no clear difference).

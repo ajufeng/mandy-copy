@@ -4,6 +4,8 @@
 """
 import os
 from pathlib import Path
+import re
+import shutil
 import struct
 import sys
 import tempfile
@@ -161,6 +163,253 @@ class TreeTests(unittest.TestCase):
         a, b = S.backup(self.root, self.backups), S.backup(self.root, self.backups)
         self.assertNotEqual(a, b)
         self.assertEqual(len(S.list_backups(self.backups)), 2)
+
+
+XUID = S.XUID_DIR
+
+
+def zip_folder(folder, zip_path, under=""):
+    """A ZIP of `folder`'s files, paths relative to it, behind `under` (as a ZIP of the folder itself has)."""
+    with zipfile.ZipFile(zip_path, "w") as z:
+        for base, _dirs, files in os.walk(folder):
+            for name in files:
+                full = os.path.join(base, name)
+                z.write(full, (under + os.path.relpath(full, folder)).replace(os.sep, "/"))
+    return zip_path
+
+
+class ImportTests(unittest.TestCase):
+    """Import saves: sources of every shape, where the containers land, the configuration, replacing, refusing."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.data = os.path.join(self.tmp.name, "pc")
+        self.root = S.saves_root(self.data)
+        self.backups = S.backups_dir(self.data)
+        # The old install: a whole data folder with two saves, a broken one and folders that are not saves.
+        self.old = os.path.join(self.tmp.name, "old install")
+        self.old_root = S.saves_root(self.old)
+        make_container(self.old_root, "Player", [("Save Game Data", b"old player"), ("Save Game Header", b"h")],
+                       user=XUID, config="cfg", display="Profile")
+        make_container(self.old_root, "SARC0015", [("Save Game Data", b"story"), ("Save Game Header", b"h")],
+                       user=XUID, config="cfg", version=2)
+        Path(self.old_root, XUID, "cfg", "Broken~0123456789abcdef", "v1").mkdir(parents=True)
+        Path(self.old_root, XUID, "cfg", "notes").mkdir()
+        Path(self.old_root, XUID, "cfg", "notes", "readme.txt").write_text("not a save")
+        Path(self.old, "data", S.TITLE_DIR, "cache").mkdir()
+        Path(self.old, "settings.txt").write_text("x")
+
+    def this_pc(self, config="cfg"):
+        make_container(self.root, "Player", [("Save Game Data", b"pc player"), ("Save Game Header", b"h")],
+                       user=XUID, config=config)
+
+    def where(self):
+        """{container name: path relative to this PC's saves root} after the import."""
+        return {c.name: os.path.relpath(c.path, self.root).replace(os.sep, "/") for c in S.scan(self.root)}
+
+    def run_import(self, source):
+        plan = S.plan_import(self.root, source)
+        return plan, S.apply_import(self.root, self.backups, plan)
+
+    def assert_clean(self):
+        self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.root), "import.new")))
+        for base, dirs, _files in os.walk(self.root):
+            self.assertEqual([d for d in dirs if d.endswith((".gone", ".new"))], [], base)
+
+    def test_xuid_folder_is_the_runtime_constant(self):
+        xuser = (ROOT / "d3d12/crates/leonida-hle/src/modules/xuser.rs").read_text(encoding="utf-8")
+        value = re.search(r"pub const XUID: u64 = (0x[0-9A-Fa-f_]+);", xuser).group(1).replace("_", "")
+        self.assertEqual(S.XUID_DIR, f"{int(value, 16):016X}")
+        game_save = (ROOT / "d3d12/crates/leonida-hle/src/modules/xgamesave.rs").read_text(encoding="utf-8")
+        self.assertIn('.join(format!("{:016X}", xuser::XUID))', game_save)
+
+    def test_whole_old_data_folder(self):
+        self.this_pc()
+        plan = S.plan_import(self.root, self.old)
+        self.assertEqual([(i.container.name, i.config, i.from_source, i.replaces) for i in plan.items],
+                         [("Player", "cfg", True, True), ("SARC0015", "cfg", True, False)])
+        self.assertEqual([s[1] for s in plan.skipped], ["no version has a readable manifest"])
+        self.assertEqual((plan.items[0].container.display, plan.items[1].container.version), ("Profile", 2))
+        before = S.apply_import(self.root, self.backups, plan)
+        self.assertEqual(self.where(), {"Player": f"{XUID}/cfg/{S.container_dir_name('Player')}",
+                                        "SARC0015": f"{XUID}/cfg/{S.container_dir_name('SARC0015')}"})
+        player = next(c for c in S.scan(self.root) if c.name == "Player")
+        self.assertEqual(Path(player.blobs[0].path).read_bytes(), b"old player")
+        self.assert_clean()
+        # The replaced save was backed up first, with what was on this PC.
+        self.assertIn("before-import", os.path.basename(before))
+        with zipfile.ZipFile(before) as z:
+            self.assertEqual(z.read(f"{XUID}/cfg/{S.container_dir_name('Player')}/v1/0"), b"pc player")
+        # Nothing but saves came over, and the source is left as it was.
+        self.assertFalse(Path(self.root, XUID, "cfg", "notes").exists())
+        self.assertFalse(Path(self.root, XUID, "cfg", "Broken~0123456789abcdef").exists())
+        self.assertEqual(len(S.scan(self.old_root)), 3)
+
+    def test_launcher_backup_zip(self):
+        backup = S.backup(self.old_root, os.path.join(self.tmp.name, "b"))
+        self.this_pc()
+        plan, before = self.run_import(backup)
+        self.assertEqual([(i.container.name, i.from_source) for i in plan.items],
+                         [("Player", True), ("SARC0015", True)])
+        self.assertTrue(os.path.isfile(before))
+        self.assertEqual(set(self.where()), {"Player", "SARC0015"})
+        self.assert_clean()
+
+    def test_zip_of_a_saves_tree_at_every_level(self):
+        cfg = os.path.join(self.old_root, XUID, "cfg")
+        story = S.container_dir_name("SARC0015")
+        cases = {  # ZIP of: (folder, the prefix a ZIP of that folder has, configuration from the path?)
+            "data folder": (self.old, "", True),
+            "7952987A": (os.path.join(self.old, "data", S.TITLE_DIR), "7952987A/", True),
+            "saves": (self.old_root, "saves/", True),
+            "user": (os.path.join(self.old_root, XUID), XUID + "/", True),
+            "configuration": (cfg, "cfg/", False),  # nothing above it in the ZIP says it is a configuration
+            "container": (os.path.join(cfg, story), story + "/", False),
+        }
+        for label, (folder, under, from_path) in cases.items():
+            with self.subTest(label):
+                shutil.rmtree(self.data, ignore_errors=True)
+                self.this_pc(config="mine")
+                plan, _ = self.run_import(zip_folder(folder, os.path.join(self.tmp.name, label + ".zip"), under))
+                config = "cfg" if from_path else "mine"
+                self.assertTrue(all(i.config == config and i.from_source == from_path for i in plan.items))
+                self.assertEqual(self.where()["SARC0015"], f"{XUID}/{config}/{story}")
+                found = next(c for c in S.scan(self.root) if c.name == "SARC0015")
+                self.assertEqual((found.version, Path(found.blobs[0].path).read_bytes()), (2, b"story"))
+                self.assert_clean()
+
+    def test_folder_at_every_level(self):
+        cfg = os.path.join(self.old_root, XUID, "cfg")
+        story = S.container_dir_name("SARC0015")
+        loose = os.path.join(self.tmp.name, "kept copy", story)
+        shutil.copytree(os.path.join(cfg, story), loose)
+        cases = {  # folder: configuration from its path?
+            os.path.join(self.old, "data", S.TITLE_DIR): True,
+            self.old_root: True,
+            os.path.join(self.old_root, XUID): True,
+            cfg: True,  # its own path says it: .../<XUID>/cfg
+            os.path.join(cfg, story): True,
+            os.path.dirname(loose): False,
+            loose: False,
+        }
+        for folder, from_path in cases.items():
+            with self.subTest(folder):
+                shutil.rmtree(self.data, ignore_errors=True)
+                self.this_pc(config="mine")
+                plan, _ = self.run_import(folder)
+                config = "cfg" if from_path else "mine"
+                self.assertTrue(all(i.config == config for i in plan.items), [i.config for i in plan.items])
+                self.assertEqual(self.where()["SARC0015"], f"{XUID}/{config}/{story}")
+                self.assert_clean()
+
+    def test_configuration_from_the_source_path_wins(self):
+        other = os.path.join(self.tmp.name, "other")
+        make_container(S.saves_root(other), "Slot_9", [("Save Game Data", b"9")], user=XUID, config="their_cfg")
+        self.this_pc(config="mine")
+        self.run_import(other)
+        self.assertEqual(self.where()["Slot_9"], f"{XUID}/their_cfg/{S.container_dir_name('Slot_9')}")
+        # Another user folder in the source (an older install's) still lands in this PC's user folder.
+        make_container(S.saves_root(other), "Slot_8", [("Save Game Data", b"8")], user="0123456789ABCDEF",
+                       config="their_cfg")
+        self.run_import(other)
+        self.assertEqual(self.where()["Slot_8"], f"{XUID}/their_cfg/{S.container_dir_name('Slot_8')}")
+
+    def test_configuration_from_this_pc(self):
+        loose = os.path.join(self.tmp.name, "loose")
+        make_container(loose, "Slot_1", [("Save Game Data", b"1")], user="a", config="b")
+        self.this_pc(config="only_one")
+        plan, before = self.run_import(os.path.join(loose, "a", "b"))
+        self.assertEqual([(i.config, i.from_source, i.replaces) for i in plan.items], [("only_one", False, False)])
+        self.assertEqual(before, "")  # nothing replaced, no backup needed
+        self.assertEqual(self.where()["Slot_1"], f"{XUID}/only_one/{S.container_dir_name('Slot_1')}")
+
+    def test_configuration_missing_asks(self):
+        loose = os.path.join(self.tmp.name, "loose")
+        make_container(loose, "Slot_1", [("Save Game Data", b"1")], user="a", config="b")
+        source = zip_folder(loose, os.path.join(self.tmp.name, "loose.zip"))
+        for mine, several in (([], False), (["one", "two"], True)):
+            with self.subTest(mine=mine):
+                shutil.rmtree(self.data, ignore_errors=True)
+                for config in mine:
+                    Path(self.root, XUID, config).mkdir(parents=True)
+                for src in (loose, source):
+                    with self.assertRaises(S.NeedsConfiguration) as caught:
+                        S.plan_import(self.root, src)
+                    self.assertEqual(caught.exception.several, several)
+                    self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.root), "import.new")))
+                self.assertEqual(S.scan(self.root), [])
+                self.assertEqual(S.this_pc_configs(self.root), mine)  # no folder was invented
+
+    def test_replacing_backs_up_first_and_keeps_the_newer_copy(self):
+        self.this_pc()
+        twice = os.path.join(self.tmp.name, "twice")
+        for n, (user, data) in enumerate(((XUID, b"older"), ("0123456789ABCDEF", b"newer"))):
+            path = make_container(S.saves_root(twice), "Player", [("Save Game Data", data)], user=user, config="cfg")
+            os.utime(Path(path, "v1", "0"), (1_600_000_000 + n * 1000,) * 2)
+        plan = S.plan_import(self.root, twice)
+        self.assertEqual([(i.container.name, i.replaces) for i in plan.items], [("Player", True)])
+        self.assertEqual([s[1] for s in plan.skipped], ["an older copy of the same container"])
+        before = S.apply_import(self.root, self.backups, plan)
+        self.assertEqual(S.list_backups(self.backups), [before])
+        with zipfile.ZipFile(before) as z:
+            self.assertEqual(z.read(f"{XUID}/cfg/{S.container_dir_name('Player')}/v1/0"), b"pc player")
+        player = next(c for c in S.scan(self.root) if c.name == "Player")
+        self.assertEqual(Path(player.blobs[0].path).read_bytes(), b"newer")
+        self.assert_clean()
+
+    def test_path_traversal_is_refused(self):
+        self.this_pc()
+        container = S.container_dir_name("Evil")
+        manifest = S.build_manifest("Evil", "Evil", ["Save Game Data"])
+        for bad in (f"../{container}/v1/manifest", f"{XUID}/../../{container}/v1/manifest",
+                    f"/{container}/v1/manifest", f"C:/{container}/v1/manifest", f"a\\..\\{container}/v1/manifest"):
+            with self.subTest(bad):
+                zip_path = os.path.join(self.tmp.name, "evil.zip")
+                with zipfile.ZipFile(zip_path, "w") as z:
+                    z.writestr(f"saves/{XUID}/cfg/{container}/v1/0", b"x")
+                    z.writestr(f"saves/{XUID}/cfg/{container}/v1/manifest", manifest)
+                    z.writestr(zipfile.ZipInfo(bad), manifest)
+                with self.assertRaises(S.SaveError):
+                    S.plan_import(self.root, zip_path)
+                self.assertEqual(set(self.where()), {"Player"})
+                self.assertFalse(os.path.exists(os.path.join(os.path.dirname(self.root), "import.new")))
+                for base in (self.tmp.name, os.path.dirname(self.root), os.path.dirname(os.path.dirname(self.root))):
+                    self.assertFalse(os.path.exists(os.path.join(base, container)))
+
+    def test_not_saves(self):
+        self.this_pc()
+        junk = os.path.join(self.tmp.name, "junk")
+        Path(junk, "folder~notahash", "v1").mkdir(parents=True)
+        Path(junk, "folder~notahash", "v1", "manifest").write_bytes(S.build_manifest("a", "b", []))
+        Path(junk, "Bad~0123456789abcdef", "v1").mkdir(parents=True)
+        Path(junk, "Bad~0123456789abcdef", "v1", "manifest").write_bytes(b"\x09\x00\x00\x00x")
+        Path(junk, "photos").mkdir()
+        Path(junk, "photos", "a.png").write_bytes(b"\x89PNG")
+        found, skipped = S.find_containers(junk)
+        self.assertEqual((found, [s[0] for s in skipped]), ([], ["junk/Bad~0123456789abcdef"]))
+        for source in (junk, os.path.join(self.tmp.name, "missing")):
+            with self.assertRaises(S.SaveError):
+                S.plan_import(self.root, source)
+        not_zip = os.path.join(self.tmp.name, "not.zip")
+        Path(not_zip).write_bytes(b"not a zip")
+        with self.assertRaises(S.SaveError):
+            S.plan_import(self.root, not_zip)
+        self.assertEqual(set(self.where()), {"Player"})
+
+    def test_this_pcs_own_saves_are_not_imported_over_themselves(self):
+        self.this_pc()
+        with self.assertRaises(S.SaveError):
+            S.plan_import(self.root, self.data)
+        self.assertEqual(set(self.where()), {"Player"})
+
+    def test_discard_removes_the_extracted_zip(self):
+        self.this_pc()
+        plan = S.plan_import(self.root, S.backup(self.old_root, os.path.join(self.tmp.name, "b")))
+        self.assertTrue(os.path.isdir(plan.staging))
+        S.discard_import(plan)
+        self.assertFalse(os.path.exists(plan.staging))
+        self.assertEqual(set(self.where()), {"Player"})
 
 
 class BytesTests(unittest.TestCase):

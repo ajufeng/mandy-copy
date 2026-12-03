@@ -475,7 +475,8 @@ def summary(run):
     world = run.world_at()
     stop = run.stop_at()
     end = stop if stop is not None else run.last_at
-    exited = run.event("game_exited")
+    game_exit = run.event("game_exited")
+    exited = game_exit or run.event("launcher_exited")
     killed = run.event("killed") is not None
     min_world = float(run.meta.get("world_seconds", 300))
     reason = (run.event("stop_requested") or {}).get("reason")
@@ -493,7 +494,7 @@ def summary(run):
     kinds = [c["kind"] for c in run.crashes]
     crash_kind = next((k for k in ("device_lost", "panic", "fault") if k in kinds), "none")
     first = next((c for c in run.crashes if c["kind"] == crash_kind), None)
-    exited_before_stop = exited is not None and (stop is None or exited["t_s"] < stop) and not run.relaunched
+    exited_before_stop = game_exit is not None and (stop is None or game_exit["t_s"] < stop) and not run.relaunched
     last_frame = max((t for t, *_ in run.frames if stop is None or t <= stop), default=None)
     alive = stop is not None and not exited_before_stop and last_frame is not None and stop - last_frame <= ALIVE_S
 

@@ -47,9 +47,16 @@ if (Test-Path $tables) { Set-Default "LEONIDA_BCPACK_TABLES" $tables }
 $logs = Join-Path $Work "logs"
 New-Item -ItemType Directory -Force $logs | Out-Null
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$runArgs = @("--run", "`"$title`"", "--game-dir", "`"$Game`"", "--overlay", "`"$Overlay`"")
+# One argument of gta6rt's command line, quoted as CommandLineToArgvW reads it back (Start-Process quotes nothing): the
+# backslashes in front of a quote or of the closing quote are doubled, else -Game D:\pkg\ would escape its closing
+# quote and take the next argument with it.
+function ConvertTo-Argument([string]$value) {
+    '"' + (($value -replace '(\\*)"', '$1$1\"') -replace '(\\+)\z', '$1$1') + '"'
+}
+$runArgs = @("--run", (ConvertTo-Argument $title), "--game-dir", (ConvertTo-Argument $Game),
+    "--overlay", (ConvertTo-Argument $Overlay))
 # LEONIDA_SKIP_INT3 needs the trace's exception handler, so a trace is always written; -Trace only says so.
-$runArgs += @("--trace", "`"$(Join-Path $logs "trace-$stamp.jsonl")`"")
+$runArgs += @("--trace", (ConvertTo-Argument (Join-Path $logs "trace-$stamp.jsonl")))
 if ($Trace) { Write-Host "trace: $(Join-Path $logs "trace-$stamp.jsonl")" }
 Write-Host "Leonida: $title"
 Write-Host "log: $(Join-Path $logs "run-$stamp.log")"
@@ -57,3 +64,4 @@ $process = Start-Process -FilePath $exe -ArgumentList $runArgs -WorkingDirectory
     -RedirectStandardError (Join-Path $logs "run-$stamp.log") -RedirectStandardOutput (Join-Path $logs "out-$stamp.log")
 $process.WaitForExit()
 Write-Host ("exit code 0x{0:X8}" -f $process.ExitCode)
+exit $process.ExitCode

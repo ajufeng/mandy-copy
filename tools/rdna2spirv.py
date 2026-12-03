@@ -41,6 +41,7 @@ import descriptor_sources  # noqa: E402
 import fssm_header  # noqa: E402
 import fssm_unpack  # noqa: E402
 import lane_masks  # noqa: E402
+import rdna2_isa_tables  # noqa: E402
 import shader_meta as _shader_meta  # noqa: E402
 import wave64_emulate_opt  # noqa: E402
 import wave64_halves  # noqa: E402
@@ -507,6 +508,90 @@ def base_op(op):
 
 class Unsupported(Exception):
     pass
+
+
+# The encoding a printed suffix names: _e64 is VOP3 (VOP3B for the carry ops), _e32/_sdwa/_dpp are VOP1/VOP2/VOPC.
+_SUFFIX_FAMILY = {"_e64": "e64", "_e32": "e32", "_sdwa": "e32", "_dpp": "e32"}
+_TABLE_FAMILY = {"VOP1": "e32", "VOP2": "e32", "VOPC": "e32", "VOP3": "e64", "VOP3B": "e64"}
+
+
+def _operand_rules():
+    """(mnemonic, encoding family or None) -> (fewest operands, dst_flag) from the RDNA2 ISA tables the decoder uses
+    (tools/rdna2_isa_tables.py), one operand per field. A GFX10 v_cmpx writes only EXEC (OPR_EXEC, or VDST in VOP3)
+    and prints no destination, so it has none. The implicit VCC operands of a VOP2/VOPC line do not count: the
+    assembler's short forms leave them out (v_cndmask_b32 vD, src0, src1, v_add_co_ci_u32 vD, src0, src1, see
+    explicit_carry_vcc, v_add_co_ci_u32_e32 vD, vcc, src0, src1, v_cmp_class_f32_e32 src0, src1). `dst_flag` names
+    the modifier that decides whether the first operand is printed: "glc" for a FLAT/GLOBAL/SCRATCH atomic (no destination without glc, or with lds, as rdna2_decode.py prints it), "lds" for a buffer or FLAT-family
+    load (no destination with lds: LLVM prints buffer_load_dword v0, s[4:7], 0 offen lds). The key with family None (a
+    mnemonic printed without a suffix) takes the fewest of every encoding. NOOPS are left out: the translator reads
+    none of their operands (s_waitcnt_vscnt vscnt(0) is as good as s_waitcnt_vscnt null, 0x0)."""
+    rules = {}
+    for table in ("DS", "FLAT", "GLOBAL", "MIMG", "MTBUF", "MUBUF", "SCRATCH", "SMEM", "SOP1", "SOP2", "SOPC",
+                  "SOPK", "SOPP", "VINTRP", "VOP1", "VOP2", "VOP3", "VOP3B", "VOP3P", "VOPC"):
+        flat = table in ("FLAT", "GLOBAL", "SCRATCH")
+        for name, spec in getattr(rdna2_isa_tables, table).values():
+            if name in NOOPS:
+                continue
+            fields = [f for f, _, _ in spec if not (name.startswith("v_cmpx_") and f in ("OPR_EXEC", "VDST"))]
+            n = len(fields) - fields.count("VCC")
+            if flat and "_atomic_" in name:
+                flag = "glc"
+            elif (flat or table in ("MUBUF", "MTBUF")) and "_load_" in name:
+                flag = "lds"
+            else:
+                flag = None
+            for key in {(name, None), (name, _TABLE_FAMILY.get(table))}:
+                old = rules.get(key)
+                rules[key] = (n if old is None else min(old[0], n), flag)
+    return rules
+
+
+OPERAND_RULES = _operand_rules()
+
+
+def check_operand_count(ins):
+    """Refuse a line with fewer operands than its instruction has. A short line is a hand-written or corrupted
+    listing; lowering would read past the end of its operands and fail with IndexError, ValueError or TypeError
+    somewhere inside Gen, which cannot be told apart from a translator bug. Gen.insn calls this for each instruction
+    it lowers, so constant tables after s_endpgm that decode into short lines are never looked at. Mnemonics outside
+    the ISA tables (exp, the translator's own pseudo-ops) are not checked."""
+    op, n = ins["op"], len(ins["args"])
+    bop = base_op(op)
+    rule = OPERAND_RULES.get((bop, _SUFFIX_FAMILY.get(op[len(bop):]))) or OPERAND_RULES.get((bop, None))
+    if rule is None:
+        return
+    want, flag = rule
+    mods = ins["mods"]
+    if (flag == "glc" and ("glc" not in mods or "lds" in mods)) or (flag == "lds" and "lds" in mods):
+        want -= 1
+    if n < want:
+        raise Unsupported(f"{op}: expects {want} operand{'s' if want != 1 else ''}, got {n}")
+
+
+def _modifier_bits(mod):
+    """The bits of a bracketed modifier (``op_sel:[...]``, ``op_sel_hi:[...]``, ``neg_lo:[...]``): one per
+    source, then the destination bit. None when the modifier cannot be read (a listing the disassembler
+    printed differently, or a hand-written one with a typo in it)."""
+    try:
+        body = mod.split("[", 1)[1]
+        if not body.endswith("]"):
+            return None
+        return [int(x) for x in body.rstrip("]").split(",")]
+    except (IndexError, ValueError):
+        return None
+
+
+def modifier_bits(mod):
+    """The bits of a bracketed modifier, read in one place.
+
+    A value that is not a number is a modifier the translator cannot read: refuse the listing by name
+    instead of failing on it, the way the listing with no operands at all is refused. The analyses that
+    only look at a modifier (``_permlane_preserves_dst``, ``_is_float_consumer_of``) read it through
+    ``_modifier_bits`` and answer conservatively instead."""
+    bits = _modifier_bits(mod)
+    if bits is None:
+        raise Unsupported(f"modifier {mod}") from None
+    return bits
 
 
 class Gen:
@@ -999,7 +1084,7 @@ class Gen:
         sel = next((m for m in mods if m.startswith("op_sel:")), None)
         if sel is None:
             return [0] * nsrc, 0
-        bits = [int(x) for x in sel.split("[")[1].rstrip("]").split(",")] + [0] * (nsrc + 1)
+        bits = modifier_bits(sel) + [0] * (nsrc + 1)
         return bits[:nsrc], bits[nsrc]
 
     def u16_half(self, u, hi=0):
@@ -1161,8 +1246,8 @@ class Gen:
         sel = next((m for m in mods if m.startswith("op_sel:")), "op_sel:[0,0,0]")
         selhi = next((m for m in mods if m.startswith("op_sel_hi:")), "op_sel_hi:[0,0,0]")
         # A hand-written list shorter than the three operands (op_sel_hi:[0,0]) is padded with 0, as llvm-mc prints it.
-        sb = ([int(x) for x in sel.split("[")[1].rstrip("]").split(",")] + [0, 0, 0])[:3]
-        hb = ([int(x) for x in selhi.split("[")[1].rstrip("]").split(",")] + [0, 0, 0])[:3]
+        sb = (modifier_bits(sel) + [0, 0, 0])[:3]
+        hb = (modifier_bits(selhi) + [0, 0, 0])[:3]
         # An f32 operand reads as a zero of its sign when it is denormal: the game's MODE flushes f32 denormals
         # (denorm_mode_32 = 0), measured on gfx1036 for 0x00000001, 0x807fffff and the integer inline constants 1 and
         # 64 used as f32 operands (@Sanonymous01, SHADER-298). The f16 operands widen to normal f32 values.
@@ -8346,6 +8431,10 @@ class Gen:
         under sext()) before the op and its neg/abs, and a VGPR result is placed at dst_sel with dst_unused
         deciding the other bits (PAD = zero, SEXT = sign-extend, PRESERVE = keep the old bits). VOPC has no
         dst_sel; v_cmpx (GFX10) has no written destination operand."""
+        check_operand_count(ins)
+        for a in ins["args"]:
+            if a is not None and a["k"] == "raw":
+                raise Unsupported(f"{ins['op']}: operand not understood: {a['t']}")
         self.cur_ins = ins
         self.cur_masks = self.lane_masks.get(id(ins), {})
         self.write_all_lanes = id(ins) in self.mask_writes
@@ -8383,10 +8472,11 @@ class Gen:
                 args[0]["sdwa_dst"] = (kv.get("dst_sel", "DWORD"), kv.get("dst_unused", "UNUSED_PAD"))
             return self._insn({**ins, "args": args})
         except (IndexError, TypeError):
-            # A line with no operands (hand-written input only: LLVM always prints them) fails the first
-            # operand read with IndexError, or TypeError where v_cmpx pads the source list with a None that
-            # never met a real operand. Report it as a rejection, not a translator error. With at least one
-            # operand printed either is internal and stays one.
+            # check_operand_count refuses short lines of every mnemonic in the ISA tables before lowering. A
+            # line of another mnemonic (exp) with no operands fails the first operand read with IndexError, or
+            # TypeError where a source list is padded with a None that never met a real operand. Report it as a
+            # rejection, not a translator error. With at least one operand printed either is internal and
+            # stays one.
             if any(a is not None for a in ins["args"]):
                 raise
             raise Unsupported(ins["op"] + ": no operands") from None
@@ -9076,7 +9166,7 @@ class Gen:
             # retain their full dword; u16_half/i16_half lowers this without OpBitField{S,U}Extract at offset 16.
             def bits(name, default):
                 m = next((m for m in mods if m.startswith(name + ":")), None)
-                return [int(v) for v in m.split("[")[1].rstrip("]").split(",")] if m else default
+                return modifier_bits(m) if m else default
             ns = 3 if "_mad_" in op else 2
             sel, selhi = bits("op_sel", [0] * ns), bits("op_sel_hi", [1] * ns)
             if (len(sel) != ns or len(selhi) != ns
@@ -9148,7 +9238,7 @@ class Gen:
             else:
                 def bits(name, default):
                     m = next((m for m in mods if m.startswith(name + ":")), None)
-                    return [int(v) for v in m.split("[")[1].rstrip("]").split(",")] if m else default
+                    return modifier_bits(m) if m else default
                 other = [m for m in mods if m != "clamp" and not m.startswith(("op_sel:", "op_sel_hi:"))]
                 if (other or ins["op"].endswith(("_dpp", "_sdwa")) or any(s.get("neg") or s.get("abs") for s in a) or
                         bits("op_sel", [0, 0, 0]) != [0, 0, 0] or bits("op_sel_hi", [1, 1, 1]) != [1, 1, 1]):
@@ -9224,7 +9314,7 @@ class Gen:
             if op == "v_dot2_f32_f16":
                 def bits(name, default):
                     m = next((m for m in mods if m.startswith(name + ":")), None)
-                    return [int(v) for v in m.split("[")[1].rstrip("]").split(",")] if m else default
+                    return modifier_bits(m) if m else default
                 other = [m for m in mods if m != "clamp" and not m.startswith(("op_sel:", "op_sel_hi:", "neg_lo:", "neg_hi:"))]
                 if other:
                     raise Unsupported(op + " modifiers")
@@ -9294,13 +9384,7 @@ class Gen:
                 m = next((m for m in mods if m.startswith(name + ":")), None)
                 if m is None:
                     return default
-                try:
-                    body = m.split("[", 1)[1]
-                    if not body.endswith("]"):
-                        raise Unsupported(op + " modifiers")
-                    return [int(v) for v in body[:-1].split(",")]
-                except (IndexError, ValueError):
-                    raise Unsupported(op + " modifiers") from None
+                return modifier_bits(m)
             if "clamp" in mods:
                 raise Unsupported(op + " clamp")
             if (any(not m.startswith(("op_sel:", "op_sel_hi:", "neg_lo:", "neg_hi:")) for m in mods)
@@ -9425,7 +9509,7 @@ class Gen:
             # bit 15, neg flips it, and -|v0| sets bit 15 across all edge floats and NaNs; under IEEE 0 sNaN payloads are
             # kept, under IEEE 1 they are quieted (SHADER-190). The translator moves the bits, which is exact under IEEE 0.
             sel = next((m for m in mods if m.startswith("op_sel:")), "op_sel:[0,0,0]")
-            sb = [int(x) for x in sel.split("[")[1].rstrip("]").split(",")]
+            sb = modifier_bits(sel)
             halves = []
             for i, src in enumerate(a[1:3]):
                 u = self.src_h(src)
@@ -10561,7 +10645,7 @@ class Gen:
             enc = ins.get("enc")
             e64 = ins["op"].endswith("_e64") or (bool(enc) and len(enc) >= 16 and (int(enc[6:8], 16) >> 2) == 0x35)
             sel = next((m for m in mods if m.startswith("op_sel:")), "op_sel:[0,0,0]")
-            sb = [int(x) for x in sel.split("[")[1].rstrip("]").split(",")] + [0, 0, 0]
+            sb = modifier_bits(sel) + [0, 0, 0]
             if not e64 and sb[:3] != [0, 0, 0]:
                 raise Unsupported(op + " op_sel")
             r = self.tmp()
@@ -10781,7 +10865,7 @@ class Gen:
                 if not m:
                     return default
                 # a list shorter than the operands (neg_lo:[1,0] on v_pk_fma_f16) is padded with 0, as llvm-mc prints it
-                return ([int(v) for v in m.split("[")[1].rstrip("]").split(",")] + [0] * len(default))[:len(default)]
+                return (modifier_bits(m) + [0] * len(default))[:len(default)]
             ns = 3 if op == "v_pk_fma_f16" else 2
             sel, selhi = bits("op_sel", [0] * ns), bits("op_sel_hi", [1] * ns)
             nlo, nhi = bits("neg_lo", [0] * ns), bits("neg_hi", [0] * ns)
@@ -13013,10 +13097,7 @@ class Gen:
                 m_sel = opsel_mods[0]
                 if not (m_sel.startswith("op_sel:[") and m_sel.endswith("]")):
                     raise Unsupported(op + " op_sel")
-                try:
-                    raw_bits = [int(x) for x in m_sel[len("op_sel:["):-1].split(",")]
-                except ValueError:
-                    raise Unsupported(op + " op_sel") from None
+                raw_bits = modifier_bits(m_sel)
                 if not raw_bits or len(raw_bits) > 3 or any(b not in (0, 1) for b in raw_bits):
                     raise Unsupported(op + " op_sel")
             sel, dhi = self.opsel_bits(mods, 2)
@@ -13883,7 +13964,7 @@ class Gen:
             # A set bit is refused; an all-zero field is the plain instruction.
             def bits(name, default):
                 m = next((m for m in mods if m.startswith(name + ":")), None)
-                return [int(v) for v in m.split("[")[1].rstrip("]").split(",")] if m else default
+                return modifier_bits(m) if m else default
             is_vop3p = op == "v_dot4_i32_i8"
             has_opsel = any(m.startswith("op_sel") for m in mods)
             has_clamp = "clamp" in mods
@@ -20158,9 +20239,8 @@ def _permlane_preserves_dst(bop, mods):
         return False
     sel = next((m for m in mods if m.startswith("op_sel:")), None)
     if sel is not None:
-        try:
-            bits = [int(x) for x in sel.split("[")[1].rstrip("]").split(",")]
-        except (IndexError, ValueError):
+        bits = _modifier_bits(sel)
+        if bits is None:
             return True
         if (len(bits) >= 1 and bits[0]) or (len(bits) >= 2 and bits[1]):
             return False
@@ -20256,10 +20336,10 @@ def _is_float_consumer_of(ins, regs, d16):
     mods = ins.get("mods", ())
     if bop in ("v_fma_mix_f32", "v_fma_mixlo_f16", "v_fma_mixhi_f16"):
         selhi = next((m for m in mods if m.startswith("op_sel_hi:")), "op_sel_hi:[0,0,0]")
-        try:
-            hb = ([int(x) for x in selhi.split("[")[1].rstrip("]").split(",")] + [0, 0, 0])[:3]
-        except (IndexError, ValueError):
+        hb = _modifier_bits(selhi)
+        if hb is None:
             return False
+        hb = (hb + [0, 0, 0])[:3]
         f16_srcs, f32_srcs = set(), set()
         for i in range(3):
             if 1 + i < len(a):
@@ -21065,10 +21145,13 @@ def restore_vcc_tuples(insns, blob, code_start, code_end, wave32=True):
 def explicit_carry_vcc(insns):
     """In place: the assembler's short form v_add_co_ci_u32 vD, src0, src1 (also v_sub_co_ci_u32, v_subrev_co_ci_u32)
     gets its carry-out and carry-in operands, VCC, as llvm-mc and the disassembler print it
-    (v_add_co_ci_u32_e32 vD, vcc_lo, src0, src1, vcc_lo). Every analysis then sees the VCC it writes."""
+    (v_add_co_ci_u32_e32 vD, vcc_lo, src0, src1, vcc_lo). Every analysis then sees the VCC it writes. The _e64
+    (VOP3B) form names both SGPRs and has no short form (LLVM rejects v_add_co_ci_u32_e64 vD, src0, src1), so a
+    short _e64 line is left as it is for check_operand_count to refuse."""
     for ins in insns:
-        a = ins["args"]
-        if base_op(ins["op"]) in ("v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32") and len(a) == 3:
+        a, op = ins["args"], ins["op"]
+        if base_op(op) in ("v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32") and len(a) == 3 \
+                and not op.endswith("_e64"):
             ins["args"] = [a[0], {"k": "special", "t": "vcc"}, a[1], a[2], {"k": "special", "t": "vcc"}]
 
 
@@ -22412,10 +22495,10 @@ def _translate(path):
                               and "dim:SQ_RSRC_IMG_3D" in i["mods"]
                               and len(i["args"]) >= 3 and i["args"][2]["k"] in ("sgpr", "slist")}
     if stage in ("vs", "ms"):   # --f16-interp-fallback places the decoded halves clear of every param
-        g.param_max = max((int(t[5:]) for i in insns if base_op(i["op"]) == "exp" for t in
+        g.param_max = max((int(t[5:]) for i in insns if base_op(i["op"]) == "exp" and i["args"] for t in
                            (i["args"][0].get("t", ""),) if t.startswith("param") and t[5:].isdigit()), default=-1)
     g.round_mode = any(i["op"] == "s_round_mode" or
-                       (i["op"].startswith("s_setreg") and "HW_REG_MODE" in i["args"][0].get("t", ""))
+                       (i["op"].startswith("s_setreg") and i["args"] and "HW_REG_MODE" in i["args"][0].get("t", ""))
                        for i in insns)
     g.ftz32 = bool(FLOAT_CONTROLS and FTZ32 and not _disables_ftz32(insns))
     w64_marks, code_w64, code_w32 = wave_markers(insns)

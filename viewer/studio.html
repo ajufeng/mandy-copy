@@ -590,6 +590,7 @@ function applyTranslations() {
   document.getElementById('tex-heading').innerText = t.texHeading;
   const allChip = document.getElementById('chip-all');
   if (allChip) allChip.innerText = `${t.allCategories} (${allModels.length})`;
+  for (const { chip, cat, count } of categoryChips) chip.innerText = `${categoryLabel(cat)} (${count})`;
   if (texturesLoaded) document.getElementById('tex-count').innerText = `${allTextures.length} ${t.texCountSuffix}`;
   // Each stats label is the text node in front of its value (<div>Модель: <b id="stat-name">).
   for (const [id, key] of [['stat-name', 'statModel'], ['stat-category', 'statCategory'],
@@ -609,6 +610,7 @@ let shownModel = null;
 const modelPages = new Map();
 let allTextures = [];
 let texturesLoaded = false;
+const categoryChips = [];  // { chip, cat, count } of the category filter chips, relabelled on a language switch
 let activeCategory = 'ALL';
 let modelSearchQuery = '';
 let texSearchQuery = '';
@@ -886,6 +888,13 @@ function loadModel(url, name, category, size) {
     const center = box.getCenter(new THREE.Vector3());
     const sizeVec = box.getSize(new THREE.Vector3());
     const maxDim = Math.max(sizeVec.x, sizeVec.y, sizeVec.z) || 1.0;
+    // The fit below puts the camera about 2.6 x maxDim from the model's centre. With the fixed near 0.1 and far 1000
+    // a model under about 6 cm lay wholly in front of the near plane and one over about 290 m (a terrain tile, a far
+    // LOD) wholly beyond the far plane: an empty canvas. Scale both planes with the fit, leaving room to zoom.
+    const fitDistance = maxDim * Math.hypot(1.5, 1.2, 1.8);
+    camera.near = fitDistance / 1000;
+    camera.far = fitDistance * 100;
+    camera.updateProjectionMatrix();
 
     currentMesh.position.sub(center);
     camera.position.set(maxDim * 1.5, maxDim * 1.2, maxDim * 1.8);
@@ -931,6 +940,7 @@ async function loadModels() {
 function renderCategoryChips(categories) {
   const container = document.getElementById('category-chips');
   container.innerHTML = '';
+  categoryChips.length = 0;
 
   const allChip = document.createElement('div');
   allChip.className = 'filter-chip active';
@@ -942,10 +952,17 @@ function renderCategoryChips(categories) {
   Object.entries(categories).forEach(([cat, count]) => {
     const chip = document.createElement('div');
     chip.className = 'filter-chip';
-    chip.innerText = `${cat} (${count})`;
+    chip.innerText = `${categoryLabel(cat)} (${count})`;
     chip.onclick = () => selectCategory(cat, chip);
     container.appendChild(chip);
+    categoryChips.push({ chip, cat, count });
   });
+}
+
+// The server names each category in both languages ("Транспорт (Vehicles)"); catNames gives the name to show, and
+// the server's name stays the filter key. A name catNames does not list is shown as it is.
+function categoryLabel(cat) {
+  return I18N[currentLang].catNames[cat] || cat;
 }
 
 function selectCategory(cat, chipElem) {
@@ -973,7 +990,9 @@ function renderAccordionList() {
     const matchesCat = (activeCategory === 'ALL' || m.category === activeCategory);
     const matchesSearch = !modelSearchQuery ||
       m.name.toLowerCase().includes(modelSearchQuery) ||
-      (m.category && m.category.toLowerCase().includes(modelSearchQuery)) ||
+      // The category as shown (catNames of the chosen language) and the server's name both match.
+      (m.category && (m.category.toLowerCase().includes(modelSearchQuery) ||
+        categoryLabel(m.category).toLowerCase().includes(modelSearchQuery))) ||
       (m.folder && m.folder.toLowerCase().includes(modelSearchQuery));
     return matchesCat && matchesSearch;
   });
@@ -999,7 +1018,7 @@ function renderAccordionList() {
     const header = document.createElement('div');
     header.className = 'cat-header';
     header.innerHTML = `
-      <span>${escapeHtml(cat)} <span class="badge">${list.length}</span></span>
+      <span>${escapeHtml(categoryLabel(cat))} <span class="badge">${list.length}</span></span>
       <span class="arrow">▼</span>
     `;
 

@@ -115,7 +115,9 @@ class ExeShaTests(unittest.TestCase):
         self.assertEqual(got["mismatches"], [])
 
     def test_print_keys_writes_the_manifest_lines(self):
-        code, out, _ = run(str(self.exe), "--print-keys")
+        # Its own manifest with nothing recorded: the repository's manifest now records the retail executable's size
+        # and hash, which the small test file does not match.
+        code, out, _ = run(str(self.exe), "--print-keys", "--manifest", str(self.manifest()))
         self.assertEqual(code, 0)
         self.assertIn(f'"expected_exe_size": {self.size},', out)
         self.assertIn(f'"expected_exe_sha256": "{self.sha}"', out)

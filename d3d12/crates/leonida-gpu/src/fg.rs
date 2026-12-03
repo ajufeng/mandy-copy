@@ -92,8 +92,16 @@ pub(crate) fn wanted() -> u32 {
 /// slower than it still come late. After the pacing notes of Leandroazc/Azc-Low-End
 /// (`streamline/reflex.rs`, GPL-3.0), whose projects all left the limit at 0.
 fn limit_us() -> u32 {
-    let fps = std::env::var("LEONIDA_FG_LIMIT_FPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
-    limit_us_for(fps)
+    let value = std::env::var("LEONIDA_FG_LIMIT_FPS").ok();
+    let fps = value.as_deref().and_then(|v| v.trim().parse::<f64>().ok());
+    if let Some(v) = value.as_deref()
+        && fps.is_none()
+        && !v.trim().is_empty()
+        && !v.trim().eq_ignore_ascii_case("auto")
+    {
+        tracing::warn!(value = v, "frame generation: LEONIDA_FG_LIMIT_FPS is neither a number nor auto; no frame limit");
+    }
+    limit_us_for(fps.unwrap_or(0.0))
 }
 
 /// [`limit_us`] for `fps` rendered frames a second (0 or less, or not a number: no limit).
@@ -116,6 +124,260 @@ mod limit_tests {
     }
 }
 
+/// Whether the limit follows the rate this machine renders at ([`Follow`]): by default whenever frames are
+/// generated (`LEONIDA_FG_LIMIT_FPS` unset or `auto`), however generation was turned on (the launcher, `-FrameGen`,
+/// the F1 menu); a number fixes the frames shown a second instead, and `0` is no limit, as before. The fixed 28 of
+/// the launcher (2026-11-28) was measured where the title rendered 14 to 15 frames a second (Series X, 1080 lines,
+/// RTX 4060 Ti); where it renders 25 (Series S, RTX 4070 Laptop) it held the rendered frames to 14, below what the
+/// card made without generation.
+fn limit_follows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LEONIDA_FG_LIMIT_FPS") {
+        Ok(v) => v.trim().is_empty() || v.trim().eq_ignore_ascii_case("auto"),
+        Err(_) => true,
+    })
+}
+
+/// The followed limit's rules ([`Follow::next`]): the frames are held a little under their usual rate (their
+/// median interval over a window times `HEADROOM`), as the fixed limit was, so that most come at the same
+/// interval. While they all come at the limit the machine may be able to go faster, which the frames alone
+/// cannot tell: after `PROBE_AFTER` such windows in a row the limit is tried `PROBE` faster; if the frames then
+/// come later than it, it goes back to the rate they came at and is not tried faster for `BACKOFF` windows.
+/// Changes under `KEEP` are left out, so that the pacing does not move for noise.
+mod follow_rules {
+    pub(super) const HEADROOM: f64 = 1.06;
+    pub(super) const AT_LIMIT: f64 = 1.03;
+    /// The first faster try: 5 % shorter. Each try that held doubles the next one, up to `PROBE_MOST`, and it
+    /// comes one window later instead of `PROBE_AFTER`: a limit left low by a load's dip climbs back in seconds
+    /// (from 10 to 26 rendered frames a second in 8 windows) instead of more than a minute (RTX 5070, #3062).
+    pub(super) const PROBE_STEP: f64 = 0.05;
+    pub(super) const PROBE_MOST: f64 = 0.4;
+    /// Larger tries only while the limit is this much slower than the fastest rate the frames settled at
+    /// before (`Follow::best`): near it they stay at `PROBE_STEP`. Without this, in a steady scene each round of
+    /// tries overshot by up to 40 % and the limit swung between about 15 and 28 rendered frames a second every
+    /// ~20 s (RTX 4070 Laptop, 2026-12-02).
+    pub(super) const FAR_FROM_BEST: f64 = 1.15;
+    /// `best` leaves out windows that settle this near the fastest bound (menus and loading screens render at
+    /// the 60 fps clamp), and rises by `BEST_RISE` of the way to a slower settle each time, so that one fast
+    /// stretch does not keep the large tries on for the rest of the session (Kal0s-design's review of #3062).
+    pub(super) const BEST_FLOOR: f64 = 1.2;
+    pub(super) const BEST_RISE: f64 = 0.125;
+    pub(super) const PROBE_AFTER: u32 = 3;
+    pub(super) const BACKOFF: u32 = 10;
+    pub(super) const KEEP: f64 = 0.03;
+    /// Rendered frames no faster than 60 a second, no slower than 10.
+    pub(super) const FASTEST_US: u32 = 16_667;
+    pub(super) const SLOWEST_US: u32 = 100_000;
+    /// A window: this long, and at least `WINDOW_FRAMES` rendered frames.
+    pub(super) const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+    pub(super) const WINDOW_FRAMES: usize = 20;
+}
+
+/// The followed limit ([`limit_follows`]), in microseconds between rendered frames (0: none yet), and what
+/// its rules keep from one window to the next. Only the presenter changes it (under [`State`]'s lock).
+#[derive(Default)]
+struct Follow {
+    limit: u32,
+    /// Windows in a row whose frames came at the limit.
+    at_limit: u32,
+    /// Windows left before the limit is tried faster again.
+    hold: u32,
+    /// The last change tried the limit faster.
+    probed: bool,
+    /// Faster tries in a row that held: the next one is `PROBE_STEP` doubled that many times.
+    climb: u32,
+    /// The shortest interval the limit settled at so far (0: none yet).
+    best: u32,
+    /// Frames shown per rendered one when the limit was last given to Reflex.
+    sent_shown: u32,
+    last: Option<std::time::Instant>,
+    from: Option<std::time::Instant>,
+    gaps: Vec<u32>,
+}
+
+impl Follow {
+    /// A rendered frame presented at `now`: at the end of a window, the limit for the next one when it changes.
+    fn present(&mut self, now: std::time::Instant) -> Option<u32> {
+        use follow_rules::*;
+        if let Some(last) = self.last.replace(now) {
+            self.gaps.push(now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+        let from = *self.from.get_or_insert(now);
+        if now.duration_since(from) < WINDOW || self.gaps.len() < WINDOW_FRAMES {
+            return None;
+        }
+        self.from = Some(now);
+        let mut gaps = std::mem::take(&mut self.gaps);
+        gaps.sort_unstable();
+        let median = gaps[gaps.len() / 2];
+        let before = self.limit;
+        self.next(median);
+        (self.limit != before).then_some(self.limit)
+    }
+
+    /// The rules, for a window whose rendered frames came `median` microseconds apart.
+    fn next(&mut self, median: u32) {
+        use follow_rules::*;
+        let clamp = |us: f64| (us.round() as u32).clamp(FASTEST_US, SLOWEST_US);
+        let settle = clamp(f64::from(median) * HEADROOM);
+        let far = self.best != 0 && f64::from(self.limit) > f64::from(self.best) * FAR_FROM_BEST;
+        let mut new = self.limit;
+        if self.limit == 0 {
+            new = settle;
+            (self.at_limit, self.probed) = (0, false);
+        } else if f64::from(median) <= f64::from(self.limit) * AT_LIMIT {
+            // The frames kept up with the limit (a faster try that held stays, and the next one is larger and
+            // sooner).
+            let held = self.probed;
+            if held && far {
+                self.climb += 1;
+            } else if !far {
+                self.climb = 0;
+            }
+            self.probed = false;
+            self.at_limit += 1;
+            self.hold = self.hold.saturating_sub(1);
+            let after = if held && far { 1 } else { PROBE_AFTER };
+            if self.at_limit >= after && self.hold == 0 {
+                let step = (PROBE_STEP * f64::from(1u32 << self.climb.min(8))).min(PROBE_MOST);
+                new = clamp(f64::from(self.limit) * (1.0 - step));
+                (self.at_limit, self.probed) = (0, true);
+            }
+        } else {
+            // Slower than the limit: back to the rate they came at; a faster try that failed waits.
+            if self.probed {
+                self.hold = BACKOFF;
+            }
+            new = settle;
+            (self.at_limit, self.probed, self.climb) = (0, false, 0);
+        }
+        if new == settle && f64::from(settle) > f64::from(FASTEST_US) * BEST_FLOOR {
+            if self.best == 0 || settle < self.best {
+                self.best = settle;
+            } else {
+                self.best += ((f64::from(settle - self.best)) * BEST_RISE).round() as u32;
+            }
+        }
+        let moved = (f64::from(new) - f64::from(self.limit)).abs();
+        if self.limit == 0 || moved > f64::from(self.limit) * KEEP {
+            self.limit = new;
+        }
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::{follow_rules::*, Follow};
+
+    #[test]
+    fn the_first_window_holds_frames_a_little_under_their_rate() {
+        let mut f = Follow::default();
+        f.next(40_000);
+        assert_eq!(f.limit, 42_400);
+    }
+
+    #[test]
+    fn frames_at_the_limit_try_faster_and_keep_it_when_they_keep_up() {
+        let mut f = Follow::default();
+        f.next(40_000);
+        for _ in 0..PROBE_AFTER - 1 {
+            f.next(42_400);
+            assert_eq!(f.limit, 42_400);
+        }
+        f.next(42_400);
+        assert_eq!(f.limit, 40_280);
+        // It held, near the best rate the frames settled at: the next try is again 5 %, after PROBE_AFTER windows.
+        for _ in 0..PROBE_AFTER - 1 {
+            f.next(40_280);
+            assert_eq!(f.limit, 40_280);
+        }
+        f.next(40_280);
+        assert_eq!(f.limit, 38_266);
+    }
+
+    #[test]
+    fn menu_windows_near_the_clamp_do_not_set_the_best_and_it_rises_back() {
+        let mut f = Follow::default();
+        // Menus at about 58 fps: settles near the clamp are left out of `best`.
+        f.next(17_000);
+        assert_eq!(f.best, 0);
+        // The world at 38 ms: the first settle there sets it.
+        f.next(38_000);
+        assert_eq!(f.best, 40_280);
+        // A heavier stretch later: `best` rises an eighth of the way each settle, not at once.
+        let mut g = Follow { limit: 40_280, best: 30_000, ..Follow::default() };
+        g.next(50_000);
+        assert_eq!(g.limit, 53_000);
+        assert_eq!(g.best, 30_000 + 2_875);
+    }
+
+    #[test]
+    fn a_limit_left_low_by_a_load_climbs_back_in_a_few_windows() {
+        // A load's dip left the limit at the slowest; the frames had settled at 40 ms before it, and the machine
+        // now renders 38 ms apart.
+        let mut f = Follow { limit: SLOWEST_US, best: 40_000, ..Follow::default() };
+        let mut windows = 0;
+        while f.limit > 45_000 && windows < 40 {
+            // Frames come at the limit while it is slower than the machine, else at 38 ms.
+            let median = f.limit.max(38_000);
+            f.next(median);
+            windows += 1;
+        }
+        assert!(windows <= 10, "{windows} windows to climb back");
+        // Back near the best rate: no more large tries, the limit stays a little under the machine's rate.
+        f.next(38_000);
+        f.next(38_000);
+        assert_eq!(f.limit, 41_040);
+        assert!(!f.probed);
+    }
+
+    #[test]
+    fn a_faster_try_that_fails_goes_back_and_waits() {
+        let mut f = Follow::default();
+        f.next(40_000);
+        for _ in 0..PROBE_AFTER {
+            f.next(42_400);
+        }
+        assert_eq!(f.limit, 40_280);
+        // The machine cannot: frames come 42 ms apart, later than the tried limit.
+        f.next(42_000);
+        assert_eq!(f.limit, 44_520);
+        assert_eq!(f.hold, BACKOFF);
+        for _ in 0..BACKOFF - 1 {
+            f.next(44_520);
+            assert_eq!(f.limit, 44_520);
+        }
+    }
+
+    #[test]
+    fn small_moves_are_left_out_and_the_bounds_hold() {
+        let mut f = Follow::default();
+        f.next(40_000);
+        f.next(43_000);
+        assert_eq!(f.limit, 42_400, "within 3 % of the limit: frames at it, kept");
+        let mut fast = Follow::default();
+        fast.next(5_000);
+        assert_eq!(fast.limit, FASTEST_US);
+        let mut slow = Follow::default();
+        slow.next(500_000);
+        assert_eq!(slow.limit, SLOWEST_US);
+    }
+
+    #[test]
+    fn a_window_needs_its_time_and_its_frames() {
+        let mut f = Follow::default();
+        let t0 = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(f.present(t0), None);
+        // 19 frames over 2.5 s: not yet (too few frames).
+        for i in 1..20 {
+            assert_eq!(f.present(t0 + ms(i * 130)), None);
+        }
+        // The 20th gap closes the window: 130 ms apart, held at 137.8 ms.
+        assert_eq!(f.present(t0 + ms(20 * 130)), Some(100_000), "slower than 10 a second: the bound");
+    }
+}
+
 /// `LEONIDA_FG_REFLEX=0`: Reflex left off and its sleep not taken (to tell its cost from the rest).
 fn reflex_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -135,6 +397,10 @@ struct State {
     /// The most frames this card generates per rendered one, as DLSS-G says; 0: not asked yet.
     most: u32,
     told: u32,
+    /// The followed frame limit (`LEONIDA_FG_LIMIT_FPS=auto`).
+    follow: Follow,
+    /// Whether a mapped present has already resolved live host copies for both depth and motion vectors.
+    had_inputs: bool,
 }
 
 static STATE: OnceLock<Option<Fg>> = OnceLock::new();
@@ -647,7 +913,10 @@ fn init(device: &ID3D12Device) -> anyhow::Result<Fg> {
     if markers_on() {
         tracing::info!("frame generation: Reflex sleeps where the title begins a frame and marks its own events (LEONIDA_FG_MARKERS=0: at our present)");
     }
-    Ok(Fg { sl: s, state: Mutex::new(State { set: None, most: 0, told: 0 }) })
+    if limit_follows() && reflex_on() {
+        tracing::info!("frame generation: the frame limit follows the rate frames are rendered at (LEONIDA_FG_LIMIT_FPS unset or auto; a number fixes it)");
+    }
+    Ok(Fg { sl: s, state: Mutex::new(State { set: None, most: 0, told: 0, follow: Follow::default(), had_inputs: false }) })
 }
 
 trait WideZ {
@@ -721,6 +990,7 @@ pub(crate) fn native_swap_chain(proxy: &windows::Win32::Graphics::Dxgi::IDXGISwa
 
 /// What the last DLSS upscale read: the frame's numbers and its depth and motion vectors (title
 /// resources, whose host copies and states are looked up at the present).
+#[derive(Clone, Copy)]
 struct Latest {
     depth: usize,
     motion: usize,
@@ -961,6 +1231,36 @@ fn constants(l: &Latest) -> sl::Constants {
     }
 }
 
+/// Resolves `latest`'s depth and motion-vector handles through `look`; returns `None` unless
+/// both handles resolve to live host copies.
+fn resolve_latest<T>(latest: Option<Latest>, mut look: impl FnMut(usize) -> Option<T>) -> Option<(Latest, T, T)> {
+    let l = latest?;
+    Some((l, look(l.depth)?, look(l.motion)?))
+}
+
+/// Whether DLSS-G's options should be refreshed on this present: on the first present, every 8th
+/// present (for F1 menu or A/B changes), or immediately when the first present resolves both
+/// depth and motion-vector host copies.
+fn should_poll_options(set: Option<u32>, count: u32, has_inputs: bool, had_inputs: bool) -> bool {
+    set.is_none() || count.is_multiple_of(8) || (has_inputs && !had_inputs)
+}
+
+/// Effective frames to ask DLSS-G to generate (`0`: `DLSSGMode::eOff`). Stays `0` until the first
+/// mapped present resolves live host copies for both depth and motion vectors, so Streamline does
+/// not warn `missing common constants` on menu/loading presents or fallback passes without host
+/// copies, and `Follow` does not pace menus. On an unmapped marker present (`mapped == false`),
+/// enabling is deferred (keeping `current` if already on, or `0` if off), while disabling
+/// (`asked == 0`) still applies immediately.
+fn effective_frames(asked: u32, most: u32, has_inputs: bool, mapped: bool, current: Option<u32>) -> u32 {
+    if asked == 0 {
+        return 0;
+    }
+    if !mapped {
+        return current.unwrap_or(0);
+    }
+    if has_inputs { asked.min(most) } else { 0 }
+}
+
 /// Right before the proxy's `Present` of the title's present number `frame`: generation on
 /// (once), and for a frame the upscale ran in, its constants and its depth and motion vectors
 /// (valid until this present: the next frame's lists come after it on the queue), with the copy
@@ -972,9 +1272,44 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     gbuffer_at_present();
     let mut s = fg.state.lock().unwrap_or_else(|e| e.into_inner());
     let count = FRAME.load(Ordering::Relaxed);
-    // The amount, at the first present and whenever the menu changed it (looked at twice a second
-    // or so): no restart, the proxy swap chain stays.
-    if s.set.is_none() || count.is_multiple_of(8) {
+    // With `LEONIDA_FG_MARKERS=1`: the Reflex frame the title's present took, whose simulation
+    // and submission markers were sent on the title's threads. Resolve before polling options so
+    // an unmapped present never arms DLSS-G or `Follow`, while still allowing disable and pacing
+    // cleanup below.
+    let marking = markers_on();
+    THREADS[T_HOST].store(crate::host::thread_id(), Ordering::Relaxed);
+    let index = if marking { reflex_index(frame) } else { Some(count) };
+    let mapped = index.is_some();
+    let latest = *LATEST.lock().unwrap_or_else(|e| e.into_inner());
+    // Said once: nothing has come from an upscale or G-buffer pass yet.
+    if mapped && latest.is_none() && count == 600 {
+        tracing::warn!(
+            "frame generation: neither an upscale nor a G-buffer pass has handed over depth and motion vectors in 600 presents, and no frame is generated until one does (menus and loading screens have neither)"
+        );
+    }
+    // Only a title resource that is still one, and only its copy as it is: the handles
+    // are a frame old at a present with no new upscale, and the title may have let the
+    // resource go since (with ray tracing on it makes and frees buffers all the time);
+    // `host_copy` would make a copy of whatever lies there now.
+    let found = if mapped {
+        resolve_latest(latest, |title| {
+            let this = title as crate::object::This;
+            if this.is_null() || !crate::resource::is_resource(this) {
+                return None;
+            }
+            let copy = crate::resource::made_copy(this)?;
+            let state = crate::host::legal_state(&copy.texture, copy.state.load(Ordering::Relaxed));
+            Some((copy, state))
+        })
+    } else {
+        None
+    };
+    let has_inputs = s.had_inputs || found.is_some();
+    // The amount, at the first present, when the first mapped present resolves both host copies,
+    // and whenever the menu changed it (looked at twice a second or so): no restart, the proxy
+    // swap chain stays.
+    if should_poll_options(s.set, count, has_inputs, s.had_inputs) {
+        s.had_inputs |= has_inputs;
         let asked = wanted_now();
         // No more than the card and driver generate (DLSS 4.5 gives up to 5 here: 6x).
         // Asked once here (each question restarts Streamline's count of presented frames).
@@ -984,9 +1319,9 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                 _ => 1,
             };
         }
-        let want = asked.min(s.most);
+        let want = effective_frames(asked, s.most, has_inputs, mapped, s.set);
         if s.set != Some(want) {
-            if want != asked {
+            if mapped && has_inputs && want != asked {
                 tracing::warn!(asked = asked + 1, given = want + 1, "frame generation: more than this card generates; its most is used");
             }
             let options = sl::DLSSGOptions {
@@ -996,32 +1331,71 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                 ..Default::default()
             };
             let r = fg.sl.dlssg_set_options(&VIEWPORT, &options);
-            tracing::info!(result = %r, frames = want + 1, "frame generation: amount set (1 = off)");
+            if want == 0 && asked > 0 {
+                tracing::info!(
+                    result = %r,
+                    asked = asked + 1,
+                    "frame generation: waiting for the first upscale or G-buffer pass before turning on"
+                );
+            } else {
+                tracing::info!(result = %r, frames = want + 1, "frame generation: amount set (1 = off)");
+            }
             s.set = Some(want);
             if want == 0 {
                 SHOWN.store(1, Ordering::Relaxed);
+                let _ = hudless_at_present(false, None);
             }
         }
     }
+    // The followed limit: Reflex counts the frames shown, the rendered ones and the made ones.
+    if limit_follows() && reflex_on() {
+        let generating = s.set.unwrap_or(0);
+        // The frames shown per rendered one as Streamline last said (1 while it does not generate, as with the
+        // window unfocused), not as asked: a limit halved for frames that are not made would halve the rate.
+        let shown = SHOWN.load(Ordering::Relaxed).max(1);
+        let moved = if generating == 0 {
+            // Turned off (the F1 menu): the last followed limit is taken off Reflex, once.
+            if s.follow.limit != 0 {
+                let off = sl::ReflexOptions { mode: sl::ReflexMode::eLowLatency, frameLimitUs: 0, ..Default::default() };
+                let r = fg.sl.reflex_set_options(&off);
+                tracing::info!(result = %r, "frame generation: off, the followed frame limit is taken off Reflex");
+            }
+            s.follow = Follow::default();
+            None
+        } else if mapped {
+            s.follow.present(std::time::Instant::now())
+        } else {
+            None
+        };
+        // Given again when the frames shown per rendered one changed since (focus back, say).
+        let again = (mapped && moved.is_none() && s.follow.limit != 0 && s.follow.sent_shown != shown).then_some(s.follow.limit);
+        if let Some(rendered_us) = moved.or(again) {
+            s.follow.sent_shown = shown;
+            let reflex = sl::ReflexOptions {
+                mode: sl::ReflexMode::eLowLatency,
+                frameLimitUs: rendered_us / shown,
+                ..Default::default()
+            };
+            let r = fg.sl.reflex_set_options(&reflex);
+            tracing::info!(
+                result = %r,
+                rendered_fps = format_args!("{:.1}", 1_000_000.0 / f64::from(rendered_us)),
+                shown_fps = format_args!("{:.1}", 1_000_000.0 * f64::from(shown) / f64::from(rendered_us)),
+                "frame generation: the frame limit follows the rendered rate (LEONIDA_FG_LIMIT_FPS=auto)"
+            );
+        }
+    }
+    let Some(index) = index else {
+        add(N::Unmapped, 1);
+        TAGGED.swap(false, Ordering::Relaxed);
+        LAST_FRESH.store(false, Ordering::Relaxed);
+        return;
+    };
     // The picture without the interface: looked for in the draws from now on while frames are
     // generated, and the copy that belongs to this present.
     let hudless = hudless_at_present(s.set.is_some_and(|want| want > 0), presented);
-    // With `LEONIDA_FG_MARKERS=1`: the Reflex frame the title's present took, whose simulation
-    // and submission markers were sent on the title's threads; its token is made and read under
-    // the token lock from here to its PresentStart. Before: the present count, and every marker here.
-    let marking = markers_on();
-    THREADS[T_HOST].store(crate::host::thread_id(), Ordering::Relaxed);
-    let index = if marking {
-        match reflex_index(frame) {
-            Some(index) => index,
-            None => {
-                add(N::Unmapped, 1);
-                return;
-            }
-        }
-    } else {
-        count
-    };
+    // With `LEONIDA_FG_MARKERS=1`: its token is made and read under the token lock from here to
+    // its PresentStart. Before: the present count, and every marker here.
     let _held = marking.then(mark);
     let Ok(token) = fg.sl.new_frame_token(Some(index)) else { return };
     let owed: &[sl::PCLMarker] = if marking {
@@ -1041,29 +1415,6 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     // upscale since the last one too (DLSS-G drops a frame that has none).
     let fresh = TAGGED.swap(false, Ordering::Relaxed);
     {
-        let latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
-        // Said once: generation is on and nothing has come from an upscale yet.
-        if latest.is_none() && count == 600 {
-            tracing::warn!(
-                "frame generation: neither an upscale nor a G-buffer pass has handed over depth and motion vectors in 600 presents, and no frame is generated until one does (menus and loading screens have neither)"
-            );
-        }
-        let found = latest.as_ref().and_then(|l| {
-            // Only a title resource that is still one, and only its copy as it is: the handles
-            // are a frame old at a present with no new upscale, and the title may have let the
-            // resource go since (with ray tracing on it makes and frees buffers all the time);
-            // `host_copy` would make a copy of whatever lies there now.
-            let look = |title: usize| {
-                let this = title as crate::object::This;
-                if this.is_null() || !crate::resource::is_resource(this) {
-                    return None;
-                }
-                let copy = crate::resource::made_copy(this)?;
-                let state = crate::host::legal_state(&copy.texture, copy.state.load(Ordering::Relaxed));
-                Some((copy, state))
-            };
-            Some((l, look(l.depth)?, look(l.motion)?))
-        });
         // A present with nothing new from its frame (a menu, the map, a loading screen: no G-buffer pass or
         // upscale since the last present) carries the last frame's depth and motion vectors, which do not
         // join it to the picture before; nor do they the first fresh present after such ones, nor a pass
@@ -1074,7 +1425,7 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
         let swapped = GBUFFER_RESET.swap(false, Ordering::Relaxed);
         let stale = reset_stale_on() && (!fresh || !was_fresh || swapped);
         if let Some((l, (depth, depth_state), (motion, motion_state))) = found {
-            let mut c = constants(l);
+            let mut c = constants(&l);
             if stale {
                 c.reset = sl::Boolean::eTrue;
                 let n = STALE_RESETS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1826,5 +2177,96 @@ pub(crate) fn inputs_for_present() -> Option<Inputs> {
         motion: look(l.motion)?,
         fresh,
     })
+}
+
+#[cfg(test)]
+mod defer_enable_tests {
+    use super::{Latest, effective_frames, resolve_latest, should_poll_options};
+
+    fn sample_latest(depth: usize, motion: usize) -> Latest {
+        Latest {
+            depth,
+            motion,
+            render: [1280, 720],
+            jitter: [0.0; 2],
+            mv_pixels: [1.0; 2],
+            near: 10000.0,
+            far: 0.15,
+            reset: false,
+        }
+    }
+
+    #[test]
+    fn stays_off_until_first_inputs_then_clamps_to_card_max() {
+        assert_eq!(effective_frames(1, 5, false, true, None), 0);
+        assert_eq!(effective_frames(3, 1, false, true, Some(0)), 0);
+        assert_eq!(effective_frames(0, 5, false, true, Some(0)), 0);
+        assert_eq!(effective_frames(1, 5, true, true, Some(0)), 1);
+        assert_eq!(effective_frames(5, 2, true, true, Some(0)), 2);
+        assert_eq!(effective_frames(0, 5, true, true, Some(2)), 0);
+    }
+
+    #[test]
+    fn unmapped_present_blocks_enable_but_allows_disable() {
+        // Before arming: an unmapped present stays off even when asked > 0.
+        assert_eq!(effective_frames(1, 5, false, false, None), 0);
+        assert_eq!(effective_frames(2, 5, false, false, Some(0)), 0);
+        // After arming and turning off: re-enabling waits for a mapped present.
+        assert_eq!(effective_frames(1, 5, true, false, Some(0)), 0);
+        // While already generating: transient unmapped presents keep the current mode (no churn),
+        // but an explicit off request (asked == 0) disables immediately.
+        assert_eq!(effective_frames(1, 5, true, false, Some(1)), 1);
+        assert_eq!(effective_frames(2, 5, true, false, Some(1)), 1);
+        assert_eq!(effective_frames(0, 5, true, false, Some(1)), 0);
+    }
+
+    #[test]
+    fn polls_on_first_present_on_first_inputs_and_every_eighth_present() {
+        // First present always initializes DLSS-G options.
+        assert!(should_poll_options(None, 1, false, false));
+        // Waiting in menus: only periodic 8-frame polls.
+        assert!(!should_poll_options(Some(0), 5, false, false));
+        assert!(should_poll_options(Some(0), 8, false, false));
+        // First world present on a non-multiple-of-8 frame enables immediately.
+        assert!(should_poll_options(Some(0), 3327, true, false));
+        // Once inputs have arrived, no extra per-frame polling even if user turned FG off.
+        assert!(!should_poll_options(Some(0), 3329, true, true));
+        assert!(!should_poll_options(Some(1), 3329, true, true));
+        assert!(should_poll_options(Some(0), 3336, true, true));
+    }
+
+    #[test]
+    fn nonzero_handles_without_host_copies_do_not_arm_frame_generation() {
+        let mut had_inputs = false;
+        let first = Some(sample_latest(0x1000, 0x2000));
+
+        // Stretch fallback passes nonzero handles, but neither has a host copy yet.
+        let found = resolve_latest(first, |_| Option::<u32>::None);
+        let has_inputs = had_inputs || found.is_some();
+        assert!(!has_inputs);
+        assert_eq!(effective_frames(1, 5, has_inputs, true, Some(0)), 0);
+        assert!(!should_poll_options(Some(0), 17, has_inputs, had_inputs));
+        assert!(!had_inputs);
+
+        // Only depth has a host copy; motion is still missing -> still stays off.
+        let found = resolve_latest(first, |h| (h == 0x1000).then_some(1u32));
+        let has_inputs = had_inputs || found.is_some();
+        assert!(!has_inputs);
+        assert_eq!(effective_frames(1, 5, has_inputs, true, Some(0)), 0);
+
+        // Both host copies resolve -> arms immediately on a non-multiple-of-8 present.
+        let found = resolve_latest(first, |h| Some(h as u32));
+        let has_inputs = had_inputs || found.is_some();
+        assert!(has_inputs);
+        assert!(should_poll_options(Some(0), 19, has_inputs, had_inputs));
+        had_inputs |= has_inputs;
+        assert_eq!(effective_frames(1, 5, has_inputs, true, Some(0)), 1);
+
+        // Later transient lookup miss does not disarm or churn options.
+        let found = resolve_latest(first, |_| Option::<u32>::None);
+        let has_inputs = had_inputs || found.is_some();
+        assert!(has_inputs);
+        assert_eq!(effective_frames(1, 5, has_inputs, true, Some(1)), 1);
+    }
 }
 

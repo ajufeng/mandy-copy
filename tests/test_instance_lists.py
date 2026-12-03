@@ -462,11 +462,12 @@ class ManyInstancesTests(unittest.TestCase):
                         for _ in range(n))
 
         def best(fn):
+            # Compare CPU work so a scheduling pause cannot skew the speed ratio.
             times = []
             for _ in range(3):
-                t0 = time.perf_counter()
+                t0 = time.process_time()
                 fn()
-                times.append(time.perf_counter() - t0)
+                times.append(time.process_time() - t0)
             return min(times)
 
         fast = best(lambda: self._grass(data, n))
