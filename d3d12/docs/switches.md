@@ -687,6 +687,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_NO_WATCHDOG` | see the code |  |  |  | `leonida-loader/hooks.rs` +2 | LOCAL (leonida-perf, via our wt5): LEONIDA_RENDER_SCALE / LEONIDA_OWN_UPSCALER / LEONIDA_NO_WATCHDOG title patches. |
 | `LEONIDA_OUTPUT_1440` | see the code |  |  |  | `leonida-loader/hooks.rs` |  |
 | `LEONIDA_PATCH_CLZERO` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_CLZERO=0` emulates each time, as before. |
+| `LEONIDA_PATCH_SSE4A` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_SSE4A=0` emulates each time, as before. |
 | `LEONIDA_PATCH_WAITS` | see the code |  |  |  | `leonida-loader/console_insn.rs` | `LEONIDA_PATCH_WAITS=0` emulates each time, as before. |
 | `LEONIDA_PROFILE_ONLY` | see the code |  |  | yes | `leonida-loader/profile.rs` | `LEONIDA_PROFILE_ONLY=&lt;name&gt;[,&lt;name&gt;..]` samples only the threads whose name or start (`module+rva`) holds one of them, which makes the rounds short. |
 | `LEONIDA_SIM_MAX_STEP_MS` | see the code |  |  |  | `leonida-loader/hooks.rs` +1 | The ceiling `LEONIDA_SIM_MAX_STEP_MS` asks for: `Some(None)` for the title's own, `None` if not one of them. |

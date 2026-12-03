@@ -157,6 +157,268 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     }
 }
 
+/// Whether SSE4a `extrq` and `insertq` immediate forms (length >= 5 bytes) are replaced in the
+/// title's code the first time they fault by a jump to an equivalent SSE2/SSE4.1 stub
+/// ([`sse4a_stub`]). On CPUs without AMD SSE4a, hot immediate `extrq`/`insertq` sites otherwise
+/// take a `#UD` kernel/VEH round-trip on every execution and contend on Windows's VEH lock with
+/// `watch`'s page-guard handler. On by default; `LEONIDA_PATCH_SSE4A=0` emulates each time, as
+/// before.
+fn patches_sse4a() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_PATCH_SSE4A").is_none_or(|v| v != "0"))
+}
+
+/// Room for [`sse4a_stub`] trampolines near patched code: `(base, used)`.
+static SSE4A_STUBS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// Allocates space for an SSE4a trampoline reachable by `jmp rel32` from `at` (and back),
+/// builds its machine code with `build(stub_addr)`, writes it into executable memory, and
+/// returns the 5-byte `jmp rel32`.
+fn alloc_sse4a_stub(at: usize, build: impl FnOnce(usize) -> Option<Vec<u8>>) -> Option<[u8; 5]> {
+    let mut stubs = SSE4A_STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = stubs.iter().position(|&(place, used)| {
+        let stub = place + used;
+        used + 128 <= STUBS_LEN
+            && jump(at, stub).is_some()
+            && jump(stub, at + 16).is_some()
+            && jump(stub + 128, at + 16).is_some()
+    });
+    let idx = match slot {
+        Some(i) => i,
+        None => {
+            let place = near(at)?;
+            stubs.push((place, 0));
+            stubs.len() - 1
+        }
+    };
+    let (place, used) = &mut stubs[idx];
+    let stub = *place + *used;
+    let jmp = jump(at, stub)?;
+    let body = build(stub)?;
+    let advance = body.len().next_multiple_of(16);
+    if *used + advance > STUBS_LEN {
+        return None;
+    }
+    // SAFETY: inside freshly allocated RWX stub memory that nothing executes yet.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+        windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            stub as *const _,
+            body.len(),
+        );
+    }
+    *used += advance;
+    Some(jmp)
+}
+
+/// True when `at` already begins with a 5-byte `jmp rel32` targeting an active trampoline slab in
+/// [`SSE4A_STUBS`] (for example, when another thread concurrently patched the same faulting site).
+fn patched_jump_to_sse4a_stub(at: usize) -> bool {
+    if !readable(at, 5) {
+        return false;
+    }
+    let mut bytes = [0u8; 5];
+    // SAFETY: `readable(at, 5)` succeeded above; copied into a local stack array.
+    unsafe { std::ptr::copy_nonoverlapping(at as *const u8, bytes.as_mut_ptr(), 5) };
+    if bytes[0] != 0xe9 {
+        return false;
+    }
+    let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]) as i64;
+    let Some(target) = (at as i64)
+        .checked_add(5)
+        .and_then(|next| next.checked_add(rel))
+        .and_then(|t| usize::try_from(t).ok())
+    else {
+        return false;
+    };
+    let stubs = SSE4A_STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    stubs.iter().any(|&(place, used)| target >= place && target < place + used)
+}
+
+fn emit_movq_xmm_xmm(code: &mut Vec<u8>, dst: u8, src: u8) {
+    let (d, s) = (dst & 15, src & 15);
+    let rex = 0x40 | (u8::from(d >= 8) << 2) | u8::from(s >= 8);
+    code.push(0xF3);
+    if rex != 0x40 {
+        code.push(rex);
+    }
+    code.extend([0x0F, 0x7E, 0xC0 | ((d & 7) << 3) | (s & 7)]);
+}
+
+fn emit_movd_eax_xmm(code: &mut Vec<u8>, src: u8) {
+    let s = src & 15;
+    code.push(0x66);
+    if s >= 8 {
+        code.push(0x44); // REX.R
+    }
+    code.extend([0x0F, 0x7E, 0xC0 | ((s & 7) << 3)]);
+}
+
+fn emit_movq_gpr_xmm(code: &mut Vec<u8>, gpr: u8, src: u8) {
+    let (g, s) = (gpr & 15, src & 15);
+    let rex = 0x48 | (u8::from(s >= 8) << 2) | u8::from(g >= 8);
+    code.extend([0x66, rex, 0x0F, 0x7E, 0xC0 | ((s & 7) << 3) | (g & 7)]);
+}
+
+fn emit_movq_xmm_gpr(code: &mut Vec<u8>, dst: u8, gpr: u8) {
+    let (d, g) = (dst & 15, gpr & 15);
+    let rex = 0x48 | (u8::from(d >= 8) << 2) | u8::from(g >= 8);
+    code.extend([0x66, rex, 0x0F, 0x6E, 0xC0 | ((d & 7) << 3) | (g & 7)]);
+}
+
+fn emit_psllq_imm(code: &mut Vec<u8>, dst: u8, imm: u8) {
+    let d = dst & 15;
+    code.push(0x66);
+    if d >= 8 {
+        code.push(0x41); // REX.B
+    }
+    code.extend([0x0F, 0x73, 0xF0 | (d & 7), imm]);
+}
+
+fn emit_psrlq_imm(code: &mut Vec<u8>, dst: u8, imm: u8) {
+    let d = dst & 15;
+    code.push(0x66);
+    if d >= 8 {
+        code.push(0x41); // REX.B
+    }
+    code.extend([0x0F, 0x73, 0xD0 | (d & 7), imm]);
+}
+
+/// Machine-code trampoline at `stub` equivalent to an immediate-form SSE4a `extrq` or `insertq`
+/// of `insn_len` bytes at `at`, preserving every other register (and EFLAGS) and zeroing the
+/// destination XMM's upper 64 bits just like Zen 2 / [`decode`].
+fn sse4a_stub(at: usize, insn_len: usize, stub: usize, what: ConsoleOnly) -> Option<Vec<u8>> {
+    let mut code = Vec::with_capacity(64);
+    match what {
+        ConsoleOnly::Extrq { dst, src: None, len, idx } => {
+            let flen = match len & 63 {
+                0 => 64u32,
+                n => u32::from(n),
+            };
+            let fidx = u32::from(idx & 63);
+            if fidx + flen <= 64 {
+                let left = (64 - flen - fidx) as u8;
+                let right = (64 - flen) as u8;
+                if left > 0 {
+                    emit_psllq_imm(&mut code, dst, left);
+                }
+                if right > 0 {
+                    emit_psrlq_imm(&mut code, dst, right);
+                }
+            } else if fidx > 0 {
+                // Field runs past bit 63: right-shift alone produces exact `decode::extrq`.
+                emit_psrlq_imm(&mut code, dst, fidx as u8);
+            }
+            // Zero upper 64 bits of `xmm[dst]` without touching GPRs, stack, or EFLAGS.
+            emit_movq_xmm_xmm(&mut code, dst, dst);
+        }
+        ConsoleOnly::Insertq { dst, src, reg: false, len, idx } => {
+            let flen = match len & 63 {
+                0 => 64u32,
+                n => u32::from(n),
+            };
+            let fidx = u32::from(idx & 63);
+            let d = dst & 15;
+            if flen == 64 && fidx == 0 {
+                emit_movq_xmm_xmm(&mut code, dst, src);
+            } else if flen == 16 && fidx.is_multiple_of(16) {
+                // Flag-free SSE2 path for 16-bit word-aligned insertions.
+                code.push(0x50); // push rax
+                emit_movd_eax_xmm(&mut code, src);
+                code.push(0x66);
+                if d >= 8 {
+                    code.push(0x44); // REX.R
+                }
+                code.extend([0x0F, 0xC4, 0xC0 | ((d & 7) << 3), (fidx / 16) as u8]); // pinsrw dst, eax, imm
+                emit_movq_xmm_xmm(&mut code, dst, dst);
+                code.push(0x58); // pop rax
+            } else if flen == 32 && fidx.is_multiple_of(32) && std::is_x86_feature_detected!("sse4.1") {
+                code.push(0x50); // push rax
+                emit_movd_eax_xmm(&mut code, src);
+                code.push(0x66);
+                if d >= 8 {
+                    code.push(0x44); // REX.R
+                }
+                code.extend([0x0F, 0x3A, 0x22, 0xC0 | ((d & 7) << 3), (fidx / 32) as u8]); // pinsrd dst, eax, imm
+                emit_movq_xmm_xmm(&mut code, dst, dst);
+                code.push(0x58); // pop rax
+            } else if flen == 8 && fidx.is_multiple_of(8) && std::is_x86_feature_detected!("sse4.1") {
+                code.push(0x50); // push rax
+                emit_movd_eax_xmm(&mut code, src);
+                code.push(0x66);
+                if d >= 8 {
+                    code.push(0x44); // REX.R
+                }
+                code.extend([0x0F, 0x3A, 0x20, 0xC0 | ((d & 7) << 3), (fidx / 8) as u8]); // pinsrb dst, eax, imm
+                emit_movq_xmm_xmm(&mut code, dst, dst);
+                code.push(0x58); // pop rax
+            } else {
+                // General bit-field insert matching `decode::insertq` for any `(flen, fidx)`.
+                let ones = if flen >= 64 { u64::MAX } else { (1u64 << flen) - 1 };
+                let mask = ones.checked_shl(fidx).unwrap_or(0);
+                code.extend([0x9C, 0x50, 0x51, 0x52]); // pushfq; push rax; push rcx; push rdx
+                emit_movq_gpr_xmm(&mut code, 0, dst); // movq rax, xmm(dst)
+                emit_movq_gpr_xmm(&mut code, 1, src); // movq rcx, xmm(src)
+                code.extend([0x48, 0xBA]); // movabs rdx, !mask
+                code.extend((!mask).to_le_bytes());
+                code.extend([0x48, 0x21, 0xD0]); // and rax, rdx
+                code.extend([0x48, 0xBA]); // movabs rdx, ones
+                code.extend(ones.to_le_bytes());
+                code.extend([0x48, 0x21, 0xD1]); // and rcx, rdx
+                if fidx > 0 {
+                    code.extend([0x48, 0xC1, 0xE1, fidx as u8]); // shl rcx, fidx
+                }
+                code.extend([0x48, 0x09, 0xC8]); // or rax, rcx
+                emit_movq_xmm_gpr(&mut code, dst, 0); // movq xmm(dst), rax (zeroes high 64 bits)
+                code.extend([0x5A, 0x59, 0x58, 0x9D]); // pop rdx; pop rcx; pop rax; popfq
+            }
+        }
+        _ => return None,
+    }
+    let end = stub + code.len();
+    code.extend(jump(end, at + insn_len)?);
+    Some(code)
+}
+
+enum PatchOutcome {
+    /// This call atomically installed the trampoline jump.
+    Patched,
+    /// Another thread already patched this site to a trampoline jump; re-execute at `rip`.
+    AlreadyPatched,
+    /// Not patchable (unsupported alignment/length or out of stub reach); emulate normally.
+    Skipped,
+}
+
+/// Replaces an immediate-form SSE4a `extrq`/`insertq` at `at` (`code.len() >= 5`) with an atomic
+/// `jmp rel32` (+ trailing NOPs) to [`sse4a_stub`].
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped, and `code` is a local snapshot of `what`.
+unsafe fn patch_sse4a(at: usize, code: &[u8], what: ConsoleOnly) -> PatchOutcome {
+    let insn_len = code.len();
+    if !(5..=16).contains(&insn_len) || (at & 15) + insn_len > 16 {
+        return PatchOutcome::Skipped;
+    }
+    // Skip stub allocation if a concurrent thread already patched this site to a stub jump.
+    if patched_jump_to_sse4a_stub(at) {
+        return PatchOutcome::AlreadyPatched;
+    }
+    let Some(jmp) = alloc_sse4a_stub(at, |stub| sse4a_stub(at, insn_len, stub, what)) else {
+        return PatchOutcome::Skipped;
+    };
+    let mut replacement = [0x90u8; 16];
+    replacement[..5].copy_from_slice(&jmp);
+    // SAFETY: `stub` is live above; atomically replaces the single instruction with `jmp + nops`.
+    if unsafe { patch_slice(at, code, &replacement[..insn_len]) } {
+        PatchOutcome::Patched
+    } else if patched_jump_to_sse4a_stub(at) {
+        PatchOutcome::AlreadyPatched
+    } else {
+        PatchOutcome::Skipped
+    }
+}
+
 /// The aligned 16 bytes `word` around address `at` with the bytes at `at` replaced; `None`
 /// where they do not all lie in those 16. (16 and not 8: the title's busiest one lies over the
 /// end of its 8 and took 28,000 exceptions a second, run cpu-6.)
@@ -181,16 +443,27 @@ static PATCHING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// # Safety
 /// `at` is in code that stays mapped, and `patch` does for it what `was` does.
 unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool {
+    // SAFETY: delegated directly to `patch_slice` with equal-length slices.
+    unsafe { patch_slice(at, &was, &patch) }
+}
+
+/// Variable-length variant of [`patch`], atomically replacing `was` with `replacement` inside one
+/// 16-byte aligned block via `cmpxchg16b`.
+///
+/// # Safety
+/// `at` is in code that stays mapped, and `replacement` is equivalent to `was`.
+unsafe fn patch_slice(at: usize, was: &[u8], replacement: &[u8]) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    if (at & 15) + N > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
+    let n = was.len();
+    if n == 0 || n != replacement.len() || (at & 15) + n > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
         return false;
     }
     let _one = PATCHING.lock().unwrap_or_else(|e| e.into_inner());
     let word = (at & !15) as *mut u128;
-    let here = (at & 15)..(at & 15) + N;
+    let here = (at & 15)..(at & 15) + n;
     let mut old = 0u32;
     // SAFETY: the aligned 16 bytes around the instruction lie in one page of mapped code, made
     // writable for the store and put back; the processor has the instruction (asked above).
@@ -202,11 +475,11 @@ unsafe fn patch<const N: usize>(at: usize, was: [u8; N], patch: [u8; N]) -> bool
         let mut now = std::arch::x86_64::cmpxchg16b(word, 0, 0, SeqCst, SeqCst);
         let done = loop {
             let bytes = &now.to_le_bytes()[here.clone()];
-            if bytes == patch {
+            if bytes == replacement {
                 // (Another thread's fault at the same place: done already.)
                 break true;
             }
-            let Some(new) = (bytes == was).then(|| with_patch(now, at, &patch)).flatten() else {
+            let Some(new) = (bytes == was).then(|| with_patch(now, at, replacement)).flatten() else {
                 break false;
             };
             let there = std::arch::x86_64::cmpxchg16b(word, now, new, SeqCst, SeqCst);
@@ -385,9 +658,27 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             n
         }
     };
-    // SAFETY: `n` bytes at `rip` are readable.
-    let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    // Copy faulting instruction bytes into a local stack buffer so `code` never aliases
+    // live code memory mutated concurrently by `cmpxchg16b` in `patch_slice`.
+    let mut code_buf = [0u8; 16];
+    // SAFETY: `n <= 16` bytes at `rip` are readable.
+    unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, code_buf.as_mut_ptr(), n) };
+    // On x86-64 TSO, if `copy_nonoverlapping` raced with a concurrent `cmpxchg16b` patch
+    // and observed any post-patch byte across an 8-byte boundary, re-reading `*rip` after a
+    // compiler fence is guaranteed to observe `0xe9` before `decode::decode` can misdecode
+    // torn bytes as another instruction.
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: `n >= 5` bytes at `rip` are readable.
+    if n >= 5 && unsafe { (rip as *const u8).read_volatile() } == 0xe9 && patched_jump_to_sse4a_stub(rip) {
+        return CONTINUE_EXECUTION;
+    }
+    let code = &code_buf[..n];
+    let Some((what, len)) = decode::decode(code) else {
+        // Another thread may have concurrently replaced this faulting site with an SSE4a
+        // trampoline jump (`jmp rel32` into `SSE4A_STUBS`) before we read its bytes: resume at
+        // `rip` to run it.
+        return if patched_jump_to_sse4a_stub(rip) { CONTINUE_EXECUTION } else { 0 };
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))
@@ -506,27 +797,52 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             *regs[r as usize & 15] = cpu;
         }
         // the low quadword changes; the high one is zeroed, as a Zen 5 does
-        ConsoleOnly::Extrq { dst, src, len, idx } => {
+        ConsoleOnly::Extrq { dst, src, len: flen, idx } => {
+            if src.is_none() && len >= 5 && patches_sse4a() {
+                // SAFETY: the title's code, where this single instruction just faulted.
+                match unsafe { patch_sse4a(rip, &code[..len], what) } {
+                    PatchOutcome::Patched => {
+                        #[cfg(feature = "diagnostics")]
+                        sites::patched();
+                    }
+                    // Concurrent patch won the race (our pre-patch snapshot may even have been
+                    // torn across an 8-byte boundary): re-execute the installed trampoline at `rip`.
+                    PatchOutcome::AlreadyPatched => return CONTINUE_EXECUTION,
+                    PatchOutcome::Skipped => {}
+                }
+            }
             // SAFETY: the context's XMM registers (CONTEXT_FLOATING_POINT is captured for exceptions).
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
-            let (len, idx) = match src {
+            let (flen, idx) = match src {
                 Some(s) => {
                     let c = x[s as usize & 15].Low;
                     (c as u8, (c >> 8) as u8)
                 }
-                None => (len, idx),
+                None => (flen, idx),
             };
             let d = &mut x[dst as usize & 15];
-            d.Low = decode::extrq(d.Low, len, idx);
+            d.Low = decode::extrq(d.Low, flen, idx);
             d.High = 0;
         }
-        ConsoleOnly::Insertq { dst, src, reg, len, idx } => {
+        ConsoleOnly::Insertq { dst, src, reg, len: flen, idx } => {
+            if !reg && len >= 5 && patches_sse4a() {
+                // SAFETY: the title's code, where this single instruction just faulted.
+                match unsafe { patch_sse4a(rip, &code[..len], what) } {
+                    PatchOutcome::Patched => {
+                        #[cfg(feature = "diagnostics")]
+                        sites::patched();
+                    }
+                    // Concurrent patch won the race: re-execute the installed trampoline at `rip`.
+                    PatchOutcome::AlreadyPatched => return CONTINUE_EXECUTION,
+                    PatchOutcome::Skipped => {}
+                }
+            }
             // SAFETY: as above.
             let x = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let s = x[src as usize & 15];
-            let (len, idx) = if reg { (s.High as u8, (s.High >> 8) as u8) } else { (len, idx) };
+            let (flen, idx) = if reg { (s.High as u8, (s.High >> 8) as u8) } else { (flen, idx) };
             let d = &mut x[dst as usize & 15];
-            d.Low = decode::insertq(d.Low, s.Low, len, idx);
+            d.Low = decode::insertq(d.Low, s.Low, flen, idx);
             d.High = 0;
         }
     }
@@ -678,6 +994,196 @@ mod tests {
             context.Rip = code.as_ptr() as u64;
             context.Rax = u64::MAX;
             assert_eq!(emulate(&mut context), 0);
+        }
+    }
+
+    /// Live-executes patched immediate-form `extrq` and `insertq` stubs across low and high XMM
+    /// registers, fast paths (`len=8/16/32/64`), general bit-field paths, `dst == src`, and
+    /// verifies bit-exact output, zeroed upper 64 bits, preserved EFLAGS, and non-patched edges.
+    #[test]
+    fn sse4a_stubs_match_emulation_and_preserve_flags() {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        struct ExecPage(usize);
+        impl Drop for ExecPage {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    // SAFETY: allocated with `VirtualAlloc` below.
+                    unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+                }
+            }
+        }
+
+        // Assembles a Win64 function:
+        // fn(dst_ptr: *mut [u64; 2], src_ptr: *mut [u64; 2], flags_in: u64) -> u64 (flag_diff)
+        let expect_patch = std::env::var_os("LEONIDA_PATCH_SSE4A").is_none_or(|v| v != "0");
+        let run_case = |insn: &[u8], dst: u8, src: Option<u8>, dst_val: [u64; 2], src_val: [u64; 2]| -> ([u64; 2], [u64; 2], u64, u64) {
+            let emit_movdqu_load = |buf: &mut Vec<u8>, xmm: u8, gpr: u8| {
+                buf.push(0xF3);
+                if xmm >= 8 {
+                    buf.push(0x44);
+                }
+                buf.extend([0x0F, 0x6F, ((xmm & 7) << 3) | (gpr & 7)]);
+            };
+            let emit_movdqu_store = |buf: &mut Vec<u8>, xmm: u8, gpr: u8| {
+                buf.push(0xF3);
+                if xmm >= 8 {
+                    buf.push(0x44);
+                }
+                buf.extend([0x0F, 0x7F, ((xmm & 7) << 3) | (gpr & 7)]);
+            };
+            // SAFETY: allocates an RWX test page of our own and executes the patched stub inside it.
+            unsafe {
+                let page = ExecPage(VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize);
+                assert_ne!(page.0, 0);
+                let mut head: Vec<u8> = Vec::new();
+                // Save callee-saved xmm[dst] and xmm[src] on stack (keep 16-byte alignment with sub rsp, 40).
+                head.extend([0x48, 0x83, 0xEC, 0x28]); // sub rsp, 40
+                head.push(0xF3);
+                if dst >= 8 { head.push(0x44); }
+                head.extend([0x0F, 0x7F, ((dst & 7) << 3) | 0x04, 0x24]); // movdqu [rsp], xmm(dst)
+                if let Some(s) = src {
+                    head.push(0xF3);
+                    if s >= 8 { head.push(0x44); }
+                    head.extend([0x0F, 0x7F, 0x44 | ((s & 7) << 3), 0x24, 0x10]); // movdqu [rsp+16], xmm(src)
+                    emit_movdqu_load(&mut head, s, 2); // from [rdx]
+                }
+                emit_movdqu_load(&mut head, dst, 1); // from [rcx]
+                // Set deterministic arithmetic flags (`cmp r8, 1` with r8=0) and snapshot them in r9.
+                head.extend([0x49, 0x83, 0xF8, 0x01, 0x9C, 0x41, 0x59]);
+                assert!(head.len() <= 64);
+                head.resize(64, 0x90);
+                let insn_at = page.0 + 64;
+                let mut code = head;
+                code.extend_from_slice(insn);
+                code.extend([0x9C, 0x58, 0x4C, 0x31, 0xC8]); // pushfq; pop rax; xor rax, r9
+                emit_movdqu_store(&mut code, dst, 1);
+                if let Some(s) = src
+                    && s != dst
+                {
+                    emit_movdqu_store(&mut code, s, 2);
+                }
+                if let Some(s) = src {
+                    code.push(0xF3);
+                    if s >= 8 { code.push(0x44); }
+                    code.extend([0x0F, 0x6F, 0x44 | ((s & 7) << 3), 0x24, 0x10]);
+                }
+                code.push(0xF3);
+                if dst >= 8 { code.push(0x44); }
+                code.extend([0x0F, 0x6F, ((dst & 7) << 3) | 0x04, 0x24]);
+                code.extend([0x48, 0x83, 0xC4, 0x28, 0xC3]); // add rsp, 40; ret
+                std::ptr::copy_nonoverlapping(code.as_ptr(), page.0 as *mut u8, code.len());
+                FlushInstructionCache(GetCurrentProcess(), page.0 as *const _, code.len());
+
+                // First trigger emulation to install the patch atomically.
+                let mut context: CONTEXT = std::mem::zeroed();
+                context.Rip = insn_at as u64;
+                context.Anonymous.FltSave.XmmRegisters[dst as usize].Low = dst_val[0];
+                context.Anonymous.FltSave.XmmRegisters[dst as usize].High = dst_val[1] as i64;
+                if let Some(s) = src {
+                    context.Anonymous.FltSave.XmmRegisters[s as usize].Low = src_val[0];
+                    context.Anonymous.FltSave.XmmRegisters[s as usize].High = src_val[1] as i64;
+                }
+                assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
+                assert_eq!(context.Rip, (insn_at + insn.len()) as u64);
+                let emu_lo = context.Anonymous.FltSave.XmmRegisters[dst as usize].Low;
+                assert_eq!(context.Anonymous.FltSave.XmmRegisters[dst as usize].High, 0);
+
+                if !expect_patch {
+                    return ([emu_lo, 0], src_val, emu_lo, 0);
+                }
+                assert_eq!(*(insn_at as *const u8), 0xE9, "patched to jmp rel32");
+
+                // A concurrent thread that already trapped at `insn_at` before the patch became
+                // visible must resume at `insn_at` to execute the trampoline instead of crashing.
+                let mut racing_ctx: CONTEXT = std::mem::zeroed();
+                racing_ctx.Rip = insn_at as u64;
+                assert_eq!(emulate(&mut racing_ctx), CONTINUE_EXECUTION);
+                assert_eq!(racing_ctx.Rip, insn_at as u64, "concurrent fault re-executes patched jump");
+
+                // Execute the live patched instruction natively on CPU.
+                let mut out = dst_val;
+                let mut src_after = src_val;
+                let run: extern "system" fn(*mut [u64; 2], *mut [u64; 2], u64) -> u64 = std::mem::transmute(page.0);
+                let flag_diff = run(&raw mut out, &raw mut src_after, 0);
+                (out, src_after, emu_lo, flag_diff)
+            }
+        };
+
+        let cases: &[(&[u8], u8, Option<u8>, [u64; 2], [u64; 2])] = &[
+            // insertq 16-bit word-aligned: xmm0, xmm1, 16, 16
+            (&[0xF2, 0x0F, 0x78, 0xC1, 0x10, 0x10], 0, Some(1), [0x1122_3344_5566_7788, 0xDEAD_BEEF_CAFE_BABE], [0xAAAA_BBBB_CCCC_9ABC, 0x1234]),
+            // insertq high regs xmm9, xmm10, 16, 48
+            (&[0xF2, 0x45, 0x0F, 0x78, 0xCA, 0x10, 0x30], 9, Some(10), [0x1122_3344_5566_7788, 0xFFFF_FFFF_FFFF_FFFF], [0x0000_0000_0000_BEEF, 0x5555]),
+            // insertq 16-bit fast path with dst == src (xmm3, xmm3, 16, 32)
+            (&[0xF2, 0x0F, 0x78, 0xDB, 0x10, 0x20], 3, Some(3), [0x1122_3344_5566_ABCD, 0x9999], [0x1122_3344_5566_ABCD, 0x9999]),
+            // insertq 32-bit at idx=32: low regs (xmm2, xmm3) and high regs (xmm10, xmm11)
+            (&[0xF2, 0x0F, 0x78, 0xD3, 0x20, 0x20], 2, Some(3), [0x1122_3344_5566_7788, 0x7777], [0x9988_7766_CAFE_BABE, 0x4242]),
+            (&[0xF2, 0x45, 0x0F, 0x78, 0xD3, 0x20, 0x20], 10, Some(11), [0x0102_0304_0506_0708, 0x8888], [0x1111_2222_FACE_FEED, 0x3131]),
+            // insertq 8-bit: low dst + high src (xmm4, xmm11) and high dst + low src (xmm13, xmm2)
+            (&[0xF2, 0x41, 0x0F, 0x78, 0xE3, 0x08, 0x18], 4, Some(11), [0xFFFF_FFFF_FFFF_FFFF, 0x9999], [0x0000_0000_0000_0042, 0x1357]),
+            (&[0xF2, 0x44, 0x0F, 0x78, 0xEA, 0x08, 0x38], 13, Some(2), [0x1122_3344_5566_7788, 0xABCD], [0xDEAD_BEEF_0000_009E, 0x2468]),
+            // insertq 64-bit at idx=0 (xmm12, xmm1) and len=0 (64) with idx>0 (xmm8, xmm9, 0, 12)
+            (&[0xF2, 0x44, 0x0F, 0x78, 0xE1, 0x00, 0x00], 12, Some(1), [0x1234, 0x5678], [0x0123_4567_89AB_CDEF, 0x9999]),
+            (&[0xF2, 0x45, 0x0F, 0x78, 0xC1, 0x00, 0x0C], 8, Some(9), [0xAAAA_BBBB_CCCC_DDDD, 0x1111], [0x1234_5678_9ABC_DEF0, 0x2222]),
+            // insertq general arbitrary bitfield: dst==src (xmm5, xmm5), high regs (xmm13, xmm14), idx==0 (xmm6, xmm7), crossing bit 63
+            (&[0xF2, 0x0F, 0x78, 0xED, 0x0D, 0x13], 5, Some(5), [0xF0F0_1234_5678_9ABC, 0xBEEF], [0xF0F0_1234_5678_9ABC, 0xBEEF]),
+            (&[0xF2, 0x45, 0x0F, 0x78, 0xEE, 0x0D, 0x13], 13, Some(14), [0x1234_5678_9ABC_DEF0, 0x7777], [0xCAFE_BABE_DEAD_1FFF, 0x3333]),
+            (&[0xF2, 0x0F, 0x78, 0xF7, 0x0D, 0x00], 6, Some(7), [0xFFFF_FFFF_FFFF_FFFF, 0x5555], [0x0000_0000_0000_1234, 0x4444]),
+            (&[0xF2, 0x0F, 0x78, 0xC1, 0x0C, 0x3A], 0, Some(1), [0x1234_5678_9ABC_DEF0, 0x1111], [0xFFFF_FFFF_FFFF_FFFF, 0x8888]),
+            // insertq with len/idx >= 64 (verifies & 63 masking: 0x48 -> 8, 0x50 -> 16)
+            (&[0xF2, 0x0F, 0x78, 0xD3, 0x48, 0x50], 2, Some(3), [0x1122_3344_5566_7788, 0xAAAA], [0x0000_0000_0000_00EF, 0xBBBB]),
+            // extrq: normal, high reg, len=0 idx=0, len=0 idx>0, fidx+flen==64 (left==0), crossing bit 63, len/idx >= 64
+            (&[0x66, 0x0F, 0x78, 0xC2, 0x08, 0x10], 2, None, [0x1234_5678_9ABC_DEF0, 0xDEAD_BEEF], [0, 0]),
+            (&[0x66, 0x41, 0x0F, 0x78, 0xC3, 0x0D, 0x15], 11, None, [0xFEDC_BA98_7654_3210, 0xCAFE_BABE], [0, 0]),
+            (&[0x66, 0x0F, 0x78, 0xC0, 0x00, 0x00], 0, None, [0x0123_4567_89AB_CDEF, 0xFFFF_FFFF], [0, 0]),
+            (&[0x66, 0x41, 0x0F, 0x78, 0xC2, 0x00, 0x0C], 10, None, [0xFEDC_BA98_7654_3210, 0x5555], [0, 0]),
+            (&[0x66, 0x0F, 0x78, 0xC1, 0x01, 0x3F], 1, None, [0x8000_0000_0000_0000, 0x7777], [0, 0]),
+            (&[0x66, 0x0F, 0x78, 0xC0, 0x10, 0x38], 0, None, [0xAB12_3456_789A_BCDE, 0x1234], [0, 0]),
+            (&[0x66, 0x0F, 0x78, 0xC4, 0x48, 0x50], 4, None, [0x1234_5678_9ABC_DEF0, 0x9999], [0, 0]),
+        ];
+        for (i, &(insn, dst, src, dval, sval)) in cases.iter().enumerate() {
+            let (out, src_after, emu_lo, flag_diff) = run_case(insn, dst, src, dval, sval);
+            assert_eq!(out[0], emu_lo, "case {i}: low qword mismatch");
+            assert_eq!(out[1], 0, "case {i}: upper qword not zeroed");
+            if src.is_some_and(|s| s != dst) {
+                assert_eq!(src_after, sval, "case {i}: source XMM modified");
+            }
+            assert_eq!(flag_diff, 0, "case {i}: EFLAGS modified ({flag_diff:#x})");
+        }
+
+        // An immediate instruction straddling a 16-byte boundary or a 4-byte register form must
+        // stay unpatched while still emulating cleanly.
+        // SAFETY: private RWX page freed on drop.
+        unsafe {
+            let page = ExecPage(VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as usize);
+            assert_ne!(page.0, 0);
+            let imm = [0xF2u8, 0x0F, 0x78, 0xC1, 0x10, 0x10];
+            let straddle = page.0 + 14;
+            std::ptr::copy_nonoverlapping(imm.as_ptr(), straddle as *mut u8, imm.len());
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            ctx.Rip = straddle as u64;
+            ctx.Anonymous.FltSave.XmmRegisters[0].Low = 0x1122_3344_5566_7788;
+            ctx.Anonymous.FltSave.XmmRegisters[1].Low = 0x9ABC;
+            assert_eq!(emulate(&mut ctx), CONTINUE_EXECUTION);
+            assert_eq!(ctx.Anonymous.FltSave.XmmRegisters[0].Low, 0x1122_3344_9ABC_7788);
+            assert_eq!(std::slice::from_raw_parts(straddle as *const u8, imm.len()), &imm);
+
+            let reg_form = [0xF2u8, 0x0F, 0x79, 0xC1];
+            let at_reg = page.0 + 32;
+            std::ptr::copy_nonoverlapping(reg_form.as_ptr(), at_reg as *mut u8, reg_form.len());
+            let mut ctx_reg: CONTEXT = std::mem::zeroed();
+            ctx_reg.Rip = at_reg as u64;
+            ctx_reg.Anonymous.FltSave.XmmRegisters[0].Low = 0x1111_2222_3333_4444;
+            ctx_reg.Anonymous.FltSave.XmmRegisters[1].Low = 0xABCD;
+            ctx_reg.Anonymous.FltSave.XmmRegisters[1].High = 0x10_10;
+            assert_eq!(emulate(&mut ctx_reg), CONTINUE_EXECUTION);
+            assert_eq!(ctx_reg.Anonymous.FltSave.XmmRegisters[0].Low, 0x1111_2222_ABCD_4444);
+            assert_eq!(std::slice::from_raw_parts(at_reg as *const u8, reg_form.len()), &reg_form);
         }
     }
 }
