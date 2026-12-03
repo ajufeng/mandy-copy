@@ -3384,7 +3384,9 @@ fn trim_idle_chunks(memory: Option<[u64; 4]>) {
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
     ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
-    // Outside the lock, and not on this thread ([`bury`]).
+    // Outside the lock, and by default on the reaper thread ([`retire`], [`bury`]). Not there: with
+    // `LEONIDA_BURY_LAG=0` and no submission running, at once on this thread; with `LEONIDA_REAPER=0` or the
+    // reaper's line full, on the thread that buries.
     if !freed.is_empty() {
         retire(freed);
     }

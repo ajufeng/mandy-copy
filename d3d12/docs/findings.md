@@ -1839,7 +1839,8 @@ the world. The figures of the rule in its last form are from a local build of `m
   scene change) leaves as many chunks as it had, and the lists after it take the few given back last.
 - **`LEONIDA_SPARE_IDLE`** (on by default; `0`: as before): where the card is past 85 % of its budget, spare chunks in its memory that no list took for
   ten seconds go, at most 32 of them and 32 MB a second, and 32 MB of the pool always stay. Where the card has room, or its use is not known, nothing
-  goes (`keep_freed`). At the end of a run 27 MB of 71 MB were spare with it, 543 of 587 MB without. Freed on the reaper thread.
+  goes (`keep_freed`). At the end of a run 27 MB of 71 MB were spare with it, 543 of 587 MB without. By default they are freed on the reaper thread;
+  with `LEONIDA_BURY_LAG=0` and no submission running at once on the sweeping thread, with `LEONIDA_REAPER=0` or the reaper's line full on the burying one.
 
 | | ray tracing (`-HardwareRT`), 2 pairs | no ray tracing, 1 pair |
 |---|---|---|
