@@ -372,9 +372,18 @@ class LdsCasAtomics(unittest.TestCase):
         self.assertIsNone(re.search(r"= OpBitwiseAnd %uint %\w+ %\w+\n\s*%\w+ = OpAccessChain %_ptr_WG_uint\w* %lds ",
                                     shrunk))
 
-        unbounded = translate(["v_mov_b32_e32 v1, 0", "v_mov_b32_e32 v3, 2", "ds_inc_rtn_u32 v5, v1, v3"])
-        self.assertIsNone(rdna2spirv.translate.last_gen.lds_bound)
-        self.assertEqual(len(re.findall(r"^\s*%\w+_lin = OpLabel$", unbounded, re.M)), 0)
+        # Default (LDS_BOUNDS=True) bounds-checks every declared LDS allocation; --no-lds-bounds restores unbounded.
+        bounded = translate(["v_mov_b32_e32 v1, 0", "v_mov_b32_e32 v3, 2", "ds_inc_rtn_u32 v5, v1, v3"])
+        self.assertEqual(rdna2spirv.translate.last_gen.lds_bound, 128)
+        self.assertGreaterEqual(len(re.findall(r"^\s*%\w+_lin = OpLabel$", bounded, re.M)), 1)
+        prev = rdna2spirv.LDS_BOUNDS
+        rdna2spirv.LDS_BOUNDS = False
+        try:
+            unbounded = translate(["v_mov_b32_e32 v1, 0", "v_mov_b32_e32 v3, 2", "ds_inc_rtn_u32 v5, v1, v3"])
+            self.assertIsNone(rdna2spirv.translate.last_gen.lds_bound)
+            self.assertEqual(len(re.findall(r"^\s*%\w+_lin = OpLabel$", unbounded, re.M)), 0)
+        finally:
+            rdna2spirv.LDS_BOUNDS = prev
 
     def _bounds_validation_modules(self):
         return (

@@ -7,13 +7,13 @@ its lane scheduler, and missing or fitted initial dictionaries in the older
 C++/Python production paths. BC2 is now implemented in all three paths.
 
 Initial submission base: `4938673668d807bf365b61284bf22b1ff8d02cc4` (`main`).
-Updated by merging `main` at `4a54aedcb6b66525e0c9f72a6ea10263337c9141`,
-preserving the published decoder commit and upstream DirectStorage vector
-generator CLI validation and atomic output handling.
+The current refresh merges `main` at `b053a1813c8980c4357d51bbe6e69a35dc8c476c`,
+preserving the published decoder commits and upstream changes with a normal merge.
 The original decoder audit used `6dfca642807631bbe41d6925f152529f99c71ce2`;
 the decoder files were unchanged when rebasing onto the submission base.
 Branch: `bcpack/standalone-correctness`.
-Implementation and review were AI-assisted with Codex. Coordination claim:
+Implementation and independent read-only review were AI-assisted with Codex (GPT-6;
+the exact serving variants are not exposed in this environment). Coordination claim:
 [BCPACK-STANDALONE-BC1-BC7](https://github.com/ProjectLeonida/mandy/issues/1608#issuecomment-7236694053).
 
 ## Implementation and provenance
@@ -145,31 +145,38 @@ correctness for every possible bit sequence.
 
 ## Branch refresh validation
 
-The current refresh merges `main` at `b8bd3711160b829d3b17d2e0faf468f1d405b4ee` with a normal
-merge, preserving the published decoder commits. It keeps main's current project status, runtime installer
-staging/rollback, crash-monitor target and unrelated DirectStorage I/O diagnostics. It also retains the merged
-CLI and generator path/atomic-write guards, pool manifest recovery/cleanup, and reuse of already-current rows.
-The five previously removed offline history tests are restored, including deterministic macOS path deduplication.
-Normal runtime installation still does not train a history file, and legacy profiles cannot affect exports.
+The current refresh merges `main` at `b053a1813c8980c4357d51bbe6e69a35dc8c476c` with a normal
+merge, preserving the published decoder commits. It combines the corrected per-lane output budgets and
+scheduling with main's precomputed entropy models, CPU-checked AVX2 bucket lookup, SWAR BC1/3/4/5 packing
+and table-driven BC7 reconstruction. The independent goldens now compare scalar and CPU-dispatched lane
+records and byte consumption, in addition to the expected BC output.
+
+The runtime installer retains main's failed-retry recovery-folder regression and the standalone no-training
+regression. Main's CLI/generator path and atomic-write guards, pool manifest recovery/cleanup, source stamps
+and row reuse are retained. Offline multilevel-fitting and legacy stress tests explicitly import
+`bcpack_research`; their fitted synthetic inputs and legacy rejection rules do not describe the production
+decoder. All those tests are retained, and production has its own deterministic noise/mutation check.
 
 Checks after this merge, on Windows x64 with MSVC 19.43 and Python 3.14:
 
 - C++ BCPack CMake/CTest: 1,076 independent goldens on every supported CPU path, all 128 entropy models,
   malformed-input guards and output canaries passed.
-- Rust `leonida-formats`: 42 passed, five existing ignored, zero failed.
+- Rust `leonida-formats`: 48 passed, eight existing ignored, zero failed; crate Clippy passed with warnings denied.
 - Directly compiled DirectStorage shim: 552 synthetic checks, zero failures.
 - Combined decoder, offline research, assets/export, runtime installer, report-path, docs and CTest-registration
-  Python suites: 412 tests, 14 platform/tool-dependent skips, zero failures.
-- Full translator regression: 529 files, 6,526 tests; one file has two f16 interpolation failures. Both failures
-  reproduce with the same values on a separately extracted, unmodified `main` at `b8bd371116`. No translator
-  implementation or semantic fixture is changed by this PR.
+  Python suites: 502 tests, 15 platform/tool-dependent skips, zero failures. The production suite includes
+  896 deterministic random/mutated inputs across BC1-BC7.
+- Full translator regression: 560 files, 6,791 tests, zero failing files. No translator implementation or
+  semantic fixture is changed by this PR.
+- Red/green: adding the independent-golden test and synthetic fixture to the original `b053a1813` Rust
+  decoder fails at `bc1-ep0-ix0` (stream ends early/corrupt); the merged decoder passes all 1,076 cases.
 - Shared-table generation check, Python compilation, `make_game.py --help`, text line-ending checks,
   repository game-data screening and Git whitespace checks passed.
 
-The broad portable runtime build encounters missing newer D3D12 barrier constants in the unmodified
-`d3d12_state_map_test` with this machine's Windows SDK 10.0.22621. The standalone BCPack target builds and
-passes independently, and the modified DirectStorage sources compile and pass their CPU test directly.
-No game launch, GPU image comparison or frame-rate benchmark was performed for this refresh.
+The native builds in this refresh cover the standalone BCPack CMake targets and a directly compiled
+DirectStorage shim test, using Windows SDK 10.0.22621. They do not cover a full Windows runtime build.
+The review-requested 300-second in-world run remains outstanding; no game launch, GPU image comparison
+or frame-rate benchmark was performed for this refresh.
 
 Independent results at the original decoder head remain available in the
 [Windows verification](https://github.com/ProjectLeonida/mandy/pull/2567#issuecomment-7236979028) and
@@ -195,6 +202,7 @@ and legacy decoder performance work is not claimed as applied to the standalone 
 | [#1422](https://github.com/ProjectLeonida/mandy/pull/1422), [#1811](https://github.com/ProjectLeonida/mandy/pull/1811) | Both merged into main. Preserve path alias/symlink checks, atomic writes and generator protections; CLI history is compatibility-only, and the offline generator imports the research decoder. |
 | [#1628](https://github.com/ProjectLeonida/mandy/pull/1628) | Shared generated runtime tables; production table generation is removed here. |
 | [#2427](https://github.com/ProjectLeonida/mandy/pull/2427), [#2434](https://github.com/ProjectLeonida/mandy/pull/2434) | Both merged into main. Keep the research notes and distinguish current standalone production behavior. |
+| [#2690](https://github.com/ProjectLeonida/mandy/pull/2690), [#2715](https://github.com/ProjectLeonida/mandy/pull/2715) | Both merged into main. Retain the entropy-model/AVX2 and BCn postprocessing optimizations while using the corrected standalone lane schedule. |
 
 No corresponding open Rust table-parser or BC2 decoder fix was identified in the
 reviewed pull requests. Coordination was read in

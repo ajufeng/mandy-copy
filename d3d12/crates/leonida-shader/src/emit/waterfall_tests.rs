@@ -75,6 +75,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     assert_eq!(lowered.nonuniform_handles, 1);
     assert!(!lowered.wave_ops);
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -138,7 +139,10 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
                 &root,
                 &pso,
                 &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
+                    // (A table of strides of zeros: raw twins that begin with their views.)
+                    roots: std::iter::once((0, Root::Constants(ud)))
+                        .chain(super::host::strides_root(shader, vec![0; views.len().max(1)]))
+                        .collect(),
                     views,
                     samplers: &samplers,
                     groups: [1, 1, 1],
@@ -378,6 +382,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             .map(|&w| super::StaticSampler::from_words(w))
             .collect();
         let shader = HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,

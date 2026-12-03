@@ -30,6 +30,8 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
+use leonida_gpu::title_range;
+
 use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
@@ -94,6 +96,80 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// [`XMemVirtualAlloc`]'s reservation (`kind` as the host takes it) in the title's range
+/// ([`title_range`]), where shaders reach memory by address: one at an address of our choice
+/// whose bounds take in the range, the lowest place first (or the highest, with
+/// `MEM_TOP_DOWN`), or one at an address the range holds. `None`: not the range's, or not
+/// placed in it (said in the log); the host is asked as before.
+fn in_title_range(
+    range: &Mutex<Option<title_range::Range>>,
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+    requirements: &MEM_ADDRESS_REQUIREMENTS,
+) -> Option<*mut c_void> {
+    const MEM_TOP_DOWN: u32 = 0x10_0000;
+    if kind & MEM_RESERVE == 0 {
+        return None;
+    }
+    let at = if base.is_null() {
+        title_range::Where::Anywhere {
+            lowest: requirements.LowestStartingAddress as usize,
+            highest: requirements.HighestEndingAddress as usize,
+            top_down: kind & MEM_TOP_DOWN != 0,
+        }
+    } else {
+        title_range::Where::At(base as usize)
+    };
+    let placed = title_range::place(range, size, requirements.Alignment, at, |from, to| {
+        let mut within = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: from as *mut c_void,
+            HighestEndingAddress: (to - 1) as *mut c_void,
+            Alignment: requirements.Alignment,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut within).cast();
+        let constrained = base.is_null();
+        // SAFETY: the title's own request, at its address or within [from, to); the parameter
+        // points at `within`, which outlives the call.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained { &mut parameter } else { std::ptr::null_mut() },
+                constrained.into(),
+            )
+        };
+        at as usize
+    });
+    match placed {
+        Ok(at) => Some(at as *mut c_void),
+        Err(title_range::Miss::NotOurs) => None,
+        // Refused at its own address for itself: the host would only meet the range there
+        // again. Its own error is the last one, said as before.
+        Err(title_range::Miss::Refused) if !base.is_null() => Some(std::ptr::null_mut()),
+        Err(miss) => {
+            static MISSED: AtomicU64 = AtomicU64::new(0);
+            let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    size,
+                    times = n,
+                    ?miss,
+                    "XMemVirtualAlloc: not placed in the title's range; asked of the host, \
+                     perhaps above 2^37 where shaders do not reach it"
+                );
+            }
+            None
+        }
+    }
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -128,7 +204,10 @@ pub extern "system" fn XMemVirtualAlloc(
             // the part is said all the same: the five parts of its 32-bit graphics heap,
             // which carry most of the bytes sent up and fetched a frame, come this way.)
             note_protection(asked, kind, flags, base as usize, size);
-            if gpu_read_only(asked) {
+            if !base.is_null() && asked & 0x400 != 0 {
+                leonida_gpu::title_memory_write_combined(base as usize, size);
+            }
+            if !base.is_null() && gpu_read_only(asked) {
                 leonida_gpu::title_memory_gpu_read_only(base as usize, size);
             }
             return base;
@@ -153,9 +232,13 @@ pub extern "system" fn XMemVirtualAlloc(
             kind |= MEM_WRITE_WATCH;
         }
     }
+    // Leonida: in the title's range where it is held (`LEONIDA_TITLE_RANGE`), the lowest place
+    // first as the host placed it when nothing else took those addresses (the highest with
+    // `MEM_TOP_DOWN`, which the title does not ask for).
+    let held = in_title_range(title_range::kept(), base, size, kind, protect, &requirements);
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
-    let at = unsafe {
+    let at = held.unwrap_or_else(|| unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base,
@@ -169,7 +252,7 @@ pub extern "system" fn XMemVirtualAlloc(
             },
             constrained.into(),
         )
-    };
+    });
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -393,6 +476,11 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            // A whole reservation: what the GPU side noted of it (guards, clean and absent
+            // blocks, views) goes first, as for the title's own `VirtualFree`, or it would be
+            // taken for true of the next memory at the address. (After ZigZagBoi1/ScarlettPort
+            // 745d6f3, as voidopcode/vilocity ed024d5 has it; GPL-3.0.)
+            leonida_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -1279,6 +1367,9 @@ fn arrange(base: usize, pages: &[usize]) {
         {
             slice.index = have;
             owner.insert(have, other);
+        } else {
+            // No page had `want`: none has `have` once this one leaves it.
+            owner.remove(&have);
         }
         if let Some(slice) = table.pages.get_mut(number) {
             slice.index = want;
@@ -1539,7 +1630,10 @@ fn alias_chunk() -> usize {
 /// are to show are looked up now, while their sources show them (the title maps other pages into
 /// its pool next); what comes back maps them, once, on whichever thread calls it.
 pub fn map_aliases_later(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bool + Send> {
-    if ranges.iter().any(|&(to, from, _)| to as usize % PAGE != 0 || (from != 0 && from as usize % PAGE != 0)) {
+    if ranges
+        .iter()
+        .any(|&(to, from, _)| !(to as usize).is_multiple_of(PAGE) || (from != 0 && !(from as usize).is_multiple_of(PAGE)))
+    {
         // Not on pages: as before, in the call.
         let done = map_aliases(ranges);
         return Box::new(move || done);
@@ -2354,13 +2448,62 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+    virtual_free_in(title_range::kept(), address, size, kind)
+}
+
+/// [`title_virtual_free`]; what is released in the title's range is held again.
+fn virtual_free_in(
+    range: &Mutex<Option<title_range::Range>>,
+    address: *mut c_void,
+    size: usize,
+    kind: u32,
+) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
-    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+    let freeing = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0;
+    if freeing {
         leonida_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualFree(address, size, kind) }
+    let freed = unsafe { VirtualFree(address, size, kind) };
+    if freed != 0 && freeing && kind & MEM_RELEASE != 0 {
+        title_range::freed(range, address as usize);
+    }
+    freed
+}
+
+/// The title's own `VirtualAlloc`: the host's, but a reservation at an address the title's range
+/// holds (what the title freed there, say) is made there.
+extern "system" fn title_virtual_alloc(
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    virtual_alloc_in(title_range::kept(), base, size, kind, protect)
+}
+
+/// [`title_virtual_alloc`].
+fn virtual_alloc_in(
+    range: &Mutex<Option<title_range::Range>>,
+    base: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    if !base.is_null() && kind & MEM_RESERVE != 0 {
+        let at = title_range::Where::At(base as usize);
+        // SAFETY: the title's own arguments.
+        let host = |_, _| unsafe { VirtualAlloc(base, size, kind, protect) } as usize;
+        match title_range::place(range, size, 0, at, host) {
+            Ok(at) => return at as *mut c_void,
+            // Refused for itself, with its own error: the host would only meet the range there.
+            Err(title_range::Miss::Refused) => return std::ptr::null_mut(),
+            Err(_) => {}
+        }
+    }
+    // SAFETY: the title's own arguments.
+    unsafe { VirtualAlloc(base, size, kind, protect) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -2369,6 +2512,7 @@ pub(crate) fn module() -> HleModule {
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: vec![
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
+            crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
             hle_export!(XMemAllocDefault),
@@ -2389,6 +2533,126 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const G: usize = 1 << 30;
+
+    /// A title range of `size` bytes held at the first free place from `near`, far above the memory
+    /// the other tests take from 4 GiB up, and its start.
+    fn test_range(size: usize, near: usize) -> (title_range::Range, usize) {
+        let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: near as *mut c_void,
+            HighestEndingAddress: (near + 16 * G - 1) as *mut c_void,
+            Alignment: 0,
+        };
+        let mut parameter = MEM_EXTENDED_PARAMETER::default();
+        parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+        // SAFETY: a fresh reservation, released at once; the parameter points at `requirements`.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                size,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+                &mut parameter,
+                1,
+            )
+        };
+        assert!(!at.is_null(), "no free place for a test range");
+        // SAFETY: just made.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        let range = title_range::Range::reserve(at as usize, at as usize + size);
+        assert_eq!(range.held(), size, "another thread took part of the test range");
+        (range, at as usize)
+    }
+
+    /// Whether a reservation of another library at `at` is made (released at once if it is).
+    fn foreign_fits_at(at: usize, len: usize) -> bool {
+        // SAFETY: a fresh reservation.
+        let p = unsafe { VirtualAlloc(at as *const c_void, len, MEM_RESERVE, PAGE_NOACCESS) };
+        // SAFETY: ours, if made.
+        !p.is_null() && unsafe { VirtualFree(p, 0, MEM_RELEASE) } != 0
+    }
+
+    /// The title's requests in a held range: committed and watched, one on 2 MiB, one at an address
+    /// it holds; a reservation of another library there (as CUDA's `cuInit` makes at
+    /// 4 GiB-aligned places) is refused, and what the title frees is held again.
+    #[test]
+    fn title_requests_take_the_held_range_and_others_are_kept_out() {
+        let (range, lo) = test_range(G, 100 * G);
+        let hi = lo + G;
+        let range = Mutex::new(Some(range));
+        let foreign = foreign_fits_at(lo + G / 2, G / 4);
+        assert!(!foreign, "another library's reservation was let into the range");
+        let anywhere = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: (1usize << 32) as *mut c_void,
+            HighestEndingAddress: ((1usize << 40) - 1) as *mut c_void,
+            Alignment: 0,
+        };
+        let watched = MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH;
+        let null = std::ptr::null_mut();
+        let p = in_title_range(&range, null, 64 * MIB, watched, PAGE_READWRITE, &anywhere)
+            .expect("the request was not placed in the range");
+        assert!(!p.is_null() && (lo..hi).contains(&(p as usize)), "{p:p}");
+        // SAFETY: committed read-write.
+        unsafe { p.cast::<u8>().write(1) };
+        let on_2m = MEM_ADDRESS_REQUIREMENTS { Alignment: 2 * MIB, ..anywhere };
+        let q = in_title_range(&range, null, 16 * MIB, MEM_RESERVE, PAGE_NOACCESS, &on_2m)
+            .expect("the request on 2 MiB was not placed in the range");
+        let on = (q as usize).is_multiple_of(2 * MIB);
+        assert!((lo..hi).contains(&(q as usize)) && on && q != p, "{q:p}");
+        let fixed = (hi - 64 * MIB) as *mut c_void;
+        let r = in_title_range(&range, fixed, MIB, MEM_RESERVE, PAGE_NOACCESS, &anywhere)
+            .expect("the request at a held address was not made");
+        assert_eq!(r, fixed);
+        // 32-bit memory is not the range's.
+        let low = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: u32::MAX as usize as *mut c_void,
+            ..anywhere
+        };
+        assert!(in_title_range(&range, null, MIB, MEM_RESERVE, PAGE_NOACCESS, &low).is_none());
+        for at in [p, q, r] {
+            assert_ne!(virtual_free_in(&range, at, 0, MEM_RELEASE), 0);
+        }
+        assert!(!foreign_fits_at(p as usize, 64 << 10), "what the title freed was left to others");
+    }
+
+    /// The title's own `VirtualAlloc` of a reservation at an address the range holds (one it freed)
+    /// is made, where the host's alone would be refused; others go to the host as they are.
+    #[test]
+    fn the_titles_virtual_alloc_reserves_at_held_addresses() {
+        let (range, lo) = test_range(G, 104 * G);
+        let range = Mutex::new(Some(range));
+        let at = (lo + G / 2) as *mut c_void;
+        assert!(!foreign_fits_at(at as usize, MIB), "the address is not held");
+        let p = virtual_alloc_in(&range, at, MIB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert_eq!(p, at, "a reservation at a held address was refused");
+        // SAFETY: committed read-write.
+        unsafe { p.cast::<u8>().write(1) };
+        // Committing within it, and a request of the host's choice, as before.
+        assert_eq!(virtual_alloc_in(&range, at, 4096, MEM_COMMIT, PAGE_READWRITE), at);
+        let free = virtual_alloc_in(&range, std::ptr::null_mut(), MIB, MEM_RESERVE, PAGE_NOACCESS);
+        assert!(!free.is_null() && !(lo..lo + G).contains(&(free as usize)));
+        for p in [p, free] {
+            assert_ne!(virtual_free_in(&range, p, 0, MEM_RELEASE), 0);
+        }
+        assert!(!foreign_fits_at(at as usize, MIB), "what the title freed was left to others");
+    }
+
+    /// Without the range (`LEONIDA_TITLE_RANGE=0`), requests go to the host as before.
+    #[test]
+    fn without_a_held_range_requests_go_as_before() {
+        let anywhere = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: (1usize << 32) as *mut c_void,
+            HighestEndingAddress: ((1usize << 40) - 1) as *mut c_void,
+            Alignment: 0,
+        };
+        let none = Mutex::new(None);
+        let null = std::ptr::null_mut();
+        assert!(in_title_range(&none, null, MIB, MEM_RESERVE, PAGE_NOACCESS, &anywhere).is_none());
+    }
 
     /// The console protections the title asks for, by whether the GPU only reads them.
     #[test]
@@ -2548,6 +2812,26 @@ mod tests {
         unsafe { at(3).cast::<u32>().write(7) };
         assert_eq!(XMemMapPhysicalPages(base, 4, std::ptr::null()), base);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn arrange_forgets_the_slice_a_page_left_for_an_unowned_one() {
+        // A page that moves to a slice no page has leaves its own slice
+        // with no page either: a later page moved there in the same call
+        // must not move the first one back.
+        let base = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, GRAPHICS | ADDRESS_32BIT, PAGE_NOACCESS);
+        assert!(!base.is_null() && (base as usize) < 1 << 32);
+        let pages = allocate(4);
+        let index = |number: usize| page_table().pages.get(&number).map(|s| s.index);
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+        // Slice 1 has no page any more.
+        assert_eq!(XMemFreePhysicalPages(1, &pages[1]), 1);
+        // pages[2] goes from slice 2 to the free slice 1, then pages[3]
+        // from slice 3 to slice 2, which pages[2] just left.
+        arrange(at(1) as usize, &pages[2..]);
+        assert_eq!([index(pages[2]), index(pages[3])], [Some(1), Some(2)]);
+        assert_eq!(XMemFreePhysicalPages(1, &pages[0]), 1);
+        assert_eq!(XMemFreePhysicalPages(2, pages[2..].as_ptr()), 1);
     }
 
     /// The two steps of a page-mapping copy: what the ranges are to show is looked up at the
@@ -3212,5 +3496,55 @@ mod tests {
         assert!(page_window(&[a[0], b[0]], 0, PAGE).is_some());
         assert_eq!(XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn placeholder_replace_registers_write_combined_and_gpu_read_only() {
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            4 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_NOACCESS,
+        );
+        assert!(!base.is_null());
+        let at = |page: usize| base.wrapping_byte_add(page * PAGE);
+
+        // 0: CPU RW + GPU RO (0x1004)
+        // 1: WC + GPU execute-read / RO (0x8404)
+        // 2: WC + GPU RW (0x2404)
+        // 3: CPU cached + GPU RW (0x2004)
+        let protects = [0x1004u32, 0x8404, 0x2404, 0x2004];
+        for (page, protect) in protects.iter().enumerate() {
+            let p = XMemVirtualAlloc(
+                at(page),
+                PAGE,
+                MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | PAGES_64K,
+                GRAPHICS | ADDRESS_32BIT,
+                *protect,
+            );
+            assert_eq!(p, at(page));
+        }
+
+        let wc: Vec<bool> = (0..4)
+            .map(|page| leonida_gpu::title_memory_is_write_combined(at(page) as usize, PAGE))
+            .collect();
+        let ro: Vec<bool> = (0..4)
+            .map(|page| leonida_gpu::title_memory_is_gpu_read_only(at(page) as usize, PAGE))
+            .collect();
+        assert_eq!(wc, vec![false, true, true, false]);
+        assert_eq!(ro, vec![true, true, false, false]);
+
+        assert_ne!(title_virtual_free(base, 0, MEM_RELEASE), 0);
+        for page in 0..4 {
+            assert!(
+                !leonida_gpu::title_memory_is_write_combined(at(page) as usize, PAGE),
+                "WC cleared on page {page}"
+            );
+            assert!(
+                !leonida_gpu::title_memory_is_gpu_read_only(at(page) as usize, PAGE),
+                "GPU RO cleared on page {page}"
+            );
+        }
     }
 }

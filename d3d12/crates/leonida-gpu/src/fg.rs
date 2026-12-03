@@ -43,15 +43,28 @@ use crate::streamline as sl;
 /// Frames to generate per rendered frame (1 = 2x .. 5 = 6x), 0: off, as `LEONIDA_FRAME_GEN`
 /// says now (the F1 menu changes it while running).
 fn wanted_now() -> u32 {
+    // Leonida: by turns, for what generation costs a rendered frame (`LEONIDA_AB=<s>,LEONIDA_FG_TURNS`, diagnostics
+    // builds): off in the phases the switch is off, as the F1 menu turns it off (its resources kept). Only here: the
+    // start ([`wanted`]) goes by the setting alone, or a first phase with the switch off would leave Streamline unstarted
+    // for the whole run (run d236).
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("LEONIDA_FG_TURNS") == Some(false) {
+        return 0;
+    }
+    asked_now()
+}
+
+/// What `LEONIDA_FRAME_GEN` asks for now (1 = 2x .. 5 = 6x, 0: off).
+fn asked_now() -> u32 {
     std::env::var("LEONIDA_FRAME_GEN").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.clamp(1, 6) - 1)
 }
 
-/// [`wanted_now`] at the start: whether Streamline is started at all (its proxy swap chain is
+/// [`asked_now`] at the start: whether Streamline is started at all (its proxy swap chain is
 /// made once; with it, the amount and off/on change while running).
 pub(crate) fn wanted() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| {
-        let n = wanted_now();
+        let n = asked_now();
         // Not together with the ray-tracing structure builder: each runs at about 15 frames a
         // second alone and the two at 0.1 (11/26 r_rtE/F/G: from the moment Streamline has its
         // first constants in the world, recording takes seconds a frame; Reflex off and no
@@ -79,8 +92,16 @@ pub(crate) fn wanted() -> u32 {
 /// slower than it still come late. After the pacing notes of Leandroazc/Azc-Low-End
 /// (`streamline/reflex.rs`, GPL-3.0), whose projects all left the limit at 0.
 fn limit_us() -> u32 {
-    let fps = std::env::var("LEONIDA_FG_LIMIT_FPS").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
-    limit_us_for(fps)
+    let value = std::env::var("LEONIDA_FG_LIMIT_FPS").ok();
+    let fps = value.as_deref().and_then(|v| v.trim().parse::<f64>().ok());
+    if let Some(v) = value.as_deref()
+        && fps.is_none()
+        && !v.trim().is_empty()
+        && !v.trim().eq_ignore_ascii_case("auto")
+    {
+        tracing::warn!(value = v, "frame generation: LEONIDA_FG_LIMIT_FPS is neither a number nor auto; no frame limit");
+    }
+    limit_us_for(fps.unwrap_or(0.0))
 }
 
 /// [`limit_us`] for `fps` rendered frames a second (0 or less, or not a number: no limit).
@@ -103,6 +124,260 @@ mod limit_tests {
     }
 }
 
+/// Whether the limit follows the rate this machine renders at ([`Follow`]): by default whenever frames are
+/// generated (`LEONIDA_FG_LIMIT_FPS` unset or `auto`), however generation was turned on (the launcher, `-FrameGen`,
+/// the F1 menu); a number fixes the frames shown a second instead, and `0` is no limit, as before. The fixed 28 of
+/// the launcher (2026-11-28) was measured where the title rendered 14 to 15 frames a second (Series X, 1080 lines,
+/// RTX 4060 Ti); where it renders 25 (Series S, RTX 4070 Laptop) it held the rendered frames to 14, below what the
+/// card made without generation.
+fn limit_follows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LEONIDA_FG_LIMIT_FPS") {
+        Ok(v) => v.trim().is_empty() || v.trim().eq_ignore_ascii_case("auto"),
+        Err(_) => true,
+    })
+}
+
+/// The followed limit's rules ([`Follow::next`]): the frames are held a little under their usual rate (their
+/// median interval over a window times `HEADROOM`), as the fixed limit was, so that most come at the same
+/// interval. While they all come at the limit the machine may be able to go faster, which the frames alone
+/// cannot tell: after `PROBE_AFTER` such windows in a row the limit is tried `PROBE` faster; if the frames then
+/// come later than it, it goes back to the rate they came at and is not tried faster for `BACKOFF` windows.
+/// Changes under `KEEP` are left out, so that the pacing does not move for noise.
+mod follow_rules {
+    pub(super) const HEADROOM: f64 = 1.06;
+    pub(super) const AT_LIMIT: f64 = 1.03;
+    /// The first faster try: 5 % shorter. Each try that held doubles the next one, up to `PROBE_MOST`, and it
+    /// comes one window later instead of `PROBE_AFTER`: a limit left low by a load's dip climbs back in seconds
+    /// (from 10 to 26 rendered frames a second in 8 windows) instead of more than a minute (RTX 5070, #3062).
+    pub(super) const PROBE_STEP: f64 = 0.05;
+    pub(super) const PROBE_MOST: f64 = 0.4;
+    /// Larger tries only while the limit is this much slower than the fastest rate the frames settled at
+    /// before (`Follow::best`): near it they stay at `PROBE_STEP`. Without this, in a steady scene each round of
+    /// tries overshot by up to 40 % and the limit swung between about 15 and 28 rendered frames a second every
+    /// ~20 s (RTX 4070 Laptop, 2026-12-02).
+    pub(super) const FAR_FROM_BEST: f64 = 1.15;
+    /// `best` leaves out windows that settle this near the fastest bound (menus and loading screens render at
+    /// the 60 fps clamp), and rises by `BEST_RISE` of the way to a slower settle each time, so that one fast
+    /// stretch does not keep the large tries on for the rest of the session (Kal0s-design's review of #3062).
+    pub(super) const BEST_FLOOR: f64 = 1.2;
+    pub(super) const BEST_RISE: f64 = 0.125;
+    pub(super) const PROBE_AFTER: u32 = 3;
+    pub(super) const BACKOFF: u32 = 10;
+    pub(super) const KEEP: f64 = 0.03;
+    /// Rendered frames no faster than 60 a second, no slower than 10.
+    pub(super) const FASTEST_US: u32 = 16_667;
+    pub(super) const SLOWEST_US: u32 = 100_000;
+    /// A window: this long, and at least `WINDOW_FRAMES` rendered frames.
+    pub(super) const WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+    pub(super) const WINDOW_FRAMES: usize = 20;
+}
+
+/// The followed limit ([`limit_follows`]), in microseconds between rendered frames (0: none yet), and what
+/// its rules keep from one window to the next. Only the presenter changes it (under [`State`]'s lock).
+#[derive(Default)]
+struct Follow {
+    limit: u32,
+    /// Windows in a row whose frames came at the limit.
+    at_limit: u32,
+    /// Windows left before the limit is tried faster again.
+    hold: u32,
+    /// The last change tried the limit faster.
+    probed: bool,
+    /// Faster tries in a row that held: the next one is `PROBE_STEP` doubled that many times.
+    climb: u32,
+    /// The shortest interval the limit settled at so far (0: none yet).
+    best: u32,
+    /// Frames shown per rendered one when the limit was last given to Reflex.
+    sent_shown: u32,
+    last: Option<std::time::Instant>,
+    from: Option<std::time::Instant>,
+    gaps: Vec<u32>,
+}
+
+impl Follow {
+    /// A rendered frame presented at `now`: at the end of a window, the limit for the next one when it changes.
+    fn present(&mut self, now: std::time::Instant) -> Option<u32> {
+        use follow_rules::*;
+        if let Some(last) = self.last.replace(now) {
+            self.gaps.push(now.duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32);
+        }
+        let from = *self.from.get_or_insert(now);
+        if now.duration_since(from) < WINDOW || self.gaps.len() < WINDOW_FRAMES {
+            return None;
+        }
+        self.from = Some(now);
+        let mut gaps = std::mem::take(&mut self.gaps);
+        gaps.sort_unstable();
+        let median = gaps[gaps.len() / 2];
+        let before = self.limit;
+        self.next(median);
+        (self.limit != before).then_some(self.limit)
+    }
+
+    /// The rules, for a window whose rendered frames came `median` microseconds apart.
+    fn next(&mut self, median: u32) {
+        use follow_rules::*;
+        let clamp = |us: f64| (us.round() as u32).clamp(FASTEST_US, SLOWEST_US);
+        let settle = clamp(f64::from(median) * HEADROOM);
+        let far = self.best != 0 && f64::from(self.limit) > f64::from(self.best) * FAR_FROM_BEST;
+        let mut new = self.limit;
+        if self.limit == 0 {
+            new = settle;
+            (self.at_limit, self.probed) = (0, false);
+        } else if f64::from(median) <= f64::from(self.limit) * AT_LIMIT {
+            // The frames kept up with the limit (a faster try that held stays, and the next one is larger and
+            // sooner).
+            let held = self.probed;
+            if held && far {
+                self.climb += 1;
+            } else if !far {
+                self.climb = 0;
+            }
+            self.probed = false;
+            self.at_limit += 1;
+            self.hold = self.hold.saturating_sub(1);
+            let after = if held && far { 1 } else { PROBE_AFTER };
+            if self.at_limit >= after && self.hold == 0 {
+                let step = (PROBE_STEP * f64::from(1u32 << self.climb.min(8))).min(PROBE_MOST);
+                new = clamp(f64::from(self.limit) * (1.0 - step));
+                (self.at_limit, self.probed) = (0, true);
+            }
+        } else {
+            // Slower than the limit: back to the rate they came at; a faster try that failed waits.
+            if self.probed {
+                self.hold = BACKOFF;
+            }
+            new = settle;
+            (self.at_limit, self.probed, self.climb) = (0, false, 0);
+        }
+        if new == settle && f64::from(settle) > f64::from(FASTEST_US) * BEST_FLOOR {
+            if self.best == 0 || settle < self.best {
+                self.best = settle;
+            } else {
+                self.best += ((f64::from(settle - self.best)) * BEST_RISE).round() as u32;
+            }
+        }
+        let moved = (f64::from(new) - f64::from(self.limit)).abs();
+        if self.limit == 0 || moved > f64::from(self.limit) * KEEP {
+            self.limit = new;
+        }
+    }
+}
+
+#[cfg(test)]
+mod follow_tests {
+    use super::{follow_rules::*, Follow};
+
+    #[test]
+    fn the_first_window_holds_frames_a_little_under_their_rate() {
+        let mut f = Follow::default();
+        f.next(40_000);
+        assert_eq!(f.limit, 42_400);
+    }
+
+    #[test]
+    fn frames_at_the_limit_try_faster_and_keep_it_when_they_keep_up() {
+        let mut f = Follow::default();
+        f.next(40_000);
+        for _ in 0..PROBE_AFTER - 1 {
+            f.next(42_400);
+            assert_eq!(f.limit, 42_400);
+        }
+        f.next(42_400);
+        assert_eq!(f.limit, 40_280);
+        // It held, near the best rate the frames settled at: the next try is again 5 %, after PROBE_AFTER windows.
+        for _ in 0..PROBE_AFTER - 1 {
+            f.next(40_280);
+            assert_eq!(f.limit, 40_280);
+        }
+        f.next(40_280);
+        assert_eq!(f.limit, 38_266);
+    }
+
+    #[test]
+    fn menu_windows_near_the_clamp_do_not_set_the_best_and_it_rises_back() {
+        let mut f = Follow::default();
+        // Menus at about 58 fps: settles near the clamp are left out of `best`.
+        f.next(17_000);
+        assert_eq!(f.best, 0);
+        // The world at 38 ms: the first settle there sets it.
+        f.next(38_000);
+        assert_eq!(f.best, 40_280);
+        // A heavier stretch later: `best` rises an eighth of the way each settle, not at once.
+        let mut g = Follow { limit: 40_280, best: 30_000, ..Follow::default() };
+        g.next(50_000);
+        assert_eq!(g.limit, 53_000);
+        assert_eq!(g.best, 30_000 + 2_875);
+    }
+
+    #[test]
+    fn a_limit_left_low_by_a_load_climbs_back_in_a_few_windows() {
+        // A load's dip left the limit at the slowest; the frames had settled at 40 ms before it, and the machine
+        // now renders 38 ms apart.
+        let mut f = Follow { limit: SLOWEST_US, best: 40_000, ..Follow::default() };
+        let mut windows = 0;
+        while f.limit > 45_000 && windows < 40 {
+            // Frames come at the limit while it is slower than the machine, else at 38 ms.
+            let median = f.limit.max(38_000);
+            f.next(median);
+            windows += 1;
+        }
+        assert!(windows <= 10, "{windows} windows to climb back");
+        // Back near the best rate: no more large tries, the limit stays a little under the machine's rate.
+        f.next(38_000);
+        f.next(38_000);
+        assert_eq!(f.limit, 41_040);
+        assert!(!f.probed);
+    }
+
+    #[test]
+    fn a_faster_try_that_fails_goes_back_and_waits() {
+        let mut f = Follow::default();
+        f.next(40_000);
+        for _ in 0..PROBE_AFTER {
+            f.next(42_400);
+        }
+        assert_eq!(f.limit, 40_280);
+        // The machine cannot: frames come 42 ms apart, later than the tried limit.
+        f.next(42_000);
+        assert_eq!(f.limit, 44_520);
+        assert_eq!(f.hold, BACKOFF);
+        for _ in 0..BACKOFF - 1 {
+            f.next(44_520);
+            assert_eq!(f.limit, 44_520);
+        }
+    }
+
+    #[test]
+    fn small_moves_are_left_out_and_the_bounds_hold() {
+        let mut f = Follow::default();
+        f.next(40_000);
+        f.next(43_000);
+        assert_eq!(f.limit, 42_400, "within 3 % of the limit: frames at it, kept");
+        let mut fast = Follow::default();
+        fast.next(5_000);
+        assert_eq!(fast.limit, FASTEST_US);
+        let mut slow = Follow::default();
+        slow.next(500_000);
+        assert_eq!(slow.limit, SLOWEST_US);
+    }
+
+    #[test]
+    fn a_window_needs_its_time_and_its_frames() {
+        let mut f = Follow::default();
+        let t0 = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(f.present(t0), None);
+        // 19 frames over 2.5 s: not yet (too few frames).
+        for i in 1..20 {
+            assert_eq!(f.present(t0 + ms(i * 130)), None);
+        }
+        // The 20th gap closes the window: 130 ms apart, held at 137.8 ms.
+        assert_eq!(f.present(t0 + ms(20 * 130)), Some(100_000), "slower than 10 a second: the bound");
+    }
+}
+
 /// `LEONIDA_FG_REFLEX=0`: Reflex left off and its sleep not taken (to tell its cost from the rest).
 fn reflex_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -122,6 +397,8 @@ struct State {
     /// The most frames this card generates per rendered one, as DLSS-G says; 0: not asked yet.
     most: u32,
     told: u32,
+    /// The followed frame limit (`LEONIDA_FG_LIMIT_FPS=auto`).
+    follow: Follow,
 }
 
 static STATE: OnceLock<Option<Fg>> = OnceLock::new();
@@ -466,7 +743,7 @@ pub(crate) fn title_presents(present: u64, token: u64) {
     };
     BY_PRESENT[(present % BY_PRESENT.len() as u64) as usize].store((present & 0xffff_ffff) << 32 | u64::from(index), Ordering::Release);
     add(N::Presents, 1);
-    if present % 300 == 0 {
+    if present.is_multiple_of(300) {
         log_counts(present);
     }
 }
@@ -634,7 +911,10 @@ fn init(device: &ID3D12Device) -> anyhow::Result<Fg> {
     if markers_on() {
         tracing::info!("frame generation: Reflex sleeps where the title begins a frame and marks its own events (LEONIDA_FG_MARKERS=0: at our present)");
     }
-    Ok(Fg { sl: s, state: Mutex::new(State { set: None, most: 0, told: 0 }) })
+    if limit_follows() && reflex_on() {
+        tracing::info!("frame generation: the frame limit follows the rate frames are rendered at (LEONIDA_FG_LIMIT_FPS unset or auto; a number fixes it)");
+    }
+    Ok(Fg { sl: s, state: Mutex::new(State { set: None, most: 0, told: 0, follow: Follow::default() }) })
 }
 
 trait WideZ {
@@ -648,7 +928,7 @@ impl WideZ for std::ffi::OsStr {
 }
 
 /// For `dlss::tests`: starts Streamline as [`start`] does (and leaves it started).
-#[cfg(test)]
+#[cfg(all(test, feature = "dlss"))]
 pub(crate) fn started_for_test(device: &ID3D12Device) -> bool {
     match init(device) {
         Ok(state) => {
@@ -689,6 +969,21 @@ pub(crate) fn start(device: &ID3D12Device, factory: IDXGIFactory2) -> IDXGIFacto
     }
     // SAFETY: SL's proxy, an IDXGIFactory2 with one reference, now ours.
     unsafe { IDXGIFactory2::from_raw(raw) }
+}
+
+/// The native swap chain behind Streamline's proxy `proxy`, as the very pointer Streamline holds, if
+/// frame generation started (`crate::shown` hooks its presents); `None` without Streamline or when
+/// `proxy` is not one of its proxies.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn native_swap_chain(proxy: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) -> Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain> {
+    let fg = STATE.get()?.as_ref()?;
+    // SAFETY: a live swap chain; SL gives back an added reference to the native one, or fails.
+    let raw = unsafe { fg.sl.get_native_interface(proxy.as_raw()) }.ok()?;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: SL's added reference (a swap chain of the IDXGISwapChain family), now ours.
+    Some(unsafe { windows::Win32::Graphics::Dxgi::IDXGISwapChain::from_raw(raw) })
 }
 
 /// What the last DLSS upscale read: the frame's numbers and its depth and motion vectors (title
@@ -815,7 +1110,7 @@ pub(crate) fn gbuffer_submitted(depth: u64, motion: u64, size: [u32; 2]) {
                 tracing::info!(n, ?size, ?kept, "frame generation: another G-buffer pass of the frame, no larger than the one kept, passed over");
             }
         }
-        Some((_, .., kept)) => {
+        Some((.., kept)) => {
             let n = GBUFFER_PASSED_OVER.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 4 || n.is_power_of_two() {
                 tracing::info!(n, size = ?kept, larger = ?size, "frame generation: a smaller G-buffer pass of the same frame passed over");
@@ -844,6 +1139,7 @@ fn gbuffer_at_present() {
     {
         let mut last = lock(&GBUFFER_LAST);
         if *last != (0, 0) && *last != (depth, motion) {
+            GBUFFER_RESET.store(true, Ordering::Relaxed);
             let n = GBUFFER_SWAPS.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
                 tracing::info!(
@@ -945,7 +1241,7 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     let count = FRAME.load(Ordering::Relaxed);
     // The amount, at the first present and whenever the menu changed it (looked at twice a second
     // or so): no restart, the proxy swap chain stays.
-    if s.set.is_none() || count % 8 == 0 {
+    if s.set.is_none() || count.is_multiple_of(8) {
         let asked = wanted_now();
         // No more than the card and driver generate (DLSS 4.5 gives up to 5 here: 6x).
         // Asked once here (each question restarts Streamline's count of presented frames).
@@ -972,6 +1268,42 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
             if want == 0 {
                 SHOWN.store(1, Ordering::Relaxed);
             }
+        }
+    }
+    // The followed limit: Reflex counts the frames shown, the rendered ones and the made ones.
+    if limit_follows() && reflex_on() {
+        let generating = s.set.unwrap_or(0);
+        // The frames shown per rendered one as Streamline last said (1 while it does not generate, as with the
+        // window unfocused), not as asked: a limit halved for frames that are not made would halve the rate.
+        let shown = SHOWN.load(Ordering::Relaxed).max(1);
+        let moved = if generating == 0 {
+            // Turned off (the F1 menu): the last followed limit is taken off Reflex, once.
+            if s.follow.limit != 0 {
+                let off = sl::ReflexOptions { mode: sl::ReflexMode::eLowLatency, frameLimitUs: 0, ..Default::default() };
+                let r = fg.sl.reflex_set_options(&off);
+                tracing::info!(result = %r, "frame generation: off, the followed frame limit is taken off Reflex");
+            }
+            s.follow = Follow::default();
+            None
+        } else {
+            s.follow.present(std::time::Instant::now())
+        };
+        // Given again when the frames shown per rendered one changed since (focus back, say).
+        let again = (moved.is_none() && s.follow.limit != 0 && s.follow.sent_shown != shown).then_some(s.follow.limit);
+        if let Some(rendered_us) = moved.or(again) {
+            s.follow.sent_shown = shown;
+            let reflex = sl::ReflexOptions {
+                mode: sl::ReflexMode::eLowLatency,
+                frameLimitUs: rendered_us / shown,
+                ..Default::default()
+            };
+            let r = fg.sl.reflex_set_options(&reflex);
+            tracing::info!(
+                result = %r,
+                rendered_fps = format_args!("{:.1}", 1_000_000.0 / f64::from(rendered_us)),
+                shown_fps = format_args!("{:.1}", 1_000_000.0 * f64::from(shown) / f64::from(rendered_us)),
+                "frame generation: the frame limit follows the rendered rate (LEONIDA_FG_LIMIT_FPS=auto)"
+            );
         }
     }
     // The picture without the interface: looked for in the draws from now on while frames are
@@ -1035,8 +1367,25 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
             };
             Some((l, look(l.depth)?, look(l.motion)?))
         });
+        // A present with nothing new from its frame (a menu, the map, a loading screen: no G-buffer pass or
+        // upscale since the last present) carries the last frame's depth and motion vectors, which do not
+        // join it to the picture before; nor do they the first fresh present after such ones, nor a pass
+        // whose depth or motion vectors are other textures than the last one's. Each is told as a reset
+        // (`LEONIDA_FG_RESET_STALE`, on; `0`: only the upscale's own), so that no frame is made between two
+        // pictures the vectors do not join.
+        let was_fresh = LAST_FRESH.swap(fresh, Ordering::Relaxed);
+        let swapped = GBUFFER_RESET.swap(false, Ordering::Relaxed);
+        let stale = reset_stale_on() && (!fresh || !was_fresh || swapped);
         if let Some((l, (depth, depth_state), (motion, motion_state))) = found {
-            let r = fg.sl.set_constants(&constants(l), token, &VIEWPORT);
+            let mut c = constants(l);
+            if stale {
+                c.reset = sl::Boolean::eTrue;
+                let n = STALE_RESETS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 4 || n.is_power_of_two() {
+                    tracing::info!(n, index, fresh, was_fresh, swapped, "frame generation: a present told as a reset (no frame made before it)");
+                }
+            }
+            let r = fg.sl.set_constants(&c, token, &VIEWPORT);
             let mut depth_res = sl::Resource::d3d12_tex2d(depth.texture.as_raw(), depth_state);
             let mut motion_res = sl::Resource::d3d12_tex2d(motion.texture.as_raw(), motion_state);
             let extent = Some(sl::Extent { top: 0, left: 0, width: l.render[0], height: l.render[1] });
@@ -1087,6 +1436,20 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
 /// The present now ending had constants and tags.
 static PRESENT_TAGGED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the last present had a fresh G-buffer pass or upscale ([`present_start`]'s resets).
+static LAST_FRESH: AtomicBool = AtomicBool::new(true);
+/// The G-buffer pass tagged changed textures ([`gbuffer_at_present`]): the next present is a reset.
+static GBUFFER_RESET: AtomicBool = AtomicBool::new(false);
+/// Presents told as resets because nothing joined them to the picture before ([`present_start`]).
+static STALE_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// `LEONIDA_FG_RESET_STALE` (on; `0` off): presents whose depth and motion vectors do not join them to
+/// the picture before are told as resets ([`present_start`]).
+fn reset_stale_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_FG_RESET_STALE").is_none_or(|v| v != "0"))
+}
+
 /// Right after the proxy's `Present` of the title's present number `frame`: its PresentEnd, the
 /// next frame's index, Reflex's sleep (without `LEONIDA_FG_MARKERS=1`: with it the sleep is at
 /// the title's frame start, [`frame_begins`]), and now and then what the generator says of itself.
@@ -1104,10 +1467,10 @@ pub(crate) fn present_end(frame: u64) {
     } else if let Ok(token) = fg.sl.new_frame_token(Some(index)) {
         let _ = fg.sl.pcl_set_marker(sl::PCLMarker::ePresentEnd, token);
     }
-    if index % 300 == 0 && reflex_on() {
+    if index.is_multiple_of(300) && reflex_on() {
         log_reflex_report(fg);
     }
-    if index % 300 == 0 {
+    if index.is_multiple_of(300) {
         log_hudless(index);
     }
     let tagged = PRESENT_TAGGED.swap(false, Ordering::Relaxed);
@@ -1115,12 +1478,12 @@ pub(crate) fn present_end(frame: u64) {
     // present (r_cgbj41: 1 over 30 presents with the window not focused, so not a running count;
     // DLSS-G generates nothing while the window is not focused).
     const POLL: u32 = 10;
-    if index % POLL == 0 {
+    if index.is_multiple_of(POLL) {
         match fg.sl.dlssg_get_state(&VIEWPORT, None) {
             Ok(st) => {
                 let per = if st.status.0 == 0 { st.numFramesActuallyPresented.clamp(1, 6) } else { 1 };
                 SHOWN.store(per, Ordering::Relaxed);
-                if index % 600 == 0 || (index / POLL).is_power_of_two() {
+                if index.is_multiple_of(600) || (index / POLL).is_power_of_two() {
                     tracing::info!(
                         index,
                         tagged,
@@ -1134,7 +1497,7 @@ pub(crate) fn present_end(frame: u64) {
             }
             Err(e) => {
                 SHOWN.store(1, Ordering::Relaxed);
-                if index % 600 == 0 {
+                if index.is_multiple_of(600) {
                     tracing::warn!(error = %e, "frame generation: no state");
                 }
             }

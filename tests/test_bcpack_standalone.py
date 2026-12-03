@@ -1,5 +1,6 @@
 """Verify production BC1-BC7 decoding against independent synthetic GDK goldens."""
 from pathlib import Path
+import random
 import sys
 import unittest
 from unittest.mock import patch
@@ -49,6 +50,32 @@ class StandaloneDecoder(unittest.TestCase):
                 bcpack.decode(packed + b"\xff", codec, len(expected))
             with self.subTest(codec=codec), self.assertRaises(bcpack.BcpackError):
                 bcpack.decode(packed, codec, len(expected) - 1)
+
+    def test_noise_and_mutations_raise_only_decoder_errors(self):
+        rng = random.Random(2567)
+        with patch.object(bcpack, "_decode_lanes_native", return_value=None):
+            for codec, name, packed, expected in goldens():
+                if not name.endswith("-request"):
+                    continue
+                for case in range(64):
+                    noise = rng.randbytes(rng.randrange(257))
+                    changed = bytearray(packed)
+                    at = rng.randrange(len(changed))
+                    if case % 4 == 0:
+                        changed[at] ^= 1 << rng.randrange(8)
+                    elif case % 4 == 1:
+                        del changed[at:]
+                    elif case % 4 == 2:
+                        del changed[at]
+                    else:
+                        changed.insert(at, rng.randrange(256))
+                    for kind, data in (("noise", noise), ("mutation", bytes(changed))):
+                        with self.subTest(codec=codec, kind=kind, case=case):
+                            try:
+                                output = bcpack.decode(data, codec, len(expected))
+                            except bcpack.BcpackError:
+                                continue
+                            self.assertEqual(len(output), len(expected))
 
 
 if __name__ == "__main__":

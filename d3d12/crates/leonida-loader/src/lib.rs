@@ -32,6 +32,8 @@ mod vipatch;
 // Leonida: where the title's own cheat system is, and the once-a-frame hook the trainer menu's game actions
 // run through (`LEONIDA_GAME_ACTIONS=1`); docs/mod-menu.md.
 pub mod game_actions;
+// Leonida: the title's script natives by the shape of their handlers (the trainer's god mode and others).
+pub mod natives;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;

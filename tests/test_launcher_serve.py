@@ -12,6 +12,7 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 _spec = importlib.util.spec_from_file_location("leonida_launcher_serve", ROOT / "launcher" / "serve.py")
@@ -61,30 +62,72 @@ class PictureTests(unittest.TestCase):
 
 
 class FetchTests(unittest.TestCase):
+    def folder(self):
+        # A temporary folder removed after this test's file server has stopped (cleanups run last in, first out); the
+        # server waits for its handler threads when it closes (files_at), so nothing there is still open. Removing it
+        # while a handler still held art.jpg was PermissionError [WinError 32] on Windows, now and then.
+        return self.enterContext(tempfile.TemporaryDirectory())
+
     def files_at(self, folder):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietFiles, directory=folder))
+        server.daemon_threads = False  # server_close() then joins the handler threads, which close their files first
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_address[1]}/"
 
     def test_kept_by_what_came_back(self):
-        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
-            Path(src, "art.jpg").write_bytes(WEBP)
-            path = serve.fetch_art(dst, self.files_at(src) + "art.jpg")
-            self.assertEqual(path, os.path.join(dst, "background.webp"))
-            self.assertEqual(Path(path).read_bytes(), WEBP)
-            self.assertEqual(serve.background_picture({"background": ""}, dst), path)
+        src, dst = self.folder(), self.folder()
+        Path(src, "art.jpg").write_bytes(WEBP)
+        path = serve.fetch_art(dst, self.files_at(src) + "art.jpg")
+        self.assertEqual(path, os.path.join(dst, "background.webp"))
+        self.assertEqual(Path(path).read_bytes(), WEBP)
+        self.assertEqual(serve.background_picture({"background": ""}, dst), path)
 
     def test_anything_else_is_not_kept(self):
-        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as dst:
-            Path(src, "page.html").write_bytes(b"<html>not a picture</html>")
-            url = self.files_at(src)
-            with self.assertRaises(ValueError):
-                serve.fetch_art(dst, url + "page.html")
-            with self.assertRaises(OSError):
-                serve.fetch_art(dst, url + "missing.jpg")
-            self.assertEqual(os.listdir(dst), [])
+        src, dst = self.folder(), self.folder()
+        Path(src, "page.html").write_bytes(b"<html>not a picture</html>")
+        url = self.files_at(src)
+        with self.assertRaises(ValueError):
+            serve.fetch_art(dst, url + "page.html")
+        with self.assertRaises(OSError):
+            serve.fetch_art(dst, url + "missing.jpg")
+        self.assertEqual(os.listdir(dst), [])
+
+
+class JobTests(unittest.TestCase):
+    def test_old_follower_leaves_the_new_job_state_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = serve.Launcher(settings_path=str(Path(tmp) / "settings.json"))
+            old = Mock(stdout=[b"loading\n"])
+            old.wait.return_value = 7
+            active = Mock()
+            active.poll.return_value = None
+            launcher.process = active
+            launcher.kind = "play"
+            launcher.job_state = "Starting"
+
+            with patch.object(serve.core, "state_for_line", return_value="Loading"):
+                launcher._follow(old, "play")
+
+            self.assertTrue(launcher.running())
+            self.assertEqual(launcher.kind, "play")
+            self.assertEqual(launcher.job_state, "Starting")
+
+    def test_current_follower_publishes_its_exit_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = serve.Launcher(settings_path=str(Path(tmp) / "settings.json"))
+            process = Mock(stdout=[])
+            process.wait.return_value = 7
+            process.poll.return_value = 7
+            launcher.process = process
+            launcher.kind = "play"
+
+            launcher._follow(process, "play")
+
+            self.assertFalse(launcher.running())
+            self.assertEqual(launcher.kind, "")
+            self.assertEqual(launcher.job_state, "Exited with code 7")
 
 
 class ServerTests(unittest.TestCase):

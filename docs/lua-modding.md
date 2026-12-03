@@ -29,7 +29,7 @@ the running title**. What that leaves open is listed at the end.
    which (`Lua mods` line, target `lua`).
 3. Set `"enabled": true` in `mods\example_lua\mod.json` (it ships disabled), start the title, and look at the lower
    left corner: a frame-rate line. F4 opens the trainer menu; the last item, Mods, has the example's page.
-   After editing a script, F4, Mods, Reload Lua mods loads them all again (a fresh Lua state).
+   After editing a script, F4, Mods, Reload Lua mods loads them all again (each in a fresh Lua state).
 
 `LEONIDA_LUA=0` turns it off completely: no thread, nothing per frame but one atomic load at present, no Mods page.
 
@@ -137,6 +137,12 @@ range are refused. Patterns are hex bytes with `??` (or `?`) for any byte, space
 most `max` (default 100, ceiling 10,000) addresses in order. A scan of the 114 MB image reads it once in 1 MiB steps
 on the Lua thread, and the time it takes does not count against the mod's time budget.
 
+`start`, `size` and `max` are whole numbers (a string that names one is taken as that number); anything else - a negative
+number, a fraction, a string that is not a number - is refused with the reason, not taken for something else. Without a
+`size`, the range reaches the end of the image (it is empty when `start` is already past it). One scan covers at most
+256 MiB (the whole image, when it is bigger): a mod may not make the runtime read the whole address space, which would
+keep the mods' thread busy for hours.
+
 What it does not do: it does not know what the title keeps where. There is no table of the title's data here (the
 title's own script natives were not found, `docs/mod-menu.md`); a mod author finds addresses with `scan` and their
 own tools and takes the risk that a write corrupts the title. A write is checked to land on a page that can be
@@ -158,8 +164,9 @@ require("helper")         -- helper.lua (or helper/init.lua; dots are folders) o
 ```
 
 Files: only the mod's own folder, plain relative paths (no `..`, drive letters, streams or reserved device names; a
-link that leads out is refused), reads up to 4 MiB, writes up to 1 MiB, never `mod.json` or a program (`.exe`, `.dll`,
-`.bat`, ...). There is no `io`.
+link that leads out of it, or to nothing, is refused), reads up to 4 MiB, writes up to 1 MiB, never `mod.json` or a
+program (`.exe`, `.dll`, `.bat`, ...). There is no `io`. The rule holds for `require` and for the script the manifest
+names, too.
 
 ## The sandbox
 
@@ -177,7 +184,9 @@ runtime offers none and the standard libraries that could reach one are not load
 
 Limits: a call into a mod (loading it, a handler, a menu callback) may run for 200 ms (the load 2 s) of Lua; a loop
 that does not end stops with an error, also inside `pcall`, `xpcall` and `coroutine.resume`, which hand that error
-back instead of swallowing it. The whole Lua state may use 128 MiB. A coroutine can still yield through `pcall`.
+back instead of swallowing it. Each mod has a Lua state of its own and may use 128 MiB: a mod that holds memory leaves
+the others theirs (all the mods together may use 128 MiB times their number), and `collectgarbage("count")` counts
+its own. A coroutine can still yield through `pcall`.
 
 An error anywhere (the script's own, a handler, a menu callback, a bad argument, an exceeded limit) is logged with
 the mod's name and **disables that mod only**: its handlers, its menu pages and the keys it holds go, the other mods
@@ -187,6 +196,39 @@ go on. A syntax error or a missing script is the same at load. A Rust panic in t
 `mod.json`: `"script"` (a `.lua` path inside the folder), `"enabled"` (default true; the example ships `false`),
 `"name"` (shown in logs). A folder without `"script"` (an asset mod, `docs/modding.md`) is not a Lua mod and is left
 alone; a mod can have both. Load order is the folder names', sorted.
+
+## The gate's driver mod
+
+`mods/gate_driver` takes a run from the title's menus into the world with no person, for in-game gates and A/Bs. It
+ships disabled: a run enables a copy of it in a mods folder of its own (`LEONIDA_MODS`). It needs
+`LEONIDA_GAME_ACTIONS=1`, for `leonida.player_position()`.
+
+- **The menus.** It presses Enter only once frames have moved on since the last press, every 25 s, until the player's
+  position is known. A start that takes minutes to compile pipelines does not throw its presses away.
+- **Control.** Holding W for 3 s must move the player at least 1 m and at most 30 m. More is the title placing the
+  player itself (a load, a cutscene), not a walk: it tries again (`GATE PROBE ... placed`). Less is a screen that
+  still waits (`GATE PROBE ... still`): it presses once more, at the menus' pace, and tries again.
+- **Limits.** In `idle`, a mark at 0.0 m does not tell a player standing still from one the title holds (a cutscene
+  can start after control and hold the player); `roam` shows it. With a cold pipeline cache the world can take
+  minutes, and the player can stay held: `GATE CONTROL` then comes late, or `GATE FAIL no control` at 900 s.
+- **Then.** `idle` (the default) stands still, for measuring. `roam` walks a fixed loop: W, with short J and L turns
+  (the stand-in pad's right stick turns the camera).
+- **Its log lines.** Through `leonida.log`, the log is also its heartbeat:
+  - `GATE PRESS`, and `GATE PROBE ... placed` or `still` when holding W showed no control;
+  - `GATE CONTROL t=... frame=... moved=... mode=...`;
+  - `GATE MARK t=... frame=... <mode> from_control_m=...`, every 10 s. A cutscene can still follow control: the
+    title moves the player for it, kilometres away, and puts them back after, to 0.0 again in `idle`;
+  - `GATE SHOT`, two screenshots at 10 s and 120 s after control (diagnostics builds), in `LEONIDA_SCREENSHOTS`
+    when set, else beside the runtime;
+  - `GATE FAIL no position` or `GATE FAIL no control`, after 900 s.
+
+  Distances only: never a position.
+- **Its settings.** A `gate.txt` beside the copy sets `mode = roam` and any number of `driver.lua`'s defaults
+  (`give_up = 600`, ...), one a line.
+
+The logic is in `driver.lua`, which takes the calls it uses as an argument. `crates/leonida-lua` tests it on a stub
+with a simulated clock. A route of your own, a saved place to start from and the run's screenshots are game data:
+keep them on your machine.
 
 ## What is not here, and why
 

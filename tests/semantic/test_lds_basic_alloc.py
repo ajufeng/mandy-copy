@@ -65,19 +65,34 @@ READ = "ds_read_b32 v2, v1"
 
 class TestAllocationSize(unittest.TestCase):
     def test_declared_size_by_hand(self):
-        # (LDS_SIZE units, dwords): 128 per unit rounded up to a power of two, 16 .. 16384.
-        for units, want in ((0, 16), (1, 128), (2, 256), (3, 512), (5, 1024), (8, 1024), (9, 2048), (32, 4096),
-                            (33, 8192), (64, 8192), (65, 16384), (128, 16384)):
+        # With unconditional LDS_BOUNDS (default ON): units > 0 allocates exactly units * 128 dwords and
+        # bounds-checks every access; units == 0 with no constant offset falls back to the 16-dword minimum.
+        for units, want, checked in ((0, 16, False), (1, 128, True), (2, 256, True), (3, 384, True),
+                                     (5, 640, True), (8, 1024, True), (9, 1152, True), (32, 4096, True),
+                                     (33, 4224, True), (64, 8192, True), (65, 8320, True), (128, 16384, True)):
             with self.subTest(units=units):
                 self.assertEqual(lds_dwords(READ, units), want)
-                self.assertFalse(bounds_checked(READ, units))
+                self.assertEqual(bounds_checked(READ, units), checked)
+
+    def test_declared_size_unbounded_opt_out(self):
+        # With --no-lds-bounds (LDS_BOUNDS=False): 128 per unit rounded up to a power of two, 16 .. 16384, no check.
+        prev = rdna2spirv.LDS_BOUNDS
+        rdna2spirv.LDS_BOUNDS = False
+        try:
+            for units, want in ((0, 16), (1, 128), (2, 256), (3, 512), (5, 1024), (8, 1024), (9, 2048), (32, 4096),
+                                (33, 8192), (64, 8192), (65, 16384), (128, 16384)):
+                with self.subTest(units=units):
+                    self.assertEqual(lds_dwords(READ, units), want)
+                    self.assertFalse(bounds_checked(READ, units))
+        finally:
+            rdna2spirv.LDS_BOUNDS = prev
 
     def test_offset_inside_the_declaration_changes_nothing(self):
-        # 1 unit = 128 dwords = 512 bytes: the last dword is at byte 0x1FC.
+        # 1 unit = 128 dwords = 512 bytes: the last dword is at byte 0x1FC; array stays 128 dwords, bounds-checked.
         for off in (0, 0x40, 0x1FC):
             with self.subTest(offset=hex(off)):
                 self.assertEqual(lds_dwords(f"ds_read_b32 v2, v1 offset:{off:#x}", 1), 128)
-                self.assertFalse(bounds_checked(f"ds_read_b32 v2, v1 offset:{off:#x}", 1))
+                self.assertTrue(bounds_checked(f"ds_read_b32 v2, v1 offset:{off:#x}", 1))
 
     def test_offset_past_the_declaration_bounds_checks_at_exactly_the_declared_size(self):
         # byte 0x200 is dword 128: one past the end of a 1-unit allocation. A 3-unit one is 384 dwords (not a power of
@@ -94,16 +109,20 @@ class TestAllocationSize(unittest.TestCase):
         self.assertEqual(lds_dwords(line, 0), 1)       # a 0-length array is not legal SPIR-V; every access fails the check
 
     def test_two_address_and_wide_offsets_count_their_width(self):
-        # 1 unit = 128 dwords. read2_b32 offset1:127 ends at dword 127 (fits); 128 does not. st64: 64 dwords per unit,
-        # so offset1:1 ends at dword 64 (fits) and offset1:2 at dword 128 (does not). b64 elements are two dwords.
-        for line, over in (("ds_read2_b32 v[2:3], v1 offset1:127", False), ("ds_read2_b32 v[2:3], v1 offset1:128", True),
-                           ("ds_read2st64_b32 v[2:3], v1 offset1:1", False),
-                           ("ds_read2st64_b32 v[2:3], v1 offset1:2", True),
-                           ("ds_read2_b64 v[2:5], v1 offset1:63", False), ("ds_read2_b64 v[2:5], v1 offset1:64", True),
-                           ("ds_read_b128 v[2:5], v1 offset:0x1F0", False), ("ds_read_b128 v[2:5], v1 offset:0x1F4", True),
-                           ("ds_read_u8 v2, v1 offset:0x1FF", False), ("ds_read_u8 v2, v1 offset:0x200", True)):
-            with self.subTest(line=line):
-                self.assertEqual(bounds_checked(line, 1), over)
+        # 1 unit = 128 dwords. Verify ds_const_extent tracks exact dword need (checked via --no-lds-bounds too).
+        prev = rdna2spirv.LDS_BOUNDS
+        rdna2spirv.LDS_BOUNDS = False
+        try:
+            for line, over in (("ds_read2_b32 v[2:3], v1 offset1:127", False), ("ds_read2_b32 v[2:3], v1 offset1:128", True),
+                               ("ds_read2st64_b32 v[2:3], v1 offset1:1", False),
+                               ("ds_read2st64_b32 v[2:3], v1 offset1:2", True),
+                               ("ds_read2_b64 v[2:5], v1 offset1:63", False), ("ds_read2_b64 v[2:5], v1 offset1:64", True),
+                               ("ds_read_b128 v[2:5], v1 offset:0x1F0", False), ("ds_read_b128 v[2:5], v1 offset:0x1F4", True),
+                               ("ds_read_u8 v2, v1 offset:0x1FF", False), ("ds_read_u8 v2, v1 offset:0x200", True)):
+                with self.subTest(line=line):
+                    self.assertEqual(bounds_checked(line, 1), over)
+        finally:
+            rdna2spirv.LDS_BOUNDS = prev
 
     def test_non_ds_listing_declares_none(self):
         self.assertNotIn("%lds_arr", L.translate(["v_mov_b32_e32 v1, 0"], rsrc2(8)))
@@ -130,9 +149,9 @@ class TestRefusals(unittest.TestCase):
 
 
 class TestWrap(unittest.TestCase):
-    # These pin the translator's current approximation of a dynamic address (dword (A / 4) mod array size). Real
-    # RDNA2 LDS does not wrap (ISA 3.6.1/3.6.6), so whoever fixes the wrap should update these, not treat the
-    # failure as a regression.
+    # Real RDNA2 LDS does not wrap (ISA 3.6.1/3.6.6): with unconditional LDS_BOUNDS (default ON), dynamic OOB
+    # writes are dropped (never clobbering slot 0) and OOB reads return 0. With --no-lds-bounds (LDS_BOUNDS=False),
+    # dynamic addresses still wrap at the power-of-two array size.
     def wrap_case(self, units, write_addr, read_addr):
         """Lane i writes 0x900 + i at write_addr + 4 i, then reads read_addr + 4 i (addresses held in VGPRs)."""
         body = ["v_lshlrev_b32_e32 v3, 2, v0", "v_add_nc_u32_e32 v1, %#x, v3" % write_addr,
@@ -142,20 +161,30 @@ class TestWrap(unittest.TestCase):
         mem = L.run(body, rsrc2=rsrc2(units))
         return [L.out(mem, i, 0) for i in range(32)]
 
-    def test_dynamic_address_wraps_at_the_array(self):
-        # 1 unit = 128 dwords = 512 bytes: byte 0x200 is byte 0, in either direction.
-        self.assertEqual(self.wrap_case(1, 0x200, 0), [0x900 + i for i in range(32)])
-        self.assertEqual(self.wrap_case(1, 0, 0x400), [0x900 + i for i in range(32)])
-        self.assertEqual(self.wrap_case(1, 0x100, 0x100), [0x900 + i for i in range(32)])     # no wrap: the same word
+    def test_dynamic_oob_access_does_not_wrap(self):
+        # 1 unit = 128 dwords = 512 bytes: OOB write at 0x200 is dropped (slot 0 stays 0); OOB read at 0x400 is 0.
+        self.assertEqual(self.wrap_case(1, 0x200, 0), [0] * 32)
+        self.assertEqual(self.wrap_case(1, 0, 0x400), [0] * 32)
+        self.assertEqual(self.wrap_case(1, 0x100, 0x100), [0x900 + i for i in range(32)])     # in-bounds: exact
         self.assertEqual(self.wrap_case(1, 0x80, 0x100), [0] * 32)                            # a different word
 
-    def test_wraps_at_the_power_of_two_above_the_declaration(self):
-        # 3 units = 384 dwords, array 512 dwords = 2 KiB: byte 0x800 is byte 0, byte 0x600 (dword 384) is not byte 0.
-        self.assertEqual(self.wrap_case(3, 0x800, 0), [0x900 + i for i in range(32)])
+    def test_npot_allocation_drops_oob_past_declaration(self):
+        # 3 units = 384 dwords = 1536 bytes (0x600): writes at 0x600 and 0x800 are both OOB and dropped.
+        self.assertEqual(self.wrap_case(3, 0x800, 0), [0] * 32)
         self.assertEqual(self.wrap_case(3, 0x600, 0), [0] * 32)
+        self.assertEqual(self.wrap_case(3, 0x600, 0x600), [0] * 32)
 
-    def test_wraps_at_the_cap(self):
-        self.assertEqual(self.wrap_case(128, 0x10000, 0), [0x900 + i for i in range(32)])
+    def test_oob_past_cap_does_not_wrap(self):
+        self.assertEqual(self.wrap_case(128, 0x10000, 0), [0] * 32)
+
+    def test_unbounded_opt_out_wraps_at_power_of_two(self):
+        prev = rdna2spirv.LDS_BOUNDS
+        rdna2spirv.LDS_BOUNDS = False
+        try:
+            self.assertEqual(self.wrap_case(1, 0x200, 0), [0x900 + i for i in range(32)])
+            self.assertEqual(self.wrap_case(3, 0x800, 0), [0x900 + i for i in range(32)])
+        finally:
+            rdna2spirv.LDS_BOUNDS = prev
 
 
 if __name__ == "__main__":

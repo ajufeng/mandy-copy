@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import struct
 import sys
 
@@ -180,6 +181,9 @@ OF = {
     0xA0: ("pushseg", "fs"), 0xA1: ("popseg", "fs"), 0xA8: ("pushseg", "gs"), 0xA9: ("popseg", "gs"),
     0xA2: ("cpuid", "sys"),
     0xA3: ("bt", "Ev Gv"), 0xAB: ("bts", "Ev Gv"), 0xB3: ("btr", "Ev Gv"), 0xBB: ("btc", "Ev Gv"),
+    # double-precision shifts: decoded for their length, no emitter yet (reported unhandled)
+    0xA4: ("shld", "Ev Gv Ib"), 0xA5: ("shld", "Ev Gv c"),
+    0xAC: ("shrd", "Ev Gv Ib"), 0xAD: ("shrd", "Ev Gv c"),
     0xAF: ("imul", "Gv Ev"), 0xBC: ("bsf", "Gv Ev"), 0xBD: ("bsr", "Gv Ev"),
     0xB0: ("cmpxchg", "Eb Gb"), 0xB1: ("cmpxchg", "Ev Gv"),
     0xB8: ("popcnt_jmpe", "Gv Ev"), 0xB9: ("ud1", "Ev"), 0xBA: ("grp8", "Ev Ib"),
@@ -214,6 +218,11 @@ OF[0x6E] = ("movd", "V Ed")
 OF[0x7E] = ("movd", "Ed V")
 
 _VEX_IMM8_MAP1 = {0x70, 0x71, 0x72, 0x73, 0xC2, 0xC4, 0xC5, 0xC6}
+# VEX.128/256.0F.WIG 77 (vzeroupper / vzeroall) is the one map-1 VEX opcode with no ModRM byte
+# at all: the ModRM byte the other map-1 forms read is really the next instruction.
+# tools/gdk_runtime_calls.py makes the same exception for it (see its decoder), and
+# tests/test_gdk_runtime_calls.py pins the length of C5 F8 77 at 3.
+_VEX_NO_MODRM_MAP1 = {0x77}
 
 
 class Insn:
@@ -560,6 +569,9 @@ def decode_one(buf, pos, end, addr):
     if pos >= end:
         raise DecodeError("truncated prefixes")
 
+    # VEX and EVEX are prefixes, so the opcode they introduce is required: a buffer that ends inside
+    # one is a truncated instruction, like a lone REX byte below, and must raise DecodeError instead
+    # of reading the opcode past `end`.
     vex = None
     b0 = buf[pos]
     if b0 == 0x62 and pos + 3 < end:
@@ -569,6 +581,8 @@ def decode_one(buf, pos, end, addr):
                    "r": (~p0 >> 7) & 1, "x": (~p0 >> 6) & 1, "b": (~p0 >> 5) & 1,
                    "w": (p1 >> 7) & 1, "vvvv": (~p1 >> 3) & 0xF, "pp": p1 & 3}
             pos += 4
+            if pos >= end:
+                raise DecodeError("truncated after evex prefix")
             b0 = buf[pos]
     elif b0 in (0xC4, 0xC5) and pos + 1 < end:
         if b0 == 0xC5:
@@ -577,11 +591,17 @@ def decode_one(buf, pos, end, addr):
                    "w": 0, "vvvv": (~b1 >> 3) & 0xF, "pp": b1 & 3}
             pos += 2
         else:
+            # The three-byte VEX form reads two payload bytes, so the two-byte check above is not
+            # enough for it.
+            if pos + 2 >= end:
+                raise DecodeError("truncated after vex prefix")
             b1, b2 = buf[pos + 1], buf[pos + 2]
             vex = {"evex": False, "map": b1 & 0x1F, "r": (~b1 >> 7) & 1,
                    "x": (~b1 >> 6) & 1, "b": (~b1 >> 5) & 1,
                    "w": (b2 >> 7) & 1, "vvvv": (~b2 >> 3) & 0xF, "pp": b2 & 3}
             pos += 3
+        if pos >= end:
+            raise DecodeError("truncated after vex prefix")
         b0 = buf[pos]
 
     rex = 0
@@ -609,7 +629,10 @@ def decode_one(buf, pos, end, addr):
     if vex is not None:
         omap = vex["map"]
         if omap == 1:
-            spec = ("simd", "V W Ib") if op in _VEX_IMM8_MAP1 else ("simd", "V W")
+            if op in _VEX_NO_MODRM_MAP1:
+                spec = ("simd", "")
+            else:
+                spec = ("simd", "V W Ib") if op in _VEX_IMM8_MAP1 else ("simd", "V W")
         elif omap == 2:
             spec = ("simd", "V W")
         elif omap == 3:
@@ -688,6 +711,10 @@ def decode_one(buf, pos, end, addr):
         ins.mnem, ins.kind, ins.error = "invalid", "invalid", "invalid opcode"
         ins.size = pos - start
         return ins
+    if mnem == "xchg" and opspec in ("Oq Oq", "Oq Rq"):
+        opspec = "Ov Av"
+    elif mnem == "movnti":
+        opspec = "Eq Gq" if rexw else "Ed Gd"
     return _finish(buf, pos, end, ins, start, mnem, opspec, state, addr, opcode_byte)
 
 
@@ -1281,7 +1308,7 @@ class Asm:
         self._csel(0x9A800400, rd, rn, rm, cond, sf)
 
     def csinv(self, rd, rn, rm, cond, sf=1):
-        self._csel(0x9A808000, rd, rn, rm, cond, sf)
+        self._csel(0xDA800000, rd, rn, rm, cond, sf)
 
     def cset(self, rd, cond, sf=1):
         self.csinc(rd, 31, 31, INV[cond], sf)
@@ -2025,6 +2052,13 @@ class FunctionTranslator:
         a.movz(T0, kind, 0, sf=0)
         a.bl("rt_mkflags")
 
+    def _ensure_eflags(self, ins):
+        prod = self.arm_path.get(ins.addr)
+        if prod is None or prod.mnem in ("popf", "sahf") or prod.addr in self.mat:
+            return
+        kind = 2 if prod.mnem in LOGIC_KIND else (1 if prod.mnem in SUB_KIND else 0)
+        self._mkflags(kind)
+
     # -- condition emission ----------------------------------------------------
     # arm cond encodings for a cc given the producer mnemonic. Values:
     #   "eq"..  single arm cond, "al" always, None = never taken,
@@ -2209,7 +2243,7 @@ class FunctionTranslator:
                 a.bfi(T1, T0, 0, 8)                # low byte := ah flag bits
                 a.stur(T1, CTX_REG, CTX_EFLAGS, size=8)
             else:
-                self._mkflags(0)
+                self._ensure_eflags(ins)
                 a.ldur(T0, CTX_REG, CTX_EFLAGS, size=8)
                 a.bfi(GMAP[0], T0, 8, 8)
             self.arm_path[ins.addr] = ins
@@ -2416,8 +2450,6 @@ class FunctionTranslator:
         m = ins.mnem
         dst, src = ins.ops
         sz = self._op_size(dst)
-        if sz < 4:
-            raise UnhandledInsn(ins, f"{m} size {sz}")
         sf = 1 if sz == 8 else 0
         # normalize arm C to the value adcs/sbcs needs:
         #   adc wants arm C = x86 CF, sbb wants arm C = !x86 CF (borrow).
@@ -2433,9 +2465,24 @@ class FunctionTranslator:
             if m == "sbb":
                 a.eor_i(T3, T3, 1, sf=0)
         a.cmp(T3, 1, sf=0)                      # arm C := prepared carry-in
-        self._load(ins, src, T1)
-        self._load(ins, dst, T0)
+        self._load(ins, src, T1, as_size=sz)
+        self._load(ins, dst, T0, as_size=sz)
+        need = self.needed.get(ins.addr, set())
+        if "A" in need or ins.addr in self.mat:
+            a.stur(T0, CTX_REG, CTX_A, size=8)
+            a.stur(T1, CTX_REG, CTX_B, size=8)
+        sh = (32 - sz * 8) if sz < 4 else 0
+        if sh:
+            a.lsl(T0, T0, sh, sf=0)
+            a.lsl(T1, T1, sh, sf=0)
+            # Fill low `sh` bits of T1 iff x86 CF=1 so ADCS/SBCS propagates carry/borrow into bit `sh`
+            # with exact 8/16-bit N, Z, C, V flags and zero low `sh` bits in the widened result.
+            a.csetm(T2, "cs" if m == "adc" else "cc", sf=0)
+            a.lsr(T2, T2, sz * 8, sf=0)
+            a.orr_r(T1, T1, T2, sf=0)
         (a.adcs if m == "adc" else a.sbcs)(T0, T0, T1, sf)
+        if sh:
+            a.lsr(T0, T0, sh, sf=0)
         self._store(ins, dst, T0)
         self._stash_res(ins, T0)
         self._maybe_mkflags(ins)
@@ -2476,6 +2523,11 @@ class FunctionTranslator:
             self._load(ins, src, T0)
             a.sxtw(T0, T0)
             self._store(ins, dst, T0)
+        elif m == "movnti":
+            if dst[0] != "m":
+                raise UnhandledInsn(ins, "movnti non-memory")
+            self._load(ins, src, T0)
+            self._store(ins, dst, T0)
         else:
             raise UnhandledInsn(ins, m)
 
@@ -2508,7 +2560,7 @@ class FunctionTranslator:
             else:
                 self._store(ins, op, T0)
         elif m == "pushf":
-            self._mkflags(0)
+            self._ensure_eflags(ins)
             a.ldur(T0, CTX_REG, CTX_EFLAGS, size=8)
             a.orr_i(T0, T0, 2, sf=0)
             a.ldr(T1, CTX_REG, CTX_DF, size=4)
@@ -3919,11 +3971,9 @@ def build_test_kernel(code, guest_va, rw_base=KERNEL_RW, rx_base=KERNEL_BASE):
     return stub_bytes(entry_va) + img, tr
 
 
-QEMU_BIN = os.environ.get(
-    "QEMU_AARCH64",
-    "/home/nolan/.nix-profile/bin/qemu-system-aarch64"
-    if os.path.exists("/home/nolan/.nix-profile/bin/qemu-system-aarch64")
-    else "qemu-system-aarch64")
+# QEMU_AARCH64 names a binary that is not on PATH; otherwise the one on PATH, else the bare name for a clear error.
+QEMU_BIN = (os.environ.get("QEMU_AARCH64") or shutil.which("qemu-system-aarch64")
+            or "qemu-system-aarch64")
 
 
 def run_kernel(code, guest_va=0x46000000, timeout=15):

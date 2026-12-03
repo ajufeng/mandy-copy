@@ -198,6 +198,28 @@ class PageIndexTest(unittest.TestCase):
             self.assertEqual((rec["target"], rec["size"], rec["target_stream"]), (0x100, 0x80, 1))
             self.assertEqual(page_doc["span"], 0x180)
 
+    def test_a_continuation_under_64_bytes_is_taken_only_as_one(self):
+        # docs/navmesh.md recovers 16-48 byte 0DRP continuations. The carver's 64-byte cutoff must not skip such a
+        # stream and continue the page with the one after it; on its own, a short stream is neither a page nor a
+        # counted stream.
+        page = header(0x100, q38=0xC0, counts=(0, 0, 1, 0))
+        put_q38(page, 0xC0, [(0x5678, 0x20, 0x100)])
+        with tempfile.TemporaryDirectory() as tmp:
+            arc = os.path.join(tmp, "tiny.rpf")
+            out = os.path.join(tmp, "pages.json")
+            offsets = make_rpf(arc, [b"\xdd" * 0x20, page, b"\xbb" * 0x28, b"\xcc" * 0x100])
+            run_tool(arc, out)
+            with open(out, encoding="utf-8") as f:
+                doc = json.load(f)
+        self.assertEqual(doc["summary"]["pages"], 1)
+        self.assertEqual(doc["summary"]["streams"], 2)
+        page_doc = doc["pages"][0]
+        self.assertEqual(page_doc["offset"], offsets[1])
+        self.assertTrue(page_doc["complete"])
+        self.assertEqual([(c["offset"], c["inflated"]) for c in page_doc["continuations"]], [(offsets[2], 0x28)])
+        self.assertEqual(page_doc["q38_records"][0]["target_stream"], 1)
+        self.assertEqual(page_doc["span"], 0x120)
+
     def test_resource_grouping_reports_streams_and_declared_pages(self):
         # The resource group is the directory plus the streams needed to reach the q38 table and its
         # last record. The +0x20 count is reported next to the 64 KiB units, never used as a boundary.
@@ -267,9 +289,9 @@ class PageIndexTest(unittest.TestCase):
                              [(0x1111, 0x10, 0x60, 0), (0x2222, 0x20, 0x120, 1)])
             self.assertEqual(page_doc["span"], 0x140)
 
-    def test_new_page_after_a_continuation_is_reported_with_both_streams(self):
-        # The first page's q38 target stays out of reach even after both following streams, so the
-        # second page is consumed as a continuation before it is recognised as a new directory page.
+    def test_new_page_after_a_continuation_ends_the_previous_resource(self):
+        # The first page's q38 target stays out of reach after its continuation. The second page opens a
+        # resource of its own: the first is reported with its one continuation, not with the new page.
         first = header(0x100, q38=0xC0, counts=(0, 0, 1, 0))
         put_q38(first, 0xC0, [(0x1234, 0x10, 0x10000)])
         cont = b"\xbb" * 0x100
@@ -284,13 +306,38 @@ class PageIndexTest(unittest.TestCase):
                 doc = json.load(f)
         self.assertEqual(doc["summary"]["pages"], 2)
         reported, fresh = doc["pages"]
-        self.assertEqual([c["offset"] for c in reported["continuations"]], [offsets[1], offsets[2]])
+        self.assertEqual([c["offset"] for c in reported["continuations"]], [offsets[1]])
+        self.assertEqual([s["offset"] for s in reported["resource"]["streams"]], offsets[:2])
         self.assertFalse(reported["complete"])
         self.assertEqual(reported["error"], "resource ended before q38 was complete")
         self.assertEqual(reported["q38_records"], [])
         self.assertEqual(reported["offset"], offsets[0])
         self.assertTrue(fresh["complete"])
         self.assertEqual(fresh["offset"], offsets[2])
+        self.assertEqual([(r["hash"], r["target"]) for r in fresh["q38_records"]], [(0x5678, 0x60)])
+
+    def test_a_directory_page_is_not_taken_as_a_continuation_even_when_it_would_complete_one(self):
+        # The first page's last record runs 0x10 bytes past its stream; the very next stream is a complete
+        # directory page whose bytes would cover them. It is indexed as a page, and the first page stays
+        # incomplete instead of reporting the second page's header as its record's payload.
+        first = header(0x100, q38=0xC0, counts=(0, 0, 1, 0))
+        put_q38(first, 0xC0, [(0x1234, 0x10, 0x100)])
+        second = header(0x100, q38=0xC0, counts=(0, 0, 1, 0))
+        put_q38(second, 0xC0, [(0x5678, 0x10, 0x60)])
+        with tempfile.TemporaryDirectory() as tmp:
+            arc = os.path.join(tmp, "adjacent.rpf")
+            out = os.path.join(tmp, "pages.json")
+            offsets = make_rpf(arc, [first, second])
+            run_tool(arc, out)
+            with open(out, encoding="utf-8") as f:
+                doc = json.load(f)
+        self.assertEqual(doc["summary"]["pages"], 2)
+        reported, fresh = doc["pages"]
+        self.assertEqual(reported["offset"], offsets[0])
+        self.assertFalse(reported["complete"])
+        self.assertEqual(reported["error"], "resource ended before q38 was complete")
+        self.assertEqual(reported["continuations"], [])
+        self.assertEqual((fresh["offset"], fresh["complete"]), (offsets[1], True))
         self.assertEqual([(r["hash"], r["target"]) for r in fresh["q38_records"]], [(0x5678, 0x60)])
 
     def test_carve_directory_mode(self):

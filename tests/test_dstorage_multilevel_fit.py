@@ -23,7 +23,7 @@ from test_bcpack_history_calib import (  # noqa: E402
     _zig,
     encode_lanes,
 )
-import bcpack  # noqa: E402
+import bcpack_research as bcpack  # noqa: E402
 import bcpack_tables_bptc as bptc  # noqa: E402
 import build_dstorage_history as history  # noqa: E402
 

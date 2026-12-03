@@ -133,8 +133,9 @@ if (kind <= 1) {
     uint was;
     budget.InterlockedMax(4, g.x, was);
     budget.InterlockedAdd(8, min(g.x, 1u << 24), was);
-    g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-    cost = g.x * g.y * g.z * 128u;
+    // X alone, Y and Z run as 1 (indirect.rs: the terrain writes (X, 0, 0)).
+    g = uint3(min(g.x, 65535u), 1u, 1u);
+    cost = g.x * 128u;
     groups = g;
 }
 bool over = false;

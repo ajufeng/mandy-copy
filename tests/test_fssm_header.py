@@ -486,5 +486,34 @@ class FssmBomAndCaseTests(unittest.TestCase):
             self.assertEqual(doc["files"][0]["stage"], "PS")
 
 
+class DbShaderControlTests(unittest.TestCase):
+    def test_valid_ps_record_reads_db_shader_control(self):
+        at = 0x10 + 0xB0 + 0x54 + 0x138
+        buf = bytearray(at + 4)
+        buf[0:4] = b"FSSM"
+        struct.pack_into("<Q", buf, 0x40, 0xB0)
+        struct.pack_into("<I", buf, at, 0x1450)
+        self.assertEqual(fssm_header.db_shader_control(bytes(buf)), 0x1450)
+
+    def test_zero_or_header_rec_off_returns_none(self):
+        # Non-PS FSSM blobs zero-fill unused stage slots; rec == 0 (or < 0x38, inside the slot table)
+        # must return None rather than reading an unrelated word at 0x19C.
+        zero_filled = bytearray(0x300)
+        zero_filled[0:4] = b"FSSM"
+        struct.pack_into("<I", zero_filled, 0x10 + 0 + 0x54 + 0x138, 0x1450)
+        self.assertIsNone(fssm_header.db_shader_control(bytes(zero_filled)))
+        self.assertIsNone(fssm_header.db_shader_control(b"FSSM" + bytes(0x300)))
+        for small_rec in (0, 8, 0x30, 0x37):
+            buf = bytearray(0x300)
+            buf[0:4] = b"FSSM"
+            struct.pack_into("<Q", buf, 0x40, small_rec)
+            struct.pack_into("<I", buf, 0x10 + small_rec + 0x54 + 0x138, 0x1450)
+            self.assertIsNone(fssm_header.db_shader_control(bytes(buf)))
+        unset = bytearray(0x300)
+        unset[0:4] = b"FSSM"
+        struct.pack_into("<Q", unset, 0x40, fssm_header.CODE_END_UNSET)
+        self.assertIsNone(fssm_header.db_shader_control(bytes(unset)))
+
+
 if __name__ == "__main__":
     unittest.main()

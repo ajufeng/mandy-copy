@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The merge queue tests each pull request on top of the latest main (and those ahead of it) before it merges.
+  merge_group:
   workflow_dispatch:
 
 concurrency:

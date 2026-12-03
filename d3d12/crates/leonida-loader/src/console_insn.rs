@@ -301,16 +301,25 @@ mod sites {
 
 fn readable(va: usize, bytes: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    let Some(end) = va.checked_add(bytes) else {
+        return false;
+    };
     // SAFETY: plain data filled in by the query.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     let found = unsafe { VirtualQuery(va as *const _, &mut m, size_of_val(&m)) } != 0;
     ASKED.fetch_add(1, Relaxed);
-    found && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.BaseAddress as usize + m.RegionSize >= va + bytes
+    found
+        && m.State == MEM_COMMIT
+        && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
+        && (m.BaseAddress as usize).checked_add(m.RegionSize).is_some_and(|region_end| region_end >= end)
 }
 
 fn writable(va: usize, bytes: usize) -> bool {
-    writable_to(va, va + bytes) == Some(va + bytes)
+    let Some(end) = va.checked_add(bytes) else {
+        return false;
+    };
+    writable_to(va, end) == Some(end)
 }
 
 /// Where the committed, writable memory that `va` lies in ends, at most `end`; None if `va`
@@ -649,5 +658,26 @@ mod tests {
         }
         assert!(clzero_stub(0x1000, 0x2000, [0x48, 0x39, 0xc0]).is_none(), "against rax itself");
         assert!(jump(0x1000, 0x9000_0000_0000).is_none(), "out of reach");
+    }
+
+    /// A range that runs past the top of the address space is neither
+    /// readable nor writable, and asking does not overflow: inside the
+    /// exception handler an overflow panic takes the process down, and a
+    /// wrapped end let the range check pass. A `clzero` with RAX at the top
+    /// is left to fault as it would. After ahmetbagci's fix in
+    /// TaynanGT/Vice-Tay (c2f2b5b).
+    #[test]
+    fn ranges_past_the_top_of_the_address_space_do_not_overflow() {
+        assert!(!readable(usize::MAX - 4, 16));
+        assert!(!writable(usize::MAX & !63, 64));
+        let mut code = [0u8; 16];
+        code[..3].copy_from_slice(&[0x0f, 0x01, 0xfc]); // clzero
+        // SAFETY: `CONTEXT` is plain data and `code` is readable.
+        unsafe {
+            let mut context: CONTEXT = std::mem::zeroed();
+            context.Rip = code.as_ptr() as u64;
+            context.Rax = u64::MAX;
+            assert_eq!(emulate(&mut context), 0);
+        }
     }
 }

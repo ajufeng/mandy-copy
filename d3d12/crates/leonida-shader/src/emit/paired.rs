@@ -28,22 +28,48 @@ pub(in super::super) fn accesses_lds(inst: &Inst) -> bool {
         && !name.contains("permute")
 }
 
-/// The LDS operations the paired form lowers ([`Lower::paired_lds`]): dword reads and writes
-/// (in pairs too, the `st64` ones 64 dwords apart), the atomics of [`paired_rmw`], and those and
-/// the compare-and-store with the old value back (`_rtn`): each lane's is a host atomic of its
-/// own, in an order among the lanes the console may take too (the decal heap's relocations: a
-/// slot counter and a compare-and-store loop; after voidopcode/vilocity add4873).
+/// Sub-dword LDS reads and writes (`ds_read_u8`/`_i8`/`_u16`/`_i16`, `ds_write_b8`/`_b16` and
+/// their `_d16` / `_d16_hi` forms): bit width and base mnemonic.
+fn paired_subdword(name: &str) -> Option<(u32, &str)> {
+    let base = name.trim_end_matches("_hi").trim_end_matches("_d16");
+    let bits = match base {
+        "ds_read_u8" | "ds_read_i8" | "ds_write_b8" => 8u32,
+        "ds_read_u16" | "ds_read_i16" | "ds_write_b16" => 16,
+        _ => return None,
+    };
+    let ok = base == name
+        || name.ends_with("_d16") && base.starts_with("ds_read")
+        || name.ends_with("_d16_hi");
+    ok.then_some((bits, base))
+}
+
+/// The LDS operations the paired form lowers ([`Lower::paired_lds`]): dword and multi-dword
+/// reads and writes (in pairs too, the `st64` ones 64 elements apart), sub-dword reads and
+/// atomic-masked writes ([`paired_subdword`]), the atomics of [`paired_rmw`] (with or without
+/// `_rtn`), and `ds_cmpst_rtn_b32` (the decal heap's relocations: a slot counter and a
+/// compare-and-store loop; after voidopcode/vilocity add4873).
 pub(in super::super) fn supports_paired_lds(name: &str) -> bool {
     matches!(
         name,
         "ds_read_b32"
+            | "ds_read_b64"
+            | "ds_read_b96"
+            | "ds_read_b128"
             | "ds_write_b32"
+            | "ds_write_b64"
+            | "ds_write_b96"
+            | "ds_write_b128"
             | "ds_read2_b32"
-            | "ds_write2_b32"
+            | "ds_read2_b64"
             | "ds_read2st64_b32"
+            | "ds_read2st64_b64"
+            | "ds_write2_b32"
+            | "ds_write2_b64"
             | "ds_write2st64_b32"
+            | "ds_write2st64_b64"
             | "ds_cmpst_rtn_b32"
-    ) || paired_rmw(&name.replace("_rtn", "")).is_some()
+    ) || paired_subdword(name).is_some()
+        || paired_rmw(&name.replace("_rtn", "")).is_some()
 }
 
 /// The LDS atomics without a returned value the paired form takes: each lane's is a host
@@ -97,10 +123,11 @@ pub(super) fn lane_scalars(p: &Program, res: &Resources) -> HashSet<Value> {
 }
 
 impl<'a> Lower<'a> {
-    /// An LDS access of the paired form, of the lane being lowered: `ds_read_b32`,
-    /// `ds_write_b32`, their `2` forms and the atomics of [`paired_rmw`]. Each dword is checked
-    /// against the program's `dwords` (out of bounds the console reads 0 and drops writes), and
-    /// the access is guarded by EXEC as well.
+    /// An LDS access of the paired form, of the lane being lowered: multi-dword reads and
+    /// writes (`_b32`..`_b128`, `2` and `2st64`), sub-dword reads and atomic-masked writes
+    /// ([`paired_subdword`]), and the atomics of [`paired_rmw`]. Each dword is checked against
+    /// the program's `dwords` (out of bounds the console reads 0 and drops writes), and the
+    /// access is guarded by EXEC as well.
     pub(super) fn paired_lds(
         &mut self,
         inst: &Inst,
@@ -122,37 +149,91 @@ impl<'a> Lower<'a> {
         if !supports_paired_lds(name) {
             return Err("an LDS operation the paired form does not take");
         }
-        let pair = matches!(name, "ds_read2_b32" | "ds_write2_b32" | "ds_read2st64_b32" | "ds_write2st64_b32");
-        // (the `st64` pairs: offsets in steps of 64 dwords)
-        let step = if name.contains("2st64") { 256 } else { 4 };
-        let offsets = if pair {
-            [u32::from(*offset0) * step, u32::from(*offset1) * step]
-        } else {
-            [u32::from(*offset0) | u32::from(*offset1) << 8, 0]
-        };
-        let read = name.starts_with("ds_read");
+        let offset = u32::from(*offset0) | u32::from(*offset1) << 8;
+        if let Some((bits, base)) = paired_subdword(name) {
+            let c = self.cur;
+            let off = self.s.m.i32(offset);
+            let at = self.s.m.bin(c, Bin::Add, address, off);
+            let two = self.s.m.i32(2);
+            let index = self.s.m.bin(c, Bin::LShr, at, two);
+            let bound = self.s.m.i32(dwords);
+            let inside = self.s.m.cmp(c, pred::IULT, index, bound);
+            let on = guard.map_or(inside, |g| self.s.m.bin(c, Bin::And, g, inside));
+            let three = self.s.m.i32(3);
+            let byte = self.s.m.bin(c, Bin::And, at, three);
+            let sh = self.s.m.bin(c, Bin::Shl, byte, three);
+            let mask = self.s.m.i32((1u32 << bits) - 1);
+            if name.starts_with("ds_read") {
+                let Some(Operand::Vector { reg, .. }) = *dst else {
+                    return Err("an LDS result");
+                };
+                let join = self.begin_guarded(Some(on));
+                let lds = self.s.lds();
+                let ptr = self.s.m.element(self.cur, lds, index);
+                let loaded = self.s.m.load(self.cur, ptr);
+                let zero = self.s.m.i32(0);
+                let w = self.end_guarded(join, &[(loaded, zero)])[0];
+                let c = self.cur;
+                let x = self.s.m.bin(c, Bin::LShr, w, sh);
+                let x = if base.contains("_i") {
+                    let k = self.s.m.i32(32 - bits);
+                    let x = self.s.m.bin(c, Bin::Shl, x, k);
+                    self.s.m.bin(c, Bin::AShr, x, k)
+                } else {
+                    self.s.m.bin(c, Bin::And, x, mask)
+                };
+                let x = if base == name {
+                    x
+                } else {
+                    let old = match inst.read(Reg::V(reg)) {
+                        Some(v) => self.i32_of(v)?,
+                        None => self.s.m.i32(0),
+                    };
+                    let half = self.s.m.i32(0xFFFF);
+                    let x = self.s.m.bin(c, Bin::And, x, half);
+                    let (x, keep) = if name.ends_with("_hi") {
+                        let k16 = self.s.m.i32(16);
+                        (self.s.m.bin(c, Bin::Shl, x, k16), half)
+                    } else {
+                        (x, self.s.m.i32(0xFFFF_0000))
+                    };
+                    let old = self.s.m.bin(c, Bin::And, old, keep);
+                    self.s.m.bin(c, Bin::Or, old, x)
+                };
+                self.write(inst, Reg::V(reg), x, guard);
+            } else {
+                let mut x = self.vgprs(inst, data.first().ok_or("an LDS write")?, 1)?[0];
+                if name != base {
+                    let k16 = self.s.m.i32(16);
+                    x = self.s.m.bin(c, Bin::LShr, x, k16);
+                }
+                let x = self.s.m.bin(c, Bin::And, x, mask);
+                let x = self.s.m.bin(c, Bin::Shl, x, sh);
+                let m = self.s.m.bin(c, Bin::Shl, mask, sh);
+                let ones = self.s.m.i32(u32::MAX);
+                let keep = self.s.m.bin(c, Bin::Xor, m, ones);
+                let join = self.begin_guarded(Some(on));
+                let lds = self.s.lds();
+                let ptr = self.s.m.element(self.cur, lds, index);
+                self.s.m.atomic(self.cur, Rmw::And, ptr, keep);
+                self.s.m.atomic(self.cur, Rmw::Or, ptr, x);
+                self.end_guarded(join, &[]);
+            }
+            return Ok(());
+        }
         let rmw = paired_rmw(&name.replace("_rtn", ""));
         let cmpst = name == "ds_cmpst_rtn_b32";
-        // (the old value back: a read, or an atomic with `_rtn`)
-        let back = read || name.contains("_rtn");
-        let dst = if back {
-            let Some(Operand::Vector { reg, .. }) = dst else {
-                return Err("an LDS result");
-            };
-            Some(*reg)
-        } else {
-            None
-        };
-        for (n, offset) in offsets
-            .into_iter()
-            .take(if pair { 2 } else { 1 })
-            .enumerate()
-        {
-            let value = if read {
-                None
+        if cmpst || rmw.is_some() {
+            let back = name.contains("_rtn");
+            let dst_reg = if back {
+                let Some(Operand::Vector { reg, .. }) = *dst else {
+                    return Err("an LDS result");
+                };
+                Some(reg)
             } else {
-                Some(self.vgprs(inst, data.get(n).ok_or("an LDS write")?, 1)?[0])
+                None
             };
+            let value = self.vgprs(inst, data.first().ok_or("an LDS atomic")?, 1)?[0];
             // (the compare-and-store: compared with data0, data1 stored)
             let new = if cmpst {
                 Some(self.vgprs(inst, data.get(1).ok_or("an LDS compare-and-store")?, 1)?[0])
@@ -170,39 +251,86 @@ impl<'a> Lower<'a> {
             let join = self.begin_guarded(Some(on));
             let lds = self.s.lds();
             let ptr = self.s.m.element(self.cur, lds, index);
-            if let Some(value) = value {
-                let old = match (new, rmw) {
-                    (Some(new), _) => Some(self.s.m.cmpxchg(self.cur, ptr, value, new)),
-                    // (a subtract is a compare-exchange loop: `Lower::lds_subtrahend`)
-                    (None, Some(op)) => Some(match self.lds_subtrahend(op, value) {
-                        Some(x) => self.lds_int_sub(ptr, x),
-                        None => self.s.m.atomic(self.cur, op, ptr, value),
-                    }),
-                    (None, None) => {
-                        self.s.m.store(self.cur, ptr, value);
-                        None
-                    }
-                };
-                match old {
-                    Some(old) if back => {
-                        let zero = self.s.m.i32(0);
-                        let result = self.end_guarded(join, &[(old, zero)])[0];
-                        self.write(inst, Reg::V(dst.ok_or("an LDS result")? + n as u8), result, guard);
-                    }
-                    _ => {
-                        self.end_guarded(join, &[]);
-                    }
-                }
-            } else {
-                let result = self.s.m.load(self.cur, ptr);
+            let old = match (new, rmw) {
+                (Some(new), _) => self.s.m.cmpxchg(self.cur, ptr, value, new),
+                // (a subtract is a compare-exchange loop: `Lower::lds_subtrahend`)
+                (None, Some(op)) => match self.lds_subtrahend(op, value) {
+                    Some(x) => self.lds_int_sub(ptr, x),
+                    None => self.s.m.atomic(self.cur, op, ptr, value),
+                },
+                (None, None) => unreachable!(),
+            };
+            if let Some(reg) = dst_reg {
                 let zero = self.s.m.i32(0);
-                let result = self.end_guarded(join, &[(result, zero)])[0];
-                self.write(
-                    inst,
-                    Reg::V(dst.ok_or("an LDS result")? + n as u8),
-                    result,
-                    guard,
-                );
+                let result = self.end_guarded(join, &[(old, zero)])[0];
+                self.write(inst, Reg::V(reg), result, guard);
+            } else {
+                self.end_guarded(join, &[]);
+            }
+            return Ok(());
+        }
+        let width: u32 = match name.rsplit('_').next() {
+            Some("b64") => 2,
+            Some("b96") => 3,
+            Some("b128") => 4,
+            _ => 1,
+        };
+        let elements = if name.starts_with("ds_read2") || name.starts_with("ds_write2") {
+            let scale = 4 * width * if name.contains("st64") { 64 } else { 1 };
+            vec![
+                (u32::from(*offset0) * scale, width),
+                (u32::from(*offset1) * scale, width),
+            ]
+        } else {
+            vec![(offset, width)]
+        };
+        if name.starts_with("ds_read") {
+            let Some(Operand::Vector { reg, .. }) = *dst else {
+                return Err("an LDS result");
+            };
+            let mut n = 0u8;
+            for (elem_off, w) in elements {
+                for k in 0..w {
+                    let c = self.cur;
+                    let off = self.s.m.i32(elem_off + 4 * k);
+                    let at = self.s.m.bin(c, Bin::Add, address, off);
+                    let two = self.s.m.i32(2);
+                    let index = self.s.m.bin(c, Bin::LShr, at, two);
+                    let bound = self.s.m.i32(dwords);
+                    let inside = self.s.m.cmp(c, pred::IULT, index, bound);
+                    let on = guard.map_or(inside, |g| self.s.m.bin(c, Bin::And, g, inside));
+                    let join = self.begin_guarded(Some(on));
+                    let lds = self.s.lds();
+                    let ptr = self.s.m.element(self.cur, lds, index);
+                    let loaded = self.s.m.load(self.cur, ptr);
+                    let zero = self.s.m.i32(0);
+                    let result = self.end_guarded(join, &[(loaded, zero)])[0];
+                    self.write(inst, Reg::V(reg + n), result, guard);
+                    n += 1;
+                }
+            }
+        } else {
+            let mut stores = Vec::new();
+            for (e, (elem_off, w)) in elements.into_iter().enumerate() {
+                let vals = self.vgprs(inst, data.get(e).ok_or("an LDS write")?, w as u8)?;
+                for (k, val) in vals.into_iter().enumerate() {
+                    stores.push((elem_off + 4 * k as u32, val));
+                }
+            }
+            for (byte_off, val) in stores {
+                let c = self.cur;
+                let off = self.s.m.i32(byte_off);
+                let at = self.s.m.bin(c, Bin::Add, address, off);
+                let two = self.s.m.i32(2);
+                let index = self.s.m.bin(c, Bin::LShr, at, two);
+                let bound = self.s.m.i32(dwords);
+                let inside = self.s.m.cmp(c, pred::IULT, index, bound);
+                let on = guard.map_or(inside, |g| self.s.m.bin(c, Bin::And, g, inside));
+                let join = self.begin_guarded(Some(on));
+                let lds = self.s.lds();
+                let ptr = self.s.m.element(self.cur, lds, index);
+                self.s.m.store(self.cur, ptr, val);
+                self.end_guarded(join, &[]);
             }
         }
         Ok(())
@@ -224,6 +352,7 @@ impl<'a> Lower<'a> {
         std::mem::swap(&mut self.handles, &mut t.handles);
         std::mem::swap(&mut self.strides, &mut t.strides);
         std::mem::swap(&mut self.clane, &mut t.clane);
+        std::mem::swap(&mut self.partial_active, &mut t.partial_active);
         self.upper = !self.upper;
     }
 
@@ -342,6 +471,29 @@ impl<'a> Lower<'a> {
     /// the thread), and `ds_bpermute_b32`, which stays within its own 32-lane half on GFX10.
     /// Lane n and lane n + 32 are the lower and the upper lane of host lane n.
     fn paired_cross(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        if inst.name() == "v_readlane_b32" {
+            if let Some(&source) = self.x.res.restored_lanes.get(&(b, i)) {
+                self.both(|l| {
+                    let word = match source {
+                        crate::resource::Moved::Value(v) => l.i32_of(v)?,
+                        crate::resource::Moved::Const(k) => l.s.m.i32(k),
+                    };
+                    l.write_i(inst, word, None)
+                })?;
+                return Ok(());
+            }
+            if let Some(&(_, w)) = inst.writes.first()
+                && let Some((start, sh)) = self.sections.get(&b).and_then(|s| {
+                    s.iter()
+                        .filter(|s| s.1.end < i)
+                        .find_map(|(&st, sec)| sec.reads.get(&w).copied().map(|sh| (st, sh)))
+                })
+            {
+                let [lo, hi] = self.paired_section_shape(b, start, sh)?;
+                self.put_lanes(w, Val::I32(lo), Val::I32(hi));
+                return Ok(());
+            }
+        }
         self.cross_lane(false)?;
         let c = self.cur;
         let (k31, k32, z) = (self.s.m.i32(31), self.s.m.i32(32), self.s.m.i32(0));
@@ -367,7 +519,7 @@ impl<'a> Lower<'a> {
             "v_readfirstlane_b32" => {
                 let [(lo, in_lo), (hi, in_hi)] = self.both(|l| {
                     let x = l.src(inst, 0)?;
-                    let guard = l.guard(b, i)?;
+                    let guard = l.memory_guard(b, i)?;
                     Ok(l.first_lane(x, guard))
                 })?;
                 // the first lane in EXEC is a lower one if there is one; with none, lane 0
@@ -394,7 +546,7 @@ impl<'a> Lower<'a> {
                 let [(from_lo, x_lo, g_lo), (from_hi, x_hi, g_hi)] = self.both(|l| {
                     let at = l.vgprs(inst, addr, 1)?[0];
                     let x = l.vgprs(inst, data, 1)?[0];
-                    let guard = l.guard(b, i)?;
+                    let guard = l.memory_guard(b, i)?;
                     let (o, two) = (l.s.m.i32(offset), l.s.m.i32(2));
                     let at = l.s.m.bin(c, Bin::Add, at, o);
                     let from = l.s.m.bin(c, Bin::LShr, at, two);
@@ -421,10 +573,25 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    fn paired_section_shape(
+        &mut self,
+        b: usize,
+        start: usize,
+        shape: super::super::wave::Shape,
+    ) -> Result<[V; 2], Why> {
+        use super::super::wave::Shape;
+        match shape {
+            Shape::ActiveF64(lo, hi, mask, high) => {
+                self.paired_f64_constant_sum(b, start, lo, hi, mask, high)
+            }
+            Shape::Active(..) | Shape::Prefix(..) | Shape::Lane(..) => self.paired_shape(shape),
+            other => self.both(|l| l.shape(other, false)),
+        }
+    }
+
     /// [`Self::section_inst`] in the paired form: a value over the wave's lanes takes both
     /// lanes of every thread ([`Self::paired_shape`]), a lane's own value each lane's.
     pub(super) fn paired_section_inst(&mut self, b: usize, i: usize, start: usize) {
-        use super::super::wave::Shape;
         const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
@@ -452,11 +619,7 @@ impl<'a> Lower<'a> {
             }
             let made = match shape {
                 None => Err(UNKNOWN),
-                Some(Shape::ActiveF64(lo, hi, mask, high)) => {
-                    self.paired_f64_constant_sum(b, start, lo, hi, mask, high)
-                }
-                Some(sh @ (Shape::Active(..) | Shape::Prefix(..))) => self.paired_shape(sh),
-                Some(sh) => self.both(|l| l.shape(sh, false)),
+                Some(sh) => self.paired_section_shape(b, start, sh),
             };
             match made {
                 Ok([lo, hi]) => self.put_lanes(w, Val::I32(lo), Val::I32(hi)),
@@ -489,6 +652,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let [lo_on, hi_on] = self.both(|l| {
             let on = l.boolean(m, c)?;
+            let on = l.launched(c, on, mask);
             let (one, zero) = (l.s.m.i32(1), l.s.m.i32(0));
             Ok(l.s.m.select(c, on, one, zero))
         })?;
@@ -673,6 +837,18 @@ impl<'a> Lower<'a> {
     /// (`paired_fp32.rs` there, fxceless #1419); not taken here.
     fn paired_shape(&mut self, shape: super::super::wave::Shape) -> Result<[V; 2], Why> {
         use super::super::wave::{Op, Shape};
+        if let Shape::Lane(src, lane) = shape {
+            self.cross_lane(false)?;
+            let [lo, hi] = self.both(|l| l.i32_of(src))?;
+            let r = if lane < 32 {
+                let k = self.s.m.i32(lane);
+                self.read_lane(lo, k)
+            } else {
+                let k = self.s.m.i32(lane - 32);
+                self.read_lane(hi, k)
+            };
+            return Ok([r, r]);
+        }
         let (op, src, mask, ident, prefix) = match shape {
             Shape::ActiveF64(..) => return Err("a paired FP64 reduction"),
             Shape::Prefix(Op::AddF | Op::AddH | Op::MinF | Op::MaxF, ..) => {

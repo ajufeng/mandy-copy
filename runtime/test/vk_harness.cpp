@@ -325,12 +325,26 @@ int main(int argc, char** argv) {
     auto either_stage_has_cap = [&](uint32_t cap) { return has_cap(fs_code, cap) || has_cap(vs_cap_code, cap); };
     const bool needs_barycentric = has_cap(fs_code, 5284);          // FragmentBarycentricKHR
     const bool needs_float64 = has_cap(fs_code, 10);                // v_add_f64 and friends
+    const bool needs_interlock = has_cap(fs_code, 5378);            // FragmentShaderPixelInterlockEXT (POPS)
     const bool needs_float16 = either_stage_has_cap(9);             // Float16
     const bool needs_io16 = either_stage_has_cap(4436);             // StorageInputOutput16
     if (needs_barycentric && !has(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME)) {
         std::fprintf(stderr, "unsupported: %s reads BaryCoordKHR and the device has no %s\n",
                      argv[2], VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
         return 77;
+    }
+    // The same for a pixel shader with an ordered section (POPS), which runs under fragment-shader interlock.
+    if (needs_interlock) {
+        VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT have_lock{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &have_lock};
+        const bool ext = has(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
+        if (ext) vkGetPhysicalDeviceFeatures2(pd, &query);
+        if (!ext || !have_lock.fragmentShaderPixelInterlock) {
+            std::fprintf(stderr, "unsupported: %s uses fragment-shader interlock and the device has no "
+                                 "fragmentShaderPixelInterlock\n", argv[2]);
+            return 77;
+        }
     }
     // OpFmaKHR (rdna2spirv.py --fma khr) needs VK_KHR_shader_fma; a module of ANY stage that needs it is refused
     // (argv[1] is the vertex shader, or the mesh shader run as compute under VKH_MESH_COMPUTE).
@@ -473,6 +487,12 @@ int main(int argc, char** argv) {
         chain = &f13;
     }
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    bool enable_f12 = false;
+    if (f12q.vulkanMemoryModel) {
+        f12.vulkanMemoryModel = VK_TRUE;
+        f12.vulkanMemoryModelDeviceScope = f12q.vulkanMemoryModelDeviceScope;
+        enable_f12 = true;
+    }
     if (need_heap || mesh_compute || needs_float16) {
         // 77 is the "this device cannot run the test" code that check.py and run_gpu_tests.py report as SKIP.
         if ((need_heap || mesh_compute) && !f12q.bufferDeviceAddress) {
@@ -494,6 +514,9 @@ int main(int argc, char** argv) {
             f12.runtimeDescriptorArray = VK_TRUE;
             f12.descriptorIndexing = VK_TRUE;
         }
+        enable_f12 = true;
+    }
+    if (enable_f12) {
         f12.pNext = chain;
         chain = &f12;
     }

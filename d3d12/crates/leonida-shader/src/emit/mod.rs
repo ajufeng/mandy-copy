@@ -94,6 +94,7 @@ mod lds_exact;
 mod lds_flags;
 mod lds_init;
 mod lower;
+mod mesh_counts;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -101,6 +102,8 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+#[cfg(all(test, windows))]
+mod twin_bias_tests;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -109,6 +112,8 @@ mod pack_tests;
 mod paired_tests;
 #[cfg(all(test, windows))]
 mod probe_tests;
+#[cfg(all(test, windows))]
+mod rayquery_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
@@ -127,7 +132,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{PixelMask, host_settings, set_host_max_wave, set_host_rdna, take_pack_why, with_pixel_mask};
+pub use lower::{PixelMask, host_settings, set_host_inline_rt, set_host_max_wave, set_host_nvidia, set_host_rdna, take_pack_why, with_pixel_mask};
 
 /// The row of its output signature a translated vertex or mesh program (`dxil`, as [`translate`]
 /// makes it) writes `SV_Position` in: where a pixel program translated for the console's sample
@@ -139,8 +144,8 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
 }
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, mesh_payload, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constant_marks, quad_pixels, quad_place, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
@@ -298,6 +303,102 @@ pub fn group_sync() -> u8 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt`], for its thread only.
+    pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_HW_RT=1` (off by default; being measured): hardware ray tracing.
+/// The console's traversal loops of the title's ray-tracing compute programs
+/// (`image_bvh64_intersect_ray`, `image_bvh_intersect_ray` pairs) are lifted
+/// to DXR 1.1 `RayQuery` where every value they leave behind is accounted for
+/// (`lower/rayquery.rs`); a loop that is not keeps the software traversal
+/// (`intersect.rs`). The host builds the acceleration structures from the
+/// title's `XboxBvhBuilder` calls (`leonida-gpu` `hwrt.rs`) and reads this
+/// same variable (`leonida_gpu::hwrt::requested`). Not with
+/// `LEONIDA_BVH_BUILDER=1` (the host keeps hardware RT and says so). Part of
+/// the translation: the shader cache keys on it. (Ported from
+/// Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c/61e389e0; original by dakisback2
+/// 85b0b11b, ecc49d5b and 72f8316a.)
+/// Whether a ray's node test misses every node (`lower/intersect.rs`
+/// `bvh_miss`): always with [`hw_rt`], else `LEONIDA_BVH_MISS=1` while the
+/// title's builder is off. Part of the translation: the shader cache keys on it.
+pub fn bvh_miss() -> bool {
+    lower::intersect::bvh_miss()
+}
+
+/// The 32-bit FNV-1a hash of a container's bytes: how hardware ray tracing's
+/// log names a program (`leonida-gpu` `hwrt.rs`).
+pub fn rq_program_key(container: &[u8]) -> u32 {
+    container.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // (and only on a host with inline ray tracing, `set_host_inline_rt`)
+    *ASKED.get_or_init(|| std::env::var_os("LEONIDA_HW_RT").is_some_and(|v| v == "1")) && lower::host_inline_rt()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`hw_rt_lift`], for its thread only.
+    pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LEONIDA_HW_RT_LIFT=0` (diagnostic, #3706; unset or any other value: the
+/// loops are lifted as before): with [`hw_rt`], no traversal loop is lifted
+/// to `RayQuery`, so every ray takes the software walk's forced miss
+/// ([`bvh_miss`]), while the host keeps everything else of the hardware path
+/// (the HLE builder, bottom/top level builds and refits, the instances'
+/// remap, the index/vertex copies). It tells a device removal in the
+/// structure building from one in the lifted traversal. The loops are still
+/// found and counted (`lifted 0 of N`, reason `LEONIDA_HW_RT_LIFT=0`). Part of
+/// the translation: the shader cache keys on it when set to 0.
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("LEONIDA_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+/// What became of a compute program's ray queries with [`hw_rt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Root `RaytracingAccelerationStructure` SRVs of the lifted queries:
+    /// `(tlas_root_slot, table_root_slot, table_dword)`, `tlas_root_slot` in
+    /// `SLOT_TLAS_BASE..=SLOT_TLAS_MAX` (also in `root_srvs`). The host binds
+    /// there the host structure of the console structure whose address is in
+    /// the buffer descriptor at dword `table_dword` of the table of root
+    /// parameter `table_root_slot`.
+    pub tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Traversal loops found: per-lane (`image_bvh64_intersect_ray`), and
+    /// wave-shared pairs (`image_bvh_intersect_ray`).
+    pub found: [u16; 2],
+    /// Of those, lifted to `RayQuery` (the others keep the software walk).
+    pub lifted: [u16; 2],
+    /// Why the first loop not lifted was not (short).
+    pub why: Option<String>,
+}
+
+impl RayQueries {
+    /// Traversal loops found.
+    pub fn found(&self) -> u32 {
+        u32::from(self.found[0]) + u32::from(self.found[1])
+    }
+
+    /// Of those, lifted.
+    pub fn lifted(&self) -> u32 {
+        u32::from(self.lifted[0]) + u32::from(self.lifted[1])
+    }
+}
+
 /// Whether buffer atomics of the ray-tracing structure builder stand between
 /// two fences (`LEONIDA_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
@@ -362,6 +463,34 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// Leonida: on an NVIDIA host ([`set_host_nvidia`]), which of [`rdna`]'s forms are written all the same,
+/// each kept only where it gives the console's result to the bit on the card
+/// (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the legacy product then asks its factors
+/// whether one is 0 even where they are bounded ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's.
+/// Never [`rdna::FRACT`] (hosts that give 1.0). `LEONIDA_HOST_FLOAT`: a set of those bits (decimal or `0x`
+/// hex); unset: [`HOST_FLOAT_DEFAULT`], `0` none (the forms spelled out for every host, as before).
+///
+/// After KyleS98/VIctory-Neo e23accf, from readmet3xt-lab/foxhound 9b11fac5 (`VICTORY_HOST_FLOAT`, GPL-3.0).
+/// Its measurements: on an RTX 4070 SUPER, replays of the night drive where some programs ran several times
+/// slower in the spelled-out forms (a gather of local lights 5.0 -> 1.2 ms, a tiled lighting pass 4.1 -> 0.2,
+/// the title's pipelines 50.7 -> 40.3 ms in one replay; the cost of the old forms followed where the system
+/// put memory, as a spilling program's would); on an RTX 3090 Ti 33.3 -> 33.9 frames a second standing and
+/// 28.3 -> 28.9 walking.
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("LEONIDA_HOST_FLOAT").ok();
+        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
+    })
+}
+
+/// What [`host_float`] may hold.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// [`host_float`] when unset.
+pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -377,6 +506,9 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// Leonida: with [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and the product as it
+    /// rounds elsewhere: no plain product of bounded factors (only [`super::host_float`]).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -428,10 +560,10 @@ pub fn translation_fingerprint() -> Vec<u8> {
 /// wave-wide form ([`widen`]), whose two group barriers each cost the water's
 /// `CS_TransmissionVolumetrics` (`6f225b641c5b0708`) 76-80 ms of an RTX 4060 Ti's frame.
 /// `LEONIDA_PAIRED_LANES`:
-/// - unset or `1`: right before the wave-wide form, for the programs that form is tried for
-///   (every other form refused them; the 2-D tile groups of one console wave unless
-///   `LEONIDA_WAVE_WIDE_LAST` says otherwise, and with `LEONIDA_WAVE_WIDE=1`). No program another
-///   form takes changes.
+/// - unset or `1`: right before the wave-wide form, for any console wave64 compute program
+///   every earlier form refused (the 2-D tile groups of one console wave as well as 1-D groups
+///   with divergent cross-half LDS regions, and earlier when `LEONIDA_WAVE_WIDE=1`). No program
+///   another form takes changes.
 /// - `exact`: also before anything approximate. Once the forms that are exact without a group
 ///   barrier have refused a program (as it is, without its early-outs or skips, each host wave
 ///   on its own where that is the allocation idiom), the paired form is tried, before the exact
@@ -614,6 +746,9 @@ pub struct HostShader {
     /// descriptor picked at run time keeps the float path (its slot, and so
     /// its format, is known only then).
     pub half_views: Vec<(u8, u32)>,
+    /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
+    /// without any).
+    pub ray_queries: RayQueries,
 }
 
 impl HostShader {
@@ -986,9 +1121,10 @@ pub fn emit(
         // group [`widen`] does, `0` none; `LEONIDA_WAVE_WIDE=0` turns the form off everywhere.
         let last = std::env::var("LEONIDA_WAVE_WIDE_LAST").ok();
         let tile = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads[0] > 1 && cs.threads[1] > 1);
-        if wide_option.is_none() && !wide_on && !driver_loop && (last.as_deref() == Some("all") || tile && last.as_deref() != Some("0")) {
+        if wide_option.is_none() && !wide_on && !driver_loop && last.as_deref() != Some("0") {
             // First the paired form, which takes these programs without the wave-wide form's
-            // exchanges (the water's `CS_TransmissionVolumetrics` family).
+            // exchanges (the water's `CS_TransmissionVolumetrics` family, and 1-D groups whose
+            // divergent LDS regions the other forms refused).
             if pairs == PairedLanes::BeforeWide {
                 let again = paired(c, native, p, why);
                 report("paired lanes", &again);
@@ -996,22 +1132,24 @@ pub fn emit(
                     return again.map(|(shader, _)| shader);
                 }
             }
-            let deep = if std::env::var_os("LEONIDA_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0") {
-                form("without skips, scalars followed", ir::without_skips(p, true))
-            } else {
-                None
-            };
-            let bases = [
-                deep.as_ref().map(|f| &f.0),
-                forms[1].1.as_ref().map(|f| &f.0),
-                forms[0].1.as_ref().map(|f| &f.0),
-                Some(p),
-            ];
-            if let Some(base) = bases.into_iter().flatten().next() {
-                let again = widen(c, native, base, why, false);
-                report("wave-wide branches (last of all)", &again);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
+            if last.as_deref() == Some("all") || tile {
+                let deep = if std::env::var_os("LEONIDA_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0") {
+                    form("without skips, scalars followed", ir::without_skips(p, true))
+                } else {
+                    None
+                };
+                let bases = [
+                    deep.as_ref().map(|f| &f.0),
+                    forms[1].1.as_ref().map(|f| &f.0),
+                    forms[0].1.as_ref().map(|f| &f.0),
+                    Some(p),
+                ];
+                if let Some(base) = bases.into_iter().flatten().next() {
+                    let again = widen(c, native, base, why, false);
+                    report("wave-wide branches (last of all)", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
                 }
             }
         }
@@ -1223,9 +1361,6 @@ fn paired(
     let crate::native::StageIo::Cs(cs) = native.io else {
         return no("the paired form outside compute");
     };
-    if crate::spill::is_spilled(native) {
-        return no("the paired form for a spilled program");
-    }
     let threads = cs.threads.iter().product::<u32>();
     if threads == 0 || threads > 1024 || !threads.is_multiple_of(64) {
         return no("the paired form in a thread group that does not fill its console waves");
@@ -1337,14 +1472,11 @@ fn barriers_on_every_way(p: &ir::Program) -> bool {
 
 /// Which programs get the branches that close or leave their loops taken by each host wave
 /// together where cross-lane code depends on the wave ([`emit_program`]). `LEONIDA_LOOPS_WAVE`:
-/// - unset or `0`: none, as before;
-/// - `1`: console wave64 compute programs on a host of 32-lane waves;
+/// - unset or `1`: console wave64 compute programs on a host of 32-lane waves;
+/// - `0`: none;
 /// - `2`: every compute program.
 ///
-/// Off until it has run in the game: the fork it is from has it on, for the water's tile
-/// list, on another set of forms (its host waves meet in pairs where this tree runs each on
-/// its own or pairs lanes in a thread), and here `1` is another translation for many
-/// programs. Counted offline for 32-lane waves over the title's compute programs but the
+/// Counted offline for 32-lane waves over the title's compute programs but the
 /// 1,004 of the ray-tracing resolve (the 456 of them looked at are of console waves of 32,
 /// which `1` leaves alone): of 1,551 (1,043 of console wave64) 159 are translated with their
 /// loops' branches each host wave's, every one in the form it had; 45 more have such
@@ -1358,18 +1490,18 @@ fn loops_wave(native: &NativeProgram) -> bool {
     if native.stage != HwStage::Cs {
         return false;
     }
-    #[cfg(test)]
-    let asked = TEST_LOOPS_WAVE.get();
-    #[cfg(not(test))]
-    let asked: Option<u8> = None;
-    let mode = asked.unwrap_or_else(|| {
+    let default_mode = || {
         static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         *MODE.get_or_init(|| match std::env::var("LEONIDA_LOOPS_WAVE").ok().as_deref().map(str::trim) {
-            Some("1") => 1,
+            Some("0") => 0,
             Some("2") => 2,
-            _ => 0,
+            _ => 1,
         })
-    });
+    };
+    #[cfg(test)]
+    let mode = TEST_LOOPS_WAVE.get().unwrap_or_else(default_mode);
+    #[cfg(not(test))]
+    let mode = default_mode();
     match mode {
         1 => native.wave64 && lower::host_max_wave() == 32,
         2 => true,
@@ -1592,6 +1724,7 @@ fn emit_program_plain(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
+        ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
     };
     Ok((shader, wave_size))
 }
@@ -2452,7 +2585,7 @@ mod tests {
 
     /// A pixel shader writing a constant colour.
     #[cfg(windows)]
-    fn constant_color() -> Vec<u8> {
+    pub(super) fn constant_color() -> Vec<u8> {
         let mut s = Shader::new(true);
         s.outputs.push(SigElement {
             name: "SV_Target".into(),
@@ -2491,6 +2624,7 @@ mod tests {
             }
         };
         let ps = super::HostShader {
+            ray_queries: Default::default(),
             stage: crate::HwStage::Ps,
             dxil: constant_color(),
             user_data: Vec::new(),
@@ -2504,6 +2638,7 @@ mod tests {
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
+                ray_queries: Default::default(),
                 stage,
                 dxil: std::fs::read(p).unwrap(),
                 user_data: Vec::new(),
@@ -3236,6 +3371,7 @@ mod tests {
             return;
         };
         let cs = super::HostShader {
+            ray_queries: Default::default(),
             stage: super::HwStage::Cs,
             dxil,
             user_data: l.user_data,
@@ -3372,6 +3508,7 @@ mod tests {
                 return;
             };
             let cs = super::HostShader {
+                ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -3399,7 +3536,9 @@ mod tests {
                     &root,
                     &pso,
                     &super::host::Dispatch {
-                        roots: vec![(0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0]))],
+                        roots: std::iter::once((0, super::host::Root::Constants(vec![s0, 0, 0, 0, 0])))
+                            .chain(super::host::strides_root(&cs, vec![0; views.len()]))
+                            .collect(),
                         views: &views,
                         samplers: &[],
                         groups: [1, 1, 1],
@@ -3520,6 +3659,7 @@ mod tests {
         #[cfg(windows)]
         if let Ok(host) = super::host::Host::new(false) {
             let cs = super::HostShader {
+                ray_queries: Default::default(),
                 stage: super::HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
@@ -3958,6 +4098,7 @@ mod barycentric_tests {
         }
         s.m.terminate(s.entry, Term::Ret);
         let vs = HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Vs,
             dxil: s.finish(),
             user_data: Vec::new(),
@@ -4298,6 +4439,7 @@ mod barycentric_tests {
             }
             s.m.terminate(s.entry, Term::Ret);
             let vs = HostShader {
+                ray_queries: Default::default(),
                 stage: HwStage::Vs,
                 dxil: s.finish(),
                 user_data: Vec::new(),

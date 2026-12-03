@@ -66,6 +66,7 @@ class ChainedScalarConstPropTests(unittest.TestCase):
         lines = [
             "s_mov_b32 s1, 0",          # stride 0
             "s_mov_b32 s2, 2048",       # NUM_RECORDS 2048 bytes
+            "s_mov_b32 s3, 0",          # SQ_RSRC_BUF.TYPE = 0
             "s_mov_b32 s4, 0x100",
             "s_lshl_b32 s5, s4, 2",       # folds to 0x400 (1024) and records in sgpr_imm
             "s_add_u32 s6, s5, 0x20",     # computes 0x420 (1056) and records in sgpr_imm
@@ -88,6 +89,7 @@ class ChainedScalarConstPropTests(unittest.TestCase):
         lines_add = [
             "s_mov_b32 s1, 0",
             "s_mov_b32 s2, 256",
+            "s_mov_b32 s3, 0",
             "s_mov_b32 s4, 16",
             "s_add_u32 s5, s4, 32",
             "s_buffer_load_dword s8, s[0:3], s5",
@@ -103,6 +105,7 @@ class ChainedScalarConstPropTests(unittest.TestCase):
         lines_sub = [
             "s_mov_b32 s1, 0",
             "s_mov_b32 s2, 256",
+            "s_mov_b32 s3, 0",
             "s_mov_b32 s4, 80",
             "s_sub_u32 s5, s4, 16",
             "s_buffer_load_dword s8, s[0:3], s5",
@@ -119,6 +122,7 @@ class ChainedScalarConstPropTests(unittest.TestCase):
         lines = [
             "s_mov_b32 s1, 0",
             "s_mov_b32 s2, 256",
+            "s_mov_b32 s3, 0",
             "s_mov_b32 s4, 0x10",
             "s_lshl2_add_u32 s5, s4, 0x5",
             "s_buffer_load_dword s8, s[0:3], s5",
@@ -161,6 +165,7 @@ class ChainedScalarConstPropTests(unittest.TestCase):
         lines = [
             "s_mov_b32 s1, 0",
             "s_mov_b32 s2, 256",
+            "s_mov_b32 s3, 0",
             "s_mov_b32 s4, 64",
             "s_min_u32 s5, s4, 128",
             "s_buffer_load_dword s8, s[0:3], s5",
@@ -177,6 +182,7 @@ class ChainedScalarConstPropTests(unittest.TestCase):
         lines = [
             "s_mov_b32 s1, 0",
             "s_mov_b32 s2, 256",
+            "s_mov_b32 s3, 0",
             "s_mov_b32 s4, 0xFF",
             "s_andn2_b32 s5, s4, 0xBF",
             "s_buffer_load_dword s8, s[0:3], s5",
@@ -193,6 +199,7 @@ class ChainedScalarConstPropTests(unittest.TestCase):
         lines = [
             "s_mov_b32 s1, 0",
             "s_mov_b32 s2, 256",
+            "s_mov_b32 s3, 0",
             "s_mov_b32 s4, 10",
             "s_absdiff_i32 s5, s4, 74",
             "s_buffer_load_dword s8, s[0:3], s5",
@@ -209,6 +216,7 @@ class ChainedScalarConstPropTests(unittest.TestCase):
         lines = [
             "s_mov_b32 s1, 0",
             "s_mov_b32 s2, 256",
+            "s_mov_b32 s3, 0",
             "s_mov_b32 s4, 4",
             "s_bfm_b32 s5, s4, 2",
             "s_buffer_load_dword s8, s[0:3], s5",
@@ -230,6 +238,7 @@ class ChainedScalarConstPropTests(unittest.TestCase):
         lines = [
             "s_mov_b32 s1, 0",          # descriptor word 1: stride 0
             "s_mov_b32 s2, 256",        # descriptor word 2: NUM_RECORDS 256 bytes
+            "s_mov_b32 s3, 0",          # descriptor word 3: SQ_RSRC_BUF.TYPE = 0
             "s_mov_b32 s4, 16",
             "s_lshl_b32 s5, s4, 2",
             "s_add_u32 s6, s5, 32",

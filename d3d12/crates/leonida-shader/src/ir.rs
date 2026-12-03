@@ -152,7 +152,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     leaders.sort_unstable();
     leaders.dedup();
-    let parked = unspill(&mut list, &flows, &leaders, wave64, lanes, vgprs);
+    let (parked, mut cache) = unspill(&mut list, &flows, &leaders, wave64, lanes, vgprs);
     let block_at = |offset: usize| {
         leaders
             .binary_search(&offset)
@@ -174,11 +174,18 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
         .collect();
     for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
         let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
-        let name = machine.name().ok_or(ShaderError::Unsupported {
-            offset: machine.offset,
-            what: "unknown opcode",
-        })?;
-        let mut fields = machine.fields(wave64);
+        let cached = cache.as_mut().and_then(|c| c.get_mut(n)).and_then(|slot| slot.take());
+        let (name, mut fields, mut cached_effects) = match cached {
+            Some(d) => (d.name, d.fields, d.effects),
+            None => (
+                machine.name().ok_or(ShaderError::Unsupported {
+                    offset: machine.offset,
+                    what: "unknown opcode",
+                })?,
+                machine.fields(wave64),
+                None,
+            ),
+        };
         // A move to or from a scalar parked in a VGPR lane (`unspill`): its register
         // codes may be ones the machine word cannot hold.
         if let Ok(k) = parked.binary_search_by_key(&n, |m| m.0)
@@ -186,6 +193,8 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             && let Some(Operand::Scalar { code: from, .. }) = src.first_mut()
         {
             (*to, *from) = (parked[k].1, parked[k].2);
+            // The register effects were worked out before this substitution.
+            cached_effects = None;
         }
         let fallthrough = || block_at(next.ok_or(isa(machine.offset, "falls off the code"))?);
         // A conditional SOPP branch to fallthrough has no register effects
@@ -210,7 +219,11 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
+        let effects = match cached_effects {
+            Some(e) => Some(e),
+            None => effects(&machine, &fields, name, lanes, vgprs)?,
+        };
+        if let Some((mut reads, writes)) = effects {
             // Lanes disabled in EXEC keep the old value.
             for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
                 if !reads.contains(w) {
@@ -266,6 +279,15 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// a scalar later, say. Where that keeps a pair from being one, each life of a
 /// lane (the saves that reach a restore in common, and those restores) is a
 /// store of its own.
+/// Fields and register effects decoded once for an instruction. `unspill`
+/// has to walk every instruction to find parked scalars, and `build` walks
+/// them again; without this, a program with a lane save decodes each twice.
+struct Decoded {
+    name: &'static str,
+    fields: Fields,
+    effects: Option<(Vec<Reg>, Vec<Reg>)>,
+}
+
 fn unspill(
     list: &mut [gfx10::Instruction],
     flows: &[Flow],
@@ -273,7 +295,29 @@ fn unspill(
     wave64: bool,
     lanes: u8,
     vgprs: u16,
-) -> Vec<(usize, u8, u8)> {
+) -> (Vec<(usize, u8, u8)>, Option<Vec<Option<Decoded>>>) {
+    // Nothing is parked in a lane unless the code has a save or a restore of one, and the scan
+    // takes the fields and the effects of every instruction to find that out: most programs
+    // have none.
+    if !list
+        .iter()
+        .any(|i| matches!(i.name(), Some("v_writelane_b32" | "v_readlane_b32")))
+    {
+        return (Vec::new(), None);
+    }
+    unspill_scan(list, flows, leaders, wave64, lanes, vgprs)
+}
+
+/// What [`unspill`] does for a list with a save or a restore of a lane in it; for any other it
+/// finds nothing.
+fn unspill_scan(
+    list: &mut [gfx10::Instruction],
+    flows: &[Flow],
+    leaders: &[usize],
+    wave64: bool,
+    lanes: u8,
+    vgprs: u16,
+) -> (Vec<(usize, u8, u8)>, Option<Vec<Option<Decoded>>>) {
     /// `v_writelane_b32 vN, sX, K` / `v_readlane_b32 sX, vN, K`: (save, N, X, K).
     fn parked(inst: &gfx10::Instruction, fields: &Fields) -> Option<(bool, u8, u8, u32)> {
         let Fields::Valu(v) = fields else { return None };
@@ -302,22 +346,23 @@ fn unspill(
     let mut parks: Vec<Option<(bool, u8, u8, u32)>> = Vec::with_capacity(list.len());
     let mut written: Vec<Vec<u8>> = Vec::with_capacity(list.len());
     let mut read: Vec<Vec<u8>> = Vec::with_capacity(list.len());
+    let mut cache: Vec<Option<Decoded>> = Vec::with_capacity(list.len());
     for inst in list.iter() {
-        let Some(name) = inst.name() else { return Vec::new() };
+        let Some(name) = inst.name() else { return (Vec::new(), None) };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
         let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let mut codes = Vec::new();
         let mut from = Vec::new();
-        if let Some((reads, writes)) = effects {
-            for &reg in &writes {
+        if let Some((reads, writes)) = &effects {
+            for &reg in writes {
                 if let Reg::S(c) = reg {
                     codes.push(c);
                 }
             }
-            for &reg in &reads {
+            for &reg in reads {
                 if let Reg::S(c) = reg {
                     from.push(c);
                 }
@@ -328,7 +373,7 @@ fn unspill(
             // ordinary ones. (Relative writes still do.)
             let relative = name == "v_movrels_b32";
             let n_reads = reads.len();
-            for (k, reg) in reads.into_iter().chain(writes).enumerate() {
+            for (k, &reg) in reads.iter().chain(writes.iter()).enumerate() {
                 if relative && k < n_reads && matches!(reg, Reg::V(_)) {
                     continue;
                 }
@@ -343,6 +388,7 @@ fn unspill(
         parks.push(park);
         written.push(codes);
         read.push(from);
+        cache.push(Some(Decoded { name, fields, effects }));
     }
     let leader = |i: usize| leaders.binary_search(&list[i].offset).is_ok();
     for reg in 0..256 {
@@ -369,7 +415,7 @@ fn unspill(
         }
     }
     if parks.iter().all(Option::is_none) {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     // Lane pairs (register, lower lane) that always move together: each
     // save of the lower lane is followed, in the same block and before its
@@ -561,7 +607,7 @@ fn unspill(
         }
         Some((of, pairs, codes.into_iter().flatten().collect()))
     };
-    let Some(mut chosen) = plan(false) else { return Vec::new() };
+    let Some(mut chosen) = plan(false) else { return (Vec::new(), None) };
     let lonely = |(of, pairs, _): &(Vec<usize>, Vec<(usize, usize)>, Vec<u8>)| {
         (0..list.len()).any(|i| {
             parks[i].is_some_and(|p| p.0)
@@ -577,8 +623,9 @@ fn unspill(
         chosen = split;
     }
     let (store, pairs, codes) = chosen;
-    let put = |list: &mut [gfx10::Instruction], i: usize, encoding, opcode: u16, word: u32| {
+    let put = |list: &mut [gfx10::Instruction], cache: &mut [Option<Decoded>], i: usize, encoding, opcode: u16, word: u32| {
         list[i] = gfx10::Instruction::new(list[i].offset, encoding, opcode, vec![word]);
+        cache[i] = None;
     };
     // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
     // from `PARKED` up does not fit the word: s0 stands in for it there.
@@ -592,7 +639,7 @@ fn unspill(
         };
         let slot = codes[store[i]];
         if pairs.iter().any(|p| p.0 == store[i]) {
-            let Some(j) = partner(i) else { return Vec::new() };
+            let Some(j) = partner(i) else { return (Vec::new(), None) };
             // A save moves the pair where its second half is saved; a
             // restore where its first half is restored.
             let (at, gone) = if save { (j, i) } else { (i, j) };
@@ -610,14 +657,14 @@ fn unspill(
     for (i, edit) in edits {
         match edit {
             Some((wide, dst, src)) => {
-                put(list, i, gfx10::Encoding::Sop1, 3 + u16::from(wide), mov(wide, dst, src));
+                put(list, &mut cache, i, gfx10::Encoding::Sop1, 3 + u16::from(wide), mov(wide, dst, src));
                 moves.push((i, dst, src));
             }
-            None => put(list, i, gfx10::Encoding::Sopp, 0, NOP),
+            None => put(list, &mut cache, i, gfx10::Encoding::Sopp, 0, NOP),
         }
     }
     moves.sort_unstable();
-    moves
+    (moves, Some(cache))
 }
 
 /// Rename register reads and writes after changing edges in a reducible graph.
@@ -665,9 +712,9 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
                 current[index(*reg)] = *v;
             }
         }
-        outs[b] = members(&live_out[b])
-            .map(|reg| (reg, current[index(reg)]))
-            .collect();
+        let mut out = Vec::with_capacity(count(&live_out[b]));
+        out.extend(members(&live_out[b]).map(|reg| (reg, current[index(reg)])));
+        outs[b] = out;
     }
     for block in &mut blocks {
         for phi in &mut block.phis {
@@ -1010,11 +1057,25 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
     set[i / 64] >> (i % 64) & 1 != 0
 }
 
-/// In [`Reg`] order, which is also index order.
+/// In [`Reg`] order, which is also index order. A word at a time: a set holds a few registers
+/// of the 513 there are.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
-    (0..REGS)
-        .filter(|&i| set[i / 64] >> (i % 64) & 1 != 0)
-        .map(reg_at)
+    set.iter().enumerate().flat_map(|(w, &word)| {
+        let valid = REGS - w * 64;
+        let mut bits = if valid < 64 { word & ((1 << valid) - 1) } else { word };
+        std::iter::from_fn(move || {
+            (bits != 0).then(|| {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                reg_at(i)
+            })
+        })
+    })
+}
+
+/// How many registers `set` holds.
+fn count(set: &RegSet) -> usize {
+    set.iter().map(|w| w.count_ones() as usize).sum()
 }
 
 /// `outs` is sorted by register, and holds every register live out.
@@ -1800,6 +1861,82 @@ mod tests {
             .iter()
             .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
             .count()
+    }
+
+    /// What `build` hands `unspill`: the decoded list, the flow of each instruction and the
+    /// leaders of the blocks.
+    fn graph(words: &[u32]) -> (Vec<gfx10::Instruction>, Vec<Flow>, Vec<usize>) {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = gfx10::decode(&code).unwrap();
+        let (mut flows, mut leaders) = (Vec::new(), vec![0]);
+        for (i, inst) in list.iter().enumerate() {
+            let flow = gfx10::control(inst, code.len(), |at| {
+                list[..list.partition_point(|i| i.offset < at)].last()
+            })
+            .unwrap();
+            if let Flow::Jump(t) | Flow::Branch(t) = flow {
+                leaders.push(t);
+            }
+            if flow != Flow::Next
+                && let Some(next) = list.get(i + 1)
+            {
+                leaders.push(next.offset);
+            }
+            flows.push(flow);
+        }
+        leaders.sort_unstable();
+        leaders.dedup();
+        (list, flows, leaders)
+    }
+
+    #[test]
+    fn unspill_looks_only_where_the_code_has_a_save_or_a_restore_of_a_lane() {
+        // `v_writelane_b32 vN, sX, K` and `v_readlane_b32 sX, vN, K`
+        let save = |n: u32, x: u32, lane: u32| [0xD761_0000 | n, (128 + lane) << 9 | x];
+        let restore = |x: u32, n: u32, lane: u32| [0xD760_0000 | x, (128 + lane) << 9 | (256 + n)];
+        let mov = [0x7E04_0281]; // v_mov_b32 v2, 1
+        let branch = [0xBF06_8001, 0xBF85_0002]; // s_cmp_eq_u32 s1, 0; s_cbranch_scc1 over the next two
+        let cases: Vec<(&str, Vec<u32>, bool)> = vec![
+            ("no lane at all", [&mov[..], &[S_ENDPGM]].concat(), false),
+            (
+                "a scalar parked and taken back",
+                [&save(10, 20, 4)[..], &mov, &restore(22, 10, 4), &[S_ENDPGM]].concat(),
+                true,
+            ),
+            ("a save alone", [&save(10, 20, 4)[..], &mov, &[S_ENDPGM]].concat(), true),
+            ("a restore alone", [&mov[..], &restore(22, 10, 4), &[S_ENDPGM]].concat(), true),
+            (
+                "a pair parked across a branch",
+                [
+                    &save(10, 20, 4)[..],
+                    &save(10, 21, 5),
+                    &branch,
+                    &mov,
+                    &mov,
+                    &restore(22, 10, 4),
+                    &restore(23, 10, 5),
+                    &[S_ENDPGM],
+                ]
+                .concat(),
+                true,
+            ),
+        ];
+        let mut found = 0;
+        for (name, words, parks) in cases {
+            for wave64 in [false, true] {
+                let lanes = 1 + u8::from(wave64);
+                let (mut quick, flows, leaders) = graph(&words);
+                let mut scanned = quick.clone();
+                let by_unspill = unspill(&mut quick, &flows, &leaders, wave64, lanes, 256);
+                let by_scan = unspill_scan(&mut scanned, &flows, &leaders, wave64, lanes, 256);
+                assert_eq!(by_unspill.0, by_scan.0, "{name}, wave64 {wave64}");
+                assert_eq!(quick, scanned, "{name}, wave64 {wave64}");
+                // The cases that park something do have the scan make moves.
+                assert_eq!(!by_scan.0.is_empty(), parks, "{name}, wave64 {wave64}");
+                found += by_scan.0.len();
+            }
+        }
+        assert!(found >= 8, "{found}");
     }
 
     #[test]
