@@ -72,10 +72,12 @@ ReplayFunctions functions() {
         out.list_budget = out.stats + 16;
         return true;
     };
-    vk.emit_indirect_clamp = [](VkCommandBuffer, const ClampedIndirect& clamp) {
-        ++counts.clamps_emitted;
-        counts.emitted_budgets.push_back(clamp.list_budget);
-        counts.emitted_stats.push_back(clamp.stats);
+    vk.emit_indirect_clamp = [](VkCommandBuffer, std::span<const ClampedIndirect* const> clamps) {
+        for (const ClampedIndirect* clamp : clamps) {
+            ++counts.clamps_emitted;
+            counts.emitted_budgets.push_back(clamp->list_budget);
+            counts.emitted_stats.push_back(clamp->stats);
+        }
     };
     return vk;
 }

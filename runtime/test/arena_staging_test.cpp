@@ -89,6 +89,18 @@ int test_mode_parsing() {
     return 0;
 }
 
+int test_external_windows_budget() {
+    CHECK(parse_external_windows_budget(nullptr) == UINT64_MAX);
+    CHECK(parse_external_windows_budget("") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("0") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("weird") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("2G") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("99999999999999999999") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("2048") == 2 * GiB);
+    CHECK(parse_external_windows_budget("8192") == 8 * GiB);
+    return 0;
+}
+
 int test_decision_policy() {
     const VkMemoryRequirements req_4g{4094 * MiB, 256, 0xffffffffu};
     const VkMemoryRequirements req_128m{128 * MiB, 256, 0xffffffffu};
@@ -429,6 +441,7 @@ int test_staged_slab_budget_and_reclamation() {
 
 int main() {
     if (test_mode_parsing()) return 1;
+    if (test_external_windows_budget()) return 1;
     if (test_decision_policy()) return 1;
     if (test_exact_byte_dirty_coalescing()) return 1;
     if (test_mapped_ranges_and_readback_subtract()) return 1;

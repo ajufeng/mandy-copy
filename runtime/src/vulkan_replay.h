@@ -948,6 +948,7 @@ struct GraphicsPipeline {
     std::uint64_t estimate = 0;  // as ComputePipeline::estimate
     bool reads_glc_buffer = false;  // true when any stage emits coherent glc/dlc buffer loads needing a pre-draw barrier
     bool writes_buffer = true;   // false only when every stage's shader metadata proves no buffer/global/flat write
+    bool writes_storage = true;  // false only when no stage declares a storage image or buffer it may write
     bool depth_writes = true;    // false when PSO disables depth test or uses DepthWriteMask == ZERO
     bool stencil_writes = true;  // false when PSO disables stencil writes (StencilEnable == FALSE, writeMask == 0, or all KEEP)
 };
@@ -1352,11 +1353,11 @@ struct ReplayFunctions {
     std::function<void(VkCommandBuffer, const QuadIndexExpansion&)> emit_quad_indices;
     // ExecuteIndirect arguments clamped on the GPU before the indirect command reads them (vulkan_indirect_clamp.h):
     // `prepare_indirect_clamp` claims scratch for one call (arguments, their offset, count buffer, its offset, the
-    // IndirectKind, the argument stride and max_command_count), `emit_indirect_clamp` records its pass. Both unset, or
-    // LEONIDA_INDIRECT_CLAMP=0: the indirect command reads the application's argument buffer.
+    // IndirectKind, the argument stride and max_command_count), `emit_indirect_clamp` records one pass for the calls
+    // given. Both unset, or LEONIDA_INDIRECT_CLAMP=0: the indirect command reads the application's argument buffer.
     std::function<bool(VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, std::uint32_t, std::uint32_t, std::uint32_t,
                        ClampedIndirect&)> prepare_indirect_clamp;
-    std::function<void(VkCommandBuffer, const ClampedIndirect&)> emit_indirect_clamp;
+    std::function<void(VkCommandBuffer, std::span<const ClampedIndirect* const>)> emit_indirect_clamp;
     bool external_graphics_scope = false;  // Caller supplies the rendering scope, pipeline and bindings for legacy draws.
     bool require_indirect_clamp = false;  // an enabled device refuses an indirect if scratch preparation fails
     // Optional VK_KHR_acceleration_structure: BuildRaytracingAccelerationStructure.
@@ -5683,10 +5684,41 @@ inline void close_labels(VkCommandBuffer command_buffer, const ReplayFunctions& 
     open_labels = 0;
 }
 
+namespace detail {
+// The draws whose indirect clamps one pass records, starting at `first` (a draw with a clamp): the draws that
+// follow it with no other command between them, up to and including the first that may write a buffer (a later
+// draw's arguments could be among its writes, so their clamp must wait for it) or a storage image. Draws of one
+// window share a rendering scope with no barrier between them, so a clamped draw that may write buffers or storage
+// after the first opens a window of its own, keeping the full barrier each clamp pass ends with between it and the
+// draws before it. A window also ends before the next draw that opens or closes a pipeline-statistics segment (the
+// passes stay outside the queries). Fills `jobs` with the clamps of the window's recorded draws and returns the
+// index past the window.
+inline std::size_t clamp_window(const PreparedList& prepared, std::span<const Command> commands, std::size_t first,
+                                std::vector<const ClampedIndirect*>& jobs) {
+    jobs.clear();
+    std::size_t i = first;
+    while (i < commands.size() && draw_command(commands[i]).state) {
+        const Prepared& p = prepared.commands[i];
+        if (i > first && (p.statistics_end != PreparedQuery::no_segment ||
+                          p.statistics_begin != PreparedQuery::no_segment))
+            break;
+        const PreparedDraw& d = prepared.draws[p.draw];
+        const bool writes = !d.graphics || d.graphics->writes_buffer || d.graphics->writes_storage;
+        if (writes && i > first && p.indirect_clamp.buffer != VK_NULL_HANDLE) break;
+        ++i;
+        if (d.skipped) continue;
+        if (p.indirect_clamp.buffer != VK_NULL_HANDLE) jobs.push_back(&p.indirect_clamp);
+        if (writes) break;
+    }
+    return i;
+}
+}  // namespace detail
+
 // Reusable scratch vectors for emit_commands(), hoisted onto VulkanQueue so steady-state submissions avoid per-list
 // heap allocations for multi-piece image barriers, depth24 copy regions, and acceleration-structure build arrays.
 struct EmitScratch {
     std::vector<VkImageMemoryBarrier2> many_barriers;
+    std::vector<const ClampedIndirect*> clamp_jobs;
     std::vector<VkBufferImageCopy> converted_copies;
     std::vector<VkAccelerationStructureGeometryKHR> as_geoms;
     std::vector<VkAccelerationStructureBuildRangeInfoKHR> as_ranges;
@@ -5748,10 +5780,13 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
         scope.active = false;
     };
 
+    // Commands before this index have had their indirect clamps recorded by an earlier window (clamp_window).
+    std::size_t clamped_until = 0;
     for (std::size_t i = 0; i < commands.size(); ++i) {
         const auto& command = commands[i];
         const auto& p = prepared.commands[i];
         const auto raster = draw_command(command);
+        const bool opens_clamp_window = p.indirect_clamp.buffer != VK_NULL_HANDLE && i >= clamped_until;
         bool reuse_scope = false;
         std::array<VkImageLayout, detail::max_render_targets> color_layouts{};
         detail::DepthAttachmentState depth_state{};
@@ -5768,14 +5803,13 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
                             image_layout(d.colors[slot].binding, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
                 if (d.depth.id)
                     depth_state = detail::depth_attachment_state(d.depth, *d.graphics, separate);
-                const bool has_indirect_clamp = p.indirect_clamp.buffer != VK_NULL_HANDLE;
                 const bool has_glc_barrier = d.pipeline && d.graphics->reads_glc_buffer && vk.pipeline_barrier;
                 const bool profile_split =
                     vk.gpu_profile &&
                     ((raster.state->mesh ? gpu_profile::Kind::mesh : gpu_profile::Kind::graphics) !=
                          scope_profile_kind ||
                      raster.state->pipeline != scope_profile_id);
-                if (scope.active && !has_stats_split && !has_quad_expand && !has_indirect_clamp &&
+                if (scope.active && !has_stats_split && !has_quad_expand && !opens_clamp_window &&
                     !has_glc_barrier && !profile_split &&
                     scope.matches(d, color_layouts, depth_state)) {
                     reuse_scope = true;
@@ -5792,7 +5826,8 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             if (!noop_debug_marker) end_scope();
         }
         // LEONIDA_GPU_PROFILE=1: before anything of the command is recorded, so that the helper passes of a draw or
-        // dispatch (index expansion, indirect clamp, counted dispatch) count for it. A command that records no draw
+        // dispatch (index expansion, indirect clamp, counted dispatch) count for it; the clamp pass of a window of
+        // draws (detail::clamp_window) counts for the window's first draw. A command that records no draw
         // or dispatch here (dropped, skipped, still compiling) neither starts nor ends a run.
         if (vk.gpu_profile) {
             auto& profile = *vk.gpu_profile;
@@ -5815,7 +5850,8 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             }
         }
         // LEONIDA_DEVICE_MARKERS=1 (vulkan_device_markers.h): a draw's started marker, before its helper passes (index
-        // expansion, indirect clamp) and its rendering scope, so a hang in them is the draw's too; its finished marker
+        // expansion, indirect clamp; a window's clamp pass is its first draw's) and its rendering scope, so a hang in
+        // them is the draw's too; its finished marker
         // follows the scope (drawn below). Nothing without the markers.
         if constexpr (Checkpoints) {
             if (raster.state && !prepared.draws[p.draw].skipped && checkpoints->submission.markers) {
@@ -5868,13 +5904,16 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             const Draw* draw = raster.state;
             const detail::PreparedDraw& d = prepared.draws[p.draw];
             if (d.skipped) continue;  // could not be resolved in prepare: dropped
-            // The clamp pass for a stateful indirect draw (vulkan_indirect_clamp.h) runs before vkCmdBeginRendering,
-            // because its copy and transfer barrier are not allowed inside a dynamic-rendering scope. It is a helper
-            // dispatch, so a pipeline-statistics query must not count it, and it runs even under a false predicate.
-            if (p.indirect_clamp.buffer != VK_NULL_HANDLE) {
+            // The clamp pass for stateful indirect draws (vulkan_indirect_clamp.h) runs before vkCmdBeginRendering,
+            // because its copy and transfer barrier are not allowed inside a dynamic-rendering scope. One pass covers
+            // the window of draws that follows (clamp_window), so those draws share one rendering scope. It is a
+            // helper dispatch, so a pipeline-statistics query must not count it, and it runs even under a false
+            // predicate.
+            if (opens_clamp_window) {
+                clamped_until = detail::clamp_window(prepared, commands, i, scratch.clamp_jobs);
                 end_statistics();
                 if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
-                vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
+                vk.emit_indirect_clamp(command_buffer, scratch.clamp_jobs);
                 cache.invalidate_compute();
                 if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
                 begin_statistics();
@@ -6879,7 +6918,8 @@ inline void emit_commands(const PreparedList& prepared, VkCommandBuffer command_
             if (clamped) {
                 end_statistics();
                 if (predicate.buffer) vk.end_conditional_rendering(command_buffer);
-                vk.emit_indirect_clamp(command_buffer, p.indirect_clamp);
+                const ClampedIndirect* job = &p.indirect_clamp;
+                vk.emit_indirect_clamp(command_buffer, {&job, 1});
                 cache.invalidate_compute();
                 if (predicate.buffer) vk.begin_conditional_rendering(command_buffer, &predicate);
                 begin_statistics();

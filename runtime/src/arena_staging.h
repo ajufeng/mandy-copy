@@ -27,6 +27,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -49,6 +50,18 @@ inline ArenaStagingMode parse_arena_staging_mode(const char* env) {
     if (eq_ci(env, "0") || eq_ci(env, "off") || eq_ci(env, "false")) return ArenaStagingMode::off;
     if (eq_ci(env, "1") || eq_ci(env, "on") || eq_ci(env, "true")) return ArenaStagingMode::force;
     return ArenaStagingMode::auto_mode;
+}
+
+// LEONIDA_EXTERNAL_WINDOWS_MB: an optional budget, in MiB, for the title-buffer windows made outside the arena
+// (TitleBufferWindows; a staged block counts its VRAM slab and its host staging mirror). Unset, 0 or anything but a
+// whole number of MiB: no budget, so a window is refused only when memory runs out. A window refused at a budget leaves
+// its title memory without a GPU copy and the draws reading it lose geometry: at world load on an RTX 3090, with a
+// full 4094 MiB arena, the former defaults (2048 MiB unstaged, 4096 MiB staged) refused about 50 and 33 windows.
+inline VkDeviceSize parse_external_windows_budget(const char* env) {
+    if (!env) return UINT64_MAX;
+    char* end = nullptr;
+    const unsigned long long mb = std::strtoull(env, &end, 10);
+    return end != env && *end == '\0' && mb && mb <= (UINT64_MAX >> 20) ? VkDeviceSize(mb) << 20 : UINT64_MAX;
 }
 
 struct ArenaStagingDecision {

@@ -576,8 +576,9 @@ int main() {
                                                            leonida::ClampedIndirect& out) {
                     return clamp_batch->prepare(args, args_offset, count, count_offset, kind, stride, max_count, out);
                 };
-                rf.emit_indirect_clamp = [&clamp](VkCommandBuffer buffer, const leonida::ClampedIndirect& job) {
-                    clamp.emit(buffer, job);
+                rf.emit_indirect_clamp = [&clamp](VkCommandBuffer buffer,
+                                                  std::span<const leonida::ClampedIndirect* const> jobs) {
+                    clamp.emit(buffer, jobs);
                 };
             }
 
@@ -740,7 +741,7 @@ int main() {
                         out = clamped;  // prepared and emitted above, before the drawing scope
                         return true;
                     };
-                    rf.emit_indirect_clamp = [](VkCommandBuffer, const leonida::ClampedIndirect&) {};
+                    rf.emit_indirect_clamp = [](VkCommandBuffer, std::span<const leonida::ClampedIndirect* const>) {};
                 } else {
                     rf.prepare_indirect_clamp = {};
                     rf.emit_indirect_clamp = {};

@@ -394,6 +394,38 @@ int main() {
         CHECK(std::memcmp(env.arguments_map, args, sizeof(args)) == 0);
     }
 
+    // The same four calls clamped in one pass: the three sharing a list still get two draw allowances between them,
+    // in no fixed order, and the fourth keeps its own.
+    {
+        const std::uint32_t args[] = {1u << 22, 16, 0, 0};
+        std::memcpy(env.arguments_map, args, sizeof(args));
+        auto batch = clamp.batch();
+        leonida::ClampedIndirect jobs[4]{};
+        VkDeviceAddress shared = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            CHECK(batch->prepare(env.arguments, 0, VK_NULL_HANDLE, 0, leonida::indirect_clamp_draw, 16, 1, jobs[i]));
+            if (i < 3) jobs[i].share_list_budget(shared);
+        }
+        const leonida::ClampedIndirect* pass[] = {&jobs[0], &jobs[1], &jobs[2], &jobs[3]};
+        CHECK(device.run([&](VkCommandBuffer cb) {
+            clamp.emit(cb, pass);
+            for (unsigned i = 0; i < 4; ++i) {
+                VkBufferCopy copy{jobs[i].offset, i * sizeof(args), sizeof(args)};
+                device.fn<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(cb, jobs[i].buffer, env.readback, 1, &copy);
+            }
+            VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            device.fn<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0, nullptr);
+            return true;
+        }));
+        const auto* result = static_cast<const std::uint32_t*>(env.readback_map);
+        const unsigned kept = (result[0] == args[0]) + (result[4] == args[0]) + (result[8] == args[0]);
+        const unsigned zeroed = (result[0] == 0) + (result[4] == 0) + (result[8] == 0);
+        CHECK(kept == 2 && zeroed == 1 && result[12] == args[0]);
+    }
+
     // 9. More ExecuteIndirect calls in one submission than there are counter slots (4,096): every call is still
     //    clamped, none falls back to the application's buffer; the calls past the slots only lose their counters.
     {

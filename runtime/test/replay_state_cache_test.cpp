@@ -337,7 +337,7 @@ struct MockEnv {
             out.stride = stride;
             return true;
         };
-        vk.emit_indirect_clamp = [](VkCommandBuffer, const ClampedIndirect&) {};
+        vk.emit_indirect_clamp = [](VkCommandBuffer, std::span<const ClampedIndirect* const>) {};
         vk.prepare_quad_indices = [](VkBuffer, VkDeviceSize, VkIndexType, std::uint64_t, std::uint32_t quads,
                                      VkBuffer scratch, VkDeviceSize scratch_off, QuadIndexExpansion& out) {
             out.buffer = scratch;
@@ -2051,7 +2051,9 @@ void test_rendering_scope_batching_and_fast_paths() {
                                         const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {
             if (dst == VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) ev.push_back("glc_barrier");
         };
-        trace_vk.emit_indirect_clamp = [](VkCommandBuffer, const ClampedIndirect&) { ev.push_back("clamp"); };
+        trace_vk.emit_indirect_clamp = [](VkCommandBuffer, std::span<const ClampedIndirect* const> jobs) {
+            ev.push_back("clamp" + std::to_string(jobs.size()));
+        };
         trace_vk.emit_quad_indices = [](VkCommandBuffer, const QuadIndexExpansion&) { ev.push_back("quad_expand"); };
         trace_vk.dispatch = +[](VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t) {
             ev.push_back("dispatch");
@@ -2105,7 +2107,7 @@ void test_rendering_scope_batching_and_fast_paths() {
             "begin_rp", "draw", "draw", "end_rp",
             "glc_barrier", "begin_rp", "draw", "end_rp",
             "quad_expand", "begin_rp", "draw_idx", "end_rp",
-            "clamp", "begin_rp", "draw_ind", "end_rp",
+            "clamp1", "begin_rp", "draw_ind", "end_rp",
             "dispatch",
             "begin_q", "begin_rp", "draw", "draw", "end_rp", "end_q",
             "begin_pred", "begin_rp", "draw", "draw", "end_rp", "end_pred",
@@ -2116,6 +2118,114 @@ void test_rendering_scope_batching_and_fast_paths() {
             for (const auto& s : ev) std::fprintf(stderr, "%s ", s.c_str());
             std::fprintf(stderr, "\n  want: ");
             for (const auto& s : expected) std::fprintf(stderr, "%s ", s.c_str());
+            std::fprintf(stderr, "\n");
+            ++g_failures;
+        }
+
+        // 5c-2: consecutive indirect draws share one clamp pass and one rendering scope, up to and including a draw
+        // whose pipeline may write a buffer or a storage image; the next window starts after it, a writer after a
+        // window's first draw opens a window of its own, and a non-draw command ends a window.
+        GraphicsPipeline g_reads_only = env.gfx[1];
+        g_reads_only.pipeline = fake_handle<VkPipeline>(0x716);
+        g_reads_only.writes_buffer = false;
+        g_reads_only.writes_storage = false;
+        env.gfx[16] = g_reads_only;
+        GraphicsPipeline g_stores_image = g_reads_only;
+        g_stores_image.pipeline = fake_handle<VkPipeline>(0x717);
+        g_stores_image.writes_storage = true;
+        env.gfx[17] = g_stores_image;
+        const Draw reads_only = env.base_draw(16, false);
+        const Draw writes = env.base_draw(1, false);
+        const Draw stores_image = env.base_draw(17, false);
+        CommandList windows;
+        CHECK(windows.draw_indirect(Draw{reads_only}, ind));
+        CHECK(windows.draw_indirect(Draw{reads_only}, ind));
+        CHECK(windows.draw_indirect(Draw{writes}, ind));
+        CHECK(windows.draw_indirect(Draw{reads_only}, ind));
+        CHECK(windows.draw_indirect(Draw{stores_image}, ind));
+        CHECK(windows.draw_indirect(Draw{reads_only}, ind));
+        CHECK(windows.dispatch(c));
+        CHECK(windows.draw_indirect(Draw{reads_only}, ind));
+        CHECK(windows.close());
+        PreparedList windows_prep;
+        CHECK(prepare(windows, resolve, trace_vk, windows_prep) == ReplayResult::success);
+        ev.clear();
+        emit(windows_prep, cb, trace_vk);
+        const std::vector<std::string> expected_windows = {
+            "clamp2", "begin_rp", "draw_ind", "draw_ind", "end_rp",
+            "clamp1", "begin_rp", "draw_ind", "end_rp",
+            "clamp1", "begin_rp", "draw_ind", "end_rp",
+            "clamp1", "begin_rp", "draw_ind", "end_rp",
+            "clamp1", "begin_rp", "draw_ind", "end_rp",
+            "dispatch",
+            "clamp1", "begin_rp", "draw_ind", "end_rp",
+        };
+        if (ev != expected_windows) {
+            std::fprintf(stderr, "FAIL indirect clamp windows (got %zu vs expected %zu):\n  got: ", ev.size(),
+                         expected_windows.size());
+            for (const auto& s : ev) std::fprintf(stderr, "%s ", s.c_str());
+            std::fprintf(stderr, "\n  want: ");
+            for (const auto& s : expected_windows) std::fprintf(stderr, "%s ", s.c_str());
+            std::fprintf(stderr, "\n");
+            ++g_failures;
+        }
+
+        // 5c-3: a skipped draw stays inside a window (it never runs, whatever its pipeline writes), and inside a
+        // pipeline-statistics query every clamped draw opens a window of its own, because its clamp pass sits between
+        // two query segments.
+        GraphicsPipeline g_skipped = env.gfx[1];
+        g_skipped.pipeline = fake_handle<VkPipeline>(0x718);
+        g_skipped.nonunit_vertex_divisor = true;
+        env.gfx[18] = g_skipped;
+        CommandList skipping;
+        CHECK(skipping.draw_indirect(Draw{reads_only}, ind));
+        CHECK(skipping.draw_indirect(Draw{env.base_draw(18, false)}, ind));
+        CHECK(skipping.draw_indirect(Draw{reads_only}, ind));
+        CHECK(skipping.close());
+        PreparedList skipping_prep;
+        CHECK(prepare(skipping, resolve, trace_vk, skipping_prep) == ReplayResult::success);
+        ev.clear();
+        emit(skipping_prep, cb, trace_vk);
+        const std::vector<std::string> expected_skipping = {"clamp2", "begin_rp", "draw_ind", "draw_ind", "end_rp"};
+        if (ev != expected_skipping) {
+            std::fprintf(stderr, "FAIL skipped draw inside a clamp window:\n  got: ");
+            for (const auto& s : ev) std::fprintf(stderr, "%s ", s.c_str());
+            std::fprintf(stderr, "\n");
+            ++g_failures;
+        }
+
+        static QueryPool statistics_heap{fake_handle<VkQueryPool>(0x301), d3d12_query_heap::pipeline_statistics, 2,
+                                         false, {false, false}, {}};
+        ReplayFunctions stats_vk = trace_vk;
+        stats_vk.query_pool = [&env](QueryHeapId id) -> QueryPool* {
+            return id == 6 ? &statistics_heap : id == MockEnv::kOccHeap ? &env.occ_pool : nullptr;
+        };
+        CommandList counted;
+        CHECK(counted.begin_query({6, d3d12_query::pipeline_statistics, 0}));
+        CHECK(counted.draw_indirect(Draw{reads_only}, ind));
+        CHECK(counted.draw_indirect(Draw{reads_only}, ind));
+        CHECK(counted.draw_indirect(Draw{reads_only}, ind));
+        CHECK(counted.end_query({6, d3d12_query::pipeline_statistics, 0}));
+        CHECK(counted.close());
+        PreparedList counted_prep;
+        CHECK(prepare(counted, resolve, stats_vk, counted_prep, true) == ReplayResult::success);
+        auto segments = std::make_shared<OcclusionSegmentPool>();
+        segments->pool = fake_handle<VkQueryPool>(0x302);
+        segments->destroy = +[](VkDevice, VkQueryPool, const VkAllocationCallbacks*) {};
+        QueryReplay stats_qr;
+        CHECK(stats_qr.plan(counted_prep, {}, 0, true, segments, 4) == ReplayResult::success);
+        ev.clear();
+        emit(counted_prep, cb, stats_vk);
+        const std::vector<std::string> expected_counted = {
+            "begin_q",
+            "end_q", "clamp1", "begin_q", "begin_rp", "draw_ind",
+            "end_rp", "end_q", "clamp1", "begin_q", "begin_rp", "draw_ind",
+            "end_rp", "end_q", "clamp1", "begin_q", "begin_rp", "draw_ind",
+            "end_rp", "end_q",
+        };
+        if (ev != expected_counted) {
+            std::fprintf(stderr, "FAIL clamp windows inside a statistics query:\n  got: ");
+            for (const auto& s : ev) std::fprintf(stderr, "%s ", s.c_str());
             std::fprintf(stderr, "\n");
             ++g_failures;
         }

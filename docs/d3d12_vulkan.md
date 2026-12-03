@@ -1920,9 +1920,11 @@ The runtime allocates image keys from `0x100000000` (4 GiB) in 256-byte steps, a
     VRAM and `arena.mapped` points at the `HOST_VISIBLE | HOST_COHERENT` staging mirror (`arena.staging_buffer`). On
     GPUs with Resizable BAR or unified memory, `auto` keeps the zero-copy single buffer; `LEONIDA_DEVICE_LOCAL_ARENA=1`
     forces the staged path for testing, and `LEONIDA_DEVICE_LOCAL_ARENA=0` keeps the single host-visible arena.
-  - Overflow `TitleBufferWindows` slabs outside the main arena are budgeted by `LEONIDA_EXTERNAL_WINDOWS_MB` (default
-    4096 MiB total when staged — counting both VRAM and host staging mirror — or 2048 MiB when unstaged). Empty slabs
-    beyond one spare are reclaimed.
+  - Overflow `TitleBufferWindows` slabs outside the main arena have no budget unless `LEONIDA_EXTERNAL_WINDOWS_MB`
+    sets one (a staged slab counts both its VRAM and its host staging mirror). A window refused at a budget leaves its
+    title memory without a GPU copy, so the draws reading it lose geometry: at world load on an RTX 3090 with a full
+    4094 MiB arena the overflow took more than 2 GiB unstaged and more than 4 GiB staged, and the former defaults
+    (2048 and 4096 MiB) refused about 50 and 33 windows. Empty slabs beyond one spare are reclaimed.
   - CPU writes into `arena.mapped` (`ShadowPages`, console and standard shader-visible descriptor heaps, shader blobs,
     `write_arena_value`, geometry leases, placed/committed buffer init and `Map`/`Unmap`) are tracked at exact byte
     granularity (never rounded up to 4 KiB pages, so flushing a 256-byte shadow piece or 32-byte descriptor never
@@ -4956,8 +4958,13 @@ Not implemented yet:
   limit: running the rest would take more dispatches with a group-ID base the translated shader does not read. The
   counters' `indirect clamp dispatch:` line (every 10 s while dispatch records are clamped) gives the records, those
   wider than 65 535 in x, the widest x that ran and those cut at the device's limits, so a run shows which case it
-  is. The indirect command reads that scratch. A draw emits the pass before its rendering scope opens: `vkCmdCopyBuffer` and a
-  memory barrier with a transfer access are not allowed inside a dynamic-rendering scope. The records are
+  is. The indirect command reads that scratch. The pass goes before a rendering scope opens: `vkCmdCopyBuffer` and a
+  memory barrier with a transfer access are not allowed inside a dynamic-rendering scope. Indirect draws that follow
+  each other with no other command between them are clamped in one pass before the first, and share its rendering
+  scope; the window ends after a draw whose pipeline may write a buffer or a storage image, a later clamped draw that
+  may write opens a window of its own, and the passes stay outside pipeline-statistics segments. On an RTX 3090 in the
+  opening cell (about 3,800 clamped indirect draws a frame) the direct queue's GPU time fell from 216 to 141 ms a frame
+  and the frame rate went from 4.0 to 8.4 fps. The records are
   bit-identical to the application's when they are within the limits, the argument and count buffers are left
   untouched, and the scratch comes from a per-submission pool (`vulkan_scratch.h`) that a list with many indirect
   calls reuses. `LEONIDA_INDIRECT_CLAMP=0` reads the application's buffer again, as before. The pass's counters
@@ -5247,7 +5254,8 @@ gets a `not started:` line for its next submitted item. When `VK_EXT_device_faul
 or `(finished)` and `<- likely hang` when it is the queue's likely hang.
 
 Granularity: a pair per draw, as per dispatch. The replay opens a rendering scope per draw, so the started write goes
-before the draw's helper passes (quad index expansion, indirect clamp; a hang there is named as the draw's) and the
+before the draw's helper passes (quad index expansion, indirect clamp - the clamp pass of a window of indirect draws
+is its first draw's; a hang there is named as the draw's) and the
 finished one after the scope ends, both outside a render pass instance. The extension allows them inside one too
 (`vk.xml`: `renderpass="both"`, and conditional rendering does not apply), which the legacy graphics ExecuteIndirect
 path, drawing in the caller's scope, uses; `vk_device_markers_test` writes a pair inside an open scope under

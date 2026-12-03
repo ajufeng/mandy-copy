@@ -1449,8 +1449,9 @@ public:
         }
         // The preparation callback needs this submission's counter-slot batch, so it is set per ExecuteCommandLists
         // (execute()); recording the pass has no per-submission state.
-        replay_.emit_indirect_clamp = [this](VkCommandBuffer command_buffer, const ClampedIndirect& job) {
-            indirect_clamp_->emit(command_buffer, job);
+        replay_.emit_indirect_clamp = [this](VkCommandBuffer command_buffer,
+                                             std::span<const ClampedIndirect* const> jobs) {
+            indirect_clamp_->emit(command_buffer, jobs);
         };
         bump_replay_version();
     }
