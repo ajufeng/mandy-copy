@@ -262,10 +262,12 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 /// game in the PC's memory, for the rest of the run. It only keeps pages that are in memory from being taken
 /// out; nothing is read in or locked. At most half of the PC's physical memory is asked for; a refusal
 /// (privilege, too little memory free) is a warning and changes nothing.
-/// The limits Windows holds are read first, and only the minimum changes: the maximum, and whether it is
-/// enforced, stay as they are. A soft maximum at or below the minimum (Windows' own is 1.4 MB) has to rise for the
-/// minimum to be taken, and rises just above it; a minimum that does not fit under an enforced one is declined
-/// with a warning, and an enforced minimum that is already as large is left.
+/// The limits Windows holds are read first, and only the minimum changes (a soft minimum, of any size, becomes the
+/// hard one asked for): the maximum, and whether it is enforced, stay as they are. A soft maximum without
+/// [`ROOM_ABOVE_MINIMUM`] above the minimum (Windows' own is 1.4 MB) is raised to that, as Windows refuses one at the
+/// minimum; a minimum that does not fit under an enforced maximum is declined with a warning, and an enforced
+/// minimum that is already as large is left. The limits are read back, and a minimum that is not in force is a
+/// warning (a job object may hold a process's limits: `d3d12/docs/findings.md`).
 /// What it costs: that memory is not other programs' while the game runs, and the PC's free memory is lower,
 /// so [`pressured`] comes sooner (it limits texture prefetch).
 ///
@@ -289,6 +291,7 @@ pub(crate) fn keep_working_set_minimum() {
         return;
     }
     let Some(total) = memory_status().map(|s| s.ullTotalPhys) else {
+        tracing::warn!("the PC's memory could not be read: no minimum working set (LEONIDA_MIN_WORKING_SET_MB)");
         return;
     };
     let Some((bytes, cut)) = working_set_minimum(asked, total) else {
@@ -296,29 +299,36 @@ pub(crate) fn keep_working_set_minimum() {
     };
     // SAFETY: the pseudo-handle of our own process.
     match hold_minimum(unsafe { GetCurrentProcess() }, bytes) {
-        Ok((MinimumPlan::Set(limits), before)) => tracing::info!(
+        Ok(Asked { plan: MinimumPlan::Set(_), before, after }) if in_force(bytes, after) => tracing::info!(
             mb = bytes >> 20,
             cut_to_half_the_memory = cut,
-            maximum_mb = limits.max >> 20,
+            maximum_mb = after.max >> 20,
             maximum_before_mb = before.max >> 20,
-            maximum_enforced = limits.hard_max,
+            maximum_enforced = after.hard_max,
             "at least this much of the game is kept in the PC's memory (LEONIDA_MIN_WORKING_SET_MB)"
         ),
-        Ok((MinimumPlan::Held, before)) => tracing::info!(
+        Ok(Asked { plan: MinimumPlan::Set(_), after, .. }) => tracing::warn!(
             mb = bytes >> 20,
-            held_mb = before.min >> 20,
+            minimum_mb = after.min >> 20,
+            minimum_enforced = after.hard_min,
+            "Windows took the minimum working set and does not hold it (LEONIDA_MIN_WORKING_SET_MB)"
+        ),
+        Ok(Asked { plan: MinimumPlan::Held, after, .. }) => tracing::info!(
+            mb = bytes >> 20,
+            held_mb = after.min >> 20,
             "a minimum working set at least this large is in force already: left as it is (LEONIDA_MIN_WORKING_SET_MB)"
         ),
-        Ok((MinimumPlan::AboveHardMaximum, before)) => tracing::warn!(
+        Ok(Asked { plan: MinimumPlan::AboveHardMaximum, after, .. }) => tracing::warn!(
             mb = bytes >> 20,
-            maximum_mb = before.max >> 20,
+            maximum_mb = after.max >> 20,
             "the process's enforced maximum working set leaves no room for the minimum asked for \
              (LEONIDA_MIN_WORKING_SET_MB): left as before"
         ),
-        Err(error) => tracing::warn!(
+        Err((step, error)) => tracing::warn!(
             mb = bytes >> 20,
+            step,
             %error,
-            "Windows refused the minimum working set (LEONIDA_MIN_WORKING_SET_MB): left as before"
+            "the minimum working set is not in force, or could not be checked (LEONIDA_MIN_WORKING_SET_MB)"
         ),
     }
 }
@@ -343,12 +353,12 @@ enum MinimumPlan {
     AboveHardMaximum,
 }
 
-/// How far above the minimum the maximum is at least: Windows refuses a maximum of the minimum's own size (a few
-/// pages above it are enough).
+/// How far above the minimum the maximum is at least: Windows refuses 0 to 6 pages and takes 7 (seen on Windows 11
+/// 26300).
 const ROOM_ABOVE_MINIMUM: u64 = 64 << 10;
 
 fn minimum_plan(bytes: u64, now: WorkingSetLimits) -> MinimumPlan {
-    if now.hard_min && now.min >= bytes {
+    if in_force(bytes, now) {
         return MinimumPlan::Held;
     }
     let max = now.max.max(bytes.saturating_add(ROOM_ABOVE_MINIMUM));
@@ -376,38 +386,53 @@ fn working_set_limits(process: windows_sys::Win32::Foundation::HANDLE) -> std::i
     })
 }
 
-/// Asks for a hard minimum of `bytes` for `process`, its maximum kept ([`minimum_plan`]): what came of it, and the
-/// limits it had.
+/// Whether a hard minimum of `bytes` is in force.
+fn in_force(bytes: u64, limits: WorkingSetLimits) -> bool {
+    limits.hard_min && limits.min >= bytes
+}
+
+/// What came of asking for a minimum, and the limits before and after.
+struct Asked {
+    plan: MinimumPlan,
+    before: WorkingSetLimits,
+    after: WorkingSetLimits,
+}
+
+/// Asks for a hard minimum of `bytes` for `process`, its maximum kept ([`minimum_plan`]), and reads the limits back.
+/// An error names the step it is of.
 fn hold_minimum(
     process: windows_sys::Win32::Foundation::HANDLE,
     bytes: u64,
-) -> std::io::Result<(MinimumPlan, WorkingSetLimits)> {
+) -> Result<Asked, (&'static str, std::io::Error)> {
     use windows_sys::Win32::System::Memory::{
         QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE,
         SetProcessWorkingSetSizeEx,
     };
-    let before = working_set_limits(process)?;
+    let before = working_set_limits(process).map_err(|error| ("reading the limits", error))?;
     let plan = minimum_plan(bytes, before);
+    let mut after = before;
     if let MinimumPlan::Set(limits) = plan {
-        // Windows raises an enforced maximum when a set call says so, without a word: the maximum is passed as it
-        // was, or just above the minimum, with the enforcement it had.
+        // A call that says a larger enforced maximum raises it without an error, so the plan never says one: the
+        // maximum passed is the one in force, or a soft one's rise, with the enforcement it had.
         let maximum = if limits.hard_max { QUOTA_LIMITS_HARDWS_MAX_ENABLE } else { QUOTA_LIMITS_HARDWS_MAX_DISABLE };
         let flags = QUOTA_LIMITS_HARDWS_MIN_ENABLE | maximum;
         // SAFETY: a process handle of the caller's; sizes in bytes.
         let ok =
             unsafe { SetProcessWorkingSetSizeEx(process, limits.min as usize, limits.max as usize, flags) } != 0;
         if !ok {
-            return Err(std::io::Error::last_os_error());
+            return Err(("asking for the minimum", std::io::Error::last_os_error()));
         }
+        after = working_set_limits(process).map_err(|error| ("reading the limits back", error))?;
     }
-    Ok((plan, before))
+    Ok(Asked { plan, before, after })
 }
 
 /// The minimum working set to ask for, in bytes, for `asked_mb` MiB on a PC of `total` bytes of physical
-/// memory, and whether it was cut to half of that; none for nothing.
+/// memory, and whether it was cut to half of that (in whole 64 KiB, as Windows counts in pages and is asked what it
+/// holds); none for nothing.
 fn working_set_minimum(asked_mb: u64, total: u64) -> Option<(u64, bool)> {
     let asked = asked_mb.saturating_mul(MIB);
-    let most = total / 2;
+    let most = (total / 2) & !((64 << 10) - 1);
     let bytes = asked.min(most);
     (bytes > 0).then_some((bytes, asked > most))
 }
@@ -462,6 +487,9 @@ mod tests {
         assert_eq!(working_set_minimum(u64::MAX, 16 * GIB), Some((8 * GIB, true)), "a huge value does not wrap");
         assert_eq!(working_set_minimum(1 << 44, 16 * GIB), Some((8 * GIB, true)), "2^64 bytes do not wrap to 0");
         assert_eq!(working_set_minimum(6144, 1), None, "half of the memory is nothing");
+        let odd = 16 * GIB - 4096;
+        let half = 8 * GIB - (64 << 10);
+        assert_eq!(working_set_minimum(12288, odd), Some((half, true)), "half in whole 64 KiB");
     }
 
     #[test]
@@ -500,8 +528,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_minimum_is_in_force_when_windows_holds_at_least_that_hard() {
+        let limits = |min, hard_min| WorkingSetLimits { min, max: 12 * GIB, hard_min, hard_max: false };
+        assert!(in_force(6 * GIB, limits(6 * GIB, true)));
+        assert!(in_force(6 * GIB, limits(8 * GIB, true)));
+        assert!(!in_force(6 * GIB, limits(6 * GIB - 4096, true)), "a page short");
+        assert!(!in_force(6 * GIB, limits(200 << 10, true)));
+        assert!(!in_force(6 * GIB, limits(6 * GIB, false)), "soft is not held");
+    }
+
     /// Against Windows itself, on a process of ours (a command prompt waiting for its input) so that this one's
-    /// limits stay. It needs no privilege: the sizes are small.
+    /// limits stay. It passes without `SeIncreaseWorkingSetPrivilege` enabled, not as an administrator (Windows 11 26300).
     #[test]
     fn windows_takes_a_minimum_and_keeps_the_maximum() {
         use std::os::windows::io::AsRawHandle;
@@ -520,7 +558,8 @@ mod tests {
         let waiting = || {
             Waiting(
                 Command::new("cmd.exe")
-                    .arg("/q")
+                    // /d: without the user's AutoRun command
+                    .args(["/d", "/q"])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -540,31 +579,35 @@ mod tests {
         // Windows' own limits: the maximum rises just above the minimum, and stays soft.
         let child = waiting();
         let process = child.0.as_raw_handle();
-        let (plan, before) = hold_minimum(process, 64 * MIB).expect("Windows takes it");
+        let first = hold_minimum(process, 64 * MIB).unwrap();
+        let before = first.before;
         assert!(!before.hard_min && !before.hard_max && before.max < 64 * MIB, "{before:?}");
         let held = limits(64 * MIB, 64 * MIB + ROOM_ABOVE_MINIMUM, true, false);
-        assert_eq!(plan, MinimumPlan::Set(held));
+        assert_eq!(first.plan, MinimumPlan::Set(held));
+        assert_eq!(first.after, held);
         assert_eq!(working_set_limits(process).unwrap(), held);
         // Asked again, or for less: it holds it already.
-        assert_eq!(hold_minimum(process, 32 * MIB).unwrap().0, MinimumPlan::Held);
+        let again = hold_minimum(process, 32 * MIB).unwrap();
+        assert_eq!(again.plan, MinimumPlan::Held);
+        assert_eq!(again.after, held);
         assert_eq!(working_set_limits(process).unwrap(), held);
 
         // A soft maximum above the minimum stays.
         let child = waiting();
         let process = child.0.as_raw_handle();
         set(process, MIB, 512 * MIB, SOFT);
-        hold_minimum(process, 64 * MIB).expect("Windows takes it");
+        hold_minimum(process, 64 * MIB).unwrap();
         assert_eq!(working_set_limits(process).unwrap(), limits(64 * MIB, 512 * MIB, true, false));
 
-        // An enforced maximum with room stays and stays enforced; without room nothing changes (Windows itself would
-        // raise it).
+        // An enforced maximum with room stays and stays enforced; without room nothing changes (a call asking for a
+        // larger one would raise it).
         let child = waiting();
         let process = child.0.as_raw_handle();
         set(process, MIB, 128 * MIB, HARD_MAX);
-        hold_minimum(process, 64 * MIB).expect("Windows takes it");
+        hold_minimum(process, 64 * MIB).unwrap();
         let held = limits(64 * MIB, 128 * MIB, true, true);
         assert_eq!(working_set_limits(process).unwrap(), held);
-        assert_eq!(hold_minimum(process, 256 * MIB).unwrap().0, MinimumPlan::AboveHardMaximum);
+        assert_eq!(hold_minimum(process, 256 * MIB).unwrap().plan, MinimumPlan::AboveHardMaximum);
         assert_eq!(working_set_limits(process).unwrap(), held);
     }
 }
