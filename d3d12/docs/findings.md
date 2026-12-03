@@ -1827,3 +1827,113 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+
+## An 8 GB card through a night of gate runs and switches (RTX 4060, 2026-12-03)
+
+RTX 4060 8 GB, driver 610.88, 32 GB of RAM, Windows 11, Series S profile, `-Resolution 1080`, frame generation 2x,
+`-PrecompileUsed`, the 8 GB settings of the pool runs (`LEONIDA_TEXTURE_BUDGET_MB=1024`, `LEONIDA_WINDOWS_BAR_MB=0`),
+the same walking route every run (keys, not checked on pictures). Mains `81efe4566` to `d9b618f10`. Switches were
+judged by turns of 4 s inside one 900 s run (`LEONIDA_AB`), on the median frame of each phase, by pairs of neighbouring
+blocks (the method of the six-core section above). Phases of fewer than 5 frames were left out as freezes: one run had
+three single frames of 3.6 to 10.1 s, which alone moved its mean pair difference to +55 ms (+-92).
+
+- **What there is points to the card, not the processor, as what sets the frame here (one run each).** Every switch on the
+  processor side measured here stayed within 0 +- 1 ms (below). Saying a frame is done before its landing
+  (`LEONIDA_TELL_EARLY`, an experiment, not a setting) changed the median by +0.69 ms (+-0.54, 115 pairs, one run), so on
+  this card the landing, 17 to 20 ms of the frame line's "copying back", is not on the critical path.
+- **Where the card's time goes** (`LEONIDA_GPU_TIMING=1` with `LEONIDA_D3D12_DRED=1`, one run of 330 s; the timing run
+  itself slows the game to 6.8 fps, so only the shares mean something): 57.1 ms a timed frame; indirect executions
+  32.9 ms in 4,175 commands (58 %, about 8 us each), direct dispatches 19.2 ms in 1,285 (34 %), mesh 1.9, draws 1.9,
+  clamps 0.8, copies 0.3. No single command reaches 1 ms (the heaviest kind 0.84 ms a frame): the time is spread over
+  thousands of commands, not in a few passes. A second tester's timing run on an RTX 4070 Laptop 8 GB with the same
+  profile (reported on 2026-12-03, not measured here) gives 43.2 ms, indirect 46 %, dispatch 35 %, mesh 12 %.
+- **What the timing does not see, and what our own stamps add.** `LEONIDA_GPU_TIMING` stamps the title's commands, not
+  our own passes. `LEONIDA_OWN_STAMPS=1` (`host/ownstamps.rs`) times those: on this 4060, 330 s on the same main and
+  profile, sends and hashes about 1.5 ms a frame, cross copies 0.03 to 0.3 ms, compares 1.1 to 1.2 ms, about 2.8 ms
+  (5 %) in all; a second tester's 4070 Laptop 8 GB reads about 2.3 ms (4.6 %) the same way (reported, not measured
+  here). So the 39 ms of waiting the 4070's timing run left unattributed is not our compares and hashes.
+- **Switches, on minus off, frame median:**
+
+| Switch | Turns | Result |
+|---|---|---|
+| `LEONIDA_TEXTURE_FAVOR_REUSED` | two runs of 900 s | -0.82 ms (+-0.67, 116 pairs), then +0.09 (+-0.44, 113 pairs); together -0.2 (+-0.37): none |
+| `LEONIDA_SEND_CHANGED` | one run of 900 s, with the row above and below | -0.13 ms (+-1.18): none |
+| `LEONIDA_STEP_GATHER` | the same run | +0.54 ms (+-1.27): none |
+| `LEONIDA_INDIRECT_BATCH_2` (2 against the launcher's 4) | one run of 900 s, 116 pairs | +0.81 ms (+-0.46): 4 stays |
+| `LEONIDA_COMPARE_ON_SENDER` | two runs of 900 s | -0.80 (+-0.46), then +0.00 (+-0.57); together -0.48 (+-0.36): not shown on this card |
+| `LEONIDA_TELL_EARLY` (experiment) | one run of 900 s, 115 pairs | +0.69 ms (+-0.54) |
+
+- **`LEONIDA_GROUP_PACK=4`** (two timing runs compared, one each, not by turns: it changes the translation; the scenes
+  were not identical, 3,250 against 3,524 draws a frame): direct dispatches 20.1 ms in 1,261 commands against 19.2 ms in
+  1,285 without, 15.9 against 14.9 us each, with packed programs bound (`k=4`); the precompile went to 975 s for the new
+  translation. Only the direct dispatches are compared here: packed programs also run through indirect executions,
+  which these two runs do not compare. No gain shown on this card for direct dispatches.
+- **`LEONIDA_RT_RESOLVE=0` with `LEONIDA_ACTIVATE_RAYS=0`** (the launcher sets both to 1): one run of 330 s, 17.0 fps
+  over the last 240 s, where the gate runs of the same main and profile read 15.1 to 17.4: within their range, not shown
+  on one run. Players report that these two at 0 end their device losses after 6 to 18 minutes of play (one of them, on
+  an RTX 3080 10 GB, 11 runs out of 11 before and a 56-minute run after), at the cost of car lights at night; that is
+  their report, and no run of that length was made here.
+- **Gate runs.** 20 batches of one to nine pull requests, each merged locally onto the main of the hour, 330 s each in
+  the world: no device lost, no exception, 15.1 to 17.4 fps over the last 240 s, under 5 fps 0 to 3 % of the time. The
+  precompile before the world took 142 to 172 s, and 468 to 619 s in four batches where the pipeline cache was cold
+  (one of them, after a change to the translation, by its cause; the others not looked into).
+- **Ultrawide at 21:9 on an 8 GB card** (#2958's native output, Series X, a 2560x1080 monitor, one run of 330 s):
+  12.6 fps, the runtime's card memory 5.6 to 5.7 GB in the world, no device lost; the frames are presented at the
+  3440x1440 preset.
+- **Reported by other testers on 2026-11-29 to 2026-12-02, not measured here.** Kept apart from the runs above; each
+  line is one tester's report, one machine each.
+  - *Device loss on an 8 GB laptop card.* RTX 4060 Laptop 8 GB, 16 GB of RAM, driver 621.47, Series S at 720, a walking
+    loop: 5 runs out of 6 lost the device (`0x887A0005`) after 3.7 to 8.5 min. With `LEONIDA_D3D12_BACKGROUND=0` (the
+    launcher's Developer mode) or with `LEONIDA_ALLOCATOR_TRIM=1`, 5 runs out of 5 held 30 to 45 min;
+    `LEONIDA_COMMIT_FLOOR` changed nothing. The first costs frame time (the table of the background switch above), and
+    the second freed no commit on a 32 GB PC (next line). The gate runs above lost no device in 20 batches, but each
+    lasted 330 s, shorter than some of these losses, on another driver (610.88) and with frame generation.
+  - *System commit on a 32 GB PC* (RTX 3080 10 GB, Series S, `LEONIDA_MEMORY_MAP=1`, one run each): free commit falls to
+    0.24 to 0.36 GB in the world. The Rust heap holds 1,555 MB alive against about 5.9 GB committed in mimalloc's arenas
+    (`MIMALLOC_PURGE_DELAY=0` and `MIMALLOC_EAGER_COMMIT=0` change nothing); write-combined upload memory about 8.4 GB
+    committed (74 blocks of 64 MB, 75 of 32 MB) plus 43 non-write-combined blocks of 64 MB; `LEONIDA_ALLOCATOR_TRIM=1`
+    gave nothing (1,572 host lists alive against about 1,420). A governor giving back the
+    spare pools under 2 GiB every 10 s left the lowest free commit where it was (300 MB against 289 MB). Leads: what keeps
+    mimalloc's pages committed (`mi_stats_print` before the title's `TerminateProcess`), and whether the 64 and 32 MB
+    write-combined blocks can be compacted.
+  - *Title memory trimmed from the working set each minute* (RTX 3080 10 GB, Series X, 2 pairs each, trim on against
+    off): on a 32 GB PC with ray tracing off, resident memory 18 to 22 GB against 22 to 24 GB and frame rate unchanged
+    (24.3/23.2 against 24.2/23.9); with `-HardwareRT`, 20 to 21 GB against 25 to 26 GB, 20.4/20.0 against 19.9/20.0 fps.
+    Available memory was not higher: Windows already does about the same under pressure. Of 7.1 GB of title physical
+    pages, 6.1 GB are filled from the game files, about 5.2 GB of them never change, and about 2.7 GB of those were not
+    touched by the processor again in 10 minutes in the world.
+  - *Render targets sharing pages* (RTX 3080 10 GB, Series X, ray tracing on): about 0.5 GB less card memory, +15 % frame
+    rate and about half the freezes, but a wrong picture (lighting flicker and artifacts). Likely cause: host targets lay
+    their texels out differently from the console, so targets that alias only part of their pages see each other's
+    writes in other places. A sound version needs whole shared layouts or a host layout that follows the console's.
+  - *Capping the idle staging spare* (RTX 4060 Laptop, synthetic checks only): 64 to 128 MiB released under modelled
+    pressure, but a slower first allocation, 1 to 2 extra blocks on the next burst, and system commit not falling consistently.
+  - *Water flicker on NVIDIA* (RTX 3080 10 GB, driver 610.88, Series X): with the water transmission family on (the
+    launcher's default), the sea first looks dark, then turns a lighter green, and then flickers between the two, with ray tracing
+    off and with `-HardwareRT`. `LEONIDA_WATER_TRANSMISSION=0` stops the flicker but leaves the sea dark. Open.
+  - *Linux on a 6 GB laptop card.* RTX 4050 Laptop 6 GB, NVIDIA 620.73.04, Proton Experimental, vkd3d-proton master
+    `f8c1cae83` (the 3.1 that Proton ships faults in `vkCreateComputePipelines` when the world loads, as in vkd3d-proton
+    issues 3405 and 3535), a wineserver patched to index views by address (the stock one held about 93 % of a core and
+    frames took over 10 s), Series S, `LEONIDA_CARD_ROOM_FOR_TARGETS_MB=1024 LEONIDA_THIN=0 LEONIDA_JOIN_PARTS=1
+    LEONIDA_PIPELINE_WORKERS=2 LEONIDA_FPS_CAP=30`: the opening cutscene, then walking at about 10 fps on a cold cache,
+    card 46 to 53 % busy, 5.8 of 6 GB of card memory. Killing the game left a kernel thread freeing about 26 GB for over
+    25 min, and a reboot was needed; whether closing the window avoids it is not known.
+
+## What players report, by kind (public channels, 2026-12-03)
+
+Counted by hand from the project's public `#error-logs` and `#chat` channels on 2026-12-03 (reports, not measurements;
+no names, nothing of the game). Each line says how often the same report came back that day and what it points to.
+
+| Report | Seen | Points to |
+|---|---|---|
+| Exits at start with code 3221225620 (`0xC0000094`, divide by zero) | 10 | the upscaler context refused at a 2x ratio; fixed by #3022 (before/after on an RTX 4060) |
+| Device removed `0x887A0005` (code 2289696773), after 6 to 18 min | 8 | NVIDIA and AMD; setting `LEONIDA_RT_RESOLVE=0` and `LEONIDA_ACTIVATE_RAYS=0` stops it for several players, but car lights go dark at night; a burst of "pipeline library … did not load it (`0x80070057`)" shows just before one loss |
+| "cargo is not recognized" at launch | 5 | Rust not installed; the play script calls cargo without checking (`scripts/play-d3d12.ps1`) |
+| Out of memory (`0x8007000E`), or `XMemVirtualAlloc` refused then `0x80000003` | 2 | one PC with 16 GB of RAM; one with 31 GB, so an address-range clash rather than RAM is likely |
+| Clearing the shader cache does not rebuild it; a restart recompiles everything | 2 | #3310 |
+| Frame generation or DLSS back to the game's own setting at each start | 2 | seen on the Series X profile; Series S keeps them |
+| 3D parts missing (a car door, a boat floor, a plane hull) | 1 | not looked at |
+| A bug report with no log | 1 | logging is off by default; the launcher's "Copy info for a bug report" (#3320) says so |
+
+`#chat` carried one technical question out of about a hundred messages; `#error-logs` carried the rest.
