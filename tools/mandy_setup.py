@@ -730,7 +730,7 @@ class Window:
 
     def pill(self, parent, text, command):
         """The launcher's PLAY pill (draw_button): 250 x 60, one-pixel vertical lines from violet to pink cut to
-        round ends, its label in capitals. No play mark: only the launcher's PLAY carries one."""
+        round ends, its label in capitals. No play mark, as on the launcher's PLAY."""
         tk = self.tk
         text = text.upper()
         w, h = self.px(PILL_W), self.px(PILL_H)
