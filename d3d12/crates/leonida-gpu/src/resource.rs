@@ -2747,7 +2747,9 @@ pub(crate) fn let_go_idle() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            if ranked_for_release(used, fills(&r.desc), r.host.made_base.load(Relaxed), || {
+                crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+            }) {
                 let remade = if favour_reused() { r.host.remade.load(Relaxed) } else { 0 };
                 by_age.push((idle_rank(used, remade), at));
             }
@@ -2975,6 +2977,18 @@ fn favour_reused() -> bool {
 #[cfg(windows)]
 fn idle_rank(used: u64, remade: u32) -> u64 {
     (used & 0xffff_ffff) + u64::from(remade.min(8)) * 200
+}
+
+/// Whether [`let_go_idle`] ranks a texture among those it may let go under a
+/// limit: used once (`used`), filled by the title (`fills`), with a host copy
+/// to let go (`made_base` not [`NO_COPY`]), and out of use long enough
+/// (`idle`, asked last). One without a copy frees nothing: ranked among the
+/// oldest, such textures used up a bounded look before any copy was reached
+/// (review of #3296: 15 copies behind 200,000 entries went in 4 looks of 20).
+/// [`let_go_of`] still decides under the lock.
+#[cfg(windows)]
+fn ranked_for_release(used: u64, fills: bool, made_base: u32, idle: impl FnOnce() -> bool) -> bool {
+    used != 0 && fills && made_base != NO_COPY && idle()
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -4438,6 +4452,36 @@ mod tests {
         assert!(!super::sweep_time_up(u64::MAX, 256 << 20, 256, || late)); // no room asked: never
         // Never before the first candidate, however late: every look makes progress.
         assert!(!super::sweep_time_up(1 << 30, 256 << 20, 0, || Duration::from_secs(60)));
+    }
+
+    /// A bounded look reaches the copies it can let go however many textures
+    /// without one are older (review of #3296): 2,000 without a copy ranked
+    /// first, then 15 copies to let go and one held elsewhere, and a look
+    /// stopped after 256 candidates (its first 4 ms checkpoint).
+    #[cfg(windows)]
+    #[test]
+    fn a_bounded_look_reaches_the_copies_behind_textures_without_one() {
+        const NO: u32 = super::NO_COPY;
+        // (rank, made_base, held elsewhere)
+        let mut entries: Vec<(u64, u32, bool)> = (0..2000).map(|i| (i, NO, false)).collect();
+        entries.extend((0..15).map(|i| (5000 + i, 0, false)));
+        entries.push((6000, 0, true));
+        let mut ranked: Vec<_> = entries
+            .iter()
+            .filter(|&&(_, base, _)| super::ranked_for_release(1, true, base, || true))
+            .copied()
+            .collect();
+        ranked.sort_unstable();
+        // As let_go_of under the lock: a copy goes unless another holds it.
+        let went: Vec<_> = ranked.iter().take(256).filter(|&&(_, base, held)| base != NO && !held).collect();
+        assert_eq!(went.len(), 15, "every copy that can go went");
+        assert!(went.iter().all(|&&(rank, _, _)| rank != 6000), "the held copy stays");
+        assert!(ranked.iter().any(|&(_, _, held)| held), "a held copy is still ranked; let_go_of keeps it");
+        // Each condition still counts, and idle is asked last.
+        assert!(!super::ranked_for_release(0, true, 0, || true));
+        assert!(!super::ranked_for_release(1, false, 0, || true));
+        assert!(!super::ranked_for_release(1, true, 0, || false));
+        assert!(!super::ranked_for_release(1, true, NO, || unreachable!("idle asked for a texture without a copy")));
     }
 
     #[test]
