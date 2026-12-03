@@ -179,15 +179,53 @@ def is_test_file(path: str) -> bool:
 
 
 CFG = re.compile(r"^\s*#\[cfg\((.*)\)\]\s*$")
+CFG_TOKEN = re.compile(r'r(?P<hashes>#{0,255})".*?"(?P=hashes)|"(?:[^"\\]|\\.)*"|/\*|\w+|\S')
+CFG_COMMENT_MARKER = re.compile(r"/\*|\*/")
 RAW_OPEN = re.compile(r'b?r(#*)"')
 CHAR = re.compile(r"b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'])'")
 
 
 def is_test_cfg(expr: str) -> bool:
-    expr = expr.replace(" ", "")
-    if "not(test" in expr:
+    """Recognize predicates that structurally require the bare 'test' option."""
+    tokens = []
+    end = 0
+    while token := CFG_TOKEN.search(expr, end):
+        end = token.end()
+        if token[0] != "/*":
+            tokens.append(token[0])
+            continue
+        # Rust permits nested block comments, with no special treatment of quotes inside them.
+        depth = 1
+        while depth and (marker := CFG_COMMENT_MARKER.search(expr, end)):
+            end = marker.end()
+            depth += 1 if marker[0] == "/*" else -1
+        if depth:
+            return False
+    return cfg_requires_test(tokens)
+
+
+def cfg_requires_test(tokens: list[str]) -> bool:
+    if tokens == ["test"]:
+        return True
+    if len(tokens) < 3 or tokens[0] not in ("all", "any") or tokens[1] != "(" or tokens[-1] != ")":
         return False
-    return expr == "test" or (expr.startswith("all(") and re.search(r"[(,]test[,)]", expr) is not None)
+    body = tokens[2:-1]
+    operands = []
+    start = depth = 0
+    for i, token in enumerate(body):
+        match token:
+            case "(":
+                depth += 1
+            case ")":
+                depth -= 1
+            case "," if depth == 0:
+                operands.append(body[start:i])
+                start = i + 1
+    if start < len(body):
+        operands.append(body[start:])
+    requires_test = map(cfg_requires_test, operands)
+    # One required conjunct suffices. For alternatives, each must require test.
+    return any(requires_test) if tokens[0] == "all" else bool(operands) and all(requires_test)
 
 
 def item_end(lines: list[str], start: int) -> int | None:

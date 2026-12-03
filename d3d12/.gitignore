@@ -80,5 +80,7 @@ Thumbs.db
 
 # NVIDIA's own files (scripts/get-nvidia-sdks.ps1 fetches them from NVIDIA; never part of this repository)
 /nvidia-sdk/
+# AMD's own files (scripts/get-amd-fidelityfx.ps1 fetches them from AMD; never part of this repository)
+/amd-sdk/
 # What the F1 menu saved
 /leonida-settings.txt
