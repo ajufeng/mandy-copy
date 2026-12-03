@@ -1666,6 +1666,20 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_list_replays_retire_between_occurrences_and_preserve_parts() {
+        use super::replay_group_ends;
+        let objects = [0u8; 10];
+        let [a, b, c, ..] = objects.each_ref();
+        assert!(replay_group_ends::<u8>(&[], &[]).is_empty());
+        assert!(replay_group_ends(&objects.each_ref(), &[2]).is_empty());
+        assert_eq!(replay_group_ends(&[a, a, a], &[]), [1, 2, 3]);
+        assert_eq!(replay_group_ends(&[a, b, a, c, b], &[1, 2, 4]), [1, 2, 4, 5]);
+        let mut longer = objects.each_ref().to_vec();
+        longer.push(a);
+        assert_eq!(replay_group_ends(&longer, &[]), [10, 11]);
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -5393,6 +5407,34 @@ fn fence_reached(completed: u64, target: u64) -> bool {
     completed != u64::MAX && completed >= target
 }
 
+/// End indices for fenced groups when a direct list occurs more than once.
+/// Each group keeps title order and contains distinct lists. An empty result
+/// leaves an ordinary submission on its original path.
+fn replay_group_ends<T>(runs: &[&T], parts: &[usize]) -> Vec<usize> {
+    fn first_repeat<T>(runs: &[&T]) -> Option<usize> {
+        if runs.len() <= 8 {
+            return runs.iter().enumerate().find_map(|(i, &run)| {
+                runs[..i].iter().any(|&prior| std::ptr::eq(prior, run)).then_some(i)
+            });
+        }
+        let mut seen = std::collections::HashSet::new();
+        runs.iter().position(|&run| !seen.insert(std::ptr::from_ref(run)))
+    }
+    let mut ends = Vec::new();
+    let mut from = 0;
+    while let Some(index) = first_repeat(&runs[from..]) {
+        from += index;
+        ends.push(from);
+    }
+    if !ends.is_empty() {
+        ends.extend(parts.iter().copied().filter(|&index| index > 0 && index < runs.len()));
+        ends.sort_unstable();
+        ends.dedup();
+        ends.push(runs.len());
+    }
+    ends
+}
+
 /// Whether a background thread that waits on the host's fence stops the run
 /// with a report when the wait fails or the fence did not reach its value
 /// (a removed device): one that went on landed flights the card never ran,
@@ -7787,7 +7829,7 @@ impl Host {
             self.submit_for(&runs, parts, true, overlap)
         };
         let Some((mut submitted, sent)) = sent else {
-            // (Not reached: a submission sent ahead always comes back.)
+            // Replays retire under the submission lock before their lists can be recycled.
             crate::list::recycle(lists, &order);
             return;
         };
@@ -8194,14 +8236,15 @@ impl Host {
 
     fn submit_for<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, overlap: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         #[cfg(feature = "diagnostics")]
-        let called = std::time::Instant::now();
+        let mut called = Some(std::time::Instant::now());
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        if !overlap {
+        let ends = replay_group_ends(runs, parts);
+        if !overlap || !ends.is_empty() {
             wait_sent();
         }
         // Leonida: the copies of the picture without the interface these lists recorded, in
@@ -8223,7 +8266,45 @@ impl Host {
         }
         // Leonida: the gate these lists wait behind (`Host::execute_gated`), asked of the card as
         // they are sent.
-        let gated = runs.iter().map(|run| run.take_gate()).max().unwrap_or(0);
+        let mut gate = runs.iter().map(|run| run.take_gate()).max().unwrap_or(0);
+        let mut submit_group = |group: &[&HostList], parts: &[usize], late: bool, overlap: bool| {
+            #[cfg(feature = "diagnostics")]
+            let called = called.take().unwrap_or_else(|| {
+                crate::copystat::submission_begins();
+                std::time::Instant::now()
+            });
+            self.submit_locked(
+                group, parts, late, overlap, &mut submitted, std::mem::take(&mut gate), &mut stage,
+                #[cfg(feature = "diagnostics")]
+                called,
+            )
+        };
+        if ends.is_empty() {
+            let sent = submit_group(runs, parts, late, overlap)?;
+            return Some((submitted, sent));
+        }
+        // A replay shares its direct list, its prelude allocator and mutable upload
+        // memory with its previous execution. Retire one group before even preparing
+        // the next. Hold the lock across groups, including readback and title writes.
+        let mut from = 0;
+        for to in ends {
+            let _ = submit_group(&runs[from..to], &[], false, false);
+            from = to;
+        }
+        None
+    }
+
+    fn submit_locked(
+        &self,
+        runs: &[&HostList],
+        parts: &[usize],
+        late: bool,
+        overlap: bool,
+        submitted: &mut u64,
+        gated: u64,
+        stage: &mut crate::timeline::Span,
+        #[cfg(feature = "diagnostics")] called: std::time::Instant,
+    ) -> Option<Sent> {
         let was_working = working(true);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
@@ -8240,7 +8321,7 @@ impl Host {
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         if !late {
-            self.settle(&mut submitted, WHY_SYNC);
+            self.settle(submitted, WHY_SYNC);
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
@@ -8251,7 +8332,7 @@ impl Host {
                     blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
                 });
             } else {
-                self.settle(&mut submitted, why);
+                self.settle(submitted, why);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -8291,7 +8372,7 @@ impl Host {
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
+            self.settle(submitted, WHY_SYNC);
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -8413,7 +8494,7 @@ impl Host {
             };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges);
+                self.settle_stale(submitted, runs, stale, &ranges);
                 settled += settling.elapsed();
             }
             // LOCAL (11/26): refreshes of memory a flight writes through
@@ -8421,7 +8502,7 @@ impl Host {
             if behind && upcheck::cross_on() && flying() && upcheck::crossed(runs) {
                 let settling = std::time::Instant::now();
                 CROSS_SETTLES.fetch_add(1, Ordering::Relaxed);
-                self.settle(&mut submitted, WHY_STALE);
+                self.settle(submitted, WHY_STALE);
                 crate::watch::ask_once(&ranges);
                 settled += settling.elapsed();
             }
@@ -8431,12 +8512,12 @@ impl Host {
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_STALE);
+            self.settle(submitted, WHY_STALE);
             settled += settling.elapsed();
         } else if behind && upcheck::cross_on() && flying() && upcheck::crossed(runs) {
             let settling = std::time::Instant::now();
             CROSS_SETTLES.fetch_add(1, Ordering::Relaxed);
-            self.settle(&mut submitted, WHY_STALE);
+            self.settle(submitted, WHY_STALE);
             settled += settling.elapsed();
         }
         // Refreshes of title memory that a flight in the air writes through
@@ -8453,7 +8534,7 @@ impl Host {
             cross::STATS[0].fetch_add(1, Ordering::Relaxed);
             if !cross::merge_writers(&crossing) {
                 let settling = std::time::Instant::now();
-                self.settle(&mut submitted, WHY_STALE);
+                self.settle(submitted, WHY_STALE);
                 settled += settling.elapsed();
                 crossing.clear();
             }
@@ -8469,22 +8550,9 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        // What preludes upload (`crate::texture::prelude_upload`), by list: a
-        // list the submission names again has the one prelude for all its
-        // runs, recorded anew at each, and what a run found stays in it.
-        let mut uploaded: Vec<(usize, Vec<crate::texture::Upload>)> = Vec::new();
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
-            let mut uploads = list.prelude_uploads(&mut batch);
-            let key = std::ptr::from_ref::<HostList>(list) as usize;
-            match uploaded.iter_mut().find(|(l, _)| *l == key) {
-                Some((_, all)) => {
-                    all.append(&mut uploads);
-                    uploads = all.clone();
-                }
-                None if !uploads.is_empty() => uploaded.push((key, uploads.clone())),
-                None => {}
-            }
+            let uploads = list.prelude_uploads(&mut batch);
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
@@ -8522,7 +8590,7 @@ impl Host {
         let flown = late && relay();
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            self.settle(submitted, WHY_MOST);
             settled += settling.elapsed();
         }
         // What shaders may write through views they pick: last, so that no
@@ -8569,7 +8637,7 @@ impl Host {
             crate::copystat::submission_ends(lock);
             if kept { batch.give_back(); }
             working(was_working);
-            return Some((submitted, sent));
+            return Some(sent);
         }
         stage.next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
@@ -8636,7 +8704,7 @@ impl Host {
                 batch.give_back();
             }
             working(was_working);
-            return Some((submitted, sent));
+            return Some(sent);
         }
         let (lists, compare) = lists.split_at(compare_at.unwrap_or(lists.len()));
         // Diagnostics: each list on its own, timed (`LEONIDA_GPU_TIMING`).
@@ -8677,11 +8745,18 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        let status = WaitForSingleObject(self.event, INFINITE);
+                        if status != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                            fail(format_args!("host submission fence wait failed: {status:?}"));
+                        }
+                        let completed = self.fence.GetCompletedValue();
+                        if !fence_reached(completed, *submitted) {
+                            fail(format_args!("host submission fence {completed} did not reach {submitted}"));
+                        }
                         stood(started);
                         working(true);
                     }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    Err(e) => fail(format_args!("could not wait for host submission fence {submitted}: {e}")),
                 }
             }
             // With timing on each group is one of `runs`: every
@@ -8780,7 +8855,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, submitted, &mut std::collections::HashSet::new());
         }
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
