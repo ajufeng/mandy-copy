@@ -89,10 +89,10 @@ def stale_diag_build(runtime: Path) -> None:
 class BuildNvidiaCargo(unittest.TestCase):
     def test_missing_rust_says_so(self) -> None:
         with tempfile.TemporaryDirectory() as home:
-            result = run_build(Path(home))
+            result = run_build(Path(home), HOME=home, USERPROFILE=home)
         output = result.stdout + result.stderr
-        self.assertEqual(result.returncode, 1, output)
-        self.assertIn("Rust is not installed", output)
+        self.assertEqual(result.returncode, 9009 if ON_WINDOWS else 9009 % 256, output)
+        self.assertIn("cargo was not found", output)
         self.assertIn("https://rustup.rs", output)
         self.assertNotIn("CommandNotFoundException", output)
 
@@ -104,7 +104,28 @@ class BuildNvidiaCargo(unittest.TestCase):
             output = result.stdout + result.stderr
             self.assertTrue(log.exists(), output)
             self.assertIn("build --locked --profile diag -p leonida", log.read_text(encoding="ascii", errors="replace"))
-        self.assertNotIn("Rust is not installed", output)
+        self.assertNotIn("cargo was not found", output)
+
+
+    def test_cargo_home_with_literal_brackets(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            home = Path(root) / "Rust [custom]"
+            home.mkdir()
+            log = fake_cargo(home)
+            result = run_build(home, VCINSTALLDIR=root)
+            self.assertTrue(log.is_file(), result.stdout + result.stderr)
+
+    def test_falls_back_to_profile_cargo_when_custom_home_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            profile = Path(root) / "profile"
+            fallback = profile / ".cargo"
+            fallback.mkdir(parents=True)
+            log = fake_cargo(fallback)
+            empty = Path(root) / "empty-cargo-home"
+            empty.mkdir()
+            result = run_build(empty, VCINSTALLDIR=root, USERPROFILE=str(profile), HOME=str(profile),
+                               TEST_CARGO_LOG=str(log))
+            self.assertTrue(log.is_file(), result.stdout + result.stderr)
 
 
 @unittest.skipUnless(POWERSHELL, "requires PowerShell")

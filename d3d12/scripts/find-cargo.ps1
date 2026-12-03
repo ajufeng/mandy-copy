@@ -4,12 +4,20 @@ param([switch]$AddToPath)
 
 if (Get-Command cargo -ErrorAction SilentlyContinue) { return $true }
 
-$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-$cargoBin = Join-Path $cargoHome 'bin' -ErrorAction SilentlyContinue
-if (-not $cargoBin) { return $false }
-
+$profileHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+$defaultCargoHome = if ($profileHome) { Join-Path $profileHome '.cargo' }
 $originalPath = $env:PATH
-$env:PATH = $cargoBin + [IO.Path]::PathSeparator + $originalPath
-$found = [bool](Get-Command cargo -ErrorAction SilentlyContinue)
-if (-not $found -or -not $AddToPath) { $env:PATH = $originalPath }
-return $found
+foreach ($cargoHome in @($env:CARGO_HOME, $defaultCargoHome)) {
+    if (-not $cargoHome) { continue }
+
+    $cargoBin = Join-Path $cargoHome 'bin' -ErrorAction SilentlyContinue
+    if (-not $cargoBin) { continue }
+
+    $env:PATH = $cargoBin + [IO.Path]::PathSeparator + $originalPath
+    if (Get-Command cargo -ErrorAction SilentlyContinue) {
+        if (-not $AddToPath) { $env:PATH = $originalPath }
+        return $true
+    }
+}
+$env:PATH = $originalPath
+return $false

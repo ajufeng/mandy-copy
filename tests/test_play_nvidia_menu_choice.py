@@ -253,8 +253,10 @@ class MenuRestartArgsTests(unittest.TestCase):
             no_cargo = os.pathsep.join(
                 d for d in os.environ.get("PATH", "").split(os.pathsep)
                 if d and not any((Path(d) / f"cargo{ext}").exists() for ext in found_as))
-            env = {k: v for k, v in os.environ.items() if not k.startswith("LEONIDA_")}
-            env.update(TEST_SCRIPT=str(script), TEST_EXE=str(exe), CARGO_HOME=str(root / "empty-cargo-home"))
+            env = {k: v for k, v in os.environ.items()
+                   if not k.upper().startswith("LEONIDA_") and k.upper() not in {"CARGO_HOME", "HOME", "USERPROFILE"}}
+            env.update(TEST_SCRIPT=str(script), TEST_EXE=str(exe), CARGO_HOME=str(root / "empty-cargo-home"),
+                       HOME=str(root), USERPROFILE=str(root))
             command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
             launch = "& $env:TEST_SCRIPT -Exe $env:TEST_EXE -NoFrameGen -DryRun"
             without, with_dlss = "diagnostics,mimalloc", "diagnostics,dlss,mimalloc"

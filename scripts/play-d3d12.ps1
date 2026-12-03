@@ -81,6 +81,10 @@ param(
     # Launcher.bat: the switches of this start whose value changed since its last PLAY, comma-separated (`none`).
     # Only those count as typed for the F1 menu: the launcher passes every option at every start.
     [string]$Chosen,
+    # Launcher.bat: the switches this card cannot run (an AMD or Intel card: NoDlss, NoFrameGen, SmoothMotion),
+    # comma-separated. play-nvidia.ps1 leaves the F1 menu's values for them out of this start only and keeps them in
+    # its file, for a later start on an NVIDIA card.
+    [string]$CardMask,
     [switch]$PrecompileUsed
 )
 
@@ -131,6 +135,11 @@ $typedHere = if ($PSBoundParameters.ContainsKey('Chosen')) {
 $launch.Typed = @($typedHere | ForEach-Object {
     switch ($_) { 'SeriesS' { 'SeriesX' } 'SmoothMotion' { 'NoSmoothMotion' } default { $_ } }
 })
+if ($CardMask) {
+    $launch.CardMask = @($CardMask -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object {
+        switch ($_) { 'SmoothMotion' { 'NoSmoothMotion' } default { $_ } }
+    })
+}
 # A called script sets the global exit status. Start fresh for checks that return before launch.
 $global:LASTEXITCODE = 0
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch

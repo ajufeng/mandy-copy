@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Launcher code: changes go through @OreoFR (see AGENTS.md).
 
 // A window, not a console, on Windows (in release builds; a debug build keeps its console for
 // what it prints).

@@ -195,6 +195,38 @@ class Verdicts(unittest.TestCase):
         f.event(250, "game_exited", exit_code=1)
         self.assertIn("exited_before_stop", f.summarize()["verdict"]["reasons"])
 
+    def test_a_launcher_only_exit_keeps_the_startup_error_and_records_the_code(self):
+        f = Fake()
+        self.addCleanup(shutil.rmtree, f.dir)
+        f.event(2.5, "launcher_exited", exit_code=23)
+        s = f.summarize()
+        self.assertEqual(s["verdict"]["result"], "ERROR")
+        self.assertEqual(s["verdict"]["reasons"], ["not_started"])
+        self.assertEqual(s["times"]["exit_at_s"], 2.5)
+        self.assertEqual(s["exit"], {"code_hex": "0x00000017", "kind": "other"})
+
+    def test_a_launcher_only_device_loss_fails_with_the_same_signed_or_unsigned_code(self):
+        for code in (0x887A0005, 0x887A0005 - (1 << 32)):
+            with self.subTest(exit_code=code):
+                f = Fake()
+                self.addCleanup(shutil.rmtree, f.dir)
+                f.event(2.5, "launcher_exited", exit_code=code)
+                s = f.summarize()
+                self.assertEqual(s["verdict"]["result"], "FAIL")
+                self.assertIn("device_lost", s["verdict"]["reasons"])
+                self.assertEqual(s["exit"], {"code_hex": "0x887A0005", "kind": "device_lost"})
+                self.assertEqual(s["crash"]["kind"], "device_lost")
+                self.assertEqual(s["crash"]["at_s"], 2.5)
+
+    def test_a_game_exit_takes_precedence_over_the_launcher_exit(self):
+        f = passing()
+        self.addCleanup(shutil.rmtree, f.dir)
+        f.event(391, "launcher_exited", exit_code=0x887A0005)
+        s = f.summarize()
+        self.assertEqual(s["verdict"]["result"], "PASS")
+        self.assertEqual(s["times"]["exit_at_s"], 390.5)
+        self.assertEqual(s["exit"], {"code_hex": "0x00000000", "kind": "clean"})
+
 
 class Measures(unittest.TestCase):
     def test_the_cache_is_warm_after_a_quiet_minute(self):
