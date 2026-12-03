@@ -3,9 +3,9 @@
     python -I tests/test_ci_registration.py
 
 ``.github/workflows/ci.yml`` splits ``tests/test_*.py`` between two runners with a single predicate
-(``PYTEST_FILE_MARKERS``, or no ``__main__``): the standard-library loop in ``check`` (and the Linux stdlib
-step of ``linux-python-and-viewer``) runs the rest with ``python -I``, and ``linux-python-and-viewer`` hands
-the matched files to pytest.  ``tests/semantic/`` goes to
+(``PYTEST_FILE_MARKERS``, or no ``__main__``): the standard-library loop in ``check-stdlib`` (and the Linux stdlib
+step of ``linux-shards``) runs the rest with ``python -I``, and ``linux-shards`` hands the matched files to
+pytest (``check`` and ``linux-python-and-viewer`` are only the gates over those jobs).  ``tests/semantic/`` goes to
 ``unittest discover`` and ``tests/*.cjs`` to ``node --test``.  This is the test-file counterpart of
 ``tests/test_ctest_registration.py``: it reads the patterns from the workflow (not from a copy, so it cannot
 drift) and fails on the three ways a test goes missing without CI turning red --
@@ -25,7 +25,7 @@ drift) and fails on the three ways a test goes missing without CI turning red --
 * a test that reads README.md or a docs/*.md as it is in the repository but is left out of the docs-only step,
   so a pull request that changes only that document skips it along with ``check``.
 
-It also runs the ``check`` loop itself, taken from the workflow, under bash on a synthetic tree: the loop has
+It also runs the ``check-stdlib`` loop itself, taken from the workflow, under bash on a synthetic tree: the loop has
 to run every file and then fail, since stopping at the first failure hides the files sorted after it.
 
 Only the tracked test files and the workflow are read; no game files, no build tools, no pytest. The loop check
@@ -630,7 +630,7 @@ class RepositoryRegistrationTest(unittest.TestCase):
                                       "sudo apt-get install -y --no-install-recommends curl\n", 1)
         self.assertNotEqual(no_install, workflow)
         self.assertIn("apt-get", no_install)
-        # the linux-python-and-viewer job above installs spirv-tools too; only the semantic job's own text may count
+        # the linux-shards job above installs spirv-tools too; only the semantic job's own text may count
         self.assertIn("does not `apt-get install` spirv-tools", spirv_tools_problem(no_install, gated) or "")
         no_switch = workflow.replace('LEONIDA_REQUIRE_SPIRV_TOOLS: "1"',
                                      'LEONIDA_REQUIRE_SPIRV_TOOLS: "0"')
