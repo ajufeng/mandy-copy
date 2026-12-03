@@ -2855,6 +2855,7 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 /// not say. `false` is private memory, and also what an address with no page, or a page of a mapping never
 /// touched, may answer: enough for a line of the log. One question about one page (`QueryWorkingSetEx`),
 /// without the walk to the end of the run of pages that `VirtualQuery` finds the type with.
+#[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn shared(at: usize) -> Option<bool> {
     use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
