@@ -1865,16 +1865,20 @@ def cache_dir_problem(path: str, settings: dict, windows: bool = WINDOWS, enviro
 KEPT_RECORD = ("known-pipelines.bin", "known-shaders.bin", "early-pipelines.txt")
 
 
-def shader_cache_entries(path: str) -> list[str]:
+def shader_cache_entries(path: str, windows: bool = WINDOWS) -> list[str]:
     """What Clear shader cache deletes in the cache `path`: everything (translated shaders, the pipeline library, the
     precompile's notes, the title's prepared images), the record of earlier runs' pipelines (KEPT_RECORD) excepted.
     A folder that cannot be read raises OSError: nothing is then deleted, since what it holds is not known (a failed
-    listing of pipelines/ taken for "delete it whole" lost the record, review of #3310)."""
+    listing of pipelines/ taken for "delete it whole" lost the record, review of #3310). Windows: names are matched
+    whatever their case, as the runtime's lowercase paths open `Pipelines\Known-Pipelines.bin` too (review of #3310).
+    """
+    fold = str.casefold if windows else str
+    kept = {fold(n) for n in KEPT_RECORD}
     found = []
     for name in sorted(os.listdir(path)):
         full = os.path.join(path, name)
-        if name == "pipelines" and os.path.isdir(full) and not os.path.islink(full):
-            found += [os.path.join(full, n) for n in sorted(os.listdir(full)) if n not in KEPT_RECORD]
+        if fold(name) == "pipelines" and os.path.isdir(full) and not os.path.islink(full):
+            found += [os.path.join(full, n) for n in sorted(os.listdir(full)) if fold(n) not in kept]
         else:
             found.append(full)
     return found
@@ -1905,7 +1909,7 @@ def clear_shader_cache(settings: dict, running=None, windows: bool = WINDOWS) ->
     if problem:
         return False, problem
     try:
-        entries = shader_cache_entries(path) if os.path.isdir(path) else []
+        entries = shader_cache_entries(path, windows) if os.path.isdir(path) else []
     except OSError as exc:   # not read: nothing deleted
         return False, t("The shader cache could not be deleted: {error}", error=exc)
     if not entries:
@@ -1922,7 +1926,13 @@ def clear_shader_cache(settings: dict, running=None, windows: bool = WINDOWS) ->
                     os.remove(entry)
     except OSError as exc:
         return False, t("The shader cache could not be deleted: {error}", error=exc)
-    for folder in (os.path.join(path, "pipelines"), path):   # gone when nothing was kept, as before
+    # Gone when nothing was kept, as before (pipelines/ in whatever case it has on Windows).
+    fold = str.casefold if windows else str
+    try:
+        folders = [os.path.join(path, n) for n in os.listdir(path) if fold(n) == "pipelines"] + [path]
+    except OSError:
+        folders = []
+    for folder in folders:
         try:
             os.rmdir(folder)
         except OSError:

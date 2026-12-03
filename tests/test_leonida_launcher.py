@@ -682,6 +682,33 @@ class ClearShaderCacheTests(unittest.TestCase):
             self.assertIn("already empty", message)
             self.assertEqual(sorted(os.listdir(pipelines)), sorted(launcher.KEPT_RECORD))
 
+    def test_the_record_is_kept_whatever_its_case_on_windows(self):
+        """Review of #3310: on Windows the runtime's lowercase paths open `Pipelines\\Known-Pipelines.bin` too, so
+        the record is kept whatever its case there; elsewhere the names are the runtime's exactly."""
+        for folder, record in (("pipelines", "known-pipelines.bin"), ("Pipelines", "known-pipelines.bin"),
+                               ("pipelines", "Known-Pipelines.bin"), ("PIPELINES", "EARLY-PIPELINES.TXT")):
+            with self.subTest(folder=folder, record=record), tempfile.TemporaryDirectory() as tmp:
+                self.make(tmp)
+                pipelines = os.path.join(tmp, "cache-2", folder)
+                os.makedirs(pipelines)
+                for name in (record, "host-pipelines.bin"):
+                    with open(os.path.join(pipelines, name), "wb") as f:
+                        f.write(b"y")
+                settings = launcher.normalise({"data_dir": tmp})
+                cache = launcher.shader_cache_dir(settings, windows=True)
+                done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+                self.assertTrue(done, message)
+                self.assertEqual(os.listdir(os.path.join(tmp, "cache-2")), [folder])
+                self.assertEqual(os.listdir(pipelines), [record])
+        # Not Windows: a name of another case is not the runtime's file, and goes.
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "Pipelines"))
+            open(os.path.join(tmp, "Pipelines", "known-pipelines.bin"), "wb").close()
+            os.makedirs(os.path.join(tmp, "pipelines2"))
+            self.assertEqual(launcher.shader_cache_entries(tmp, windows=False),
+                             [os.path.join(tmp, "Pipelines"), os.path.join(tmp, "pipelines2")])
+            self.assertEqual(launcher.shader_cache_entries(tmp, windows=True), [os.path.join(tmp, "pipelines2")])
+
     def test_a_folder_that_cannot_be_read_deletes_nothing(self):
         """Review of #3310: a listing that fails, of pipelines/ or of the cache itself, is reported and nothing is
         deleted (it was taken for "delete pipelines/ whole", the record with it, or for an empty cache)."""
