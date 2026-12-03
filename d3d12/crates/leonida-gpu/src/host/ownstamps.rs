@@ -1,8 +1,10 @@
-//! Diagnostics (`LEONIDA_OWN_STAMPS=1`; off by default): what our own lists in the card's queue take of the card,
-//! per frame: the sends to copies in the card's memory with their hash passes ([`Host::card_before`]'s list), the
-//! copies between copies ([`cross`]) and the compares behind a submission's lists. A timestamp at the start of such a
-//! list and one at its end (both written when everything ahead of them on the queue is done), resolved into memory
-//! the PC reads, read when the submission has run (`Host::card_done`). The frame-rate line gives the sums.
+//! Diagnostics (`LEONIDA_OWN_STAMPS=1`, or automatically with `LEONIDA_GPU_TIMING=1` in diagnostics builds; off by
+//! default): what our own lists in the card's queue take of the card, per frame: the sends to copies in the card's
+//! memory (`Host::card_before`), their hash passes, the copies between copies ([`cross`]) and the compares behind a
+//! submission's lists (including sender-recorded compares under `LEONIDA_COMPARE_ON_SENDER`). A timestamp at the start
+//! of each phase and one at its end (both written when everything ahead of them on the queue is done), resolved into
+//! memory the PC reads, read when the submission has run (`Host::card_done`). The frame-rate line gives the sums, and
+//! `LEONIDA_GPU_TIMING=1` also feeds them into the per-command timing table under `own [card ...]`.
 //!
 //! Why: of the card's 75 ms a frame standing, the title's own commands are 50 to 55 in a timing run (which times each
 //! of them alone); what the rest is, and how much of it is ours, decides what is worth taking on.
@@ -16,18 +18,42 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_OWN_STAMPS").is_some_and(|v| v == "1"))
 }
 
-/// The lists stamped, by kind.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Kind {
-    Sends = 0,
-    Cross = 1,
-    Compare = 2,
+pub(super) fn active() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        on() || timing()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        on()
+    }
 }
 
-const KINDS: usize = 3;
+/// The phases stamped, by kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Sends = 0,
+    Hash = 1,
+    Cross = 2,
+    Compare = 3,
+}
 
-/// Pairs of stamps, used in turn (a frame takes some fifty).
-const PAIRS: u32 = 4096;
+impl Kind {
+    #[cfg(any(feature = "diagnostics", test))]
+    pub(super) const fn timing_op(self) -> &'static str {
+        match self {
+            Self::Sends => "own [card sends]",
+            Self::Hash => "own [card hash]",
+            Self::Cross => "own [card cross]",
+            Self::Compare => "own [card compare]",
+        }
+    }
+}
+
+const KINDS: usize = 4;
+
+/// Pairs of stamps, used in turn (a frame takes up to ~200 across all four phases).
+const PAIRS: u32 = 8192;
 
 struct Stamps {
     heap: ID3D12QueryHeap,
@@ -35,15 +61,15 @@ struct Stamps {
     ticks_per_ms: f64,
 }
 
-// SAFETY: free-threaded objects and a mapping that is only read.
+// SAFETY: free-threaded objects and a mapping that is written before GPU execution and read after fence completion.
 unsafe impl Send for Stamps {}
 // SAFETY: as above.
 unsafe impl Sync for Stamps {}
 
 static STAMPS: OnceLock<Option<Stamps>> = OnceLock::new();
 static NEXT: AtomicU32 = AtomicU32::new(0);
-/// Since the last line, per kind: lists, and microseconds on the card.
-static TAKEN: [[AtomicU64; 2]; KINDS] = [const { [const { AtomicU64::new(0) }; 2] }; KINDS];
+/// Since the last line, per kind: lists, passes, and microseconds on the card.
+static TAKEN: [[AtomicU64; 3]; KINDS] = [const { [const { AtomicU64::new(0) }; 3] }; KINDS];
 
 fn stamps(host: &Host) -> Option<&'static Stamps> {
     STAMPS
@@ -69,36 +95,89 @@ fn stamps(host: &Host) -> Option<&'static Stamps> {
         .as_ref()
 }
 
-/// A stamped list: its pair, its kind.
-pub(super) type Stamp = (u32, Kind);
+/// A stamped phase: its query pair index, its kind, and how many passes/copies it covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Stamp {
+    pair: u32,
+    kind: Kind,
+    passes: u32,
+}
 
-/// The first stamp, at the start of `list` (open). `None` when off.
-///
-/// # Safety
-/// An open list of ours on the card's queue.
-pub(super) unsafe fn begin(host: &Host, list: &ID3D12GraphicsCommandList, kind: Kind) -> Option<Stamp> {
-    if !on() {
+fn ticks_to_us(a: u64, b: u64, ticks_per_ms: f64) -> Option<u64> {
+    if b < a || a == 0 || ticks_per_ms <= 0.0 {
+        return None;
+    }
+    Some(((b - a) as f64 / ticks_per_ms * 1000.0) as u64)
+}
+
+/// Reserves a query pair for a list that will be recorded now or later (e.g. on the sender thread).
+/// Clears the readback slot so an unrecorded stamp never reports stale ticks from an earlier wrap.
+pub(super) fn reserve(host: &Host, kind: Kind, passes: u32) -> Option<Stamp> {
+    if !active() {
         return None;
     }
     let s = stamps(host)?;
     let pair = NEXT.fetch_add(1, Ordering::Relaxed) % PAIRS;
-    // SAFETY: the caller's; the index is in the heap.
-    unsafe { list.EndQuery(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair) };
-    Some((pair, kind))
+    // SAFETY: the mapping holds two u64 tick counts per pair; this pair is freshly allocated and not in flight.
+    unsafe { (s.back.1 as *mut [u64; 2]).add(pair as usize).write_volatile([0, 0]) };
+    Some(Stamp { pair, kind, passes: passes.max(1) })
 }
 
-/// The second stamp, at the end of `list`, and both into the memory read later.
+/// Emits the start timestamp for a previously reserved [`Stamp`] on an open command list.
 ///
 /// # Safety
-/// As [`begin`]'s, the same list.
-pub(super) unsafe fn end(host: &Host, list: &ID3D12GraphicsCommandList, stamp: Option<Stamp>) {
-    let (Some((pair, _)), Some(s)) = (stamp, stamps(host)) else {
+/// `list` is open on the card's queue and `stamp` was obtained from [`reserve`].
+pub(super) unsafe fn mark_begin(list: &ID3D12GraphicsCommandList, stamp: Option<Stamp>) {
+    let (Some(stamp), Some(Some(s))) = (stamp, STAMPS.get()) else {
+        return;
+    };
+    // SAFETY: the caller's; the index is in the heap.
+    unsafe { list.EndQuery(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * stamp.pair) };
+}
+
+/// Emits the end timestamp and resolves both queries for a previously reserved [`Stamp`].
+///
+/// # Safety
+/// As [`mark_begin`]'s, on the same list.
+pub(super) unsafe fn mark_end(list: &ID3D12GraphicsCommandList, stamp: Option<Stamp>) {
+    let (Some(stamp), Some(Some(s))) = (stamp, STAMPS.get()) else {
         return;
     };
     // SAFETY: the caller's; the indices and the place in the buffer are in range.
     unsafe {
-        list.EndQuery(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair + 1);
-        list.ResolveQueryData(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * pair, 2, &s.back.0, u64::from(pair) * 16);
+        list.EndQuery(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * stamp.pair + 1);
+        list.ResolveQueryData(&s.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * stamp.pair, 2, &s.back.0, u64::from(stamp.pair) * 16);
+    }
+}
+
+/// The first stamp, at the start of a phase on `list` (open). `None` when off.
+///
+/// # Safety
+/// An open list of ours on the card's queue.
+pub(super) unsafe fn begin(host: &Host, list: &ID3D12GraphicsCommandList, kind: Kind, passes: u32) -> Option<Stamp> {
+    let stamp = reserve(host, kind, passes)?;
+    // SAFETY: the caller's; `stamp` was just reserved above.
+    unsafe { mark_begin(list, Some(stamp)) };
+    Some(stamp)
+}
+
+/// The second stamp, at the end of a phase on `list`, and both into the memory read later.
+///
+/// # Safety
+/// As [`begin`]'s, the same list.
+pub(super) unsafe fn end(list: &ID3D12GraphicsCommandList, stamp: Option<Stamp>) {
+    // SAFETY: forwarded from caller.
+    unsafe { mark_end(list, stamp) };
+}
+
+fn record_sample(kind: Kind, passes: u32, us: u64) {
+    let slot = &TAKEN[kind as usize];
+    slot[0].fetch_add(1, Ordering::Relaxed);
+    slot[1].fetch_add(u64::from(passes), Ordering::Relaxed);
+    slot[2].fetch_add(us, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if timing() {
+        crate::copystat::command_took_many(kind.timing_op(), u64::from(passes), us);
     }
 }
 
@@ -107,35 +186,90 @@ pub(super) fn read(stamps: &[Stamp]) {
     let Some(Some(s)) = STAMPS.get() else {
         return;
     };
-    for &(pair, kind) in stamps {
+    for &stamp in stamps {
         // SAFETY: the mapping holds two tick counts per pair; the card wrote these, its submission has run.
-        let [a, b] = unsafe { (s.back.1 as *const [u64; 2]).add(pair as usize).read_volatile() };
-        if b < a || a == 0 {
+        let [a, b] = unsafe { (s.back.1 as *const [u64; 2]).add(stamp.pair as usize).read_volatile() };
+        let Some(us) = ticks_to_us(a, b, s.ticks_per_ms) else {
             continue;
-        }
-        let us = ((b - a) as f64 / s.ticks_per_ms * 1000.0) as u64;
-        TAKEN[kind as usize][0].fetch_add(1, Ordering::Relaxed);
-        TAKEN[kind as usize][1].fetch_add(us, Ordering::Relaxed);
+        };
+        record_sample(stamp.kind, stamp.passes, us);
     }
 }
 
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
-    if !on() {
+    if !active() {
         return;
     }
-    let t: Vec<(f64, f64)> = TAKEN
+    let t: Vec<(f64, f64, f64)> = TAKEN
         .iter()
-        .map(|k| (k[0].swap(0, Ordering::Relaxed) as f64 / frames, k[1].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames))
+        .map(|k| {
+            (
+                k[0].swap(0, Ordering::Relaxed) as f64 / frames,
+                k[1].swap(0, Ordering::Relaxed) as f64 / frames,
+                k[2].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+            )
+        })
         .collect();
+    if !on() && !t.iter().any(|&(lists, ..)| lists > 0.0) {
+        return;
+    }
     tracing::info!(
-        "our own lists on the card per frame (LEONIDA_OWN_STAMPS): sends and their hash passes {:.2} ms in {:.1} lists, \
-         copies between copies {:.2} ms in {:.1}, compares behind submissions {:.2} ms in {:.1}",
-        t[0].1,
-        t[0].0,
-        t[1].1,
-        t[1].0,
-        t[2].1,
-        t[2].0
+        "our own lists on the card per frame (LEONIDA_OWN_STAMPS): sends {:.2} ms in {:.1} lists, \
+         hash passes {:.2} ms in {:.1} passes ({:.1} lists), copies between copies {:.2} ms in {:.1} lists, \
+         compares behind submissions {:.2} ms in {:.1} passes ({:.1} lists)",
+        t[Kind::Sends as usize].2,
+        t[Kind::Sends as usize].0,
+        t[Kind::Hash as usize].2,
+        t[Kind::Hash as usize].1,
+        t[Kind::Hash as usize].0,
+        t[Kind::Cross as usize].2,
+        t[Kind::Cross as usize].0,
+        t[Kind::Compare as usize].2,
+        t[Kind::Compare as usize].1,
+        t[Kind::Compare as usize].0,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticks_to_us_rejects_unwritten_or_backwards_pairs() {
+        assert_eq!(ticks_to_us(0, 1000, 1000.0), None);
+        assert_eq!(ticks_to_us(2000, 1000, 1000.0), None);
+        assert_eq!(ticks_to_us(1000, 2000, 0.0), None);
+        assert_eq!(ticks_to_us(1000, 2500, 1000.0), Some(1500));
+    }
+
+    #[test]
+    fn own_timing_ops_cover_all_four_phases() {
+        assert_eq!(Kind::Sends.timing_op(), "own [card sends]");
+        assert_eq!(Kind::Hash.timing_op(), "own [card hash]");
+        assert_eq!(Kind::Cross.timing_op(), "own [card cross]");
+        assert_eq!(Kind::Compare.timing_op(), "own [card compare]");
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn command_took_many_sums_passes_and_keeps_all_four_own_keys_distinct() {
+        for (kind, count, us) in [
+            (Kind::Sends, 1, 110),
+            (Kind::Hash, 12, 420),
+            (Kind::Cross, 2, 75),
+            (Kind::Compare, 15, 530),
+        ] {
+            crate::copystat::command_took_many(kind.timing_op(), count, us);
+        }
+        crate::copystat::command_took_many(Kind::Hash.timing_op(), 8, 650);
+        assert_eq!(crate::copystat::command_key_of(Kind::Sends.timing_op()), "own [card sends]");
+        assert_eq!(crate::copystat::command_key_of(Kind::Hash.timing_op()), "own [card hash]");
+        assert_eq!(crate::copystat::command_key_of(Kind::Cross.timing_op()), "own [card cross]");
+        assert_eq!(crate::copystat::command_key_of(Kind::Compare.timing_op()), "own [card compare]");
+        assert_eq!(crate::copystat::take_command_timing(Kind::Sends.timing_op()), Some((1, 110, 110)));
+        assert_eq!(crate::copystat::take_command_timing(Kind::Hash.timing_op()), Some((20, 1070, 650)));
+        assert_eq!(crate::copystat::take_command_timing(Kind::Cross.timing_op()), Some((2, 75, 75)));
+        assert_eq!(crate::copystat::take_command_timing(Kind::Compare.timing_op()), Some((15, 530, 530)));
+    }
 }

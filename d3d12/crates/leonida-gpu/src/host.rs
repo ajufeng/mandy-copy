@@ -3638,13 +3638,13 @@ fn compare_on_sender() -> bool {
 /// the submission's lists ([`compare_on_sender`], [`Host::send_published`]). Its list came from
 /// [`CardWork::check`] and goes back there with the plan ([`Host::card_done`]), after the
 /// submission has run; the copies its passes name are held by the plan ([`CardPlan::ranges`]).
-/// (Its own timestamps, `ownstamps`, are not taken.)
 struct PendingCompare {
     list: Prelude,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     differs: u64,
     passes: Vec<ComparePass>,
+    stamp: Option<ownstamps::Stamp>,
 }
 
 /// The compare's commands, between its list's reset and its close, for both paths: on the submitting thread
@@ -3694,7 +3694,9 @@ impl PendingCompare {
             (|| -> windows::core::Result<ID3D12CommandList> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
+                ownstamps::mark_begin(list, self.stamp);
                 record_compare_passes(list, &self.root, &self.pso, self.differs, &self.passes);
+                ownstamps::mark_end(list, self.stamp);
                 list.Close()?;
                 list.cast()
             })()
@@ -5838,7 +5840,6 @@ fn late_line(frames: f64) {
         tracing::info!("submission sender per frame: {sent:.1} sends, {:.2} ms working, {:.2} ms waiting for previous sends", work / 1000.0, waited / 1000.0);
     }
     cross::line_stats(frames);
-    ownstamps::line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
@@ -6709,8 +6710,9 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Sends);
-                    stamps.extend(stamp);
+                    let has_sends = upcheck::on() || dirty.iter().any(|(s, r)| s.card_sides().is_some() && !r.is_empty());
+                    let sends_stamp = if has_sends { ownstamps::begin(self, list, ownstamps::Kind::Sends, 1) } else { None };
+                    stamps.extend(sends_stamp);
                     // (`send::take`'s long copies run beside this recording,
                     // which names offsets only; with the up-copy check they
                     // are waited for first, as before.)
@@ -6759,21 +6761,13 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    ownstamps::end(list, sends_stamp);
+                    let mut hash_batches: Vec<(u64, u64, u32, Vec<crate::shadow::CardSpan>)> = Vec::new();
+                    let mut total_hash_passes: u32 = 0;
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
                         };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in run 75): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         let joins = rehash_runs() || own.is_some();
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
@@ -6791,11 +6785,33 @@ impl Host {
                         };
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
+                        if !runs.is_empty() {
+                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                            CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                            total_hash_passes = total_hash_passes.saturating_add(runs.len() as u32);
+                            hash_batches.push((shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress(), size as u32, runs));
                         }
+                    }
+                    if total_hash_passes > 0 {
+                        // No twin (it cost the card the copy's size again,
+                        // 399 MB in run 75): `before` holds a 128-bit hash
+                        // of each 64 KiB piece. The pieces just sent up are
+                        // hashed again, all of them the first time; the
+                        // compare after the lists hashes the declared
+                        // pieces and flags those whose hash is another.
+                        let hash_stamp = ownstamps::begin(self, list, ownstamps::Kind::Hash, total_hash_passes);
+                        stamps.extend(hash_stamp);
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for (buffer, before, size, runs) in hash_batches {
+                            list.SetComputeRootShaderResourceView(1, buffer);
+                            list.SetComputeRootUnorderedAccessView(2, before);
+                            for run in runs {
+                                card_pass(list, &run, size, 0, 0);
+                            }
+                        }
+                        ownstamps::end(list, hash_stamp);
                     }
                     // The bytes the list sends are all there before it can
                     // run (`send::take_beside`), and before the CPU sides
@@ -6805,7 +6821,6 @@ impl Host {
                         let _settling = crate::timeline::span("copies in the card's memory: taken, waited for");
                         own.settle();
                     }
-                    ownstamps::end(self, list, stamp);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -6827,10 +6842,10 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Cross);
+                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Cross, cross.len() as u32);
                     stamps.extend(stamp);
                     cross::record(list, cross);
-                    ownstamps::end(self, list, stamp);
+                    ownstamps::end(list, stamp);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -6942,12 +6957,16 @@ impl Host {
                     .collect();
                 // SAFETY: a plain query of a live buffer.
                 let differs = unsafe { work.differs.0.GetGPUVirtualAddress() };
+                let passes = joined_compares(passes.into_iter(), compare_join());
+                let stamp = ownstamps::reserve(self, ownstamps::Kind::Compare, passes.len() as u32);
+                plan.stamps.extend(stamp);
                 plan.pending = Some(PendingCompare {
                     list: check.clone(),
                     root: work.root.clone(),
                     pso: work.pso.clone(),
                     differs,
-                    passes: joined_compares(passes.into_iter(), compare_join()),
+                    passes,
+                    stamp,
                 });
                 plan.lists.push((true, check));
                 work.out += 1;
@@ -6961,8 +6980,6 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Compare);
-                    plan.stamps.extend(stamp);
                     let passes = plan.ranges.iter().filter(|r| r.compared).filter_map(|r| {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             return None;
@@ -6979,8 +6996,10 @@ impl Host {
                         })
                     });
                     let passes = joined_compares(passes, compare_join());
+                    let stamp = ownstamps::begin(self, list, ownstamps::Kind::Compare, passes.len() as u32);
+                    plan.stamps.extend(stamp);
                     record_compare_passes(list, &work.root, &work.pso, work.differs.0.GetGPUVirtualAddress(), &passes);
-                    ownstamps::end(self, list, stamp);
+                    ownstamps::end(list, stamp);
                     list.Close()?;
                     list.cast()
                 })()
@@ -13499,6 +13518,7 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         crate::port_descriptors::line(frames);
         late_line(frames);
+        ownstamps::line(frames);
         #[cfg(feature = "diagnostics")]
         constants_line(frames);
         crate::queue::behind_line(frames);

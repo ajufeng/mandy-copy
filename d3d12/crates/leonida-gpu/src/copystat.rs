@@ -222,12 +222,29 @@ static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex
 /// A command took `ms` on the card (timing run). `op` is its note: the
 /// kind and size first, then the pipeline in brackets, then what it binds.
 pub(crate) fn command_took(op: &str, ms: f64) {
-    let us = (ms * 1e3) as u64;
+    command_took_many(op, 1, (ms * 1e3) as u64);
+}
+
+/// A batch of `count` commands took `us` microseconds in total on the card
+/// (timing run, e.g. our own card-copy sends, hash passes, cross-copies, and
+/// post-submission compares).
+pub(crate) fn command_took_many(op: &str, count: u64, us: u64) {
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
     let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
-    e.0 += 1;
+    e.0 += count.max(1);
     e.1 += us;
     e.2 = e.2.max(us);
+}
+
+#[cfg(test)]
+pub(crate) fn command_key_of(op: &str) -> String {
+    command_key(op)
+}
+
+#[cfg(test)]
+pub(crate) fn take_command_timing(op: &str) -> Option<(u64, u64, u64)> {
+    let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    by.as_mut()?.remove(&command_key(op))
 }
 
 /// What a command's note is summed under: its pipeline (`[compute ...]`,
