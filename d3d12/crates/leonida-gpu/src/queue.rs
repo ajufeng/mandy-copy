@@ -1599,7 +1599,8 @@ extern "system" fn copy_page_mappings(
 /// physical pages the ranges are to show and leaves; the mapping is done by a thread of its
 /// own, in the order asked, and the queue's line gets an entry that every later submission and
 /// present of the title stands behind until those mappings are done (`behind::alias_later`).
-/// Submissions already in the line run before it, as on the console's queue. Whoever reads
+/// Submissions already in the line run before it, as on the console's queue: the mapping is not
+/// let go to its thread until its entry is the first of its queue. Whoever reads
 /// title memory outside that order (the passes ahead of a frame) may see a page as it was for a
 /// moment longer; the mapping tells the GPU side when it is there, as every mapping does.
 pub(crate) fn alias_behind() -> bool {
