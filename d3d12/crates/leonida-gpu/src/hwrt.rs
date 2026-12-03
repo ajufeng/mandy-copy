@@ -423,7 +423,7 @@ fn readable_len_by_query(addr: u64, max_bytes: u64) -> u64 {
         return 0;
     }
     #[cfg(test)]
-    REGION_QUERIES.fetch_add(1, Ordering::Relaxed);
+    REGION_QUERIES.with(|n| n.set(n.get() + 1));
     // Views the runtime keeps in its books alone (`LEONIDA_SOFT_VIEWS`) are
     // placeholders to Windows until something touches them: make them
     // mappings of the host's before asking about the pages, as every touch
@@ -452,9 +452,12 @@ fn readable_len_by_query(addr: u64, max_bytes: u64) -> u64 {
     cur.saturating_sub(addr)
 }
 
-/// How often [`readable_len_by_query`] asked, for the test that the default does not.
 #[cfg(test)]
-static REGION_QUERIES: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// How often [`readable_len_by_query`] asked, for the test that the default does not. Per thread, so that
+    /// another test asking the walk at the same time does not move the count.
+    static REGION_QUERIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// How many bytes from `addr` on the CPU can read without a gap, `max_bytes` at most.
 ///
@@ -4543,7 +4546,6 @@ mod tests {
     #[test]
     fn title_memory_is_asked_about_page_by_page() {
         use super::{REGION_QUERIES, readable_len, title_readable};
-        use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
         };
@@ -4558,7 +4560,7 @@ mod tests {
             at as u64
         };
         let page = PAGE as u64;
-        let walks = REGION_QUERIES.load(Ordering::Relaxed);
+        let walks = REGION_QUERIES.with(std::cell::Cell::get);
         assert!(title_readable(at, 1));
         assert!(title_readable(at, 2 * page), "both committed pages, to their last byte");
         assert!(title_readable(at + 100, page), "across the two");
@@ -4570,7 +4572,7 @@ mod tests {
         assert_eq!(readable_len(at + 100, 3 * page), 2 * page - 100);
         assert_eq!(readable_len(at + 2 * page, page), 0);
         // The walk to the end of the run of pages (`VirtualQuery`) is what stalled the frame.
-        assert_eq!(REGION_QUERIES.load(Ordering::Relaxed), walks, "VirtualQuery asked");
+        assert_eq!(REGION_QUERIES.with(std::cell::Cell::get), walks, "VirtualQuery asked");
         // A page that is in the working set and may no longer be touched is not readable either.
         // SAFETY: the first page, committed read-write above: written once, then closed.
         unsafe {
