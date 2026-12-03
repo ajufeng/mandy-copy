@@ -871,12 +871,32 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+impl Barrier {
+    /// A replay can encounter a companion created after this barrier was recorded.
+    /// Only name a concrete allocation when all its writable backings are known.
+    #[cfg(any(windows, test))]
+    fn uav_target(&self, may_gain_twin: bool, keep: impl FnOnce() -> This) -> Self {
+        Self { first: if may_gain_twin { std::ptr::null() } else { keep() }, ..*self }
+    }
+}
+
+/// Command lists do not retain resources referenced by a barrier. Hold each
+/// COM object through the last execution, even on a list containing only barriers.
+#[cfg(windows)]
+fn kept_barrier_resource(
+    list: &crate::host::HostList,
+    resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> This {
+    use windows::core::Interface;
+    list.keep_once(resource);
+    resource.as_raw().cast_const().cast()
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far).
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -896,41 +916,22 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A compatibility depth UAV writes its twin. When a native
-                // texture also has an alias twin the primary is ordered below.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None if crate::resource::deferred_depth_array(b.first) => return None,
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
+        1 => {
+            let optional = |r: This| if r.is_null() { Some(None) } else { crate::resource::host_copy(r).map(Some) };
+            let before = optional(b.first)?;
+            let after = optional(b.second as This)?;
+            Some(Barrier {
+                first: before.as_ref().map_or(std::ptr::null(), |t| kept_barrier_resource(list, &t.texture)),
+                second: after.as_ref().map_or(0, |t| kept_barrier_resource(list, &t.texture) as u64),
+                ..*b
+            })
+        }
         _ => None,
     }
 }
 
-/// A title UAV barrier orders all writable views of its depth texture. The main
-/// barrier names the colour twin. A native allocation with a differently typed
-/// alias also orders the primary. A depth-stencil allocation orders its second
-/// twin, the depth plane.
+/// A title UAV barrier orders all writable views of its resource. Resolve the twin
+/// once so a concurrently created alias cannot split the two targets across snapshots.
 ///
 /// The tiled lighting writes its material classes through the depth plane, so with the barrier on one twin a
 /// later pass could read classes still being written, or the frame before's, and the deferred lighting shaded
@@ -938,22 +939,30 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
 /// there from sub-north/Subsystem 664d7ec6 ("Wait for a depth plane's twin in a UAV barrier", GPL-3.0), whose
 /// tracer (gtport646, on an RTX 4090) saw the patch in 2 launches of 5 before and in none of 25 after.
 #[cfg(windows)]
-fn additional_depth_uav_barrier(b: &Barrier) -> Option<Barrier> {
-    use windows::core::Interface;
-    if b.kind != 2 || b.first.is_null() {
-        return None;
+fn uav_barriers(list: &crate::host::HostList, b: &Barrier, out: &mut Vec<Barrier>) {
+    if b.first.is_null() {
+        out.push(*b);
+        return;
     }
-    let twin = crate::resource::twin(b.first)?;
-    let additional = if twin.native_alias {
-        // A barrier can follow shaders writing either view. The first barrier
-        // ordered the colour twin. This one orders the actual depth resource.
-        let primary = crate::resource::host_resource(b.first)?;
-        crate::resource::native_depth_uav_format(primary)?;
-        primary
-    } else {
-        &twin.plane.as_ref()?.texture
+    let Some((copy, twin)) = crate::resource::hosted(b.first, true) else {
+        if crate::resource::depth_and_unordered(b.first) {
+            out.push(Barrier { first: std::ptr::null(), ..*b });
+        }
+        return;
     };
-    Some(Barrier { first: additional.as_raw().cast_const().cast(), ..*b })
+    let mut push = |resource: &_, may_gain_twin| {
+        out.push(b.uav_target(may_gain_twin, || kept_barrier_resource(list, resource)));
+    };
+    if let Some(twin) = twin {
+        push(&twin.colour.texture, false);
+        if twin.native_alias {
+            push(&copy.texture, false);
+        } else if let Some(plane) = &twin.plane {
+            push(&plane.texture, false);
+        }
+    } else {
+        push(&copy.texture, copy.native_depth_uav() || copy.deferred_twin.is_some());
+    }
 }
 
 /// Whether a wait for every earlier shader write that the title asks for is
@@ -989,17 +998,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut host = Vec::new();
         for b in barriers {
-            if b.kind == 0 && b.flags & 1 == 0 && !b.first.is_null() && crate::resource::depth_array_candidate(b.first) {
-                let sub = b.second as u32;
-                let (first, count) = if sub == u32::MAX { (0, u32::MAX) } else { (sub, 1) };
-                if let Some(changes) = list.depth_slice_barriers(b.first, first, count, crate::host::texture_state(b.last as u32)) {
-                    // SAFETY: Barrier has the native layout; each borrowed resource is held in the list.
-                    host.extend(changes.iter().map(|change| unsafe { std::mem::transmute_copy::<_, Barrier>(change) }));
-                    continue;
-                }
+            if b.kind == 2 {
+                uav_barriers(list, b, &mut host);
+            } else {
+                host.extend(host_barrier(list, b));
             }
-            host.extend(host_barrier(list, b));
-            host.extend(additional_depth_uav_barrier(b));
         }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it (unless
@@ -1251,36 +1254,6 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn ensure_view_state(list: &crate::host::HostList, resource: This, window: Option<(u32, u32)>, state: u32) {
-    if let Some((first, count)) = window
-        && let Some(changes) = list.depth_slice_barriers(resource, first, count, state)
-    {
-        if !changes.is_empty() {
-            // SAFETY: the list owns the live native array while these view subresources are used.
-            unsafe { list.list.ResourceBarrier(&changes); }
-        }
-        return;
-    }
-    ensure_state(list, resource, state);
-}
-
-#[cfg(windows)]
-pub(crate) fn depth_window(desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>) -> Option<(u32, u32)> {
-    use windows::Win32::Graphics::Direct3D12::D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-    let desc = desc?;
-    if desc.ViewDimension != D3D12_DSV_DIMENSION_TEXTURE2DARRAY { return None; }
-    // SAFETY: ViewDimension selects the array member.
-    let v = unsafe { desc.Anonymous.Texture2DArray };
-    Some((v.FirstArraySlice, v.ArraySize))
-}
-
-#[cfg(windows)]
-pub(crate) fn ensure_depth_state(list: &crate::host::HostList, resource: This,
-    desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>, state: u32) {
-    ensure_view_state(list, resource, depth_window(desc), state);
 }
 
 #[cfg(windows)]
@@ -2066,11 +2039,10 @@ extern "system" fn clear_dsv(
         });
         const DEPTH_WRITE: u32 = 0x10;
         let view = record.depth_desc();
-        if !record.valid_depth_array_view(view.as_ref()) { return; }
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
         list.twin_use(record.resource, false, true);
-        ensure_depth_state(list, record.resource, view.as_ref(), DEPTH_WRITE);
+        ensure_state(list, record.resource, DEPTH_WRITE);
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -3093,6 +3065,28 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn a_replayed_uav_barrier_covers_late_twins_and_retains_named_targets() {
+        use std::sync::Arc;
+        let guest = Arc::new(1u32);
+        let weak = Arc::downgrade(&guest);
+        let requested = Barrier { first: Arc::as_ptr(&guest).cast(), ..UAV_BARRIER };
+        let late = requested.uav_target(true, || panic!("a late twin requires a global barrier"));
+        assert!(late.first.is_null());
+
+        let mut kept = Vec::new();
+        let named = requested.uav_target(false, || {
+            kept.push(guest.clone());
+            Arc::as_ptr(&guest).cast()
+        });
+        drop(guest);
+        let on_replay = weak.upgrade().expect("the recorded barrier owns its named target");
+        assert_eq!(named.first, Arc::as_ptr(&on_replay).cast());
+        drop(on_replay);
+        drop(kept);
+        assert!(weak.upgrade().is_none());
+    }
 
     /// A 2D texture's [`Shape`].
     fn flat(format: u32, side: u32, levels: u32) -> Shape {

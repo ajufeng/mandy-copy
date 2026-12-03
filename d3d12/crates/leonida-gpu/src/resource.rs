@@ -424,7 +424,7 @@ pub(crate) fn native_depth_uav_format(
     if !desc.Flags.contains(flags)
         || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || desc.MipLevels != 1
-        || desc.DepthOrArraySize == 0
+        || desc.DepthOrArraySize != 1
         || desc.SampleDesc.Count != 1
         || desc.SampleDesc.Quality != 0
     {
@@ -1331,8 +1331,6 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
-    /// Native depth arrays have one mip and plane, so each slice is a subresource.
-    pub(crate) native_depth_layers: u16,
     /// The ordinary twin's dirty bits exist before its GPU allocation. Early command lists
     /// publish their depth writes into these same bits in execution order, including replays.
     pub(crate) deferred_twin: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
@@ -1991,7 +1989,7 @@ pub(crate) fn waits_for_room(this: This) -> bool {
 /// `make` says so. `None` for buffers, for textures the host refuses, and
 /// for one the card had no room for a moment ago.
 #[cfg(windows)]
-fn hosted(this: This, make: bool) -> Option<Made> {
+pub(crate) fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -3119,8 +3117,7 @@ impl HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
-        let desc = unsafe { texture.GetDesc() };
-        let flags = desc.Flags.0 as u32;
+        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -3135,7 +3132,6 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
-            native_depth_layers: if flags & 6 == 6 { desc.DepthOrArraySize } else { 0 },
             deferred_twin: None,
             castable_r9g9b9e5: false,
         }
@@ -3163,7 +3159,6 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
-            native_depth_layers: 0,
             deferred_twin: None,
             castable_r9g9b9e5: false,
         }
@@ -3305,10 +3300,11 @@ enum TextureAllocation {
     NativeDepthUav,
 }
 
-/// Native arrays use typed guest depth and one independently tracked subresource per slice.
+/// An array may expose integer and float UAVs on overlapping slices. All of its UAVs
+/// use the same typeless colour backing, including descriptors indexed by a shader.
 #[cfg(windows)]
 fn native_depth_uav_shape(desc: &ResourceDesc) -> bool {
-    depth_uav_shape(desc) && (desc.depth_or_array_size == 1 || matches!(desc.format, 40 | 55))
+    desc.depth_or_array_size == 1 && depth_uav_shape(desc)
 }
 
 #[cfg(windows)]
@@ -3329,14 +3325,7 @@ pub(crate) fn deferred_depth_array(this: This) -> bool {
     if this.is_null() { return false; }
     let desc = &resource(this).desc;
     deferred_depth_array_desc(desc)
-        && crate::host::host().is_some_and(|host| host.supports_native_depth_uav(if desc.format == 53 { 55 } else { 40 }))
-}
-
-#[cfg(windows)]
-pub(crate) fn depth_array_candidate(this: This) -> bool {
-    if this.is_null() { return false; }
-    let desc = &resource(this).desc;
-    desc.depth_or_array_size > 1 && matches!(desc.format, 40 | 55) && depth_uav_shape(desc)
+        && crate::host::host().is_some_and(|host| host.native_depth_uav_support().family_available(desc.format))
 }
 
 /// [`host_texture`]. Reserved textures receive tiles level by level (`crate::tiles`).
@@ -5246,7 +5235,7 @@ mod tests {
         for format in [39, 40, 53, 55] {
             assert!(native_depth_uav_shape(&ResourceDesc { format, ..desc }));
             let array = ResourceDesc { format, depth_or_array_size: 4, ..desc };
-            assert_eq!(native_depth_uav_shape(&array), matches!(format, 40 | 55));
+            assert!(!native_depth_uav_shape(&array), "all UAV formats must share the array companion");
             assert_eq!(deferred_depth_array_desc(&array), matches!(format, 39 | 53));
         }
         for other in [

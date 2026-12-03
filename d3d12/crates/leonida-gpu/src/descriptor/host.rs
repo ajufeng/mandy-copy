@@ -5206,51 +5206,6 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-/// D3D12 shader-resource array and cube view windows (a cube has six array slices).
-pub(crate) fn srv_array_window(words: &[u32; 10]) -> Option<(u32, u32)> {
-    match words[1] as i32 {
-        n if n == D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 => Some((words[6], words[7])),
-        n if n == D3D12_SRV_DIMENSION_TEXTURECUBE.0 => Some((0, 6)),
-        n if n == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 => Some((words[6], words[7].saturating_mul(6))),
-        _ => None,
-    }
-}
-
-fn depth_array_srv(view: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, layers: u32) -> bool {
-    let remaining = |first, count, unit| {
-        let available = layers.checked_sub(first)? / unit;
-        let count = if count == u32::MAX { available } else { count };
-        (count != 0 && count <= available).then_some(count)
-    };
-    // SAFETY: each member is read and written under its view dimension.
-    unsafe {
-        match view.ViewDimension {
-            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
-                let mut v = view.Anonymous.Texture2DArray;
-                let Some(count) = remaining(v.FirstArraySlice, v.ArraySize, 1) else { return false; };
-                if v.MostDetailedMip != 0 || !matches!(v.MipLevels, 1 | u32::MAX) || v.PlaneSlice != 0 { return false; }
-                v.ArraySize = count;
-                v.MipLevels = 1;
-                view.Anonymous.Texture2DArray = v;
-            }
-            D3D12_SRV_DIMENSION_TEXTURECUBE => {
-                let v = view.Anonymous.TextureCube;
-                if layers < 6 || v.MostDetailedMip != 0 || !matches!(v.MipLevels, 1 | u32::MAX) { return false; }
-            }
-            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
-                let mut v = view.Anonymous.TextureCubeArray;
-                let Some(count) = remaining(v.First2DArrayFace, v.NumCubes, 6) else { return false; };
-                if v.MostDetailedMip != 0 || !matches!(v.MipLevels, 1 | u32::MAX) { return false; }
-                v.NumCubes = count;
-                v.MipLevels = 1;
-                view.Anonymous.TextureCubeArray = v;
-            }
-            _ => return false,
-        }
-    }
-    true
-}
-
 /// The unsigned integer format with the layout of a 16-bit float or
 /// signed integer format (one, two or four channels), if `format` is one.
 pub(crate) fn half_format(format: u32) -> Option<u32> {
@@ -6053,37 +6008,32 @@ pub(crate) fn native_depth_uav(
     words: Option<&[u32; 10]>,
 ) -> Option<NativeDepthUav> {
     let format = crate::resource::native_depth_uav_format(texture)?;
-    // SAFETY: the host resource is live and has a single mip and plane.
-    let layers = u32::from(unsafe { texture.GetDesc() }.DepthOrArraySize);
-    Some(classify_depth_uav(format, layers, words.map(uav_desc)))
+    Some(classify_depth_uav(format, words.map(uav_desc)))
 }
 
 fn classify_depth_uav(
     format: DXGI_FORMAT,
-    layers: u32,
     desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
 ) -> NativeDepthUav {
     let mut view = desc.unwrap_or_else(|| D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        ViewDimension: if layers == 1 { D3D12_UAV_DIMENSION_TEXTURE2D } else { D3D12_UAV_DIMENSION_TEXTURE2DARRAY },
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_UAV { ArraySize: layers, ..Default::default() } },
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     });
-    // The native allocation has one mip and one plane. Preserve the guest slice window.
+    // The native allocation has exactly one mip, one slice and one plane.
     let covers = match view.ViewDimension {
         D3D12_UAV_DIMENSION_TEXTURE2D => {
             // SAFETY: the dimension selects this member.
             let v = unsafe { view.Anonymous.Texture2D };
-            layers == 1 && (v.MipSlice, v.PlaneSlice) == (0, 0)
+            (v.MipSlice, v.PlaneSlice) == (0, 0)
         }
         D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
             // SAFETY: the dimension selects this member.
             let mut v = unsafe { view.Anonymous.Texture2DArray };
             if v.ArraySize == u32::MAX {
-                v.ArraySize = layers.saturating_sub(v.FirstArraySlice);
+                v.ArraySize = 1;
                 view.Anonymous.Texture2DArray = v;
             }
-            v.MipSlice == 0 && v.PlaneSlice == 0 && v.ArraySize > 0
-                && v.FirstArraySlice.checked_add(v.ArraySize).is_some_and(|end| end <= layers)
+            (v.MipSlice, v.PlaneSlice, v.FirstArraySlice, v.ArraySize) == (0, 0, 0, 1)
         }
         _ => false,
     };
@@ -6097,7 +6047,7 @@ fn classify_depth_uav(
             NativeDepthUav::Direct(view)
         }
         (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R16_SNORM | DXGI_FORMAT_R16_SINT)
-        | (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT) if layers == 1 => NativeDepthUav::Twin(view),
+        | (DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT) => NativeDepthUav::Twin(view),
         _ => NativeDepthUav::Invalid,
     }
 }
@@ -6119,6 +6069,13 @@ fn twin_uav(
 ) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
     // SAFETY: a live resource.
     let d = unsafe { twin.GetDesc() };
+    twin_uav_desc(&d, desc)
+}
+
+fn twin_uav_desc(
+    d: &D3D12_RESOURCE_DESC,
+    desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
     let mut desc = desc.cloned().unwrap_or_else(|| {
         let mut all = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -6353,20 +6310,6 @@ fn make_view_info(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if copy.native_depth_layers > 1 && desc.is_none() {
-                    let Some(format) = crate::resource::native_depth_uav_format(texture) else { return (None, cast_candidate); };
-                    desc = Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: format, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                            MipLevels: 1, ArraySize: u32::from(copy.native_depth_layers), ..Default::default()
-                        }},
-                    });
-                }
-                if copy.native_depth_layers > 1
-                    && !desc.as_mut().is_some_and(|v| depth_array_srv(v, u32::from(copy.native_depth_layers))) {
-                    return (None, cast_candidate);
-                }
                 if !fits(texture, false, desc.as_mut().map(|d| &mut d.Format), false) {
                     return (None, cast_candidate);
                 }
@@ -7277,8 +7220,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn depth_array_companion_preserves_integer_uav_slice() {
+        // Both guest UAV formats address slice 2 of the same four-slice colour texture.
+        for (family, integer, canonical) in [
+            (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_UNORM),
+            (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_FLOAT),
+        ] {
+            let twin = D3D12_RESOURCE_DESC { Format: family, DepthOrArraySize: 4, ..Default::default() };
+            for format in [integer, canonical] {
+                let guest = uav_desc(&[format.0 as u32, 5, 0, 2, 1, 0, 0, 0, 0, 0]);
+                let view = twin_uav_desc(&twin, Some(&guest)).unwrap();
+                assert_eq!(view.Format, format);
+                assert_eq!(view.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
+                // SAFETY: the dimension above selects this member.
+                let slice = unsafe { view.Anonymous.Texture2DArray };
+                assert_eq!((slice.MipSlice, slice.FirstArraySlice, slice.ArraySize, slice.PlaneSlice), (0, 2, 1, 0));
+            }
+        }
+    }
+
+    #[test]
     fn native_depth_uavs_preserve_the_plane_type_and_view_window() {
-        let NativeDepthUav::Direct(default) = classify_depth_uav(DXGI_FORMAT_R32_FLOAT, 1, None) else {
+        let NativeDepthUav::Direct(default) = classify_depth_uav(DXGI_FORMAT_R32_FLOAT, None) else {
             panic!("the default R32 view must be native");
         };
         assert_eq!(default.Format, DXGI_FORMAT_R32_FLOAT);
@@ -7292,7 +7255,7 @@ mod tests {
                 },
             },
         };
-        let view = |desc| classify_depth_uav(DXGI_FORMAT_R16_UNORM, 1, Some(desc));
+        let view = |desc| classify_depth_uav(DXGI_FORMAT_R16_UNORM, Some(desc));
         let NativeDepthUav::Direct(canonical) = view(array(DXGI_FORMAT_D16_UNORM, 0, 0, u32::MAX, 0)) else {
             panic!("the single-slice depth view must be native");
         };
@@ -7306,7 +7269,7 @@ mod tests {
         };
         assert_eq!(alias.Format, DXGI_FORMAT_R16_UINT);
         assert!(matches!(
-            classify_depth_uav(DXGI_FORMAT_R32_FLOAT, 1, Some(array(DXGI_FORMAT_R32_SINT, 0, 0, 1, 0))),
+            classify_depth_uav(DXGI_FORMAT_R32_FLOAT, Some(array(DXGI_FORMAT_R32_SINT, 0, 0, 1, 0))),
             NativeDepthUav::Twin(v) if v.Format == DXGI_FORMAT_R32_SINT
         ));
         let NativeDepthUav::Direct(full) = classify_depth_uav(DXGI_FORMAT_R32_FLOAT, 4, None) else { panic!() };

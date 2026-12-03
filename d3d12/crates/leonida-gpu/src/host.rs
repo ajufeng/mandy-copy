@@ -1935,8 +1935,6 @@ type Note = (String, Option<(u64, u64)>);
 #[derive(Default)]
 struct States {
     textures: ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>,
-    /// Only an array accessed through a slice view needs per-subresource state while recording.
-    arrays: ByCopy<Box<[u32]>>,
     /// Depth writes recorded before an ordinary typeless array first acquired its colour twin.
     early_depth_writes: ByCopy<std::sync::Arc<AtomicU32>>,
 }
@@ -9401,7 +9399,6 @@ impl HostList {
         *self.deferred() = Deferred::default();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         states.textures.clear();
-        states.arrays.clear();
         states.early_depth_writes.clear();
         drop(states);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -9493,9 +9490,6 @@ impl HostList {
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        if copy.native_depth_layers > 1 {
-            self.unify_depth_slices(&mut states, &copy, wanted);
-        }
         match states.textures.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
@@ -9524,9 +9518,6 @@ impl HostList {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        if copy.native_depth_layers > 1 {
-            self.unify_depth_slices(&mut states, copy, wanted);
-        }
         let before = match states.textures.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
@@ -9555,12 +9546,6 @@ impl HostList {
         let readable = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let mut barriers = Vec::new();
-        // Uniform boundaries let the ordinary prelude reconcile separately recorded lists.
-        for (key, mut slices) in std::mem::take(&mut states.arrays) {
-            let (_, last, copy) = states.textures.get_mut(&key).unwrap();
-            depth_uav::slice_barriers(&copy.texture, &mut slices, 0, readable.0 as u32, &mut barriers);
-            *last = readable.0 as u32;
-        }
         for (_, last, copy) in states.textures.values_mut() {
             if copy.native_depth_uav() && (*last & readable.0 as u32) != readable.0 as u32 {
                 barriers.push(transition(&copy.texture, D3D12_RESOURCE_STATES(*last as i32), readable));

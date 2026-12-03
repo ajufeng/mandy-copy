@@ -6,131 +6,32 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::BOOL;
 
-use super::{Host, HostList, States, transition};
-use crate::resource::HostTexture;
-use std::sync::Arc;
-
-/// A view may use UINT_MAX to mean the remaining slices. A malformed window covers none.
-pub(super) fn slice_window(layers: u32, first: u32, count: u32) -> Option<std::ops::Range<usize>> {
-    let available = layers.checked_sub(first)?;
-    let count = if count == u32::MAX { available } else { count };
-    (count != 0 && count <= available).then(|| first as usize..(first + count) as usize)
-}
-
-fn move_slices(states: &mut [u32], first: u32, wanted: u32, mut change: impl FnMut(u32, u32)) {
-    for (offset, state) in states.iter_mut().enumerate() {
-        if *state != wanted {
-            change(first + offset as u32, *state);
-            *state = wanted;
-        }
-    }
-}
-
-pub(super) fn slice_barriers(
-    resource: &ID3D12Resource,
-    states: &mut [u32],
-    first: u32,
-    wanted: u32,
-    out: &mut Vec<D3D12_RESOURCE_BARRIER>,
-) {
-    move_slices(states, first, wanted, |subresource, before| {
-        let mut b = transition(
-            resource,
-            D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(wanted as i32),
-        );
-        // SAFETY: transition() populated the transition member; its borrowed resource stays live.
-        unsafe {
-            (*b.Anonymous.Transition).Subresource = subresource;
-        }
-        out.push(b);
-    });
-}
-
-impl HostList {
-    /// Collect ordered transitions for a single-mip depth array, if this is one. The prelude
-    /// arranges a known initial state for independently recorded lists and repeated submissions.
-    pub(crate) fn depth_slice_barriers(
-        &self,
-        resource: crate::object::This,
-        first: u32,
-        count: u32,
-        wanted: u32,
-    ) -> Option<Vec<D3D12_RESOURCE_BARRIER>> {
-        let copy = crate::resource::host_copy(resource)?;
-        let layers = u32::from(copy.native_depth_layers);
-        if layers <= 1 {
-            return None;
-        }
-        let mut barriers = Vec::new();
-        let Some(window) = slice_window(layers, first, count) else {
-            return Some(barriers);
-        };
-        let key = Arc::as_ptr(&copy) as usize;
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let initial = (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-            .0 as u32;
-        let (_, baseline, _) = states
-            .textures
-            .entry(key)
-            .or_insert_with(|| (initial, initial, copy.clone()));
-        let baseline = *baseline;
-        let per_slice = states
-            .arrays
-            .entry(key)
-            .or_insert_with(|| vec![baseline; layers as usize].into_boxed_slice());
-        let wanted = super::legal_for(copy.flags(), wanted);
-        slice_barriers(
-            &copy.texture,
-            &mut per_slice[window],
-            first,
-            wanted,
-            &mut barriers,
-        );
-        if !barriers.is_empty() {
-            self.changed_something();
-        }
-        Some(barriers)
-    }
-
-    /// Rejoin sliced state before a legacy whole-resource operation (including twin copies).
-    /// Keep one real transition for the caller when any slice changed; alias-copy callers use it.
-    pub(super) fn unify_depth_slices(
-        &self,
-        states: &mut States,
-        copy: &Arc<HostTexture>,
-        wanted: u32,
-    ) {
-        let key = Arc::as_ptr(copy) as usize;
-        let Some(mut slices) = states.arrays.remove(&key) else {
-            return;
-        };
-        let uniform = slices
-            .iter()
-            .copied()
-            .find(|&s| s != wanted)
-            .unwrap_or(wanted);
-        let mut barriers = Vec::new();
-        slice_barriers(&copy.texture, &mut slices, 0, uniform, &mut barriers);
-        if !barriers.is_empty() {
-            // SAFETY: the list is open and the state entry holds this texture.
-            unsafe {
-                self.list.ResourceBarrier(&barriers);
-            }
-            self.changed_something();
-        }
-        states.textures.get_mut(&key).unwrap().1 = uniform;
-    }
-}
+use super::Host;
 
 #[cfg(test)]
 mod tests {
-    use super::{move_slices, slice_window};
+    #[test]
+    fn direct_depth_and_alias_scans_require_explicit_opt_in() {
+        use super::{DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R32_TYPELESS, Support};
+        use std::ffi::OsStr;
+
+        for (setting, direct, defer) in [(None, false, true), (Some("0"), false, false),
+                (Some("1"), true, true), (Some("other"), false, true)] {
+            for (d16, d32) in [(false, false), (true, false), (false, true), (true, true)] {
+                let caps = Support::from_setting(setting.map(OsStr::new), d16, d32);
+                for (format, hardware) in [(DXGI_FORMAT_D16_UNORM, d16), (DXGI_FORMAT_R16_TYPELESS, d16),
+                        (DXGI_FORMAT_D32_FLOAT, d32), (DXGI_FORMAT_R32_TYPELESS, d32)] {
+                    assert_eq!(caps.direct_format(format.0 as u32), direct && hardware);
+                    assert_eq!(caps.family_available(format.0 as u32), defer && hardware);
+                }
+                assert_eq!(caps.needs_alias_scan(), direct && (d16 || d32));
+            }
+        }
+    }
 
     #[test]
     fn deferred_array_twin_writes_follow_submission_and_replay_order() {
-        use super::States;
+        use crate::host::States;
         use std::sync::{
             Arc,
             atomic::{AtomicU32, Ordering::Relaxed},
@@ -154,33 +55,6 @@ mod tests {
         early.publish_early_writes();
         assert_eq!(dirty.load(Relaxed), 0);
     }
-
-    #[test]
-    fn native_depth_array_moves_only_selected_slices_and_rejoins_for_submission() {
-        let mut states = [0xc0; 4];
-        let mut changes = Vec::new();
-        let range = slice_window(4, 1, 2).unwrap();
-        move_slices(&mut states[range], 1, 8, |slice, old| {
-            changes.push((slice, old))
-        });
-        assert_eq!(changes, [(1, 0xc0), (2, 0xc0)]);
-        assert_eq!(states, [0xc0, 8, 8, 0xc0]);
-        let range = slice_window(4, 2, u32::MAX).unwrap();
-        changes.clear();
-        move_slices(&mut states[range], 2, 0x10, |slice, old| {
-            changes.push((slice, old))
-        });
-        assert_eq!(changes, [(2, 8), (3, 0xc0)]);
-        changes.clear();
-        move_slices(&mut states, 0, 0xc0, |slice, old| {
-            changes.push((slice, old))
-        });
-        assert_eq!(changes, [(1, 8), (2, 0x10), (3, 0x10)]);
-        assert_eq!(states, [0xc0; 4]);
-        assert_eq!(slice_window(4, 3, 2), None);
-        assert_eq!(slice_window(4, u32::MAX, 1), None);
-        assert_eq!(slice_window(4, 4, u32::MAX), None);
-    }
 }
 
 // Agility 1.621 d3d12.h. windows 0.62.2 predates this feature query.
@@ -193,10 +67,34 @@ struct UavOfDepthStencil {
     d32s8_interleaved: BOOL,
 }
 
-pub(super) struct Support {
+pub(crate) struct Support {
     d16: bool,
     d32: bool,
-    typeless: bool,
+    direct: bool,
+}
+
+impl Support {
+    fn from_setting(setting: Option<&std::ffi::OsStr>, d16: bool, d32: bool) -> Self {
+        let enabled = setting.is_none_or(|v| v != "0");
+        Self { d16: enabled && d16, d32: enabled && d32, direct: setting.is_some_and(|v| v == "1") }
+    }
+
+    /// Eligible typeless arrays may defer allocating their shared companion even with direct UAVs off.
+    pub(crate) fn family_available(&self, format: u32) -> bool {
+        match DXGI_FORMAT(format as i32) {
+            DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS => self.d16,
+            DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => self.d32,
+            _ => false,
+        }
+    }
+
+    fn direct_format(&self, format: u32) -> bool {
+        self.direct && self.family_available(format)
+    }
+
+    pub(crate) fn needs_alias_scan(&self) -> bool {
+        self.direct_format(DXGI_FORMAT_D16_UNORM.0 as u32) || self.direct_format(DXGI_FORMAT_D32_FLOAT.0 as u32)
+    }
 }
 
 fn supports_typed_uav(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
@@ -224,7 +122,11 @@ fn supports_typed_uav(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 impl Host {
     /// The native UAV must support both loads and stores through the typed depth-plane view.
     pub(crate) fn supports_native_depth_uav(&self, format: u32) -> bool {
-        let caps = self.native_depth_uav.get_or_init(|| {
+        self.native_depth_uav_support().direct_format(format)
+    }
+
+    pub(crate) fn native_depth_uav_support(&self) -> &Support {
+        self.native_depth_uav.get_or_init(|| {
             let mut data = UavOfDepthStencil::default();
             // SAFETY: this matches D3D12_FEATURE_DATA_UAV_OF_DEPTH_STENCIL (two Win32 BOOLs).
             let result = unsafe {
@@ -235,33 +137,16 @@ impl Host {
                 )
             };
             let supported = result.is_ok() && data.supported.as_bool();
+            // Both typed and typeless singles may have a shader-computed integer alias which
+            // the draw cannot enumerate. Only explicitly request the direct backing for comparison.
+            // LEONIDA_NATIVE_DEPTH_UAV=1 enables direct single-slice views, unset keeps shared companions, and 0 also disables array companion deferral.
             let setting = std::env::var_os("LEONIDA_NATIVE_DEPTH_UAV");
-            let enabled = setting.as_deref().is_none_or(|value| value != "0");
-            // A typeless guest can index multiple differently typed UAVs from the same
-            // shader. Keep its existing shared backing unless explicitly testing the title.
-            let typeless = setting.as_deref().is_some_and(|value| value == "1");
             let d16 = supported && supports_typed_uav(&self.device, DXGI_FORMAT_R16_UNORM);
             let d32 = supported && supports_typed_uav(&self.device, DXGI_FORMAT_R32_FLOAT);
-            tracing::info!(
-                enabled,
-                supported,
-                d16,
-                d32,
-                typeless,
-                "native depth UAV support"
-            );
-            Support {
-                d16: enabled && d16,
-                d32: enabled && d32,
-                typeless,
-            }
-        });
-        match DXGI_FORMAT(format as i32) {
-            DXGI_FORMAT_D16_UNORM => caps.d16,
-            DXGI_FORMAT_D32_FLOAT => caps.d32,
-            DXGI_FORMAT_R16_TYPELESS => caps.typeless && caps.d16,
-            DXGI_FORMAT_R32_TYPELESS => caps.typeless && caps.d32,
-            _ => false,
-        }
+            let caps = Support::from_setting(setting.as_deref(), d16, d32);
+            tracing::info!(supported, d16, d32, direct = caps.direct,
+                arrays_may_defer = caps.d16 || caps.d32, "native depth UAV support");
+            caps
+        })
     }
 }

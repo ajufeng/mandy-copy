@@ -1117,7 +1117,6 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
-    depth_window: Option<(u32, u32)>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -2669,16 +2668,13 @@ impl State {
             keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
-        self.depth_window = None;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             let view = record.depth_desc();
-            if !record.valid_depth_array_view(view.as_ref()) { return None; }
             self.depth = record.resource as usize;
             self.depth_read_only_flags = view.as_ref().map_or(0, |d| d.Flags.0);
             self.depth_state = depth_state(texture, view.as_ref());
-            self.depth_window = crate::list::depth_window(view.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -3091,7 +3087,7 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            crate::list::ensure_view_state(list, self.depth as This, self.depth_window, state);
+            crate::list::ensure_state(list, self.depth as This, state);
         }
         true
     }
@@ -7752,8 +7748,7 @@ impl State {
         let prev_aliases = DEPTH_ALIAS_LEN.get();
         let guard = WrittenCastGuard(prev, prev_aliases);
         let cast_aliases = crate::texture::alias_cast();
-        if !cast_aliases && !crate::host::host().is_some_and(|h|
-            h.supports_native_depth_uav(39) || h.supports_native_depth_uav(53))
+        if !cast_aliases && !crate::host::host().is_some_and(|h| h.native_depth_uav_support().needs_alias_scan())
         {
             return guard;
         }
@@ -7879,7 +7874,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
         }
     }
     match (view, kind) {
-        (View::Shader(resource, desc), ResourceType::Srv) => {
+        (View::Shader(resource, _), ResourceType::Srv) => {
             if let Some((held_source, _)) = crate::resource::cast_alias_of(*resource as This) {
                 let source = held_source.get();
                 #[cfg(feature = "diagnostics")]
@@ -7928,8 +7923,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
             } else {
                 SHADER_RESOURCE
             };
-            let window = desc.as_ref().and_then(crate::descriptor::host::srv_array_window);
-            crate::list::ensure_view_state(list, *resource as This, window, state);
+            crate::list::ensure_state(list, *resource as This, state);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -7962,12 +7956,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
                 Some(NativeDepthUav::Direct(v)) if !private_depth_uav(view) => {
                     // A prior pass may have used a differently typed view on the twin.
                     list.twin_use(resource, false, true);
-                    let window = if v.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY {
-                        // SAFETY: classify_depth_uav verified this array view and its bounds.
-                        let range = unsafe { v.Anonymous.Texture2DArray };
-                        Some((range.FirstArraySlice, range.ArraySize))
-                    } else { None };
-                    crate::list::ensure_view_state(list, resource, window, UNORDERED_ACCESS);
+                    crate::list::ensure_state(list, resource, UNORDERED_ACCESS);
                     static DIRECT: std::sync::Once = std::sync::Once::new();
                     DIRECT.call_once(|| tracing::info!(format = v.Format.0, "direct depth UAV used"));
                 }

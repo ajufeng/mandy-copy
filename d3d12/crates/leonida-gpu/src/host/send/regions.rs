@@ -34,6 +34,7 @@ fn native(device: &ID3D12Device) -> bool {
     }
 }
 
+/// LEONIDA_BATCH_UPLOAD_REGIONS=0 disables batched uploads, which default on with native async commands and enhanced barriers.
 pub(super) fn enabled(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
