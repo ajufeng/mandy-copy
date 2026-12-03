@@ -21,7 +21,7 @@
 #                  It takes depth and motion vectors from the DLSS upscale, so on Series X it turns -Dlss quality on
 #                  unless a mode is given; with -Resolution, from the G-buffer pass, and it is then on (2) by
 #                  default on RTX 40 and 50 cards when its files are here.
-# -NoFrameGen      no DLSS frame generation (Smooth Motion instead, if the NVIDIA App has it on for leonida_sm.exe)
+# -NoFrameGen      no frame generation, DLSS or FSR 3, saved or not (Smooth Motion instead, if the NVIDIA App has it on for leonida_sm.exe)
 # -MotionBlur      the title's own motion blur, left out by default: it blurs by the movement of one frame, so at
 #                  this port's frame rate its smears are twice as long as at 30 and break into blocks on camera turns
 # -FsrFrameGen     AMD's FSR 3 frame generation instead (twice the frames shown), for cards without DLSS frame
@@ -576,7 +576,8 @@ $switchSettings = @{
     NoDlss = 'LEONIDA_UPSCALE'
     # DLSS's and FSR 3's frame generation are one choice (never both, below): a typed one replaces the menu's other.
     FrameGen = 'LEONIDA_FRAME_GEN', 'LEONIDA_FSR_FRAMEGEN'
-    NoFrameGen = 'LEONIDA_FRAME_GEN'
+    # -NoFrameGen is no generation at all: a saved FSR 3 one (F1 menu) would otherwise come back at each start.
+    NoFrameGen = 'LEONIDA_FRAME_GEN', 'LEONIDA_FSR_FRAMEGEN'
     FsrFrameGen = 'LEONIDA_FSR_FRAMEGEN', 'LEONIDA_FRAME_GEN'
     Fullscreen = 'LEONIDA_FULLSCREEN'
     Aspect = 'LEONIDA_ASPECT'

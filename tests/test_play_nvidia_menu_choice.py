@@ -181,6 +181,14 @@ class MenuChoiceTests(unittest.TestCase):
         self.assertNotIn("LEONIDA_FRAME_GEN", ran["settings"])
         self.assertEqual(self.saved(), {})
 
+    def test_a_typed_no_frame_generation_drops_a_saved_fsr_3_one(self):
+        # -NoFrameGen is no generation at all: FSR 3's, saved ON by the F1 menu, must not come back at each start.
+        self.menu.write_text("LEONIDA_FSR_FRAMEGEN=1\r\nLEONIDA_PANEL=1\r\n", encoding="utf-8")
+        ran = self.start({}, typed=["NoFrameGen"])
+        self.assertNotIn("LEONIDA_FSR_FRAMEGEN", ran["settings"])
+        self.assertNotIn("LEONIDA_FRAME_GEN", ran["settings"])
+        self.assertEqual(self.saved(), {"LEONIDA_PANEL": "1"})
+
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell launcher")
 class MenuRestartArgsTests(unittest.TestCase):
