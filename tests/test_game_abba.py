@@ -465,12 +465,19 @@ class StubGate(unittest.TestCase):
         before = sorted(os.listdir(os.path.join(self.out, "runs")))
         with open(self.gate, encoding="utf-8") as f:
             gate = f.read()
-        write(self.gate, gate.replace(", [int]$StopOverBudgetSeconds", ""))
+        with open(os.path.join(self.out, "comparison.json"), encoding="utf-8") as f:
+            comparison = f.read()
+        # The name in a comment or a variable is not a parameter: only the param block counts.
+        write(self.gate, gate.replace(", [int]$StopOverBudgetSeconds", "") +
+              "\n# $StopOverBudgetSeconds is not a parameter here\n$StopOverBudgetSeconds = 1\n")
         r, made = self.run_abba("refused", opts={"-StopPrivateMB": "25000", "-StopOverBudgetSeconds": "0"})
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("has no -StopOverBudgetSeconds", unwrapped(r.stderr))
         self.assertEqual(made, [])
         self.assertEqual(sorted(os.listdir(os.path.join(self.out, "runs"))), before)
+        with open(os.path.join(self.out, "comparison.json"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), comparison)
+        write(self.gate, gate)
         # Stops it has are fine.
         r, made = self.run_abba("first", opts={"-StopPrivateMB": "25000"})
         self.assert_compared(r)

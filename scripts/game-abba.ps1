@@ -160,10 +160,13 @@ if (-not $DryRun) {
             throw "no scripts\game-gate.ps1 in $checkout`: each arm runs its own checkout's gate"
         }
         # The memory stops came to the gate on 2026-12-01: an older checkout's gate would refuse the first run of its
-        # arm, after the other arm's warm-up, with an error that does not say why.
-        $gateText = Get-Content -LiteralPath (Join-Path $checkout 'scripts\game-gate.ps1') -Raw
+        # arm, after the other arm's warm-up, with an error that does not say why. Its declared parameters are read
+        # from its param block, so a comment or a variable of the same name does not count.
+        $gateAst = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $checkout 'scripts\game-gate.ps1'), [ref]$null, [ref]$null)
+        $declared = @(if ($gateAst.ParamBlock) { $gateAst.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath } })
         foreach ($stop in $memoryStops.Keys) {
-            if ($gateText -notmatch "\`$$stop\b") { throw "the gate in $checkout has no -$stop`: a checkout older than its memory stops" }
+            if ($declared -notcontains $stop) { throw "the gate in $checkout has no -$stop`: a checkout older than its memory stops" }
         }
     }
     # The run folders' names repeat from one run to the next: a folder kept from an earlier run would keep its
