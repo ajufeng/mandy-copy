@@ -1467,14 +1467,18 @@ class NewControlsTests(unittest.TestCase):
         self.assertEqual(launcher.switch_args(settings(aspect="auto", present_scale="stretch")),
                          ["-Aspect", "auto", "-PresentScale", "stretch"])
         self.assertEqual(launcher.switch_args(settings(present_scale="stretch")), [])   # only with -Aspect
+        self.assertEqual(launcher.switch_args(settings(aspect_ratio="32:9", present_scale="stretch")),
+                         ["-AspectRatio", "32:9"])
+        self.assertEqual(launcher.switch_args(settings(aspect_ratio="32:9", aspect="16:9", present_scale="fit")),
+                         ["-AspectRatio", "32:9", "-Aspect", "16:9", "-PresentScale", "fit"])
         # Every shape offered is one the script's pattern takes; a saved shape of another kind stays a choice.
         nvidia = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
         self.assertIn("[ValidatePattern('" + launcher.ASPECT.pattern + "')][string]$Aspect", nvidia)
         values = [v for v, _ in launcher.aspect_options("")]
-        self.assertEqual(values, ["", "auto", "21:9", "32:9", "16:10"])
+        self.assertEqual(values, ["", "auto", "16:9", "21:9", "32:9", "16:10"])
         self.assertTrue(all(launcher.ASPECT.match(v) for v in values if v))
         self.assertEqual(launcher.aspect_options("2.39")[-1], ("2.39", "2.39"))
-        self.assertEqual(len(launcher.aspect_options("21:9")), 5)
+        self.assertEqual(len(launcher.aspect_options("21:9")), len(values))
 
     def test_the_card_list_from_the_registry(self):
         entries = [

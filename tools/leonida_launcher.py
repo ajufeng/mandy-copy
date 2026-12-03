@@ -44,16 +44,15 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESOLUTIONS = ("", "2160", "1440", "1080", "720", "540", "480")
 DLSS_MODES = ("", "quality", "balanced", "performance", "ultra")
 FRAME_GEN = (0, 2, 3, 4, 5, 6)
-ASPECT_RATIOS = {"": "Default", "auto": "Match monitor", "16:9": "16:9", "21:9": "21:9", "32:9": "32:9"}
+ASPECT_RATIOS = {"": "Default (Monitor)", "auto": "Match monitor", "16:9": "16:9", "21:9": "21:9", "32:9": "32:9"}
 LEGACY_ASPECT_RATIOS = {"off": "16:9", "0": "16:9", "3440x1440": "21:9", "3840x1080": "32:9", "5120x1440": "32:9"}
 WIDE_ASPECTS = ("21:9", "32:9")
-HUD_POSITIONS = {"": "Default", "edges": "Screen edges", "center": "Centered", "off": "Off"}
+HUD_POSITIONS = {"": "Default (Edges)", "edges": "Screen edges", "center": "Centered", "off": "Off"}
 PRESENT_SCALES = ("", "fit", "stretch")
 ASPECT = re.compile(r"^(auto|\d+(\.\d+)?([:x/]\d+(\.\d+)?)?)$")   # the script's own pattern for -Aspect
 ADAPTER = re.compile(r"^[\w #.()+-]{0,64}$")                         # part of a card's name, or #<index>
-# The window shapes Settings offers (-Aspect); "" is the script's default, 16:9. A shape saved otherwise (W:H, a
-# decimal) is kept and shown as it is.
-ASPECTS = ("", "auto", "21:9", "32:9", "16:10")
+# An empty window shape follows the game's output. Keep custom shapes already saved.
+ASPECTS = ("", "auto", "16:9", "21:9", "32:9", "16:10")
 DEFAULTS: dict = {
     "game_dir": "",
     "data_dir": "",
@@ -1663,9 +1662,9 @@ def frame_gen_options() -> list[tuple[str, str]]:
 
 
 def aspect_options(saved: str) -> list[tuple[str, str]]:
-    """The window shape list as (value, label): Default (nothing passed, 16:9), the screen's (auto) and the usual
-    shapes, then the saved shape when it is another one (W:H, a decimal: ASPECT takes them), kept as it is."""
-    options = [("", t("Default (16:9)")), ("auto", t("Your screen's"))] + [(a, a) for a in ASPECTS if a and a != "auto"]
+    """Window shape choices, including the saved shape when it is custom."""
+    options = [("", t("Default (Output)")), ("auto", t("Match monitor"))]
+    options.extend((a, a) for a in ASPECTS if a not in ("", "auto"))
     if saved and saved not in ASPECTS:
         options.append((saved, saved))
     return options
@@ -4010,6 +4009,7 @@ def run_gui() -> int:
             s = self.settings
 
             picture = self.card(inner, 1, 0, t("Picture"), t("How the game is drawn and scaled"))
+            picture_dropdown_width = 20
             # Windows: Series X is the script's default and -SeriesS the choice; Linux: play-linux.sh is Series S
             # unless --series-x.
             profile = ("s" if s["series_s"] else "x") if WINDOWS else ("x" if s["series_x"] else "s")
@@ -4042,25 +4042,29 @@ def run_gui() -> int:
             self.select(picture, "dlss_mode", s["dlss_mode"], t("DLSS mode"),
                         [("", t("Auto")), ("quality", t("Quality")), ("balanced", t("Balanced")),
                          ("performance", t("Performance")), ("ultra", t("Ultra performance"))],
-                        small=t("Series X: pick one for DLSS"), width=16,
+                        small=t("Series X: pick one for DLSS"), width=picture_dropdown_width,
                         tip=t("Auto: Series S uses DLSS by itself, Series X uses the game's own upscaler. A mode makes "
                               "DLSS draw the picture from that share of the lines, on Series X too (-Dlss)."))
             self.select(picture, "resolution", s["resolution"], t("Resolution"),
                         [("", t("Default"))] + [(r, r) for r in RESOLUTIONS if r],
+                        width=picture_dropdown_width,
                         tip=t("Lines the game renders. Left out with a DLSS mode."))
-            self.select(picture, "aspect_ratio", s["aspect_ratio"], t("Aspect ratio (-AspectRatio)"),
-                        [(v, t(label)) for v, label in ASPECT_RATIOS.items()])
-            self.select(picture, "hud_position", s["hud_position"], t("Ultrawide HUD correction (-HudPosition)"),
-                        [(v, t(label)) for v, label in HUD_POSITIONS.items()])
-            self.select(picture, "aspect", s["aspect"], t("Window shape"), aspect_options(s["aspect"]), width=16,
-                        tip=t("The shape of the game's window (-Aspect): your screen's, or 21:9 and 32:9 for "
-                              "ultrawide monitors."))
+            self.select(picture, "aspect_ratio", s["aspect_ratio"], t("Aspect ratio"),
+                        [(v, t(label)) for v, label in ASPECT_RATIOS.items()], width=picture_dropdown_width,
+                        tip=t("Sets the aspect ratio the game renders. Default uses the saved F1 setting or "
+                              "matches the monitor."))
+            self.select(picture, "hud_position", s["hud_position"], t("Ultrawide HUD"),
+                        [(v, t(label)) for v, label in HUD_POSITIONS.items()], width=picture_dropdown_width,
+                        tip=t("Default uses the saved F1 setting. The HUD starts at the screen edges."))
+            self.select(picture, "aspect", s["aspect"], t("Window shape"), aspect_options(s["aspect"]),
+                        width=picture_dropdown_width,
+                        tip=t("Default follows the game's output. Choose a window shape to override it."))
             # Fit is the script's own with -Aspect: nothing is passed for it, unless "fit" was saved as such.
             fit = "fit" if s["present_scale"] == "fit" else ""
             self.select(picture, "present_scale", s["present_scale"], t("Picture in the window"),
                         [(fit, t("Fit")), ("stretch", t("Stretch"))], small=t("With a window shape"), buttons=True,
-                        tip=t("Fit: the 16:9 picture centred, black bars beside it. Stretch: it fills the window "
-                              "(-PresentScale). Only with a window shape."))
+                        tip=t("Fit keeps the game's aspect ratio and adds black bars when needed. "
+                              "Stretch fills the window."))
             self.toggle(picture, "quality", t("Steady bodies"), t("Fewer stretched bodies, slower"),
                         t("Fewer stretched or jumping bodies (the relay's first stage, no steps on the card); slower. "
                           "Not a picture-quality setting."))

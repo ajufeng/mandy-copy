@@ -2,15 +2,15 @@
 
 ## Native Series X output in the Direct3D 12 runtime
 
-In the desktop launcher's Picture settings, select **Series X** under **Profile** to show **Aspect ratio (-AspectRatio)**. Choose
+In the desktop launcher's Picture settings, select **Series X** under **Profile** to show **Aspect ratio**. Choose
 **Match monitor**, **16:9**, **21:9**, or **32:9**, then start or restart the game.
 Match monitor is the Series X default and chooses among fixed output presets. It selects 3440×1440 for
 21:9-class displays, including 2560×1080, 3840×1600, and 5120×2160. For 32:9 it selects 5120×1440, or
 3840×1080 when the primary display reports 32:9 modes only up to 1080p. The launcher reports its selection.
 Choose **16:9** to use the standard Series X output. These native ultrawide presets use the retail 1.0.2.1 executable.
 
-The launchers and F1 show **Ultrawide HUD correction** when **21:9** or **32:9** is selected or detected by
-Match monitor. The default follows the saved F1 aspect choice and otherwise matches the monitor.
+The desktop launcher's **Ultrawide HUD** control appears when **21:9** or **32:9** is selected or detected by
+Match monitor. The default aspect follows the saved F1 choice and otherwise matches the monitor.
 Correction defaults to **Screen edges**. **Centered** moves the gameplay HUD
 inward, and **Off** restores the title's stock UI while retaining native ultrawide output. Switching correction
 on or off takes a restart. With correction enabled, the pause map uses the wider canvas and loading artwork stays

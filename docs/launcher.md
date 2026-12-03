@@ -62,14 +62,14 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   rests on one; saved with **Save** (PLAY saves too):
   - *Picture*: the profile (Series S is `-SeriesS`; Series X is the script's default), DLSS (off is `-NoDlss`), the
     DLSS mode (`-Dlss quality|balanced|performance|ultra`, Auto = none; on Series X DLSS makes the picture only with
-    one), the resolution (`-Resolution`, Default = none, left out with a DLSS mode), the window shape (`-Aspect`:
-    Default = none, which is 16:9; your screen's = `auto`, 21:9, 32:9 or 16:10; a shape saved otherwise, `W:H` or a
-    decimal, is kept as a choice of its own), how the picture fills that window
-    (`-PresentScale`: Fit, the script's default with `-Aspect`, passes nothing, or Stretch; greyed while the shape is
-    Default, since the script only takes it with `-Aspect`) and `-Quality`.
-    Series X also shows **Aspect ratio (-AspectRatio)** for native output. **Default** follows the F1 setting or
-    matches the monitor on a fresh setup. An ultrawide output shows **Ultrawide HUD correction (-HudPosition)**,
-    with screen edges, centered, and off. See [Ultrawide](ultrawide.md).
+    one), resolution (`-Resolution`, omitted with a DLSS mode), and **Steady bodies** (`-Quality`).
+    On Series X, **Aspect ratio** (`-AspectRatio`) sets the game's native output shape. **Default (Monitor)**
+    follows the saved F1 choice or matches the monitor on a fresh setup. Ultrawide output shows **Ultrawide HUD**
+    (`-HudPosition`), with screen edges, centered, and off. See [Ultrawide](ultrawide.md).
+    **Window shape** (`-Aspect`) defaults to the game's output shape. Choose **Match monitor** or a ratio to
+    override the window shape independently. Previously saved custom ratios remain available.
+    With a window override, **Picture in the window** (`-PresentScale`) can use **Fit** to keep the picture's
+    proportions with black bars when needed, or **Stretch** to fill the window.
     With Series X chosen and Windows' commit limit (RAM + page file, `GlobalMemoryStatusEx`) under 64 GiB, a
     warning-coloured line under the profile gives the PC's RAM and limit: the profile commits about 59 GB, so
     expect stutters and frame generation cutting in and out (every frame over 100 ms resets it); it suggests
