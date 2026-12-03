@@ -285,15 +285,28 @@ pub(crate) enum HwRtOp {
     Copy { dest: u64, src: u64, mode: u32 },
 }
 
+/// Whether a triangle geometry's transform is captured now
+/// ([`OwnedGeometry::Triangles::tx_copy`]): only for a recorded build
+/// (`record`) with `LEONIDA_HW_RT_TX_COPY` on (`on`), a nonzero transform,
+/// and title memory that reads (`readable`, asked last). Off, or for the
+/// prebuild sizing query, nothing is queried or copied (review of #3297).
+fn capture_transform(on: bool, record: bool, transform3x4: u64, readable: impl FnOnce() -> bool) -> bool {
+    on && record && transform3x4 != 0 && readable()
+}
+
 /// Converts a slice of `XboxGeometryDesc` (array or array-of-pointers) into
-/// owned geometry descriptions.
+/// owned geometry descriptions. `record`: the geometries of a build being
+/// recorded (their transforms may be captured, [`capture_transform`]); false
+/// for the prebuild sizing query, which needs only whether one is set.
 ///
 /// # Safety
 /// `inputs` must point to valid geometry descriptors for `inputs.num_descs`.
-unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
+unsafe fn read_geometries(inputs: &XboxBuildInputs, record: bool) -> Vec<OwnedGeometry> {
     if inputs.kind != 1 || inputs.num_descs == 0 || inputs.descs == 0 {
         return Vec::new();
     }
+    // Asked once per call, not per geometry.
+    let on = record && tx_copy_on();
     let n = inputs.num_descs as usize;
     let mut out = Vec::with_capacity(n);
     // A null pointer keeps its place (`GeometryIndex`): it becomes an
@@ -335,7 +348,7 @@ unsafe fn read_geometries(inputs: &XboxBuildInputs) -> Vec<OwnedGeometry> {
             let index_buffer = g.data[3];
             let vertex_buffer = g.data[4];
             let vertex_stride = g.data[5];
-            let tx_copy = (transform3x4 != 0 && title_readable(transform3x4, 48)).then(|| {
+            let tx_copy = capture_transform(on, record, transform3x4, || title_readable(transform3x4, 48)).then(|| {
                 // SAFETY: `title_readable(transform3x4, 48)` verified.
                 unsafe { (transform3x4 as *const [u32; 12]).read_unaligned() }
             });
@@ -4409,7 +4422,7 @@ pub fn prebuild_info(
         }
     } else {
         // SAFETY: title passed valid geometry descriptors for `num_descs`.
-        let geoms = unsafe { read_geometries(&inp) };
+        let geoms = unsafe { read_geometries(&inp, false) };
         host_geoms.reserve(geoms.len());
         for g in geoms {
             match g {
@@ -4596,7 +4609,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
             continue;
         }
         // SAFETY: valid geometry array when BLAS.
-        let geometries = unsafe { read_geometries(&d.desc.inputs) };
+        let geometries = unsafe { read_geometries(&d.desc.inputs, true) };
         let mut postbuild = Vec::new();
         if d.num_postbuild_info_descs > 0 && !d.postbuild_info_descs.is_null() {
             for j in 0..d.num_postbuild_info_descs as usize {
@@ -4660,7 +4673,7 @@ pub fn rehydrate_batched2(
         // SAFETY: title passed `num_descs` descriptors.
         let d = unsafe { descs.add(i).read_unaligned() };
         // SAFETY: rehydration descriptors contain full `D3D12_RAYTRACING_GEOMETRY_DESC` buffers!
-        let geometries = unsafe { read_geometries(&d.inputs) };
+        let geometries = unsafe { read_geometries(&d.inputs, true) };
         builds.push(OwnedBuild {
             dest_va: d.dest_va,
             source_va: 0,
@@ -4811,6 +4824,31 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn transforms_are_captured_only_for_recorded_builds_with_the_switch_on() {
+        use std::cell::Cell;
+        let asked = Cell::new(0u32);
+        let readable = || {
+            asked.set(asked.get() + 1);
+            true
+        };
+        // Off: nothing captured and title memory never queried.
+        assert!(!super::capture_transform(false, true, 0x1000, readable));
+        assert!(!super::capture_transform(false, false, 0x1000, readable));
+        assert_eq!(asked.get(), 0);
+        // On: the prebuild sizing query captures nothing and asks nothing ...
+        assert!(!super::capture_transform(true, false, 0x1000, readable));
+        assert_eq!(asked.get(), 0);
+        // ... a recorded build captures a set, readable transform ...
+        assert!(super::capture_transform(true, true, 0x1000, readable));
+        assert_eq!(asked.get(), 1);
+        // ... and neither a null transform nor an unreadable one.
+        assert!(!super::capture_transform(true, true, 0, readable));
+        assert_eq!(asked.get(), 1);
+        assert!(!super::capture_transform(true, true, 0x1000, || false));
+    }
+
     use super::{MeshletCache, meshlet_cache_limit};
 
     const MB: u64 = 1 << 20;
