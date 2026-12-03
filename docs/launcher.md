@@ -308,7 +308,7 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   `Kits/FidelityFX/signedbin` on AMD's GitHub into `d3d12\amd-sdk\FidelityFX\bin`, the folder `play-nvidia.ps1` reads; each
   kept only with its pinned size and git blob hash and a valid signature of Advanced Micro Devices, otherwise nothing is
   kept), open the logs folder (`%LOCALAPPDATA%\Leonida\logs`) and the screenshots folder. The scripts are Windows only.
-- **The files the card needs, by itself** (Settings > Picture > *Download the files my card needs*, on by default): at
+- **The files the card needs, by itself** (always, no switch since #3348): at
   PLAY, before the game, `needed_files` names the fetches the card the game runs on lacks (`card_facts`, the chosen
   *Graphics card* or every card): NVIDIA's DLSS and Streamline files on an NVIDIA RTX card, and AMD's FidelityFX DLLs on
   a card DLSS frame generation does not run on (not an RTX 40 or 50 by `play-nvidia.ps1`'s own test of the card's name).
@@ -317,6 +317,16 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   again; with the setting off, or no card read, or off Windows, nothing at all. Stop during a fetch ends the game's
   start too. Under Frame generation, FSR 3 chosen without AMD's files gives a note: PLAY downloads them first, or, with
   the setting off, where Tools fetches them.
+- **Mandy repository (update source)** (Settings > Game folders): where *Update Mandy* and the update check go, and
+  its branch. Empty, or the default `https://github.com/ProjectLeonida/mandy` on `main`, changes nothing. Another
+  address (GitHub, GitLab, Codeberg, Gitea, Forgejo or any git server; never a user name or password in it) is set on
+  the clone's `origin` at *Save*, and only `origin`; another branch is checked out at the next *Update Mandy*
+  (`git fetch`, then `checkout` tracking `origin/<branch>` or `pull --ff-only`), never over local changes. Without
+  Git, the first download takes the host's zip (GitHub, GitLab, Gitea / Forgejo / Codeberg); other hosts need Git.
+  *Reset to default* brings both back. *About* shows the update source.
+- **The launcher restarts after an update that changes it**: when *Update Mandy* changes one of the launcher's own
+  files, the launcher run from the repository starts again once the update is over (never under a running game).
+  The installed Mandy app runs its own bundle and updates with a new Mandy Setup instead.
 - **About**: what the port is, that it runs your own copy, the credits (see `d3d12/README.md`) and the licence.
 
 ## The launcher and the F1 menu: which one wins

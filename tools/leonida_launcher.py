@@ -120,7 +120,8 @@ DEFAULTS: dict = {
     "dred": False,           # crash tracing: LEONIDA_D3D12_DRED=1 (names what the card was doing when it stopped)
     "advanced": "",          # LEONIDA_* variables for -More, "NAME=value" separated by ; or new lines
     "kbm_binds": "",         # the Controls page's binds: LEONIDA_KBM_BINDS, "scope:key=action;..." (kbm.rs syntax)
-    "fetch_needed": True,    # PLAY fetches the upscaler and frame generation files the card needs first (needed_files)
+    "repo_url": "",          # where Update Mandy pulls from (the clone's origin); "" = leave origin as it is
+    "repo_branch": "",       # the branch Update Mandy follows there; "" = main, and the copy's branch is left alone
     "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
     "shortcut_offered": False,   # from source: the "Mandy" desktop shortcut was offered once (Add or No thanks)
     "build_tools": "",       # Rust or the C++ build tools missing: "" = offer their install at PLAY, "no" = not again
@@ -837,7 +838,7 @@ def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProc
                           stdin=subprocess.DEVNULL, check=False, **kwargs)
 
 
-def update_status(repo: str = REPO, git=_git, fetch: bool = True) -> dict:
+def update_status(repo: str = REPO, git=_git, fetch: bool = True, branch: str | None = None) -> dict:
     """Whether this copy can be updated, how far behind it is and what the new commits are.
 
     `kind` is "zip" (no .git: downloaded as an archive), "nogit" (git is not installed), "noupstream" (the branch
@@ -849,6 +850,16 @@ def update_status(repo: str = REPO, git=_git, fetch: bool = True) -> dict:
     if not os.path.exists(os.path.join(repo, ".git")):
         return {"kind": "zip", "behind": 0}
     try:
+        if branch:
+            current = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+            if current.returncode == 0 and current.stdout.strip() != branch:
+                # Another branch chosen in the settings: Update Mandy moves the copy there if origin has it.
+                found = git(repo, "ls-remote", "--heads", "origin", branch)
+                if found.returncode != 0:
+                    return {"kind": "error", "behind": 0, "detail": (found.stderr or found.stdout).strip()[:300]}
+                if not found.stdout.strip():
+                    return {"kind": "error", "behind": 0, "detail": f"the repository has no branch {branch}"}
+                return {"kind": "switch", "behind": 1, "branch": branch}
         if git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").returncode != 0:
             return {"kind": "noupstream", "behind": 0}
         if fetch:
@@ -911,12 +922,192 @@ def change_line(change: dict, limit: int = 70) -> str:
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
 
 
+# The launcher's own files: an update that changes one restarts the launcher (launcher_files_changed).
+LAUNCHER_FILES = ("tools/leonida_launcher.py", "tools/launcher_i18n/", "tools/mandy_deps.py",
+                  "tools/bug_report_info.py", "tools/leonida_mods.py", "tools/leonida_saves.py", "Launcher.bat")
+# The line --update prints when it changed one of them; the window restarts once the update is over.
+LAUNCHER_UPDATED = "@@launcher-updated"
+
+
+def launcher_files_changed(paths) -> bool:
+    """Whether one of `paths` (repository-relative, as git prints them) is one of the launcher's own files."""
+    for path in paths:
+        path = path.strip().replace("\\", "/")
+        if any(path == f or (f.endswith("/") and path.startswith(f)) for f in LAUNCHER_FILES):
+            return True
+    return False
+
+
+def restart_due(updated: bool, code: int, game_running: bool, frozen: bool = FROZEN) -> bool:
+    """After Update Mandy: start the launcher again when the update changed its own files, succeeded and no game
+    runs. The installed app runs its bundle, not the repository's copy, so it does not restart (it says the app
+    itself updates through a new Mandy Setup)."""
+    return updated and code == 0 and not game_running and not frozen
+
+
+def repo_url_problem(url: str) -> str:
+    """What is wrong with `url` as the repository Update Mandy follows ("" = nothing; empty = the default one). Any
+    host: https://host/owner/name(.git), ssh://, git://, or git@host:owner/name; never a user name or password in an
+    https address, never spaces."""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if any(c.isspace() for c in url):
+        return "The address has spaces."
+    m = re.match(r"^(https|ssh|git)://([^/]+)(/.+)$", url)
+    if m:
+        if "@" in m.group(2) and m.group(1) == "https":
+            return "The address holds a user name or password: give the repository's plain address."
+        if "/" not in m.group(3).strip("/"):
+            return "Give the repository's full address, like https://host/owner/name."
+        return ""
+    if re.match(r"^git@[A-Za-z0-9.-]+:[^\s]+/[^\s]+$", url):
+        return ""
+    return "Give an https, ssh or git address, like https://host/owner/name."
+
+
+DEFAULT_REPO = "https://github.com/ProjectLeonida/mandy"   # what the Repository setting shows and Reset brings back
+
+
+def plain_repo(url: str) -> str:
+    """`url` without spaces, a trailing slash or .git, lower-cased host: two spellings of one repository compare equal."""
+    url = (url or "").strip().rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
+    m = re.match(r"^([a-z]+://)([^/]+)(.*)$", url)
+    return (m.group(1) + m.group(2).lower() + m.group(3)) if m else url
+
+
+def is_default_repo(url: str) -> bool:
+    """Whether `url` is the default repository (empty counts as it)."""
+    return not (url or "").strip() or plain_repo(url) == plain_repo(DEFAULT_REPO)
+
+
+def source_url(settings: dict) -> str:
+    """The repository Update Mandy and the first download use: the setting when it is a valid other address, else the
+    default one (REPO_URL)."""
+    url = (settings.get("repo_url") or "").strip()
+    return url if url and not is_default_repo(url) and not repo_url_problem(url) else REPO_URL
+
+
+def branch_problem(name: str) -> str:
+    """What is wrong with `name` as the branch Update Mandy follows ("" = nothing; empty = main): a git ref name, so no
+    spaces, no "..", no leading "-", none of ~^:?*[\\ and no empty part."""
+    name = (name or "").strip()
+    if not name:
+        return ""
+    if (any(c.isspace() for c in name) or ".." in name or name.startswith("-") or name.startswith("/")
+            or name.endswith("/") or name.endswith(".") or name.endswith(".lock") or "//" in name or "@{" in name
+            or any(c in name for c in "~^:?*[\\")):
+        return "The branch is not a valid git branch name (no spaces, no .., not starting with -)."
+    return ""
+
+
+def source_branch(settings: dict) -> str:
+    """The branch Update Mandy and the first download use: the setting when valid, else main (REPO_BRANCH)."""
+    name = (settings.get("repo_branch") or "").strip()
+    return name if name and not branch_problem(name) else REPO_BRANCH
+
+
+def chosen_branch(settings: dict) -> str | None:
+    """The branch Update Mandy moves the copy to, or None to leave the copy's branch alone (the setting is empty: a
+    player who never touched it, a developer on a work branch)."""
+    name = (settings.get("repo_branch") or "").strip()
+    return name if name and not branch_problem(name) else None
+
+
+def shown_problem(text: str) -> str:
+    """repo_url_problem's, branch_problem's and set_origin's English messages in the window's language (each one a
+    literal t() call, so the translation files carry them); anything else (git's own words) as it is."""
+    return {
+        "The address has spaces.": t("The address has spaces."),
+        "The address holds a user name or password: give the repository's plain address.":
+            t("The address holds a user name or password: give the repository's plain address."),
+        "Give the repository's full address, like https://host/owner/name.":
+            t("Give the repository's full address, like https://host/owner/name."),
+        "Give an https, ssh or git address, like https://host/owner/name.":
+            t("Give an https, ssh or git address, like https://host/owner/name."),
+        "The branch is not a valid git branch name (no spaces, no .., not starting with -).":
+            t("The branch is not a valid git branch name (no spaces, no .., not starting with -)."),
+        "This copy is not a git clone yet: the next Update Mandy makes it one from that address.":
+            t("This copy is not a git clone yet: the next Update Mandy makes it one from that address."),
+        ZIP_NEEDS_GIT: t("Downloading without Git works from GitHub, GitLab, Codeberg, Gitea or Forgejo only: install "
+                         "Git (the Missing banner on the Play page) and try again."),
+    }.get(text, text)
+
+
+def stored_branch(old: str, new: str) -> str:
+    """What Save keeps for the branch: "" while it is main and was never set (nothing changes for that player), the
+    name otherwise; main after another branch is kept as "main", so the next Update Mandy moves the copy back."""
+    new = (new or "").strip()
+    if not new or new == REPO_BRANCH:
+        return REPO_BRANCH if (old or "").strip() and old.strip() != REPO_BRANCH else ("" if not old else old)
+    return new
+
+
+def origin_change_due(old: str, new: str) -> bool:
+    """Whether Save points origin somewhere: only when the setting changed and one side is another repository than the
+    default. A player who never touches it, or keeps the default, never gets a set-url."""
+    if is_default_repo(old) and is_default_repo(new):
+        return False
+    return plain_repo(old or DEFAULT_REPO) != plain_repo(new or DEFAULT_REPO)
+
+
+def archive_url(url: str, branch: str = REPO_BRANCH) -> str:
+    """The branch's zip on the repository's host, for a download without Git ("" when the host is not one whose
+    archive address is known): GitHub, GitLab, and Gitea / Forgejo / Codeberg."""
+    base = plain_repo(url)
+    m = re.match(r"^https://([^/]+)/(.+)$", base)
+    if not m:
+        return ""
+    host, path = m.group(1), m.group(2)
+    name = path.rsplit("/", 1)[-1]
+    if host == "github.com":
+        return f"{base}/archive/refs/heads/{branch}.zip"
+    if host == "gitlab.com" or "gitlab" in host:
+        return f"{base}/-/archive/{branch}/{name}-{branch}.zip"
+    if host == "codeberg.org" or "gitea" in host or "forgejo" in host:
+        return f"{base}/archive/{branch}.zip"
+    return ""
+
+
+ZIP_NEEDS_GIT = ("Downloading without Git works from GitHub, GitLab, Codeberg, Gitea or Forgejo only: install Git (the "
+                 "Missing banner on the Play page) and try again.")
+
+
+def set_origin(repo: str, url: str, git=_git) -> tuple[bool, str]:
+    """Points the clone's origin at `url` (git remote set-url origin), the only remote touched; (done, message)."""
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return False, "This copy is not a git clone yet: the next Update Mandy makes it one from that address."
+    current = git(repo, "remote", "get-url", "origin")
+    if current.returncode == 0 and plain_repo(current.stdout.strip()) == plain_repo(url):
+        return True, ""
+    verb = ("set-url",) if current.returncode == 0 else ("add",)
+    done = git(repo, "remote", *verb, "origin", url)
+    if done.returncode != 0:
+        return False, (done.stderr or done.stdout).strip()[:300]
+    return True, ""
+
+
+def origin_url(repo: str = REPO, git=_git) -> str:
+    """The clone's origin address, "" when there is none (a zip copy, no Git)."""
+    if not os.path.exists(os.path.join(repo, ".git")) or find_git() is None:
+        return ""
+    try:
+        done = git(repo, "remote", "get-url", "origin")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
 def update_note(status: dict) -> str:
     """The line the launcher shows for an update status ("" when there is nothing to say)."""
     kind = status.get("kind")
     if kind == "behind":
         return t("Update available: {n} new commit(s): the Update button, or Tools > Update Mandy.",
                  n=status["behind"])
+    if kind == "switch":
+        return t("Update Mandy moves this copy to the branch {branch}.", branch=status.get("branch", ""))
     if kind == "zip":
         return t("This copy was downloaded as a zip: Update Mandy turns it into a git copy that updates itself.")
     if kind == "nogit":
@@ -1313,7 +1504,7 @@ def build_tools_command(winget: str | None) -> list[str]:
 
 # ---------------------------------------------------------------- the installed app's first start
 
-MAIN_ZIP = "https://github.com/ProjectLeonida/mandy/archive/refs/heads/main.zip"
+MAIN_ZIP = "https://github.com/ProjectLeonida/mandy/archive/refs/heads/main.zip"   # archive_url(DEFAULT_REPO)
 
 
 def clone_command(git: str, folder: str, url: str = REPO_URL, branch: str = REPO_BRANCH) -> list[str]:
@@ -1398,14 +1589,49 @@ def set_app_id(windows: bool = WINDOWS) -> None:
         pass
 
 
+def switch_branch(repo: str, branch: str, git=_git, build=None, windows: bool = WINDOWS) -> int:
+    """Moves the clone to origin's `branch` (the Repository settings' branch): never over local changes; a branch new
+    here is checked out tracking origin's, an existing one is fast-forwarded (pull --ff-only). Then the runtime is
+    rebuilt when d3d12/ differs and the launcher marked when its own files do."""
+    dirty = git(repo, "status", "--porcelain", "--untracked-files=no")
+    if dirty.returncode != 0 or dirty.stdout.strip():
+        print(f"The update stopped: this copy has local changes, so it was not moved to the branch {branch}. "
+              "Nothing was changed: keep or undo them first (git stash, or git checkout -- <file>).", flush=True)
+        return 1
+    print(f"Moving this copy to the branch {branch} ...", flush=True)
+    before = git(repo, "rev-parse", "HEAD").stdout.strip()
+    fetched = git(repo, "fetch", "origin", branch, timeout=600)
+    if fetched.returncode != 0:
+        print("The update stopped: git could not fetch the branch. Nothing was changed. "
+              + (fetched.stderr or fetched.stdout).strip()[:300], flush=True)
+        return fetched.returncode
+    if git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+        steps = (("checkout", branch), ("pull", "--ff-only", "origin", branch))
+    else:
+        steps = (("checkout", "-b", branch, "--track", f"origin/{branch}"),)
+    for step in steps:
+        done = git(repo, *step, timeout=600)
+        if done.returncode != 0:
+            print(f"The update stopped: git {step[0]} failed. " + (done.stderr or done.stdout).strip()[:300],
+                  flush=True)
+            return done.returncode
+    after = git(repo, "rev-parse", "HEAD").stdout.strip()
+    names = git(repo, "diff", "--name-only", before, after)
+    if names.returncode == 0 and launcher_files_changed(names.stdout.splitlines()):
+        print(LAUNCHER_UPDATED, flush=True)
+    changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
+    return rebuild_if_changed(changed, repo, build, windows)
+
+
 def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install: bool = False, ask=None,
-               find=find_git, get_git=None, backup: str | None = None) -> int:
+               find=find_git, get_git=None, backup: str | None = None, url: str | None = None,
+               branch: str | None = None) -> int:
     """`--update`: fast-forward the clone to its upstream, then rebuild the runtime when d3d12/ changed. Prints what
     it does; returns the exit code. `build` runs the build (the tests replace it).
 
     A zip copy is made a clone first (zip_to_clone). Without Git, Git is installed first (install_git; `get_git` in
     the tests) when `install` is set (the launcher's window asked already) or `ask()` says yes (a console)."""
-    status = update_status(repo, git)
+    status = update_status(repo, git, branch=branch) if branch else update_status(repo, git)
     if status["kind"] == "zip":
         if find() is None:
             if not (install or (ask is not None and ask())):
@@ -1414,15 +1640,18 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
                 return 1
             if (get_git or (lambda: install_git(windows)))() is None:
                 return 1
-        code, changed = zip_to_clone(repo, git, backup)
+        code, changed = zip_to_clone(repo, git, backup, url=url or REPO_URL, branch=branch or REPO_BRANCH)
         if code:
             return code
+        print(LAUNCHER_UPDATED, flush=True)   # every file is the repository's now: the launcher's too
         return rebuild_if_changed(changed, repo, build, windows)
     if status["kind"] == "nogit" and (install or (ask is not None and ask())):
         # A git copy on a PC without Git (an older install, or Git removed): Git first, then the update.
         if (get_git or (lambda: install_git(windows)))() is None:
             return 1
-        status = update_status(repo, git)
+        status = update_status(repo, git, branch=branch) if branch else update_status(repo, git)
+    if status["kind"] == "switch":
+        return switch_branch(repo, branch, git, build, windows)
     if status["kind"] not in ("behind", "current"):
         print(update_note(status) or f"Cannot update ({status['kind']}).", flush=True)
         return 1
@@ -1438,6 +1667,9 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
               "Nothing was changed.", flush=True)
         return pulled.returncode
     after = git(repo, "rev-parse", "HEAD").stdout.strip()
+    names = git(repo, "diff", "--name-only", before, after)
+    if names.returncode == 0 and launcher_files_changed(names.stdout.splitlines()):
+        print(LAUNCHER_UPDATED, flush=True)
     changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
     return rebuild_if_changed(changed, repo, build, windows)
 
@@ -4012,7 +4244,9 @@ def run_gui() -> int:
                 messagebox.showwarning(t("Play"), str(exc))
                 return
             snapshot = launch_snapshot(dict(self.settings))   # the player's switches at this start, recorded once it runs
-            fetches = needed_files(card, settings=settings) if self.settings.get("fetch_needed", True) else []
+            # The files the card needs and lacks are always fetched first (no switch: needed_files is empty once
+            # they are there); fetch_chain names the step in the Output panel.
+            fetches = needed_files(card, settings=settings)
             if fetches:
                 # The files the card needs first, one after another in the Output panel, then the game, whatever the
                 # fetches did: without the files the script starts without DLSS or FSR 3 (fetch_chain).
@@ -4277,6 +4511,11 @@ def run_gui() -> int:
                 if process is not self.process:
                     continue
                 if kind == "lines":
+                    if self.kind == "update":
+                        kept = [line for line in value if line.strip() != LAUNCHER_UPDATED]
+                        if len(kept) != len(value):
+                            self.launcher_updated = True
+                        value = kept
                     self.append("".join(value))
                     if self.kind == "game":
                         state = self.state
@@ -4302,6 +4541,14 @@ def run_gui() -> int:
             self.status_var.set(text)
             if self.kind == "update":
                 self.check_updates(fetch=False)
+                if getattr(self, "launcher_updated", False):
+                    self.launcher_updated = False
+                    if FROZEN:
+                        self.append(t("The launcher's files changed in the repository: the installed Mandy app "
+                                      "itself updates with a new Mandy Setup.") + "\n")
+                    elif restart_due(True, code, game_running=False):
+                        self.append(t("Launcher updated: restarting…") + "\n")
+                        self.restart_pending = True
             if self.kind == "deps":
                 # A new git or cargo is found without starting again: PATH as Windows now has it, then the probes.
                 deps.refresh_path()
@@ -4317,12 +4564,28 @@ def run_gui() -> int:
             self.draw_button()
             self.refresh_hint()
             self.render_menu_settings()
+            if getattr(self, "restart_pending", False):
+                self.root.after(1500, self.restart_launcher)
             chain = getattr(self, "chain", None)
             if kind == "fetch" and chain is not None:
                 if code != 0:
                     chain["failed"].append(getattr(self, "fetching", ""))
                 self.apply_rules()   # the FSR 3 note follows what is there now
                 self.root.after(0, self.next_fetch)
+
+        def restart_launcher(self):
+            """Starts this launcher again (source mode, after an update changed its files) and closes this window;
+            never under a running game: then once it closes (finished)."""
+            if self.process is not None:
+                return
+            self.restart_pending = False
+            try:
+                subprocess.Popen(launcher_command(), cwd=REPO, close_fds=True)
+            except OSError as exc:
+                self.append(t("Could not restart the launcher: {error}. Close it and start it again.",
+                              error=exc) + "\n")
+                return
+            self.root.destroy()
 
         # ---- what to send when asking for help
         def copy_info(self):
@@ -4381,7 +4644,7 @@ def run_gui() -> int:
 
             def work():
                 try:
-                    status = update_status(REPO, fetch=fetch)
+                    status = update_status(REPO, fetch=fetch, branch=chosen_branch(self.settings))
                 except Exception as exc:   # a broken git must not take the launcher down
                     status = {"kind": "error", "behind": 0, "detail": str(exc)[:300]}
                 self.lines.put(("update", None, status))
@@ -4586,6 +4849,49 @@ def run_gui() -> int:
                 self.menu_notes[key] = tk.Label(self.controls[key].text_frame, text="", bg=PANEL, fg=MUTED,
                                                 font=("Segoe UI", 8), anchor="w", justify="left", padx=0)
 
+        def repo_row(self, card):
+            """Mandy repository (update source): where Update Mandy and the update check go. Empty or the default
+            address leave origin alone; Reset to default brings ProjectLeonida/mandy back."""
+            px = self.px
+            line = tk.Frame(card, bg=PANEL)
+            line.grid(row=card.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))
+            card.next_row += 1
+            tk.Label(line, text=t("Mandy repository (update source)"), bg=PANEL, fg=TEXT, font=("Segoe UI", 10),
+                     padx=0).pack(side="left")
+            var = self.vars["repo_url"] = tk.StringVar(value=self.settings.get("repo_url") or DEFAULT_REPO)
+            branch = self.vars["repo_branch"] = tk.StringVar(value=self.settings.get("repo_branch") or REPO_BRANCH)
+
+            def reset():
+                var.set(DEFAULT_REPO)
+                branch.set(REPO_BRANCH)
+            ttk.Button(line, text=t("Reset to default"), command=reset).pack(side="right")
+            row = tk.Frame(card, bg=PANEL)
+            row.grid(row=card.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(8), px(4)))
+            row.columnconfigure(0, weight=1)
+            card.next_row += 1
+            field = tk.Entry(row, textvariable=var, bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
+                             font=("Consolas", 9), highlightthickness=1, highlightbackground=LINE,
+                             highlightcolor=EDGE)
+            field.grid(row=0, column=0, sticky="ew", ipady=px(6))
+            tk.Label(row, text=t("Branch"), bg=PANEL, fg=MUTED, font=("Segoe UI", 9), padx=0).grid(
+                row=0, column=1, padx=(px(12), px(6)))
+            branch_field = tk.Entry(row, textvariable=branch, width=16, bg=FIELD, fg=TEXT, insertbackground=TEXT,
+                                    relief="flat", font=("Consolas", 9), highlightthickness=1,
+                                    highlightbackground=LINE, highlightcolor=EDGE)
+            branch_field.grid(row=0, column=2, sticky="e", ipady=px(6))
+            Tip([field, branch_field, line], t("Change it only if Mandy moves to a new address: GitHub, GitLab, "
+                                               "Codeberg or any git server, and its branch. Saved with Save."), self.k)
+            check = tk.StringVar()
+            tk.Label(card, textvariable=check, bg=PANEL, fg=DANGER, anchor="w", justify="left", wraplength=px(700),
+                     font=("Segoe UI", 8), padx=0).grid(row=card.next_row, column=0, columnspan=2, sticky="w",
+                                                        padx=px(16), pady=(0, px(8)))
+            card.next_row += 1
+            def recheck(*_):
+                problem = repo_url_problem(var.get()) or branch_problem(branch.get())
+                check.set(shown_problem(problem) if problem else "")
+            var.trace_add("write", recheck)
+            branch.trace_add("write", recheck)
+
         def folder(self, card, key, label, tip):
             var = tk.StringVar(value=self.settings[key])
             self.vars[key] = var
@@ -4639,11 +4945,6 @@ def run_gui() -> int:
                         t("NVIDIA's upscaler (its files come from Tools). Off: the picture is stretched instead."))
             # Without an NVIDIA card (the one chosen in Graphics card, or none on this PC): DLSS and its mode greyed.
             self.nvidia_note = self.rule_note(picture)
-            self.toggle(picture, "fetch_needed", t("Download the files my card needs"),
-                        t("DLSS or FSR 3, before PLAY, once"),
-                        t("Before the game starts, PLAY fetches what the card needs and is missing: NVIDIA's DLSS "
-                          "files on an RTX card, AMD's FSR 3 frame generation files on other cards (Tools has both "
-                          "buttons too). Off: nothing is downloaded by itself."))
             # The DLSS mode (-Dlss): on the Series X profile DLSS makes the picture only with one; Auto passes none.
             self.select(picture, "dlss_mode", s["dlss_mode"], t("DLSS mode"),
                         [("", t("Auto")), ("quality", t("Quality")), ("balanced", t("Balanced")),
@@ -4796,6 +5097,7 @@ def run_gui() -> int:
             self.folder(game, "data_dir", t("Data folder"),
                         t("Shader caches and saves. Empty: the default (%LOCALAPPDATA%\\Leonida\\d3d12)."))
             self.folder(game, "mods_dir", t("Mods folder"), t("Empty: the mods folder of this repository."))
+            self.repo_row(game)
             self.card_end(game)
 
             if not WINDOWS:
@@ -4891,7 +5193,7 @@ def run_gui() -> int:
             note = getattr(self, "fsr_note", None)
             if note is not None:
                 # The same decision as PLAY's (needed_files): FSR 3 chosen makes PLAY fetch AMD's files first.
-                fetch = bool(v["fetch_needed"].get()) if "fetch_needed" in v else True
+                fetch = True   # PLAY always fetches the files the card needs and lacks
                 if fetch and WINDOWS:
                     plan = needed_files(self.card_now(), settings=for_card(self.settings_now(), self.card_now()))
                     fetch = "get_fidelityfx" in plan
@@ -4988,7 +5290,27 @@ def run_gui() -> int:
             self.settings = self.settings_now()
 
         def save(self):
+            old_url = self.settings.get("repo_url", "")
+            old_branch = self.settings.get("repo_branch", "")
             self.collect_settings()
+            name = self.settings.get("repo_branch", "").strip()
+            if branch_problem(name):
+                self.settings["repo_branch"] = old_branch
+                messagebox.showwarning(t("Branch"), shown_problem(branch_problem(name)))
+            else:
+                self.settings["repo_branch"] = stored_branch(old_branch, name)
+            url = self.settings.get("repo_url", "").strip()
+            problem = repo_url_problem(url)
+            if problem:
+                self.settings["repo_url"] = old_url
+                messagebox.showwarning(t("Mandy repository (update source)"), shown_problem(problem))
+            else:
+                self.settings["repo_url"] = "" if is_default_repo(url) else url
+                if origin_change_due(old_url, self.settings["repo_url"]):
+                    target = self.settings["repo_url"] or REPO_URL
+                    done, message = set_origin(REPO, target)
+                    self.append((t("Update source set to {url}.", url=target) if done else
+                                 t("Could not change the update source: {error}", error=shown_problem(message))) + "\n")
             try:
                 save_settings(self.settings)
                 self.saved_var.set(t("Saved to {path}", path="%APPDATA%\\Leonida\\launcher.json" if WINDOWS
@@ -5764,6 +6086,10 @@ def run_gui() -> int:
             inner.grid(row=0, column=0, sticky="nsew")
             ttk.Label(inner, text=t("About"), font=("Segoe UI Semibold", 20)).pack(anchor="w")
             ttk.Label(inner, text=t(ABOUT), wraplength=px(700), justify="left").pack(anchor="w", pady=(px(16), 0))
+            source = origin_url() or source_url(self.settings)
+            ttk.Label(inner, text=t("Update source: {url} (branch {branch})", url=plain_repo(source),
+                                    branch=source_branch(self.settings)), style="Muted.TLabel",
+                      wraplength=px(700), justify="left").pack(anchor="w", pady=(px(8), 0))
             # The credits as secondary text; each "  - " line is a list item whose wrapped lines keep its indent.
             credits = ttk.Frame(inner)
             credits.pack(anchor="w", pady=(px(16), 0))
@@ -5837,8 +6163,14 @@ def run_gui() -> int:
                                                   folder=folder))
                 return
             git = find_git()
-            how = (t("with Git, from {url}", url=REPO_URL) if git else
-                   t("as a zip from GitHub (Git is not installed; Update Mandy installs it later)"))
+            saved = load_settings()
+            url, branch = source_url(saved), source_branch(saved)
+            zip_url = archive_url(url, branch)
+            if not git and not zip_url:
+                messagebox.showwarning("Mandy", shown_problem(ZIP_NEEDS_GIT))
+                return
+            how = (t("with Git, from {url}", url=plain_repo(url)) if git else
+                   t("as a zip from {url} (Git is not installed; Update Mandy installs it later)", url=plain_repo(url)))
             if not messagebox.askokcancel("Mandy", t("Mandy's folder is downloaded {how} into {folder}.\n\nContinue?",
                                                      how=how, folder=folder)):
                 return
@@ -5851,14 +6183,14 @@ def run_gui() -> int:
                     if git:
                         os.makedirs(os.path.dirname(folder), exist_ok=True)
                         kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
-                        cloned = subprocess.run(clone_command(git, folder), capture_output=True, text=True,
+                        cloned = subprocess.run(clone_command(git, folder, url, branch), capture_output=True, text=True,
                                                 stdin=subprocess.DEVNULL, check=False, **kwargs)
                         if cloned.returncode != 0:
                             raise OSError((cloned.stderr or cloned.stdout or "git clone failed").strip()[-300:])
                     else:
                         archive = os.path.join(os.path.dirname(folder), "mandy-source.zip")
                         os.makedirs(folder, exist_ok=True)
-                        http_download(MAIN_ZIP, archive)
+                        http_download(zip_url, archive)
                         try:
                             unpack_source_zip(archive, folder)
                         finally:
@@ -5941,7 +6273,9 @@ def main() -> int:
             except EOFError:
                 return False
             return answer.strip().lower() in ("y", "yes", "o", "oui")
-        return run_update(paths[0] if paths else REPO, install="--install-git" in rest, ask=ask)
+        saved = load_settings()
+        return run_update(paths[0] if paths else REPO, install="--install-git" in rest, ask=ask,
+                          url=source_url(saved), branch=chosen_branch(saved))
     return run_gui()
 
 

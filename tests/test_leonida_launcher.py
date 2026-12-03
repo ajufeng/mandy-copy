@@ -1085,10 +1085,13 @@ class NeededFilesTests(unittest.TestCase):
         self.assertIn("PLAY downloads them first", launcher.fsr3_note("fsr", False, True))
         self.assertIn("Tools", launcher.fsr3_note("fsr", False, False))
 
-    def test_the_setting(self):
-        self.assertTrue(launcher.normalise({})["fetch_needed"])
-        self.assertFalse(launcher.normalise({"fetch_needed": False})["fetch_needed"])
-        self.assertTrue(launcher.normalise({"fetch_needed": "no"})["fetch_needed"])   # not a bool: the default
+    def test_no_switch_play_always_fetches_what_is_missing(self):
+        # The "Download the files my card needs" row is gone: an old saved value is dropped, PLAY fetches needed_files.
+        self.assertNotIn("fetch_needed", launcher.DEFAULTS)
+        self.assertNotIn("fetch_needed", launcher.normalise({"fetch_needed": False}))
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        self.assertNotIn('"fetch_needed"', source)
+        self.assertIn("fetches = needed_files(card, settings=settings)", source)
 
     FETCHER = ROOT / "d3d12" / "scripts" / "get-amd-fidelityfx.ps1"
 
@@ -2797,6 +2800,201 @@ class DarkTitleBarTests(unittest.TestCase):
         calls = re.findall(r"(?m)^ {12}dark_window\((?:win|window)\)$", source)
         self.assertEqual(len(calls), titled)
         self.assertIn("    dark_window(root)", source)
+
+
+class RepoSourceTests(unittest.TestCase):
+    """The Mandy repository setting (update source): any git host, the default left alone."""
+
+    def test_addresses_of_every_host(self):
+        ok = ("https://github.com/ProjectLeonida/mandy", "https://github.com/a/b.git", "https://gitlab.com/a/b",
+              "https://codeberg.org/a/b", "https://git.example.org/team/mandy.git", "ssh://git@host.org/a/b.git",
+              "git://host.org/a/b", "git@gitlab.com:a/b.git", "")
+        for url in ok:
+            self.assertEqual(launcher.repo_url_problem(url), "", url)
+        self.assertIn("user name or password", launcher.repo_url_problem("https://me:pw@github.com/a/b"))
+        self.assertIn("user name or password", launcher.repo_url_problem("https://token@github.com/a/b"))
+        self.assertIn("spaces", launcher.repo_url_problem("https://github.com/a b/c"))
+        self.assertIn("full address", launcher.repo_url_problem("https://github.com/a"))
+        self.assertIn("https, ssh or git", launcher.repo_url_problem("ftp://host/a/b"))
+        self.assertIn("https, ssh or git", launcher.repo_url_problem("C:/folder"))
+
+    def test_the_archive_on_each_host(self):
+        self.assertEqual(launcher.archive_url("https://github.com/ProjectLeonida/mandy.git"),
+                         "https://github.com/ProjectLeonida/mandy/archive/refs/heads/main.zip")
+        self.assertEqual(launcher.archive_url(launcher.DEFAULT_REPO), launcher.MAIN_ZIP)
+        self.assertEqual(launcher.archive_url("https://gitlab.com/team/mandy"),
+                         "https://gitlab.com/team/mandy/-/archive/main/mandy-main.zip")
+        self.assertEqual(launcher.archive_url("https://gitlab.example.org/team/mandy.git"),
+                         "https://gitlab.example.org/team/mandy/-/archive/main/mandy-main.zip")
+        self.assertEqual(launcher.archive_url("https://codeberg.org/team/mandy"),
+                         "https://codeberg.org/team/mandy/archive/main.zip")
+        self.assertEqual(launcher.archive_url("https://gitea.example.org/team/mandy"),
+                         "https://gitea.example.org/team/mandy/archive/main.zip")
+        # An unknown host or an ssh address: no zip, the player is told to install Git.
+        self.assertEqual(launcher.archive_url("https://git.example.org/team/mandy"), "")
+        self.assertEqual(launcher.archive_url("git@gitlab.com:team/mandy.git"), "")
+        self.assertIn("install Git", launcher.ZIP_NEEDS_GIT)
+
+    def test_the_default_never_moves_origin(self):
+        for old, new in (("", ""), ("", launcher.DEFAULT_REPO), (launcher.DEFAULT_REPO + ".git", ""),
+                         ("", "https://GitHub.com/ProjectLeonida/mandy/")):
+            self.assertFalse(launcher.origin_change_due(old, new), (old, new))
+        self.assertTrue(launcher.origin_change_due("", "https://codeberg.org/team/mandy"))
+        self.assertTrue(launcher.origin_change_due("https://codeberg.org/team/mandy", ""))   # back to the default
+        self.assertFalse(launcher.origin_change_due("https://codeberg.org/team/mandy",
+                                                    "https://codeberg.org/team/mandy.git"))
+        self.assertEqual(launcher.source_url({}), launcher.REPO_URL)
+        self.assertEqual(launcher.source_url({"repo_url": launcher.DEFAULT_REPO}), launcher.REPO_URL)
+        self.assertEqual(launcher.source_url({"repo_url": "https://me:pw@x.org/a/b"}), launcher.REPO_URL)
+        self.assertEqual(launcher.source_url({"repo_url": "https://codeberg.org/a/b"}), "https://codeberg.org/a/b")
+        self.assertEqual(launcher.normalise({})["repo_url"], "")
+
+    def test_set_origin_touches_origin_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            git = FakeGit({"remote": (0, lambda a: "https://github.com/ProjectLeonida/mandy.git\n"
+                                       if a[1] == "get-url" else "")})
+            self.assertEqual(launcher.set_origin(tmp, "https://codeberg.org/team/mandy", git), (True, ""))
+            self.assertEqual(git.calls[-1], ("remote", "set-url", "origin", "https://codeberg.org/team/mandy"))
+            git.calls.clear()
+            # The same repository spelled another way: nothing is run but the read.
+            self.assertEqual(launcher.set_origin(tmp, launcher.DEFAULT_REPO, git), (True, ""))
+            self.assertEqual(git.calls, [("remote", "get-url", "origin")])
+            for call in git.calls:
+                self.assertNotIn("push", call)
+        with tempfile.TemporaryDirectory() as tmp:   # a zip copy: nothing to point
+            done, why = launcher.set_origin(tmp, "https://codeberg.org/team/mandy", FakeGit({}))
+            self.assertFalse(done)
+            self.assertIn("not a git clone", why)
+
+    def test_the_update_check_is_git_for_any_host(self):
+        # update_status fetches origin with git (no host's web API), so a moved origin is followed as is; the default
+        # repository is checked exactly as before.
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            git = FakeGit({"rev-list": (0, "0")})
+            with patch.object(launcher.urllib.request, "urlopen", side_effect=AssertionError("no web call")):
+                status = launcher.update_status(tmp, git)
+        self.assertEqual(status["kind"], "current")
+        self.assertIn(("fetch", "--quiet"), git.calls)
+
+    def test_the_settings_page_has_the_field_and_reset(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        self.assertIn('t("Mandy repository (update source)")', source)
+        self.assertIn('var.set(DEFAULT_REPO)', source)
+        self.assertIn('branch.set(REPO_BRANCH)', source)   # Reset: the repository and the branch
+        self.assertIn('t("Update source: {url} (branch {branch})"', source)
+
+
+class LauncherRestartTests(unittest.TestCase):
+    """An update that changes the launcher's own files starts it again (from source), never under the game."""
+
+    def test_which_files_are_the_launchers(self):
+        self.assertTrue(launcher.launcher_files_changed(["tools/leonida_launcher.py"]))
+        self.assertTrue(launcher.launcher_files_changed(["d3d12/x.rs", "tools/launcher_i18n/fr.json"]))
+        self.assertTrue(launcher.launcher_files_changed(["Launcher.bat"]))
+        self.assertFalse(launcher.launcher_files_changed(["d3d12/crates/a.rs", "docs/launcher.md"]))
+        self.assertFalse(launcher.launcher_files_changed([]))
+
+    def test_when_it_restarts(self):
+        self.assertTrue(launcher.restart_due(True, 0, game_running=False, frozen=False))
+        self.assertFalse(launcher.restart_due(False, 0, game_running=False, frozen=False))   # no launcher file
+        self.assertFalse(launcher.restart_due(True, 1, game_running=False, frozen=False))    # the update failed
+        self.assertFalse(launcher.restart_due(True, 0, game_running=True, frozen=False))     # the game runs: wait
+        self.assertFalse(launcher.restart_due(True, 0, game_running=False, frozen=True))     # installed app
+
+    def test_the_update_marks_a_launcher_change(self):
+        def diff(args):
+            return "tools/leonida_launcher.py\n" if args[:2] == ("diff", "--name-only") else ""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            for names, marked in (("tools/leonida_launcher.py\n", True), ("d3d12/a.rs\n", False)):
+                git = FakeGit({"rev-list": (0, "1"), "pull": (0, ""), "rev-parse": (0, "abc"),
+                               "diff": (0, lambda a, n=names: n if a[:2] == ("diff", "--name-only") else "")})
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    launcher.run_update(tmp, git, build=lambda *a: 0, windows=False)
+                self.assertEqual(launcher.LAUNCHER_UPDATED in out.getvalue(), marked, names)
+
+    def test_the_window_restarts_only_after_the_game(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        body = source[source.index("def restart_launcher(self):"):]
+        body = body[:body.index("def copy_info")]
+        self.assertIn("if self.process is not None:", body)   # never under a running game
+        self.assertIn("launcher_command()", body)
+        self.assertIn('t("Launcher updated: restarting…")', source)
+
+
+class RepoBranchTests(unittest.TestCase):
+    """The branch next to the repository: empty = main and the copy's branch left alone."""
+
+    def test_branch_names(self):
+        for name in ("", "main", "dev", "feature/new-ui", "release-1.2"):
+            self.assertEqual(launcher.branch_problem(name), "", name)
+        for name in ("a b", "a..b", "-x", "x/", "x.lock", "a~1", "a^", "a:b", "a?", "a*", "a[", "a\\b", "a@{1}"):
+            self.assertIn("not a valid git branch name", launcher.branch_problem(name), name)
+
+    def test_the_default_changes_nothing(self):
+        self.assertIsNone(launcher.chosen_branch({}))
+        self.assertIsNone(launcher.chosen_branch({"repo_branch": ""}))
+        self.assertIsNone(launcher.chosen_branch({"repo_branch": "a b"}))
+        self.assertEqual(launcher.source_branch({}), "main")
+        self.assertEqual(launcher.stored_branch("", "main"), "")
+        self.assertEqual(launcher.stored_branch("", ""), "")
+        self.assertEqual(launcher.stored_branch("", "dev"), "dev")
+        self.assertEqual(launcher.stored_branch("dev", "main"), "main")   # back to main: the next update moves there
+        self.assertEqual(launcher.normalise({})["repo_branch"], "")
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            git = FakeGit({"rev-list": (0, "0")})
+            launcher.update_status(tmp, git)
+        self.assertFalse(any(call[0] in ("ls-remote", "checkout") for call in git.calls))
+
+    def test_the_check_asks_origin_for_the_chosen_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            git = FakeGit({"rev-parse": (0, "main\n"), "ls-remote": (0, "abc\trefs/heads/dev\n")})
+            status = launcher.update_status(tmp, git, branch="dev")
+            self.assertEqual(status["kind"], "switch")
+            self.assertIn(("ls-remote", "--heads", "origin", "dev"), git.calls)
+            self.assertIn("dev", launcher.update_note(status))
+            missing = launcher.update_status(tmp, FakeGit({"rev-parse": (0, "main\n"), "ls-remote": (0, "")}),
+                                             branch="dev")
+            self.assertEqual(missing["kind"], "error")
+            self.assertIn("no branch dev", missing["detail"])
+
+    def run_switch(self, answers):
+        git = FakeGit(answers)
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
+            os.mkdir(os.path.join(tmp, ".git"))
+            code = launcher.switch_branch(tmp, "dev", git, build=lambda *a: 0, windows=False)
+        return code, git.calls, out.getvalue()
+
+    def test_a_new_branch_is_checked_out_tracking_origin(self):
+        code, calls, _ = self.run_switch({"status": (0, ""), "rev-parse": (1, ""), "diff": (0, "")})
+        self.assertEqual(code, 0)
+        self.assertIn(("fetch", "origin", "dev"), calls)
+        self.assertIn(("checkout", "-b", "dev", "--track", "origin/dev"), calls)
+
+    def test_an_existing_branch_is_fast_forwarded(self):
+        code, calls, _ = self.run_switch({"status": (0, ""), "rev-parse": (0, "abc"), "diff": (0, "")})
+        self.assertEqual(code, 0)
+        self.assertIn(("checkout", "dev"), calls)
+        self.assertIn(("pull", "--ff-only", "origin", "dev"), calls)
+
+    def test_local_changes_stop_the_switch(self):
+        code, calls, out = self.run_switch({"status": (0, " M tools/x.py\n")})
+        self.assertEqual(code, 1)
+        self.assertIn("local changes", out)
+        self.assertFalse(any(call[0] in ("checkout", "pull", "fetch") for call in calls))
+
+    def test_the_archive_follows_the_branch(self):
+        self.assertEqual(launcher.archive_url(launcher.DEFAULT_REPO, "dev"),
+                         "https://github.com/ProjectLeonida/mandy/archive/refs/heads/dev.zip")
+        self.assertEqual(launcher.archive_url("https://gitlab.com/t/mandy", "dev"),
+                         "https://gitlab.com/t/mandy/-/archive/dev/mandy-dev.zip")
+        self.assertEqual(launcher.clone_command("git", "F", "U", "dev"), ["git", "clone", "--branch", "dev", "U", "F"])
 
 
 if __name__ == "__main__":
