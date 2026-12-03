@@ -31,6 +31,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
+import zipfile
 
 EXPECTED_EXE = "game_scarlett_master.exe"
 # Shown beside "Precompile every pipeline" and when it is ticked: players kept compiling in the game after the full
@@ -41,6 +44,19 @@ NVIDIA_CACHE_NOTE = ("Set NVIDIA's shader cache to Unlimited first: NVIDIA Contr
                      "compiles them again while it runs.")
 WINDOWS = os.name == "nt"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The installed Mandy app (Mandy-Setup-<tag>.exe): this file frozen by PyInstaller (--onedir). Its own files (the
+# translations, the helper modules) are then in the bundle, and the repository is the folder the player chose or the
+# launcher downloaded at its first start (REPO below, from the settings), not the folder above this file.
+FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def bundle_dir(frozen: bool = FROZEN, meipass: str | None = None, executable: str | None = None) -> str:
+    """Where the launcher's own files are: tools/ from the repository, or the PyInstaller bundle when frozen (its
+    _MEIPASS folder, else the exe's folder)."""
+    if not frozen:
+        return os.path.dirname(os.path.abspath(__file__))
+    meipass = meipass if meipass is not None else getattr(sys, "_MEIPASS", None)
+    return meipass or os.path.dirname(os.path.abspath(executable or sys.executable))
 
 # Switches of scripts/play-d3d12.ps1 that the Settings page offers, with the value they have by default.
 RESOLUTIONS = ("", "2160", "1440", "1080", "720", "540", "480")
@@ -84,14 +100,21 @@ DEFAULTS: dict = {
     "advanced": "",          # LEONIDA_* variables for -More, "NAME=value" separated by ; or new lines
     "kbm_binds": "",         # the Controls page's binds: LEONIDA_KBM_BINDS, "scope:key=action;..." (kbm.rs syntax)
     "fetch_needed": True,    # PLAY fetches the upscaler and frame generation files the card needs first (needed_files)
+    "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
+    "prebuilt": "",          # the release's prebuilt leonida.exe: "" = ask once, "yes" or "no" (remembered answer)
+    "dlss_tools": "",        # NVIDIA without Rust or the C++ build tools: "" = offer their install, "no" = not again
 }
+# The remembered answers to "Download Mandy's prebuilt runtime?".
+PREBUILT_CHOICES = ("", "yes", "no")
+DLSS_TOOLS_CHOICES = ("", "no")
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
 FG_LIMITS = ("", "30", "40", "60", "0")
 # The languages the window is translated into (tools/launcher_i18n/<code>.json); "" follows the system.
 LANGUAGES = ("", "en", "fr", "es", "pt", "de")
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
-                 "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS}
+                 "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS,
+                 "prebuilt": PREBUILT_CHOICES, "dlss_tools": DLSS_TOOLS_CHOICES}
 PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER}
 
 
@@ -145,6 +168,36 @@ def save_settings(settings: dict, path: str | None = None) -> None:
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(normalise(settings), f, indent=2, ensure_ascii=False)
         f.write("\n")
+
+
+# ---------------------------------------------------------------- the installed app's repository
+
+# What makes a folder a Mandy repository for the launcher: the start scripts it runs.
+REPO_MARKERS = (("scripts", "play-d3d12.ps1"), ("d3d12", "scripts", "play-nvidia.ps1"))
+
+
+def is_mandy_repo(folder: str) -> bool:
+    """Whether `folder` holds Mandy's start scripts (REPO_MARKERS), so the launcher can run them from it."""
+    return bool(folder) and all(os.path.isfile(os.path.join(folder, *parts)) for parts in REPO_MARKERS)
+
+
+def default_repo_dir(env=None) -> str:
+    """Where the installed app downloads the repository when the player has none: <local app data>/Mandy/repo."""
+    env = os.environ if env is None else env
+    base = env.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(base, "Mandy", "repo")
+
+
+def frozen_repo(path: str | None = None) -> str:
+    """The repository the installed app was given at its first start ("" before that)."""
+    folder = load_settings(path)["repo_dir"].strip()
+    return os.path.abspath(folder) if folder else ""
+
+
+if FROZEN:
+    # Every function below takes REPO as its default: it is the chosen repository from here on. Before the first
+    # start's choice it is the download folder, and run_gui asks first (first_run).
+    REPO = frozen_repo() or default_repo_dir()
 
 
 def game_exe_present(folder: str) -> bool:
@@ -743,6 +796,9 @@ def state_for_line(state: str, line: str) -> str:
 
 REPO_URL = "https://github.com/ProjectLeonida/mandy.git"   # what a zip copy becomes a clone of (README's)
 REPO_BRANCH = "main"
+# The installed app's mod manager needs a Python (python_command): the one winget installs when there is none.
+PYTHON_WINGET = ["install", "--id", "Python.Python.3.12", "-e", "--source", "winget", "--accept-package-agreements",
+                 "--accept-source-agreements"]
 GIT_WINGET = ["install", "--id", "Git.Git", "-e", "--source", "winget", "--silent", "--accept-package-agreements",
               "--accept-source-agreements"]
 
@@ -873,11 +929,35 @@ def update_note(status: dict) -> str:
     return ""
 
 
-def update_command(repo: str = REPO, install_git: bool = False) -> list[str]:
+def update_command(repo: str = REPO, install_git: bool = False, prebuilt: bool = False) -> list[str]:
     """The Update button's command: this file's own --update (git pull --ff-only, then a rebuild if d3d12/ moved),
     so its output streams into the launcher like the other tools. `install_git`: the window asked already."""
-    command = [sys.executable, "-I", os.path.abspath(__file__), "--update", repo]
-    return command + ["--install-git"] if install_git else command
+    command = launcher_command("--update", repo)
+    if install_git:
+        command.append("--install-git")
+    if prebuilt:
+        command.append("--prebuilt")
+    return command
+
+
+def launcher_command(*args: str, frozen: bool = FROZEN, executable: str | None = None) -> list[str]:
+    """This launcher run again with `args`: the installed app's exe itself, or Python with this file."""
+    executable = executable or sys.executable
+    if frozen:
+        return [executable, *args]
+    return [executable, "-I", os.path.abspath(__file__), *args]
+
+
+def python_command(frozen: bool = FROZEN, which=shutil.which) -> list[str] | None:
+    """A Python to run one of the repository's tools (the mod manager) with: this launcher's own from source; in the
+    installed app the PC's Python (python, else the py launcher), or None when there is none."""
+    if not frozen:
+        return [sys.executable, "-I"]
+    found = which("python")
+    if found:
+        return [found, "-I"]
+    found = which("py")
+    return [found, "-3", "-I"] if found else None
 
 
 def install_git(windows: bool = WINDOWS, run=None, find=find_git, winget=find_winget) -> str | None:
@@ -1030,13 +1110,23 @@ def zip_to_clone(repo: str, git=_git, backup: str | None = None, url: str = REPO
     return 0, any(p.startswith("d3d12/") for p in replaced)
 
 
-def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WINDOWS) -> int:
-    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so)."""
+def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WINDOWS, prebuilt=None,
+                       cargo=None) -> int:
+    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so). `prebuilt`
+    (the player said yes to the release's prebuilt runtime) is tried first and spares the build when it worked;
+    without cargo nothing is built here: the next PLAY fetches the prebuilt runtime or says how to build it."""
     if not changed:
         print("Updated. The runtime did not change: no rebuild needed.", flush=True)
         return 0
     if not windows:
         print("Updated. d3d12/ changed: rebuild the runtime (docs/linux.md).", flush=True)
+        return 0
+    if prebuilt is not None and prebuilt():
+        print("Updated. The release's prebuilt runtime of this version is in place: no rebuild needed.", flush=True)
+        return 0
+    if (cargo or (lambda: shutil.which("cargo")))() is None:
+        print("Updated. d3d12/ changed, and there is no cargo here to rebuild the runtime: the next PLAY fetches "
+              "the release's prebuilt runtime when there is one for this version.", flush=True)
         return 0
     print("Updated. d3d12/ changed: rebuilding the runtime (a few minutes) ...", flush=True)
     if build is None:
@@ -1045,7 +1135,7 @@ def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WIN
 
 
 def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install: bool = False, ask=None,
-               find=find_git, get_git=None, backup: str | None = None) -> int:
+               find=find_git, get_git=None, backup: str | None = None, prebuilt=None, cargo=None) -> int:
     """`--update`: fast-forward the clone to its upstream, then rebuild the runtime when d3d12/ changed. Prints what
     it does; returns the exit code. `build` runs the build (the tests replace it).
 
@@ -1063,7 +1153,7 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
         code, changed = zip_to_clone(repo, git, backup)
         if code:
             return code
-        return rebuild_if_changed(changed, repo, build, windows)
+        return rebuild_if_changed(changed, repo, build, windows, prebuilt, cargo)
     if status["kind"] not in ("behind", "current"):
         print(update_note(status) or f"Cannot update ({status['kind']}).", flush=True)
         return 1
@@ -1080,7 +1170,382 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
         return pulled.returncode
     after = git(repo, "rev-parse", "HEAD").stdout.strip()
     changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
-    return rebuild_if_changed(changed, repo, build, windows)
+    return rebuild_if_changed(changed, repo, build, windows, prebuilt, cargo)
+
+
+# ---------------------------------------------------------------- the release's prebuilt runtime
+
+# A release (a v* tag, built by the release workflow) carries leonida.exe, its SHA-256 and build-info.json, the
+# commit it was built from. The launcher takes it only for the commit the repository is at: the start scripts and
+# the runtime change together. It is built without DLSS: a build that links NVIDIA's loader library is for the
+# player's own use, not for passing on (scripts/build-nvidia.ps1), so it says so in built-with.txt, and a PC with
+# NVIDIA's SDK and cargo builds the DLSS one as before (play-nvidia.ps1, $stale).
+RELEASES_API = "https://api.github.com/repos/ProjectLeonida/mandy/releases?per_page=20"
+SOURCE_ZIP = "https://github.com/ProjectLeonida/mandy/archive/refs/tags/{tag}.zip"
+PREBUILT_ASSET = "leonida.exe"
+PREBUILT_SHA_ASSET = "leonida.exe.sha256"
+BUILD_INFO_ASSET = "build-info.json"
+PREBUILT_FEATURES = "diagnostics,mimalloc"   # build-nvidia.ps1's features without dlss
+PREBUILT_STAMP = "prebuilt.json"             # beside the exe: the commit, tag and hash it came from
+COMMIT_STAMP = ".mandy-commit"               # a repository unpacked from a release's source zip: its commit
+RELEASES_LOOKED = 10                         # the newest releases whose build-info.json is read
+SHA256_LINE = re.compile(r"^\s*([0-9a-fA-F]{64})(?:\s+\*?(\S+))?\s*$")
+COMMIT = re.compile(r"^[0-9a-f]{40}$")
+
+
+class PrebuiltError(Exception):
+    """The prebuilt runtime could not be used; the message says why."""
+
+
+def http_get(url: str, timeout: float = 30) -> bytes:
+    """A GitHub page or file (the API's JSON, a release's small asset). No token: published releases only."""
+    accept = "application/vnd.github+json" if "api.github.com" in url else "application/octet-stream"
+    request = urllib.request.Request(url, headers={"User-Agent": "Mandy-Launcher", "Accept": accept})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def http_download(url: str, target: str, timeout: float = 60) -> str:
+    """Downloads `url` into `target` and returns its SHA-256 (lowercase hex)."""
+    import hashlib
+    digest = hashlib.sha256()
+    request = urllib.request.Request(url, headers={"User-Agent": "Mandy-Launcher", "Accept": "application/octet-stream"})
+    with urllib.request.urlopen(request, timeout=timeout) as response, open(target, "wb") as out:
+        while True:
+            block = response.read(1 << 20)
+            if not block:
+                break
+            digest.update(block)
+            out.write(block)
+    return digest.hexdigest()
+
+
+def repo_head(repo: str = REPO, git=_git) -> str | None:
+    """The full commit the repository is at: git's HEAD, or the stamp a release's source zip left (COMMIT_STAMP)."""
+    if os.path.exists(os.path.join(repo, ".git")):
+        try:
+            done = git(repo, "rev-parse", "HEAD")
+        except (OSError, subprocess.SubprocessError):
+            return None
+        head = done.stdout.strip().lower() if done.returncode == 0 else ""
+        return head if COMMIT.match(head) else None
+    try:
+        with open(os.path.join(repo, COMMIT_STAMP), encoding="utf-8") as f:
+            head = f.read().strip().lower()
+    except OSError:
+        return None
+    return head if COMMIT.match(head) else None
+
+
+def prebuilt_paths(repo: str = REPO) -> tuple[str, str, str]:
+    """Where play-nvidia.ps1 looks for the runtime (target\\diag, its default -Build) and its two notes."""
+    folder = os.path.join(repo, "d3d12", "target", "diag")
+    return (os.path.join(folder, "leonida.exe"), os.path.join(folder, "built-with.txt"),
+            os.path.join(folder, PREBUILT_STAMP))
+
+
+def read_prebuilt_stamp(repo: str = REPO) -> dict | None:
+    try:
+        with open(prebuilt_paths(repo)[2], encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def prebuilt_needed(repo: str, head: str | None) -> bool:
+    """Whether PLAY should fetch the prebuilt runtime: there is no runtime yet, or the one there is a prebuilt one of
+    another commit. A runtime built here (no stamp) is never replaced: its builder rebuilds it."""
+    if not head or local_dlss_build(repo):
+        return False
+    exe = prebuilt_paths(repo)[0]
+    if not os.path.isfile(exe):
+        return True
+    stamp = read_prebuilt_stamp(repo)
+    return stamp is not None and stamp.get("commit") != head
+
+
+def local_dlss_build(repo: str = REPO) -> bool:
+    """A runtime built here with DLSS (build-nvidia.ps1 wrote "dlss" in built-with.txt): it is used, never replaced
+    by a prebuilt one. Its stale prebuilt stamp (the script rebuilt over a prebuilt runtime) is dropped."""
+    exe, built_with, stamp = prebuilt_paths(repo)
+    try:
+        with open(built_with, encoding="ascii", errors="replace") as f:
+            dlss = "dlss" in f.read()
+    except OSError:
+        return False
+    if dlss and os.path.isfile(exe):
+        if os.path.exists(stamp):
+            try:
+                os.remove(stamp)
+            except OSError:
+                pass
+        return True
+    return False
+
+
+# ---------------------------------------------------------------- DLSS on NVIDIA cards: the build tools
+
+# NVIDIA's DLSS library may not be passed on, so the release's runtime has no DLSS: on an NVIDIA card the runtime is
+# built here with it (play-nvidia.ps1, build-nvidia.ps1), which needs Rust and Visual Studio's C++ build tools. The
+# same winget packages as Mandy-Setup's installer.
+BUILD_TOOLS_WINGET = (
+    ["install", "--id", "Rustlang.Rustup", "-e", "--source", "winget", "--accept-package-agreements",
+     "--accept-source-agreements"],
+    ["install", "--id", "Microsoft.VisualStudio.2022.BuildTools", "-e", "--source", "winget",
+     "--accept-package-agreements", "--accept-source-agreements", "--override",
+     "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"],
+)
+MSVC_COMPONENT = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+
+
+def cargo_path(which=shutil.which, isfile=os.path.isfile, env=None) -> str | None:
+    """cargo's program: on PATH, else rustup's own folder (%USERPROFILE%\\.cargo\\bin), where it is right after an
+    install that the PATH of a running program does not show yet."""
+    found = which("cargo")
+    if found:
+        return found
+    env = os.environ if env is None else env
+    home = env.get("USERPROFILE") or os.path.expanduser("~")
+    path = os.path.join(home, ".cargo", "bin", "cargo.exe" if WINDOWS else "cargo")
+    return path if isfile(path) else None
+
+
+def add_cargo_to_path(env=None, find=cargo_path) -> None:
+    """rustup's folder on this launcher's PATH, which the start scripts inherit, when cargo is only there."""
+    env = os.environ if env is None else env
+    found = find(env=env)
+    if not found:
+        return
+    folder = os.path.dirname(found)
+    parts = env.get("PATH", "").split(os.pathsep)
+    if folder not in parts:
+        env["PATH"] = os.pathsep.join([folder] + [p for p in parts if p])
+
+
+def msvc_present(run=None, isfile=os.path.isfile, env=None) -> bool:
+    """Visual Studio's C++ build tools, as vswhere (Visual Studio's installer) finds them."""
+    env = os.environ if env is None else env
+    base = env.get("ProgramFiles(x86)") or env.get("ProgramFiles") or ""
+    vswhere = os.path.join(base, "Microsoft Visual Studio", "Installer", "vswhere.exe")
+    if not base or not isfile(vswhere):
+        return False
+    command = [vswhere, "-products", "*", "-requires", MSVC_COMPONENT, "-property", "installationPath"]
+    try:
+        done = (run or (lambda c: subprocess.run(c, capture_output=True, text=True, timeout=30, check=False,
+                                                 stdin=subprocess.DEVNULL)))(command)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and bool(done.stdout.strip())
+
+
+def build_tools_present(cargo=cargo_path, msvc=msvc_present) -> bool:
+    """Whether this PC can build the runtime with DLSS: cargo and the C++ build tools."""
+    return bool(cargo()) and msvc()
+
+
+def card_maker(card: dict) -> str:
+    """The maker of the card the game runs on (card_facts), "nvidia" when none was read (card_facts assumes it)."""
+    return card.get("vendor") or ("nvidia" if card.get("nvidia") else "")
+
+
+def runtime_plan(vendor: str, tools: bool, local_dlss: bool) -> str:
+    """Where PLAY's runtime comes from. "local": built here (play-nvidia.ps1 builds it with DLSS once NVIDIA's files
+    are fetched) or the DLSS build already here; "offer_tools": an NVIDIA card without Rust or the C++ build tools,
+    whose install is offered and which plays on the prebuilt runtime, without DLSS, meanwhile; "prebuilt": any other
+    card, which has no DLSS to build: the release's runtime, no Rust needed."""
+    if local_dlss:
+        return "local"
+    if vendor == "nvidia":
+        return "local" if tools else "offer_tools"
+    return "prebuilt"
+
+
+def build_tools_command(winget: str) -> list[str]:
+    """The one-click install of the build tools DLSS needs (BUILD_TOOLS_WINGET), one after the other."""
+    steps = [f"& {ps_quote(winget)} " + " ".join(ps_quote(a) for a in args) for args in BUILD_TOOLS_WINGET]
+    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(steps)]
+
+
+def parse_sha256(text: str, name: str = PREBUILT_ASSET) -> str | None:
+    """The hash of a .sha256 file ("<hex>  leonida.exe"), lowercase; None when it is not one, or names another file."""
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        found = SHA256_LINE.match(line)
+        if not found or (found.group(2) and found.group(2) != name):
+            return None
+        return found.group(1).lower()
+    return None
+
+
+def find_release(commit: str, get=http_get, api: str = RELEASES_API, looked: int = RELEASES_LOOKED) -> dict | None:
+    """The published release built from `commit` (its build-info.json says so), as {tag, exe_url, sha_url, size,
+    features}; None when no recent release is. Network and format errors are raised (the caller falls back)."""
+    releases = json.loads(get(api).decode("utf-8"))
+    if not isinstance(releases, list):
+        raise ValueError("the releases list did not read")
+    for release in releases[:looked]:
+        if not isinstance(release, dict) or release.get("draft"):
+            continue
+        assets = {a.get("name"): a for a in release.get("assets") or [] if isinstance(a, dict)}
+        if not all(n in assets for n in (PREBUILT_ASSET, PREBUILT_SHA_ASSET, BUILD_INFO_ASSET)):
+            continue
+        try:
+            info = json.loads(get(assets[BUILD_INFO_ASSET]["browser_download_url"]).decode("utf-8"))
+        except (ValueError, KeyError):
+            continue
+        if not isinstance(info, dict) or str(info.get("commit", "")).lower() != commit:
+            continue
+        return {"tag": str(release.get("tag_name") or info.get("tag") or ""),
+                "exe_url": assets[PREBUILT_ASSET]["browser_download_url"],
+                "sha_url": assets[PREBUILT_SHA_ASSET]["browser_download_url"],
+                "size": int(assets[PREBUILT_ASSET].get("size") or 0),
+                "features": str(info.get("features") or PREBUILT_FEATURES)}
+    return None
+
+
+def install_prebuilt(repo: str, release: dict, head: str, get=http_get, download=http_download) -> str:
+    """Downloads the release's leonida.exe where play-nvidia.ps1 takes it, after its hash checked out, with
+    built-with.txt (what it was built with: the script's DLSS rebuild reads it) and the stamp. Raises PrebuiltError;
+    a mismatched or half download is removed and the runtime there is left as it was."""
+    expected = parse_sha256(get(release["sha_url"]).decode("ascii", errors="replace"))
+    if expected is None:
+        raise PrebuiltError("its .sha256 file did not read")
+    exe, built_with, stamp = prebuilt_paths(repo)
+    os.makedirs(os.path.dirname(exe), exist_ok=True)
+    partial = exe + ".download"
+    try:
+        got = download(release["exe_url"], partial)
+        if got.lower() != expected:
+            raise PrebuiltError("its hash does not match the release's")
+        os.replace(partial, exe)
+    finally:
+        if os.path.exists(partial):
+            os.remove(partial)
+    with open(built_with, "w", encoding="ascii", newline="\n") as f:
+        f.write(release.get("features") or PREBUILT_FEATURES)
+        f.write("\n")
+    with open(stamp, "w", encoding="utf-8", newline="\n") as f:
+        json.dump({"commit": head, "tag": release.get("tag", ""), "sha256": expected}, f, indent=2)
+        f.write("\n")
+    return expected
+
+
+def use_prebuilt(repo: str = REPO, git=_git, get=http_get, download=http_download, ask=None, log=print,
+                 head: str | None = None) -> bool:
+    """The whole check: the repository's commit, its release, the question (`ask(release)`; None = yes), the
+    download. True when the runtime there is the release's for this commit (fetched now or already); False with one
+    line said when it is not, and the start then builds the runtime here as before."""
+    head = head or repo_head(repo, git)
+    if not head:
+        log("No prebuilt runtime: the repository's commit could not be read. The runtime is built here.")
+        return False
+    if not prebuilt_needed(repo, head):
+        stamp = read_prebuilt_stamp(repo)
+        return stamp is not None and stamp.get("commit") == head
+    try:
+        release = find_release(head, get)
+        if release is None:
+            log(f"No release was built from this version ({head[:9]}): the runtime is built here.")
+            return False
+        if ask is not None and not ask(release):
+            return False
+        log(f"Downloading Mandy's prebuilt runtime ({release['tag']}) ...")
+        install_prebuilt(repo, release, head, get, download)
+    except (OSError, ValueError, KeyError, urllib.error.URLError, PrebuiltError) as exc:
+        log(f"The prebuilt runtime could not be used ({exc}): the runtime is built here.")
+        return False
+    log(f"Mandy's prebuilt runtime of {release['tag']} is in place.")
+    return True
+
+
+# ---------------------------------------------------------------- the installed app's first start
+
+def clone_command(git: str, folder: str, url: str = REPO_URL, branch: str = REPO_BRANCH) -> list[str]:
+    """The first start's download with git: a clone of the repository's branch into `folder`."""
+    return [git, "clone", "--branch", branch, url, folder]
+
+
+def latest_release(get=http_get, api: str = RELEASES_API) -> dict | None:
+    """The newest published release with a build-info.json, as {tag, commit}: what a PC without Git downloads."""
+    releases = json.loads(get(api).decode("utf-8"))
+    for release in releases if isinstance(releases, list) else []:
+        if not isinstance(release, dict) or release.get("draft"):
+            continue
+        assets = {a.get("name"): a for a in release.get("assets") or [] if isinstance(a, dict)}
+        if BUILD_INFO_ASSET not in assets:
+            continue
+        info = json.loads(get(assets[BUILD_INFO_ASSET]["browser_download_url"]).decode("utf-8"))
+        commit = str(info.get("commit", "")).lower() if isinstance(info, dict) else ""
+        if COMMIT.match(commit):
+            return {"tag": str(release.get("tag_name") or ""), "commit": commit}
+    return None
+
+
+def unpack_source_zip(archive: str, folder: str, commit: str) -> int:
+    """A release's source zip (GitHub's: one top folder) unpacked into `folder`, with COMMIT_STAMP for the prebuilt
+    check and the updater; returns the files written. Raises ValueError for an entry that would land outside."""
+    written = 0
+    target_root = os.path.abspath(folder)
+    with zipfile.ZipFile(archive) as z:
+        for entry in z.infolist():
+            parts = entry.filename.replace("\\", "/").split("/")[1:]   # GitHub's <repo>-<tag>/ folder dropped
+            if not parts or not parts[-1] and len(parts) == 1:
+                continue
+            target = os.path.abspath(os.path.join(target_root, *[p for p in parts if p]))
+            if os.path.commonpath([target_root, target]) != target_root or ".." in parts:
+                raise ValueError(f"an entry would land outside the folder: {entry.filename}")
+            if entry.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(entry) as source, open(target, "wb") as out:
+                shutil.copyfileobj(source, out)
+            written += 1
+    with open(os.path.join(folder, COMMIT_STAMP), "w", encoding="ascii", newline="\n") as f:
+        f.write(commit + "\n")
+    return written
+
+
+def remember_repo(folder: str, path: str | None = None) -> dict:
+    """Saves the installed app's repository in the settings and returns them."""
+    settings = load_settings(path)
+    settings["repo_dir"] = os.path.abspath(folder)
+    save_settings(settings, path)
+    return settings
+
+
+# ---------------------------------------------------------------- the window's icon
+
+ICON_PNG = "mandy.png"   # assets/mandy.png; the installed app has it (and mandy.ico) in its bundle
+ICON_ICO = "mandy.ico"
+APP_ID = "Mandy"         # the taskbar groups the window with the shortcuts' icon, not Python's
+
+
+def icon_files(frozen: bool = FROZEN, bundle: str | None = None, repo: str | None = None,
+               executable: str | None = None) -> tuple[str | None, str | None]:
+    """(png, ico) of Mandy's icon that exist: from source assets/mandy.png; in the installed app the bundle's copies,
+    the .ico beside the exe too, else the repository's assets/."""
+    if frozen:
+        places = [bundle or bundle_dir(True), os.path.dirname(os.path.abspath(executable or sys.executable)),
+                  os.path.join(repo or REPO, "assets")]
+    else:
+        places = [os.path.join(repo or REPO, "assets")]
+    png = next((os.path.join(p, ICON_PNG) for p in places if os.path.isfile(os.path.join(p, ICON_PNG))), None)
+    ico = next((os.path.join(p, ICON_ICO) for p in places if os.path.isfile(os.path.join(p, ICON_ICO))), None)
+    return png, ico
+
+
+def set_app_id(windows: bool = WINDOWS) -> None:
+    """An explicit AppUserModelID, so Windows' taskbar shows Mandy's icon for the window, not Python's."""
+    if not windows:
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except (OSError, AttributeError, ImportError):
+        pass
 
 
 # ---------------------------------------------------------------- folders
@@ -1106,7 +1571,16 @@ def screenshot_dirs(repo: str = REPO) -> list[str]:
 
 # ---------------------------------------------------------------- languages
 
-I18N_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launcher_i18n")
+def resource_path(*parts: str, frozen: bool = FROZEN, bundle: str | None = None, repo: str | None = None) -> str:
+    """One of the launcher's own files (the translations, a helper module): beside this file from source; in the
+    installed app the bundle's copy, else the repository's tools/ when the bundle lacks it."""
+    here = os.path.join(bundle or bundle_dir(frozen), *parts)
+    if not frozen or os.path.exists(here):
+        return here
+    return os.path.join(repo or REPO, "tools", *parts)
+
+
+I18N_DIR = resource_path("launcher_i18n")
 # The names the language menu shows, each in its own language; English is the text in this file.
 LANGUAGE_NAMES = {"en": "English", "fr": "Français", "es": "Español", "pt": "Português", "de": "Deutsch"}
 # Windows' primary language identifiers (the low 10 bits of a LANGID) of the languages above.
@@ -1724,7 +2198,7 @@ def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python
 
 def _bug_report_module():
     """tools/bug_report_info.py, loaded by path (`python -I` leaves this folder off sys.path)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bug_report_info.py")
+    path = resource_path("bug_report_info.py")
     spec = importlib.util.spec_from_file_location("bug_report_info", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("bug_report_info", module)
@@ -1772,7 +2246,7 @@ def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
 
 def _mods_module():
     """tools/leonida_mods.py, loaded by path (`python -I` leaves this folder off sys.path)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leonida_mods.py")
+    path = resource_path("leonida_mods.py")
     spec = importlib.util.spec_from_file_location("leonida_mods", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("leonida_mods", module)
@@ -1798,7 +2272,7 @@ def set_mod_enabled(manifest_path: str, enabled: bool) -> None:
 
 def _saves_module():
     """tools/leonida_saves.py, loaded by path like the mod manager."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leonida_saves.py")
+    path = resource_path("leonida_saves.py")
     spec = importlib.util.spec_from_file_location("leonida_saves", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("leonida_saves", module)
@@ -2039,6 +2513,26 @@ Licence: GPL-3.0-or-later (the LICENSE file in the repository). The launcher is 
 STATE_TEXTS = ("Ready", "Starting", "Running", "Preparing shaders", "Building the runtime", "Updating",
                "Fetching the DLSS files", "Fetching the FidelityFX files", "Fetching the files your card needs",
                "Rebuilding the runtime", "Could not start")
+
+
+def help_steps() -> list[tuple[str, str]]:
+    """The Help page's steps (docs/launcher.md, "Troubleshooting"), translated, each with the name of the window's
+    method its button runs ("" for none). They name only what the launcher and NVIDIA's panel have."""
+    # The launcher's own labels go in by name, so a step says exactly what the window shows, in every language.
+    return [
+        (t("Press {update} in the launcher, then update your graphics card's driver.", update=t("Update Mandy")),
+         "update"),
+        (t("The first start is slow and stutters: tick {option} in {page} and let it finish once.",
+           option=t("Precompile every pipeline"), page=t("Settings")), ""),
+        (t("NVIDIA: set Shader Cache Size to Unlimited in the NVIDIA Control Panel (Manage 3D settings)."), ""),
+        (t("A card with 8 GB: use the Series S profile. Series X with ray tracing or frame generation fills 8 GB."),
+         ""),
+        (t("Stutter or broken pictures after an update: {clear} in {page}, then start once to rebuild it.",
+           clear=t("Clear shader cache"), page=t("Tools")), "clear_cache"),
+        (t("A crash or \"device removed\": close overlays and recorders, lower the settings, try again."), ""),
+        (t("Still broken? {copy} and paste it in the help channel.", copy=t("Copy info for a bug report")),
+         "copy_report"),
+    ]
 
 
 def run_gui() -> int:
@@ -2823,7 +3317,7 @@ def run_gui() -> int:
                 self.tip_window = None
 
     class Launcher:
-        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "About")
+        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "Help", "About")
 
         def __init__(self, root, settings):
             self.root = root
@@ -2906,6 +3400,7 @@ def run_gui() -> int:
             self.build_mods()
             self.build_saves()
             self.build_tools()
+            self.build_help()
             self.build_about()
             self.render_updates()
             self.show(page)
@@ -2960,7 +3455,7 @@ def run_gui() -> int:
             tk.Label(nav, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
                      anchor="w").pack(fill="x", padx=px(16), pady=(0, px(16)))
             names = {"Play": t("Play"), "Settings": t("Settings"), "Controls": t("Controls"), "Mods": t("Mods"),
-                     "Saves": t("Saves"), "Tools": t("Tools"), "About": t("About")}
+                     "Saves": t("Saves"), "Tools": t("Tools"), "Help": t("Help"), "About": t("About")}
             for name in self.PAGES:
                 row = tk.Frame(nav, bg=NAV, cursor="hand2")
                 row.pack(fill="x", pady=(0, px(2)))
@@ -3519,7 +4014,7 @@ def run_gui() -> int:
                 self.play(diagnostic=True)
 
         def play(self, diagnostic=False):
-            if self.process is not None:
+            if self.process is not None or getattr(self, "prebuilt_busy", False):
                 return
             self.collect_settings()
             if not game_exe_present(self.settings["game_dir"]) and not self.choose_game_folder():
@@ -3540,12 +4035,155 @@ def run_gui() -> int:
                 return
             snapshot = launch_snapshot(dict(self.settings))   # the player's switches at this start, recorded once it runs
             fetches = needed_files(card, settings=settings) if self.settings.get("fetch_needed", True) else []
-            if fetches:
-                # The files the card needs first, one after another in the Output panel, then the game, whatever the
-                # fetches did: without the files the script starts without DLSS or FSR 3 (fetch_chain).
-                self.fetch_chain(fetches, lambda: self.start_game(command, card, diagnostic, snapshot, clear=False))
+
+            def go():
+                if fetches:
+                    # The files the card needs first, one after another in the Output panel, then the game, whatever
+                    # the fetches did: without the files the script starts without DLSS or FSR 3 (fetch_chain).
+                    self.fetch_chain(fetches, lambda: self.start_game(command, card, diagnostic, snapshot, clear=False))
+                    return
+                self.start_game(command, card, diagnostic, snapshot)
+            # The release's prebuilt runtime of this version first, when there is none here yet (with_prebuilt).
+            self.with_prebuilt(go)
+
+        def with_prebuilt(self, then):
+            """PLAY's first step on Windows: when no runtime is here yet (or a prebuilt one of another version), the
+            release's prebuilt leonida.exe of the repository's commit, asked once (ask_prebuilt), then `then`, whatever
+            happened: without it the start script builds the runtime here as before."""
+            if not WINDOWS:
+                then()
                 return
-            self.start_game(command, card, diagnostic, snapshot)
+            add_cargo_to_path()
+            plan = runtime_plan(card_maker(self.card_now()), build_tools_present(), local_dlss_build(REPO))
+            if plan == "local":
+                then()
+                return
+            if plan == "offer_tools" and self.settings.get("dlss_tools") != "no" and self.ask_build_tools():
+                return   # the install runs in the Output panel; PLAY again once it is done
+            head = repo_head(REPO)
+            if self.settings.get("prebuilt") == "no" or not prebuilt_needed(REPO, head):
+                then()
+                return
+            self.prebuilt_busy, self.prebuilt_then = True, then
+            self.log.configure(state="normal")
+            self.log.delete("1.0", "end")
+            self.log.configure(state="disabled")
+            self.keep_log = True
+            if plan == "offer_tools":
+                self.append(t("DLSS needs Rust and the C++ build tools: until they are installed, this start uses the "
+                              "prebuilt runtime, without DLSS.") + "\n")
+            self.append(t("Looking for Mandy's prebuilt runtime of this version ...") + "\n")
+
+            def work():
+                try:
+                    release = find_release(head)
+                except Exception as exc:   # offline, GitHub's limit: the runtime is built here
+                    release = exc
+                self.lines.put(("prebuilt-found", None, (head, release)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def prebuilt_found(self, value):
+            head, release = value
+            if isinstance(release, Exception) or release is None:
+                why = str(release) if isinstance(release, Exception) else t("no release was built from this version")
+                self.append(t("No prebuilt runtime ({why}): the runtime is built here.", why=why) + "\n")
+                self.prebuilt_finish()
+                return
+            if self.settings.get("prebuilt") != "yes" and not self.ask_prebuilt(release):
+                self.append(t("The runtime is built here.") + "\n")
+                self.prebuilt_finish()
+                return
+            self.append(t("Downloading Mandy's prebuilt runtime ({tag}) ...", tag=release["tag"]) + "\n")
+
+            def work():
+                try:
+                    install_prebuilt(REPO, release, head)
+                    error = None
+                except Exception as exc:   # a mismatched hash, a dropped connection, the exe in use
+                    error = exc
+                self.lines.put(("prebuilt-done", None, (release, error)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def prebuilt_done(self, value):
+            release, error = value
+            if error is None:
+                self.append(t("Mandy's prebuilt runtime of {tag} is in place.", tag=release["tag"]) + "\n")
+            else:
+                self.append(t("The prebuilt runtime could not be used ({error}): the runtime is built here.",
+                              error=error) + "\n")
+            self.prebuilt_finish()
+
+        def prebuilt_finish(self):
+            then, self.prebuilt_then, self.prebuilt_busy = self.prebuilt_then, None, False
+            if then is not None:
+                then()
+
+        def ask_prebuilt(self, release):
+            """Download the prebuilt runtime? Yes, or build it here; "Remember my choice" keeps the answer
+            (settings: prebuilt)."""
+            size = release.get("size") or 0
+            text = t("Download Mandy's prebuilt runtime ({size}) from GitHub?",
+                     size=f"{size / (1 << 20):.0f} MB" if size else "?")
+            detail = t("It is the runtime of this version ({tag}), built by the project's release workflow, so nothing "
+                       "is compiled on this PC. No: the runtime is built here, which needs Rust and Visual Studio's "
+                       "C++ build tools.", tag=release.get("tag", ""))
+            yes, remember = self.ask_remember(text, detail, t("Download"), t("Build here"))
+            if remember:
+                self.remember_answer("prebuilt", "yes" if yes else "no")
+            return yes
+
+        def ask_build_tools(self):
+            """An NVIDIA card without Rust or the C++ build tools: install them for DLSS now (True: the install
+            runs), or play on the prebuilt runtime without DLSS; "Remember my choice" with No stops the question."""
+            winget = find_winget()
+            if winget is None:
+                return False
+            yes, remember = self.ask_remember(
+                t("Install build tools for DLSS (about 5 GB)?"),
+                t("DLSS is built on this PC from NVIDIA's files: that needs Rust and Visual Studio's C++ build tools, "
+                  "installed with winget (Windows may ask for permission). Then press PLAY again. Not now: the game "
+                  "starts on the prebuilt runtime, without DLSS."),
+                t("Install"), t("Not now"))
+            if not yes:
+                if remember:
+                    self.remember_answer("dlss_tools", "no")
+                return False
+            self.show("Play")
+            self.run(build_tools_command(winget), "tool", t("the build tools' install"), "Starting")
+            return self.process is not None
+
+        def remember_answer(self, key, value):
+            self.settings[key] = value
+            try:
+                save_settings(self.settings)
+            except OSError:
+                pass
+
+        def ask_remember(self, text, detail, yes_label, no_label):
+            """A question with Yes/No buttons named `yes_label`/`no_label` and "Remember my choice": (yes, remember)."""
+            px = self.px
+            win = tk.Toplevel(self.root)
+            win.title("Mandy")
+            win.transient(self.root)
+            ttk.Label(win, text=text, font=("Segoe UI Semibold", 12), wraplength=px(460),
+                      justify="left").pack(anchor="w", padx=px(18), pady=(px(16), px(6)))
+            ttk.Label(win, text=detail, wraplength=px(460), justify="left").pack(anchor="w", padx=px(18))
+            remember = tk.BooleanVar(value=False)
+            ttk.Checkbutton(win, text=t("Remember my choice"), variable=remember).pack(anchor="w", padx=px(18),
+                                                                                        pady=(px(10), 0))
+            answer = {"yes": False}
+            row = ttk.Frame(win)
+            row.pack(anchor="e", padx=px(18), pady=px(14))
+
+            def choose(yes):
+                answer["yes"] = yes
+                win.destroy()
+            ttk.Button(row, text=no_label, command=lambda: choose(False)).pack(side="right")
+            ttk.Button(row, text=yes_label, command=lambda: choose(True)).pack(side="right", padx=(0, px(8)))
+            win.protocol("WM_DELETE_WINDOW", lambda: choose(False))
+            win.grab_set()
+            self.root.wait_window(win)
+            return answer["yes"], remember.get()
 
         def start_game(self, command, card, diagnostic, snapshot, clear=True):
             self.run(command, "game", t("the game"), "Starting", clear=clear)
@@ -3599,10 +4237,11 @@ def run_gui() -> int:
             if self.process is not None:
                 messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
                 return
-            if clear:
+            if clear and not getattr(self, "keep_log", False):   # with_prebuilt's lines stay above
                 self.log.configure(state="normal")
                 self.log.delete("1.0", "end")
                 self.log.configure(state="disabled")
+            self.keep_log = False
             self.append("> " + " ".join(f'"{c}"' if " " in c else c for c in command) + "\n")
             try:
                 self.process = spawn(command, REPO)
@@ -3640,6 +4279,12 @@ def run_gui() -> int:
                     continue
                 if kind == "report":
                     self.show_report(value)
+                    continue
+                if kind == "prebuilt-found":
+                    self.prebuilt_found(value)
+                    continue
+                if kind == "prebuilt-done":
+                    self.prebuilt_done(value)
                     continue
                 if kind == "rail":
                     self.rail_seen = value
@@ -3767,7 +4412,8 @@ def run_gui() -> int:
                     "minutes).\n\nContinue?")):
                 return
             self.show("Play")
-            self.run(update_command(), "update", t("the update"), "Updating")
+            self.run(update_command(prebuilt=self.settings.get("prebuilt") == "yes"), "update", t("the update"),
+                     "Updating")
 
         def update_zip(self):
             """Update on a zip copy: one question (Git's install included when it is missing), then --update makes
@@ -3788,7 +4434,8 @@ def run_gui() -> int:
             if not messagebox.askokcancel(t("Update Mandy"), text + "\n\n" + t("Continue?")):
                 return
             self.show("Play")
-            self.run(update_command(install_git=missing), "update", t("the update"), "Updating")
+            self.run(update_command(install_git=missing, prebuilt=self.settings.get("prebuilt") == "yes"), "update",
+                     t("the update"), "Updating")
 
         def stop(self):
             if self.process is None:
@@ -4411,8 +5058,20 @@ def run_gui() -> int:
             self.refresh_mods()
 
         def open_mod_manager(self):
-            command = [sys.executable, "-I", os.path.join(REPO, "tools", "leonida_mods.py"),
-                       "--dir", mods_dir_of(self.settings), "gui"]
+            python = python_command()
+            if python is None:
+                # The installed app has no Python of its own for the repository's tools: winget installs one.
+                winget = find_winget() if WINDOWS else None
+                if winget is None:
+                    messagebox.showerror(t("Mods"), t("The mod manager needs Python: install it from python.org, "
+                                                      "then try again."))
+                elif messagebox.askyesno(t("Mods"), t("The mod manager needs Python, which is not installed. "
+                                                      "Install it now with winget (Windows may ask for permission)?")):
+                    self.show("Play")
+                    self.run([winget, *PYTHON_WINGET], "tool", t("Python's install"), "Starting")
+                return
+            command = python + [os.path.join(REPO, "tools", "leonida_mods.py"),
+                                "--dir", mods_dir_of(self.settings), "gui"]
             try:
                 subprocess.Popen(command, cwd=REPO)
             except OSError as exc:
@@ -5059,6 +5718,28 @@ def run_gui() -> int:
             self.open(shots[0] if shots else screenshot_dirs()[-1])
 
         # ---- About
+        def build_help(self):
+            """Help: the troubleshooting steps (help_steps), each with its button where the launcher does it."""
+            px = self.px
+            page = self.pages["Help"]
+            inner = ttk.Frame(page, padding=(px(28), px(22)))
+            inner.grid(row=0, column=0, sticky="nsew")
+            ttk.Label(inner, text=t("Help"), font=("Segoe UI Semibold", 20)).pack(anchor="w")
+            ttk.Label(inner, text=t("Most stutters and crashes go away with these steps, in this order."),
+                      style="Muted.TLabel", wraplength=px(700), justify="left").pack(anchor="w", pady=(px(8), px(14)))
+            labels = {"update": t("Update Mandy"), "clear_cache": t("Clear shader cache"),
+                      "copy_report": t("Copy info for a bug report")}
+            self.help_buttons = {}
+            for number, (text, action) in enumerate(help_steps(), 1):
+                row = ttk.Frame(inner)
+                row.pack(fill="x", anchor="w", pady=(0, px(10)))
+                ttk.Label(row, text=f"{number}.", font=("Segoe UI Semibold", 11), width=3).pack(side="left", anchor="n")
+                ttk.Label(row, text=text, wraplength=px(560), justify="left").pack(side="left", anchor="n")
+                if action:
+                    button = ttk.Button(row, text=labels[action], command=getattr(self, action))
+                    button.pack(side="right", anchor="n", padx=(px(12), 0))
+                    self.help_buttons[action] = button
+
         def build_about(self):
             px = self.px
             page = self.pages["About"]
@@ -5085,11 +5766,129 @@ def run_gui() -> int:
                         row=row, column=0, columnspan=2, sticky="w", pady=(top, 0))
                 row, gap = row + 1, False
 
+    def apply_icon(root):
+        """Mandy's icon on the window and the taskbar (icon_files): the .ico where Windows takes one, the PNG too."""
+        png, ico = icon_files()
+        try:
+            if ico and WINDOWS:
+                root.iconbitmap(default=ico)
+            if png:
+                root.icon_image = tk.PhotoImage(file=png)   # kept: Tk drops an image nothing refers to
+                root.iconphoto(True, root.icon_image)
+        except tk.TclError:
+            pass
+
+    def first_run(root) -> bool:
+        """The installed app's first start (no repository yet): the player picks a Mandy folder they have, or the
+        launcher downloads it (git clone; without Git, the newest release's source zip). True once one is saved."""
+        done = {"ok": False}
+        results: queue.Queue = queue.Queue()
+        root.title("Mandy")
+        frame = ttk.Frame(root, padding=24)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=t("Welcome to Mandy"), font=("Segoe UI Semibold", 18)).pack(anchor="w")
+        ttk.Label(frame, text=t("Mandy needs its folder: the scripts and the runtime's source (no game files). Pick "
+                                "a Mandy folder you already have, or download it."), wraplength=520,
+                  justify="left").pack(anchor="w", pady=(12, 16))
+        status = tk.StringVar(value="")
+        buttons = ttk.Frame(frame)
+        buttons.pack(anchor="w")
+        ttk.Label(frame, textvariable=status, wraplength=520, justify="left").pack(anchor="w", pady=(16, 0))
+
+        def finish(folder):
+            remember_repo(folder)
+            done["ok"] = True
+            root.quit()
+
+        def pick():
+            folder = filedialog.askdirectory(title=t("Your Mandy folder"))
+            if not folder:
+                return
+            if not is_mandy_repo(folder):
+                messagebox.showwarning("Mandy", t("This is not a Mandy folder: it has no scripts/play-d3d12.ps1 and "
+                                                  "d3d12/scripts/play-nvidia.ps1."))
+                return
+            finish(folder)
+
+        def download():
+            folder = default_repo_dir()
+            if is_mandy_repo(folder):
+                finish(folder)
+                return
+            if os.path.isdir(folder) and os.listdir(folder):
+                messagebox.showwarning("Mandy", t("{folder} is not empty: empty it or pick your Mandy folder.",
+                                                  folder=folder))
+                return
+            git = find_git()
+            how = (t("with Git, from {url}", url=REPO_URL) if git else
+                   t("as the newest release's source zip, from GitHub (Git is not installed)"))
+            if not messagebox.askokcancel("Mandy", t("Mandy's folder is downloaded {how} into {folder}.\n\nContinue?",
+                                                     how=how, folder=folder)):
+                return
+            for child in buttons.winfo_children():
+                child.state(["disabled"])
+            status.set(t("Downloading Mandy ... (a few minutes)"))
+
+            def work():
+                try:
+                    if git:
+                        os.makedirs(os.path.dirname(folder), exist_ok=True)
+                        kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+                        cloned = subprocess.run(clone_command(git, folder), capture_output=True, text=True,
+                                                stdin=subprocess.DEVNULL, check=False, **kwargs)
+                        if cloned.returncode != 0:
+                            raise OSError((cloned.stderr or cloned.stdout or "git clone failed").strip()[-300:])
+                    else:
+                        release = latest_release()
+                        if release is None:
+                            raise OSError(t("no release with a build-info.json was found"))
+                        archive = os.path.join(os.path.dirname(folder), "mandy-source.zip")
+                        os.makedirs(folder, exist_ok=True)
+                        http_download(SOURCE_ZIP.format(tag=release["tag"]), archive)
+                        try:
+                            unpack_source_zip(archive, folder, release["commit"])
+                        finally:
+                            os.remove(archive)
+                    results.put(None if is_mandy_repo(folder) else
+                                OSError(t("the download has no Mandy start scripts")))
+                except Exception as exc:
+                    results.put(exc)
+
+            def wait():
+                try:
+                    error = results.get_nowait()
+                except queue.Empty:
+                    root.after(200, wait)
+                    return
+                if error is None:
+                    finish(folder)
+                    return
+                status.set(t("The download failed: {error}", error=error))
+                for child in buttons.winfo_children():
+                    child.state(["!disabled"])
+            threading.Thread(target=work, daemon=True).start()
+            root.after(200, wait)
+
+        ttk.Button(buttons, text=t("Use a Mandy folder I have"), command=pick).pack(side="left")
+        ttk.Button(buttons, text=t("Download Mandy"), command=download).pack(side="left", padx=(8, 0))
+        root.protocol("WM_DELETE_WINDOW", root.quit)
+        root.mainloop()
+        return done["ok"]
+
     enable_dpi_awareness()
+    set_app_id()
     settings = load_settings()
     STRINGS.clear()
     STRINGS.update(load_strings(pick_language(settings["language"], system_language())))
     root = tk.Tk()
+    apply_icon(root)
+    if FROZEN and not is_mandy_repo(REPO):
+        chosen = first_run(root)
+        root.destroy()
+        if chosen:
+            # Started again: every default of this module takes the repository from the settings at its start.
+            subprocess.Popen(launcher_command())
+        return 0
     try:
         Launcher(root, settings)
     except Exception:
@@ -5108,7 +5907,7 @@ def run_gui() -> int:
 def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "--update":
         rest = sys.argv[2:]
-        paths = [a for a in rest if a != "--install-git"]
+        paths = [a for a in rest if a not in ("--install-git", "--prebuilt")]
 
         def ask() -> bool:
             """A console asks before installing Git; the launcher's window passes --install-git instead."""
@@ -5119,10 +5918,26 @@ def main() -> int:
             except EOFError:
                 return False
             return answer.strip().lower() in ("y", "yes", "o", "oui")
-        return run_update(paths[0] if paths else REPO, install="--install-git" in rest, ask=ask)
+        repo = paths[0] if paths else REPO
+        prebuilt = (lambda: use_prebuilt(repo)) if "--prebuilt" in rest else None
+        return run_update(repo, install="--install-git" in rest, ask=ask, prebuilt=prebuilt)
     return run_gui()
 
 
+def console_streams() -> None:
+    """The installed app is a window without a console, so PyInstaller gives it no sys.stdout; started as --update
+    by the launcher, its output pipe is there all the same: it is opened, so the update's lines reach the window."""
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        if getattr(sys, name) is None:
+            try:
+                setattr(sys, name, open(fd, "w", encoding="utf-8", errors="replace", newline="\n",
+                                        closefd=False))
+            except OSError:
+                pass
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(errors="replace")
+
+
 if __name__ == "__main__":
-    sys.stdout.reconfigure(errors="replace")
+    console_streams()
     raise SystemExit(main())

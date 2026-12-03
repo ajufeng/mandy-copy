@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import urllib.error as urllib_error
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -2151,6 +2152,396 @@ class LauncherBatTests(unittest.TestCase):
         self.assertIn('call set "RC=%%errorlevel%%"', run[0])
         self.assertIn("exit /b !RC!", run[0])
         self.assertNotIn("call :", run[0])
+
+
+class InstalledAppTests(unittest.TestCase):
+    """The installed Mandy app (PyInstaller, LAUNCHER-EXE-PREBUILT): its own files from the bundle, the repository
+    the player chose or downloaded at the first start, the window's icon, and the commands that start Python."""
+
+    def test_bundle_and_resources_follow_the_frozen_app(self):
+        here = os.path.dirname(os.path.abspath(launcher.__file__))
+        self.assertEqual(launcher.bundle_dir(False), here)
+        self.assertEqual(launcher.bundle_dir(True, meipass="B:/bundle/_internal"), "B:/bundle/_internal")
+        self.assertEqual(launcher.bundle_dir(True, meipass="", executable=os.path.join("C:", os.sep, "Mandy", "Mandy.exe")),
+                         os.path.join("C:", os.sep, "Mandy"))
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, repo = os.path.join(tmp, "bundle"), os.path.join(tmp, "repo")
+            os.makedirs(os.path.join(bundle, "launcher_i18n"))
+            # In the bundle: its copy. Missing there: the repository's tools/. From source: beside this file.
+            self.assertEqual(launcher.resource_path("launcher_i18n", frozen=True, bundle=bundle, repo=repo),
+                             os.path.join(bundle, "launcher_i18n"))
+            self.assertEqual(launcher.resource_path("leonida_mods.py", frozen=True, bundle=bundle, repo=repo),
+                             os.path.join(repo, "tools", "leonida_mods.py"))
+            self.assertEqual(launcher.resource_path("leonida_mods.py", frozen=False),
+                             os.path.join(here, "leonida_mods.py"))
+
+    def test_frozen_icon_comes_from_the_bundle_or_beside_the_exe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, exe_dir, repo = (os.path.join(tmp, n) for n in ("bundle", "app", "repo"))
+            for d in (bundle, exe_dir, os.path.join(repo, "assets")):
+                os.makedirs(d)
+            Path(bundle, "mandy.png").write_bytes(b"png")
+            Path(exe_dir, "mandy.ico").write_bytes(b"ico")
+            Path(repo, "assets", "mandy.png").write_bytes(b"png")
+            png, ico = launcher.icon_files(True, bundle=bundle, repo=repo, executable=os.path.join(exe_dir, "Mandy.exe"))
+            self.assertEqual(png, os.path.join(bundle, "mandy.png"))
+            self.assertEqual(ico, os.path.join(exe_dir, "mandy.ico"))
+            # From source: assets/mandy.png of the repository, no .ico.
+            self.assertEqual(launcher.icon_files(False, repo=repo), (os.path.join(repo, "assets", "mandy.png"), None))
+            # Nothing anywhere: no icon, nothing raised.
+            empty = os.path.join(tmp, "empty")
+            self.assertEqual(launcher.icon_files(True, bundle=empty, repo=empty,
+                                                 executable=os.path.join(empty, "Mandy.exe")), (None, None))
+        self.assertTrue(os.path.isfile(ROOT / "assets" / "mandy.png"))
+
+    def test_first_start_takes_only_a_mandy_folder_and_remembers_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "Mandy")
+            self.assertFalse(launcher.is_mandy_repo(folder))
+            self.assertFalse(launcher.is_mandy_repo(""))
+            os.makedirs(os.path.join(folder, "scripts"))
+            Path(folder, "scripts", "play-d3d12.ps1").write_text("", encoding="utf-8")
+            self.assertFalse(launcher.is_mandy_repo(folder))   # play-nvidia.ps1 too
+            os.makedirs(os.path.join(folder, "d3d12", "scripts"))
+            Path(folder, "d3d12", "scripts", "play-nvidia.ps1").write_text("", encoding="utf-8")
+            self.assertTrue(launcher.is_mandy_repo(folder))
+            config = os.path.join(tmp, "launcher.json")
+            self.assertEqual(launcher.frozen_repo(config), "")
+            launcher.remember_repo(folder, config)
+            self.assertEqual(launcher.frozen_repo(config), os.path.abspath(folder))
+        self.assertTrue(launcher.is_mandy_repo(str(ROOT)))
+        self.assertEqual(launcher.default_repo_dir({"LOCALAPPDATA": "L"}), os.path.join("L", "Mandy", "repo"))
+        self.assertEqual(launcher.clone_command("git", "F"),
+                         ["git", "clone", "--branch", "main", "https://github.com/ProjectLeonida/mandy.git", "F"])
+
+    def test_the_frozen_app_starts_itself_and_finds_a_python(self):
+        exe = os.path.join("C:", os.sep, "Mandy", "Mandy.exe")
+        self.assertEqual(launcher.launcher_command("--update", "R", frozen=True, executable=exe), [exe, "--update", "R"])
+        self.assertEqual(launcher.launcher_command("--update", "R", frozen=False, executable="py.exe"),
+                         ["py.exe", "-I", os.path.abspath(launcher.__file__), "--update", "R"])
+        self.assertIn("--prebuilt", launcher.update_command("R", prebuilt=True))
+        self.assertNotIn("--prebuilt", launcher.update_command("R"))
+        self.assertEqual(launcher.python_command(False), [sys.executable, "-I"])
+        self.assertEqual(launcher.python_command(True, which=lambda n: "P/python.exe" if n == "python" else None),
+                         ["P/python.exe", "-I"])
+        self.assertEqual(launcher.python_command(True, which=lambda n: "P/py.exe" if n == "py" else None),
+                         ["P/py.exe", "-3", "-I"])
+        self.assertIsNone(launcher.python_command(True, which=lambda n: None))
+
+    def test_main_parses_prebuilt_and_install_git_flags(self):
+        seen = {}
+
+        def fake_update(repo, **kw):
+            seen.update(repo=repo, **kw)
+            return 0
+        with patch.object(launcher, "run_update", fake_update), \
+                patch.object(sys, "argv", ["x", "--update", "R", "--install-git", "--prebuilt"]):
+            self.assertEqual(launcher.main(), 0)
+        self.assertEqual(seen["repo"], "R")
+        self.assertTrue(seen["install"])
+        self.assertIsNotNone(seen["prebuilt"])
+
+    def test_source_zip_is_unpacked_without_its_top_folder_and_stamped(self):
+        import zipfile
+        commit = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = os.path.join(tmp, "s.zip")
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("mandy-v1/", "")
+                z.writestr("mandy-v1/scripts/play-d3d12.ps1", "x")
+                z.writestr("mandy-v1/d3d12/scripts/play-nvidia.ps1", "y")
+            folder = os.path.join(tmp, "repo")
+            self.assertEqual(launcher.unpack_source_zip(archive, folder, commit), 2)
+            self.assertTrue(launcher.is_mandy_repo(folder))
+            self.assertEqual(launcher.repo_head(folder), commit)   # no .git: the zip's stamp
+            evil = os.path.join(tmp, "evil.zip")
+            with zipfile.ZipFile(evil, "w") as z:
+                z.writestr("mandy-v1/../../outside.txt", "x")
+            with self.assertRaises(ValueError):
+                launcher.unpack_source_zip(evil, os.path.join(tmp, "repo2"), commit)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "outside.txt")))
+
+
+class PrebuiltRuntimeTests(unittest.TestCase):
+    """The release's prebuilt leonida.exe (LAUNCHER-EXE-PREBUILT): taken only for the commit the repository is at,
+    its hash checked, put where play-nvidia.ps1 takes it (target\\diag, without DLSS in built-with.txt), and every
+    failure falls back to the build here."""
+
+    HEAD = "0123456789abcdef0123456789abcdef01234567"
+    EXE = b"MZ prebuilt runtime"
+
+    def sha(self, data=None):
+        import hashlib
+        return hashlib.sha256(self.EXE if data is None else data).hexdigest()
+
+    def releases(self, commit=None, sha_text=None):
+        """A fake GitHub: a draft for the commit (ignored), an older release, and one built from `commit`."""
+        commit = commit or self.HEAD
+        files = {
+            "api": json.dumps([
+                {"draft": True, "tag_name": "v9", "assets": [
+                    {"name": n, "browser_download_url": f"draft/{n}"} for n in
+                    ("leonida.exe", "leonida.exe.sha256", "build-info.json")]},
+                {"draft": False, "tag_name": "v1.0.0", "assets": [
+                    {"name": "leonida.exe", "browser_download_url": "v1/leonida.exe", "size": len(self.EXE)},
+                    {"name": "leonida.exe.sha256", "browser_download_url": "v1/leonida.exe.sha256"},
+                    {"name": "build-info.json", "browser_download_url": "v1/build-info.json"},
+                    {"name": "Mandy-Setup-v1.0.0.exe", "browser_download_url": "v1/setup"}]},
+                {"draft": False, "tag_name": "v0.9.0", "assets": [
+                    {"name": "leonida.exe", "browser_download_url": "v09/leonida.exe"},
+                    {"name": "leonida.exe.sha256", "browser_download_url": "v09/leonida.exe.sha256"},
+                    {"name": "build-info.json", "browser_download_url": "v09/build-info.json"}]},
+            ]).encode(),
+            "draft/build-info.json": json.dumps({"commit": self.HEAD}).encode(),
+            "v1/build-info.json": json.dumps({"commit": commit, "tag": "v1.0.0", "built_at": "now",
+                                              "features": "diagnostics,mimalloc"}).encode(),
+            "v1/leonida.exe.sha256": (sha_text if sha_text is not None else f"{self.sha()}  leonida.exe\n").encode(),
+            "v09/build-info.json": json.dumps({"commit": "f" * 40}).encode(),
+        }
+
+        def get(url, timeout=30):
+            key = "api" if "api.github.com" in url else url
+            if key not in files:
+                raise urllib_error.URLError("not found")
+            return files[key]
+        return get
+
+    def download(self, data=None):
+        def download(url, target, timeout=60):
+            self.assertEqual(url, "v1/leonida.exe")
+            payload = self.EXE if data is None else data
+            Path(target).write_bytes(payload)
+            return self.sha(payload)
+        return download
+
+    def test_sha256_file(self):
+        h = "A" * 64
+        self.assertEqual(launcher.parse_sha256(f"{h}  leonida.exe\n"), "a" * 64)
+        self.assertEqual(launcher.parse_sha256(f"{h} *leonida.exe"), "a" * 64)
+        self.assertEqual(launcher.parse_sha256(h), "a" * 64)
+        self.assertIsNone(launcher.parse_sha256(f"{h}  other.exe"))
+        self.assertIsNone(launcher.parse_sha256("not a hash"))
+        self.assertIsNone(launcher.parse_sha256(""))
+
+    def test_release_is_found_by_its_commit_only(self):
+        found = launcher.find_release(self.HEAD, self.releases())
+        self.assertEqual(found["tag"], "v1.0.0")   # the draft is skipped even though it names the commit
+        self.assertEqual(found["exe_url"], "v1/leonida.exe")
+        self.assertEqual(found["features"], "diagnostics,mimalloc")
+        self.assertIsNone(launcher.find_release("e" * 40, self.releases()))
+
+    def test_a_matching_release_puts_the_exe_where_play_nvidia_takes_it(self):
+        with tempfile.TemporaryDirectory() as repo:
+            lines = []
+            ok = launcher.use_prebuilt(repo, get=self.releases(), download=self.download(), log=lines.append,
+                                       head=self.HEAD)
+            self.assertTrue(ok, lines)
+            exe, built_with, stamp = launcher.prebuilt_paths(repo)
+            self.assertEqual(exe, os.path.join(repo, "d3d12", "target", "diag", "leonida.exe"))
+            self.assertEqual(Path(exe).read_bytes(), self.EXE)
+            # play-nvidia.ps1 reads this: no 'dlss', so a PC with cargo and NVIDIA's SDK builds the DLSS one.
+            self.assertEqual(Path(built_with).read_text(encoding="ascii").strip(), "diagnostics,mimalloc")
+            self.assertEqual(json.loads(Path(stamp).read_text(encoding="utf-8"))["commit"], self.HEAD)
+            self.assertFalse(os.path.exists(exe + ".download"))
+            # Already there for this commit: nothing fetched again.
+            self.assertFalse(launcher.prebuilt_needed(repo, self.HEAD))
+            self.assertTrue(launcher.use_prebuilt(repo, get=lambda *a, **k: self.fail("fetched"), head=self.HEAD))
+            # Another commit: the prebuilt one is replaced at the next check.
+            self.assertTrue(launcher.prebuilt_needed(repo, "e" * 40))
+
+    def test_a_hash_mismatch_keeps_nothing_and_falls_back(self):
+        with tempfile.TemporaryDirectory() as repo:
+            lines = []
+            ok = launcher.use_prebuilt(repo, get=self.releases(), download=self.download(b"tampered"),
+                                       log=lines.append, head=self.HEAD)
+            self.assertFalse(ok)
+            exe = launcher.prebuilt_paths(repo)[0]
+            self.assertFalse(os.path.exists(exe))
+            self.assertFalse(os.path.exists(exe + ".download"))
+            self.assertIsNone(launcher.read_prebuilt_stamp(repo))
+            self.assertIn("built here", lines[-1])
+            # A .sha256 that does not read: the same fallback.
+            self.assertFalse(launcher.use_prebuilt(repo, get=self.releases(sha_text="nonsense"),
+                                                   download=self.download(), log=lines.append, head=self.HEAD))
+
+    def test_offline_or_no_release_falls_back_to_the_build_here(self):
+        def offline(url, timeout=30):
+            raise urllib_error.URLError("no network")
+        with tempfile.TemporaryDirectory() as repo:
+            lines = []
+            self.assertFalse(launcher.use_prebuilt(repo, get=offline, log=lines.append, head=self.HEAD))
+            self.assertIn("no network", lines[-1])
+            self.assertFalse(launcher.use_prebuilt(repo, get=self.releases(commit="e" * 40), log=lines.append,
+                                                   head=self.HEAD))
+            self.assertIn("No release was built from this version", lines[-1])
+            # A "no" to the question: nothing downloaded.
+            self.assertFalse(launcher.use_prebuilt(repo, get=self.releases(), download=self.download(),
+                                                   ask=lambda release: False, log=lines.append, head=self.HEAD))
+            self.assertFalse(os.path.exists(launcher.prebuilt_paths(repo)[0]))
+
+    def test_a_runtime_built_here_is_never_replaced(self):
+        with tempfile.TemporaryDirectory() as repo:
+            exe = launcher.prebuilt_paths(repo)[0]
+            os.makedirs(os.path.dirname(exe))
+            Path(exe).write_bytes(b"built here")
+            self.assertFalse(launcher.prebuilt_needed(repo, self.HEAD))
+            self.assertFalse(launcher.use_prebuilt(repo, get=lambda *a, **k: self.fail("fetched"), log=lambda s: None,
+                                                   head=self.HEAD))
+            self.assertEqual(Path(exe).read_bytes(), b"built here")
+        self.assertFalse(launcher.prebuilt_needed("anywhere", None))
+
+    def test_after_an_update_the_prebuilt_runtime_spares_the_build(self):
+        built = []
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(launcher.rebuild_if_changed(True, "R", build=lambda: built.append(1) or 0, windows=True,
+                                                         prebuilt=lambda: True), 0)
+            self.assertEqual(built, [])
+            # No prebuilt and no cargo: nothing built here, the next PLAY fetches it.
+            self.assertEqual(launcher.rebuild_if_changed(True, "R", build=lambda: built.append(1) or 0, windows=True,
+                                                         prebuilt=lambda: False, cargo=lambda: None), 0)
+            self.assertEqual(built, [])
+            # cargo here: built as before.
+            self.assertEqual(launcher.rebuild_if_changed(True, "R", build=lambda: built.append(1) or 0, windows=True,
+                                                         cargo=lambda: "cargo.exe"), 0)
+            self.assertEqual(built, [1])
+        self.assertIn("prebuilt runtime of this version is in place", out.getvalue())
+
+    def test_play_nvidia_takes_the_prebuilt_place_and_note(self):
+        """The script's own paths: target\\<Build>\\leonida.exe with -Build diag by default, and built-with.txt."""
+        script = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn('$leonida = Join-Path $root "target\\$Build\\leonida.exe"', script)
+        self.assertIn('$built = Join-Path $root "target\\$Build\\built-with.txt"', script)
+        self.assertRegex(script, r"\[string\]\$Build\s*=\s*'diag'")
+        build = (ROOT / "d3d12" / "scripts" / "build-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn("$features = 'diagnostics,mimalloc'", build)
+        self.assertEqual(launcher.PREBUILT_FEATURES, "diagnostics,mimalloc")
+
+
+class DlssPlanTests(unittest.TestCase):
+    """Where PLAY's runtime comes from (OreoFR, 2026-12-03): DLSS is built here on NVIDIA cards, the release's
+    prebuilt runtime elsewhere, and on NVIDIA while Rust or the C++ build tools are missing."""
+
+    def test_decision_table(self):
+        # NVIDIA with the tools: built here with DLSS (play-nvidia.ps1, as before).
+        self.assertEqual(launcher.runtime_plan("nvidia", tools=True, local_dlss=False), "local")
+        # NVIDIA without them: their install offered, the prebuilt runtime meanwhile.
+        self.assertEqual(launcher.runtime_plan("nvidia", tools=False, local_dlss=False), "offer_tools")
+        # Any other card: the prebuilt runtime, no Rust needed, whatever is installed.
+        for vendor in ("amd", "intel", ""):
+            self.assertEqual(launcher.runtime_plan(vendor, tools=True, local_dlss=False), "prebuilt")
+            self.assertEqual(launcher.runtime_plan(vendor, tools=False, local_dlss=False), "prebuilt")
+        # A DLSS build here: used, tools or not.
+        for vendor in ("nvidia", "amd"):
+            for tools in (True, False):
+                self.assertEqual(launcher.runtime_plan(vendor, tools=tools, local_dlss=True), "local")
+        # The card's maker as card_facts says it; none read: NVIDIA assumed, as card_facts does.
+        self.assertEqual(launcher.card_maker({"vendor": "amd", "nvidia": False}), "amd")
+        self.assertEqual(launcher.card_maker({"known": False, "nvidia": True, "vendor": ""}), "nvidia")
+
+    def test_a_dlss_build_here_wins_over_the_prebuilt_runtime(self):
+        head = "1" * 40
+        with tempfile.TemporaryDirectory() as repo:
+            exe, built_with, stamp = launcher.prebuilt_paths(repo)
+            os.makedirs(os.path.dirname(exe))
+            Path(exe).write_bytes(b"MZ")
+            # A prebuilt runtime of another version: replaced at the next check.
+            Path(built_with).write_text("diagnostics,mimalloc\n", encoding="ascii")
+            Path(stamp).write_text(json.dumps({"commit": "2" * 40}), encoding="utf-8")
+            self.assertFalse(launcher.local_dlss_build(repo))
+            self.assertTrue(launcher.prebuilt_needed(repo, head))
+            # play-nvidia.ps1 rebuilt it with DLSS (cargo and NVIDIA's SDK here): kept, its old stamp dropped.
+            Path(built_with).write_text("diagnostics,dlss,mimalloc\n", encoding="ascii")
+            self.assertTrue(launcher.local_dlss_build(repo))
+            self.assertFalse(os.path.exists(stamp))
+            self.assertFalse(launcher.prebuilt_needed(repo, head))
+            self.assertFalse(launcher.use_prebuilt(repo, get=lambda *a, **k: self.fail("fetched"), log=lambda s: None,
+                                                   head=head))
+            self.assertEqual(Path(exe).read_bytes(), b"MZ")
+
+    def test_build_tools_are_cargo_and_vswhere_s_cpp_tools(self):
+        class Done:
+            def __init__(self, code, out):
+                self.returncode, self.stdout = code, out
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            cargo = os.path.join(home, ".cargo", "bin", "cargo.exe" if launcher.WINDOWS else "cargo")
+            self.assertIsNone(launcher.cargo_path(which=lambda n: None, env={"USERPROFILE": home}))
+            os.makedirs(os.path.dirname(cargo))
+            Path(cargo).write_bytes(b"")
+            # Installed by rustup a moment ago, not on this launcher's PATH yet: found in rustup's folder...
+            self.assertEqual(launcher.cargo_path(which=lambda n: None, env={"USERPROFILE": home}), cargo)
+            # ...and put on the PATH the start scripts inherit.
+            env = {"USERPROFILE": home, "PATH": "A"}
+            launcher.add_cargo_to_path(env, find=lambda env: launcher.cargo_path(which=lambda n: None, env=env))
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], os.path.dirname(cargo))
+            vs = os.path.join(tmp, "pf86")
+            vswhere = os.path.join(vs, "Microsoft Visual Studio", "Installer", "vswhere.exe")
+            self.assertFalse(launcher.msvc_present(env={"ProgramFiles(x86)": vs}))
+            os.makedirs(os.path.dirname(vswhere))
+            Path(vswhere).write_bytes(b"")
+            seen = []
+            self.assertTrue(launcher.msvc_present(run=lambda c: seen.append(c) or Done(0, "C:/BuildTools\n"),
+                                                  env={"ProgramFiles(x86)": vs}))
+            self.assertIn(launcher.MSVC_COMPONENT, seen[0])
+            self.assertFalse(launcher.msvc_present(run=lambda c: Done(0, ""), env={"ProgramFiles(x86)": vs}))
+        self.assertTrue(launcher.build_tools_present(cargo=lambda: "cargo", msvc=lambda: True))
+        self.assertFalse(launcher.build_tools_present(cargo=lambda: None, msvc=lambda: True))
+        self.assertFalse(launcher.build_tools_present(cargo=lambda: "cargo", msvc=lambda: False))
+
+    def test_the_build_tools_install_is_the_installer_s_winget_packages(self):
+        command = launcher.build_tools_command("W:/winget.exe")
+        script = command[-1]
+        self.assertIn("'Rustlang.Rustup'", script)
+        self.assertIn("'Microsoft.VisualStudio.2022.BuildTools'", script)
+        self.assertIn("'--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'", script)
+        self.assertEqual(script.count("& 'W:/winget.exe'"), 2)
+
+
+class HelpPageTests(unittest.TestCase):
+    """Help (the sidebar page) and docs/launcher.md's "Troubleshooting": the same seven steps, with the launcher's own
+    labels, and Copy info's button running the Play page's copy."""
+
+    def test_seven_steps_with_the_launcher_s_own_labels(self):
+        steps = launcher.help_steps()
+        self.assertEqual(len(steps), 7)
+        text = "\n".join(s for s, _ in steps)
+        for label in ("Update Mandy", "Precompile every pipeline", "Settings", "Clear shader cache", "Tools",
+                      "Copy info for a bug report", "Series S", "Shader Cache Size", "Unlimited"):
+            self.assertIn(label, text)
+        self.assertEqual([a for _, a in steps if a], ["update", "clear_cache", "copy_report"])
+
+    def test_every_step_is_translated_with_the_translated_labels(self):
+        for code in ("fr", "es", "pt", "de"):
+            strings = launcher.load_strings(code)
+            with patch.dict(launcher.STRINGS, strings, clear=True):
+                steps = launcher.help_steps()
+                self.assertIn(strings["Copy info for a bug report"], steps[-1][0], code)
+                self.assertIn(strings["Clear shader cache"], steps[4][0], code)
+                for english in ("Help", "Most stutters and crashes go away with these steps, in this order."):
+                    self.assertIn(english, strings, code)
+
+    def test_the_buttons_run_the_window_s_own_methods(self):
+        """build_help binds each step's action by name (getattr): Copy info is the Play page's copy_report."""
+        import ast
+        tree = ast.parse((ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8"))
+        methods = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        for _, action in launcher.help_steps():
+            if action:
+                self.assertIn(action, methods)
+        help_page = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "build_help")
+        self.assertIn("getattr(self, action)", ast.unparse(help_page))
+        play = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "build_play")
+        self.assertIn("command=self.copy_report", ast.unparse(play))
+
+    def test_the_doc_has_the_same_steps(self):
+        doc = (ROOT / "docs" / "launcher.md").read_text(encoding="utf-8")
+        self.assertIn("## Troubleshooting", doc)
+        section = doc.split("## Troubleshooting", 1)[1].split("\n## ", 1)[0]
+        for label in ("Update Mandy", "Precompile every pipeline", "Shader Cache Size", "Unlimited", "Series S",
+                      "Clear shader cache", "Copy info for a bug report", "Help"):
+            self.assertIn(label, section)
+        self.assertEqual(sum(1 for line in section.splitlines() if line[:3] in {f"{i}. " for i in range(1, 8)}), 7)
+        self.assertIn("## Installed Mandy (Setup.exe) vs running from the repository", doc)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,46 @@ its text is sharp at 125-200 %; sizes in pixels follow that scale. Nothing slow 
 it first draws (no picture is read at all; git and the card's name are read by workers), so it cannot open white.
 An error in a button's code is written into the output box instead of being lost.
 
+## Installed Mandy (Setup.exe) vs running from the repository
+
+`Mandy-Setup-<tag>.exe` (a release's asset, LAUNCHER-EXE-PREBUILT with RELEASE-V1-CI-INSTALLER) installs this launcher
+frozen by PyInstaller in `%LOCALAPPDATA%\Programs\Mandy`, with "Mandy" shortcuts and Mandy's icon. It installs no
+repository and no runtime:
+
+- **First start.** The launcher asks for the repository: a Mandy folder you have (it must hold
+  `scripts/play-d3d12.ps1` and `d3d12/scripts/play-nvidia.ps1`), or a download into `%LOCALAPPDATA%\Mandy\repo`
+  (git clone when Git is there, else the newest release's source zip, which updates itself like a zip copy). It says
+  what it downloads and where before it does. The folder is kept as `repo_dir` in the settings file.
+- **The runtime.** On an NVIDIA card it is built here with DLSS, as from the repository (NVIDIA's DLSS library may
+  not be passed on, so no release carries a DLSS runtime). Without Rust or Visual Studio's C++ build tools the
+  launcher offers **Install build tools for DLSS (about 5 GB)** (winget: `Rustlang.Rustup` and
+  `Microsoft.VisualStudio.2022.BuildTools` with the C++ workload) and starts the game on the prebuilt runtime,
+  without DLSS, meanwhile. On other cards PLAY uses the release's prebuilt `leonida.exe`: no Rust needed.
+- **The prebuilt runtime** is taken only from the published release whose `build-info.json` names the commit the
+  repository is at, after its SHA-256 matched `leonida.exe.sha256`. It goes where `play-nvidia.ps1` takes it,
+  `d3d12\target\diag\leonida.exe`, with `built-with.txt` (`diagnostics,mimalloc`) and `prebuilt.json` (commit,
+  tag, hash). The first download is asked (**Remember my choice** keeps the answer as `prebuilt`). A runtime built
+  here is never replaced; no release for the commit, a hash that differs or no network: the runtime is built here
+  as before, and the output says so in one line.
+- **Update Mandy** updates the repository; a changed runtime is then fetched again (prebuilt) or rebuilt (cargo).
+- **Mods** needs a Python of the PC in the installed app (it has none of its own for the repository's tools): the
+  launcher offers to install it with winget.
+
+From the repository (`Launcher.bat`, `python -I tools/leonida_launcher.py`) everything is as before, and PLAY takes
+the prebuilt runtime too when no runtime is built yet and a release matches the commit.
+
+## Troubleshooting
+
+The same steps are on the launcher's **Help** page, each with its button where the launcher does it:
+
+1. Press **Update Mandy** in the launcher, then update your graphics card's driver.
+2. The first start is slow and stutters: tick **Precompile every pipeline** in Settings and let it finish once.
+3. NVIDIA: set **Shader Cache Size** to **Unlimited** in the NVIDIA Control Panel (Manage 3D settings).
+4. A card with 8 GB: use the **Series S** profile. Series X with ray tracing or frame generation fills 8 GB.
+5. Stutter or broken pictures after an update: **Clear shader cache** in Tools, then start once to rebuild it.
+6. A crash or "device removed": close overlays and recorders, lower the settings, try again.
+7. Still broken? **Copy info for a bug report** and paste it in the help channel.
+
 ## Languages
 
 English, French, Spanish, Portuguese and German. The launcher follows Windows' display language
