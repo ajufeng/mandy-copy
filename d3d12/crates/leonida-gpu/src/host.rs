@@ -1565,6 +1565,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        log_card(adapter.as_ref());
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             relay_copying: OnceLock::new(),
@@ -1595,6 +1596,56 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+}
+
+/// The card the host device runs on, its driver and its video memory, once per run: one line with fixed field names,
+/// which crash reports and the launcher's "copy info" block read (`adapter=`, `driver=`, `memory_mb=`).
+fn log_card(adapter: Option<&IDXGIAdapter3>) {
+    let Some(adapter) = adapter else {
+        tracing::info!("host card: not known (no DXGI adapter for the device)");
+        return;
+    };
+    // SAFETY: plain DXGI adapter queries.
+    let (desc, umd) = unsafe { (adapter.GetDesc1(), adapter.CheckInterfaceSupport(&IDXGIDevice::IID).unwrap_or(0)) };
+    let Ok(desc) = desc else {
+        tracing::info!("host card: not known (no adapter description)");
+        return;
+    };
+    let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..len]);
+    tracing::info!(
+        adapter = %format_args!("\"{}\"", name.trim()),
+        vendor_id = %format_args!("{:#06x}", desc.VendorId),
+        device_id = %format_args!("{:#06x}", desc.DeviceId),
+        driver = %driver_version(desc.VendorId, umd),
+        umd = %umd_version(umd),
+        memory_mb = desc.DedicatedVideoMemory / (1024 * 1024),
+        "host card"
+    );
+}
+
+/// The user-mode driver's version DXGI gives (`CheckInterfaceSupport`) as Windows writes it: four 16-bit parts,
+/// `32.0.15.6636`. 0 is "not known".
+fn umd_version(umd: i64) -> String {
+    if umd == 0 {
+        return "unknown".into();
+    }
+    let part = |shift: u32| (umd as u64 >> shift) & 0xffff;
+    format!("{}.{}.{}.{}", part(48), part(32), part(16), part(0))
+}
+
+/// The driver's version as its vendor names it. NVIDIA's is the last five digits of the third and fourth parts
+/// (`32.0.15.6636` is 566.36); other vendors' are given in Windows' form.
+fn driver_version(vendor: u32, umd: i64) -> String {
+    if umd == 0 {
+        return "unknown".into();
+    }
+    let part = |shift: u32| (umd as u64 >> shift) & 0xffff;
+    if vendor == 0x10de {
+        let digits = (part(16) % 10) * 10_000 + part(0);
+        return format!("{}.{:02}", digits / 100, digits % 100);
+    }
+    umd_version(umd)
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
@@ -1666,6 +1717,23 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    fn umd(a: u64, b: u64, c: u64, d: u64) -> i64 {
+        (a << 48 | b << 32 | c << 16 | d) as i64
+    }
+
+    /// NVIDIA's version is the last five digits of Windows' third and fourth parts; others keep Windows' form.
+    #[test]
+    fn the_driver_version_is_named_as_its_vendor_names_it() {
+        assert_eq!(super::driver_version(0x10de, umd(32, 0, 15, 6636)), "566.36");
+        assert_eq!(super::driver_version(0x10de, umd(32, 0, 16, 1003)), "610.03");
+        assert_eq!(super::driver_version(0x10de, umd(31, 0, 15, 5222)), "552.22");
+        assert_eq!(super::driver_version(0x1002, umd(32, 0, 21025, 1)), "32.0.21025.1");
+        assert_eq!(super::driver_version(0x8086, umd(32, 0, 101, 6129)), "32.0.101.6129");
+        assert_eq!(super::driver_version(0x10de, 0), "unknown");
+        assert_eq!(super::umd_version(umd(32, 0, 15, 6636)), "32.0.15.6636");
+        assert_eq!(super::umd_version(0), "unknown");
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
