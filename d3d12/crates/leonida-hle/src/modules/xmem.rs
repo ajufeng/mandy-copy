@@ -3573,8 +3573,8 @@ mod tests {
     /// This pin exists because 12-01 a "walk the views once, joining
     /// touching spans as they go" rewrite of [`views_of`] passed its own
     /// joined-equivalence test, was gate-green, and still corrupted roads
-    /// and traffic in the FIRST play window that carried it (operator
-    /// bisect of 2026-12-01). Joined-equivalence was the wrong assertion; the
+    /// and traffic in the FIRST play window that carried it (found by
+    /// bisecting play windows, 2026-12-01). Joined-equivalence was the wrong assertion; the
     /// cheap assertion this one is catches the rewrite cold, on order,
     /// dedup and join at once.
     #[test]

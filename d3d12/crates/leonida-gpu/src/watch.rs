@@ -2105,7 +2105,7 @@ static PLACEHOLDERS: Bits = Bits::new();
 /// `LEONIDA_PLACEHOLDER_HOOK=0` turns the hook's word off entirely — this
 /// read seat is the one place that covers every set site — so a counters
 /// A/B can convict this lever's own numbers against the same exe
-/// (measured 2026-12-02). Read once like the other watch arms; set it before any
+/// (measured 2026-12-02). Read once like the other watch switches; set it before any
 /// refresh runs.
 fn hook_named(block: usize) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3537,8 +3537,8 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             if known_holes() && placeholder(block) {
                 g.held.insert(block);
                 // Measured 2026-12-02: of the holes the walk will now leave
-                // alone, how many the hook's own word named — the payoff
-                // population, read beside ASKS[9]/[26] in a counters window.
+                // alone, how many the hook's own word named — the population
+                // that saves an ask, read beside ASKS[9]/[26] in a counters window.
                 #[cfg(feature = "diagnostics")]
                 if hook_named(block) {
                     tally(30, 1);
@@ -5191,7 +5191,7 @@ mod tests {
         }
     }
 
-    /// The payoff pin of the placeholder-hook lever: holes of reservations our own
+    /// What the placeholder-hook lever saves: holes of reservations our own
     /// hook made are named by the hook's word ([`title_memory_placeholder`]),
     /// which is the answer the kernel's class 7 will not give under Wine — so
     /// a refresh asks about them once, by the fallback, and never again. The
@@ -5441,45 +5441,45 @@ mod tests {
         }
     }
 
-    /// The off arm the payoff window needs (measured 2026-12-02, the reviewer's
-    /// pass): `LEONIDA_PLACEHOLDER_HOOK=0` reads the hook's word off at its
+    /// The A/B the counters evidence needs (measured 2026-12-02):
+    /// `LEONIDA_PLACEHOLDER_HOOK=0` reads the hook's word off at its
     /// one read seat, so the same exe can A/B the lever against itself. This
     /// is [`the_hook_names_its_own_holes_and_they_are_asked_about_once`]'s
-    /// shape with the arm off — the two holes go back to the kernel's side,
-    /// which under Wine names nothing — and the child pins the cost the arm
-    /// buys back: every refresh re-asks every held hole through the guards'
-    /// walk. The child runs alone and sets the variable itself: `hook_named`'s
-    /// arm reads the environment once, at its first call, inside the child.
+    /// shape with the switch off — the two holes go back to the kernel's side,
+    /// which under Wine names nothing — and the child pins the asks the switch
+    /// saves: every refresh re-asks every held hole through the guards' walk.
+    /// The child runs alone and sets the variable itself: `hook_named` reads
+    /// the environment once, at its first call, inside the child.
     #[cfg(feature = "diagnostics")]
     #[test]
-    fn the_off_arm_sends_the_hook_s_holes_back_to_the_kernel() {
+    fn the_off_switch_sends_the_hook_s_holes_back_to_the_kernel() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "watch::tests::the_ask_budget_of_the_placeholder_off_arm",
+                "watch::tests::the_ask_budget_of_the_placeholder_off_switch",
                 "--include-ignored",
                 "--nocapture",
                 "--test-threads=1",
             ])
             .env("LEONIDA_PLACEHOLDER_HOOK", "0")
             .output()
-            .expect("the off arm's child starts");
+            .expect("the off switch's child starts");
         let (log, err) = (
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
         );
-        assert!(log.contains("off arm"), "the off arm's child asked about nothing:\n{log}\n{err}");
-        for line in log.lines().filter(|l| l.contains("off arm")) {
+        assert!(log.contains("off switch"), "the off switch's child asked about nothing:\n{log}\n{err}");
+        for line in log.lines().filter(|l| l.contains("off switch")) {
             println!("{line}");
         }
-        assert!(out.status.success(), "the off arm's ask budget moved:\n{log}\n{err}");
+        assert!(out.status.success(), "the off switch's ask budget moved:\n{log}\n{err}");
     }
 
-    /// The child of [`the_off_arm_sends_the_hook_s_holes_back_to_the_kernel`],
+    /// The child of [`the_off_switch_sends_the_hook_s_holes_back_to_the_kernel`],
     /// alone in its process so that `ASKS` counts only its own asking. The
     /// same eight blocks, two holes and three views as
     /// [`the_ask_budget_of_hook_named_holes`], and the same word of the hook —
-    /// and with the arm off the hook's name is not believed: the first refresh
+    /// and with the switch off the hook's name is not believed: the first refresh
     /// pays for the two hole runs by the fallback exactly as with no hook at
     /// all (nothing seated by the hook's word), and then every pass re-asks
     /// both holes through the guards' walk — the very per-frame cost the lever
@@ -5487,9 +5487,9 @@ mod tests {
     /// under Wine names nothing: the asking comes back whichever way that
     /// probe falls.
     #[cfg(feature = "diagnostics")]
-    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself, and the off arm must be set before the first hook read: the parent the_off_arm_sends_the_hook_s_holes_back_to_the_kernel re-runs this binary with LEONIDA_PLACEHOLDER_HOOK=0 and reports the child's numbers; to run it alone, set that variable"]
+    #[ignore = "the tallies of ASKS are per-process, so this needs a process to itself, and the off switch must be set before the first hook read: the parent the_off_switch_sends_the_hook_s_holes_back_to_the_kernel re-runs this binary with LEONIDA_PLACEHOLDER_HOOK=0 and reports the child's numbers; to run it alone, set that variable"]
     #[test]
-    fn the_ask_budget_of_the_placeholder_off_arm() {
+    fn the_ask_budget_of_the_placeholder_off_switch() {
         use std::sync::atomic::Ordering::Relaxed;
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
@@ -5504,7 +5504,7 @@ mod tests {
         assert_eq!(
             std::env::var("LEONIDA_PLACEHOLDER_HOOK").ok().as_deref(),
             Some("0"),
-            "the parent did not hand the child the off arm"
+            "the parent did not hand the child the off switch"
         );
         // SAFETY (all of it): address space of our own, made the way
         // `crate::modules::xmem` makes it: a placeholder, split at the holes,
@@ -5555,17 +5555,17 @@ mod tests {
             }
             p
         };
-        // The hook says the word as its set sites say it — and with the arm
+        // The hook says the word as its set sites say it — and with the switch
         // off it is believed nowhere, at the one read seat, while the
         // registry itself still takes the bits. The kernel's word is probed
-        // registry-blind, as in the sibling: it cannot fulfil the arm itself.
+        // registry-blind, as in the sibling: it cannot satisfy the switch itself.
         title_memory_placeholder(p, BLOCKS * BLOCK);
         let (b2, b6) = (p / BLOCK + 2, p / BLOCK + 6);
         let named_hook = u64::from(hook_named(b2) || hook_named(b6));
         let named_kernel = u64::from(kernel_placeholder(b2) && kernel_placeholder(b6));
-        assert_eq!(named_hook, 0, "the off arm left the hook's word believed somewhere");
+        assert_eq!(named_hook, 0, "the off switch left the hook's word believed somewhere");
         println!(
-            "off arm: the hook's word is believed nowhere, the kernel {} them, so every refresh pays for the two holes again",
+            "off switch: the hook's word is believed nowhere, the kernel {} them, so every refresh pays for the two holes again",
             if named_kernel == 1 { "names" } else { "does not name" }
         );
         // The first refresh pays once per hole run by the fallback — exactly
@@ -5588,12 +5588,16 @@ mod tests {
         assert_eq!(
             (asked(26) - walk0, asked(27) - fall0),
             (0, 2),
-            "the unknown range is asked about by the fallback, arm or no arm"
+            "the unknown range is asked about by the fallback, switch on or off"
         );
-        assert_eq!(asked(30) - named0, 0, "arm off: nothing seated held by the hook's word");
+        assert_eq!(
+            asked(30) - named0,
+            0,
+            "switch off: nothing seated held by the hook's word"
+        );
         // Every pass after: both holes come back through the guards' walk —
-        // the sibling pins (0,0) here with the arm on, which is the whole
-        // payoff. If the kernel named the holes the walk would hold them and
+        // the sibling pins (0,0) here with the switch on, which is the whole
+        // saving. If the kernel named the holes the walk would hold them and
         // ask nothing; under Wine it names nothing and this is the ask budget.
         for pass in 1..=3 {
             let (hole0, end0) = (asked(9), asked(14));
@@ -5602,12 +5606,12 @@ mod tests {
             assert_eq!(
                 (asked(9) - hole0, asked(14) - end0),
                 (2 * (1 - named_kernel), 2 * (1 - named_kernel)),
-                "refresh {pass}: the holes the kernel does not name are re-asked, arm off"
+                "refresh {pass}: the holes the kernel does not name are re-asked, switch off"
             );
             assert_eq!(
                 (asked(26) - walk0, asked(27) - fall0),
                 (2 * (1 - named_kernel), 0),
-                "off arm: a known hole is re-asked by the guards' walk, never the fallback"
+                "off switch: a known hole is re-asked by the guards' walk, never the fallback"
             );
         }
         // The runtime's word before memory goes (the guards forget it). The
@@ -5622,7 +5626,7 @@ mod tests {
         }
     }
 
-    /// The killer fixture for the correctness axis the payoff
+    /// The killer fixture for the correctness axis the saving
     /// depends on (assumptions A1+A2): a hole the
     /// hook's own word names is SILENT to the guards' walk — so between a
     /// fill nobody mentions and a stale copy of it stands only the rotation
@@ -6370,8 +6374,8 @@ mod tests {
             std::ptr::write_bytes((p + BLOCK) as *mut u8, 0xA7, BLOCK);
         }
         // Where Windows named the holes, the once-a-frame walker is what
-        // notices one filled; run it until it has. Where it did not (today's
-        // Wine rig), there is nothing for it to notice and the refresh itself
+        // notices one filled; run it until it has. Where it did not (under Wine
+        // today), there is nothing for it to notice and the refresh itself
         // re-asks — which is what the numbers below pin.
         for _ in 0..10 {
             if guards().held.range(first..last).count() == 0 {
@@ -6440,9 +6444,9 @@ mod tests {
     /// question per region per frame, every region known after every refresh,
     /// and a fill-in landing in the SAME refresh, never a later frame. A
     /// budget counted per call-site starves `protect_here`'s fill-in loop:
-    /// grafting that in fails the numbers below at once; grafting a cap that
-    /// marks skipped regions "already looked at" livelocks them out of every
-    /// later frame.
+    /// adding that cap fails the numbers below at once; a cap that marks
+    /// skipped regions "already looked at" livelocks them out of every later
+    /// frame.
     #[cfg(feature = "diagnostics")]
     #[test]
     fn the_work_of_a_frame_is_never_half_a_range() {
@@ -6898,7 +6902,7 @@ mod tests {
         // `VirtualQuery` through `uncommitted_end`; the tail books ~13.7k of
         // them a frame (ASKS[9]) with no time ever booked. Price the unit here
         // so the live walk/fallback ns counters (ASKS[28]/[29]) read against a
-        // rig floor, and the whole family closes by PRICE if it closes.
+        // measured floor, and the whole family closes by PRICE if it closes.
         let ask = |block: usize| -> [u64; 3] {
             let mut ns: Vec<u64> = (0..REPEATS)
                 .map(|_| {
