@@ -54,6 +54,130 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// Skips `BTreeMap` (`Shard::written`) insertions in the global journal by
+/// storing page write epochs in the lock-free two-level atomic table
+/// [`WRITTEN_EPOCHS`] (`LEONIDA_WATCH_FAST_JOURNAL=1`; off by default).
+/// Note: intentionally does NOT alter `ask_once`'s merge gap.
+pub(crate) fn fast_journal_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_WATCH_FAST_JOURNAL"))
+}
+
+/// Two-level lock-free atomic page-epoch table (16,384 x 4,096 pages = 4 TiB
+/// of 64 KiB pages) used by `LEONIDA_WATCH_FAST_JOURNAL=1` to avoid per-page
+/// `BTreeMap` insertions in [`Shard::note`].
+struct PageEpochs {
+    l1: [std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicU64>; Self::L1_LEN],
+}
+
+impl PageEpochs {
+    const L1_SHIFT: usize = 12;
+    const L2_LEN: usize = 1 << Self::L1_SHIFT;
+    const L1_LEN: usize = 16384;
+    const MAX_PAGES: usize = Self::L1_LEN * Self::L2_LEN;
+
+    const fn new() -> Self {
+        Self {
+            l1: [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; Self::L1_LEN],
+        }
+    }
+
+    #[inline]
+    fn leaf_get(&self, l1_idx: usize) -> Option<&[std::sync::atomic::AtomicU64]> {
+        let ptr = self.l1[l1_idx].load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: each non-null L1 slot points to a leaked `Box<[AtomicU64; L2_LEN]>`
+            // that remains valid for `'static`.
+            Some(unsafe { std::slice::from_raw_parts(ptr, Self::L2_LEN) })
+        }
+    }
+
+    fn leaf_or_alloc(&self, l1_idx: usize) -> &[std::sync::atomic::AtomicU64] {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        if let Some(leaf) = self.leaf_get(l1_idx) {
+            return leaf;
+        }
+        let boxed: Box<[AtomicU64]> = (0..Self::L2_LEN).map(|_| AtomicU64::new(0)).collect();
+        let raw = Box::into_raw(boxed) as *mut AtomicU64;
+        match self.l1[l1_idx].compare_exchange(
+            std::ptr::null_mut(),
+            raw,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                // SAFETY: `raw` points to the `L2_LEN` slice just published.
+                unsafe { std::slice::from_raw_parts(raw, Self::L2_LEN) }
+            }
+            Err(existing) => {
+                // SAFETY: `raw` was never published; reconstruct and drop it.
+                let slice_ptr = std::ptr::slice_from_raw_parts_mut(raw, Self::L2_LEN);
+                drop(unsafe { Box::from_raw(slice_ptr) });
+                // SAFETY: `existing` is a valid published L2 leaf.
+                unsafe { std::slice::from_raw_parts(existing, Self::L2_LEN) }
+            }
+        }
+    }
+
+    /// Monotonically updates `page`'s write epoch to `before.max(now)` and
+    /// returns `before`.
+    #[inline]
+    fn fetch_max(&self, page: usize, now: u64) -> u64 {
+        let leaf = self.leaf_or_alloc(page >> Self::L1_SHIFT);
+        leaf[page & (Self::L2_LEN - 1)].fetch_max(now, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Visits every non-zero epoch in `[first, last)` in ascending page order
+    /// until `each` returns `false`; returns whether `each` never returned `false`.
+    fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
+        let end = last.min(Self::MAX_PAGES);
+        let mut p = first;
+        while p < end {
+            let l1_idx = p >> Self::L1_SHIFT;
+            let block_end = ((l1_idx + 1) << Self::L1_SHIFT).min(end);
+            if let Some(leaf) = self.leaf_get(l1_idx) {
+                let start_off = p & (Self::L2_LEN - 1);
+                let end_off = start_off + (block_end - p);
+                for (i, slot) in leaf[start_off..end_off].iter().enumerate() {
+                    let w = slot.load(std::sync::atomic::Ordering::Acquire);
+                    if w != 0 && !each(p + i, w) {
+                        return false;
+                    }
+                }
+            }
+            p = block_end;
+        }
+        true
+    }
+
+    /// Returns whether `pred(page, w)` holds for every page in `[first, last)`
+    /// whose epoch `w > floor`.
+    fn all_newer(&self, first: usize, last: usize, floor: u64, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        let end = last.min(Self::MAX_PAGES);
+        let mut p = first;
+        while p < end {
+            let l1_idx = p >> Self::L1_SHIFT;
+            let block_end = ((l1_idx + 1) << Self::L1_SHIFT).min(end);
+            if let Some(leaf) = self.leaf_get(l1_idx) {
+                let start_off = p & (Self::L2_LEN - 1);
+                let end_off = start_off + (block_end - p);
+                for (i, slot) in leaf[start_off..end_off].iter().enumerate() {
+                    let w = slot.load(std::sync::atomic::Ordering::Acquire);
+                    if w > floor && !pred(p + i, w) {
+                        return false;
+                    }
+                }
+            }
+            p = block_end;
+        }
+        true
+    }
+}
+
+static WRITTEN_EPOCHS: PageEpochs = PageEpochs::new();
+
 impl Shard {
     const fn new() -> Shard {
         Shard {
@@ -70,10 +194,22 @@ impl Shard {
     /// newest number there is, as it always was; noted under the shared lock
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
+    #[cfg(test)]
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.get(&page).copied().unwrap_or(0);
+        self.note_with(page, parts, now, None)
+    }
+
+    fn note_with(&mut self, page: usize, parts: u16, now: u64, epochs: Option<&PageEpochs>) -> u64 {
+        let before = if let Some(epochs) = epochs
+            && page < PageEpochs::MAX_PAGES
+        {
+            epochs.fetch_max(page, now)
+        } else {
+            let prev = self.written.get(&page).copied().unwrap_or(0);
+            self.written.insert(page, prev.max(now));
+            prev
+        };
         let latest = before.max(now);
-        self.written.insert(page, latest);
         self.max_written = self.max_written.max(latest);
         if parts == WHOLE || !parts_on() {
             if now >= before {
@@ -133,7 +269,13 @@ fn shards_of_pages(pages: impl IntoIterator<Item = usize>) -> u64 {
 /// holder changes them with no part's lock; held shared, a reader reads a
 /// part at a time, and who notes or needs a number that counts holds the
 /// parts it touches ([`Notes::hold`]).
-struct Notes([RwLock<Shard>; SHARDS]);
+struct Notes {
+    shards: [RwLock<Shard>; SHARDS],
+    /// Only the process-global [`JOURNAL`] uses [`WRITTEN_EPOCHS`] when
+    /// `LEONIDA_WATCH_FAST_JOURNAL=1`, keeping unit-test `Notes::new()`
+    /// instances isolated.
+    global: bool,
+}
 
 /// A part of [`Notes`].
 struct Shard {
@@ -150,29 +292,46 @@ struct Shard {
 }
 
 impl Notes {
+    #[cfg(test)]
     const fn new() -> Notes {
-        Notes([const { RwLock::new(Shard::new()) }; SHARDS])
+        Notes {
+            shards: [const { RwLock::new(Shard::new()) }; SHARDS],
+            global: false,
+        }
+    }
+
+    const fn global() -> Notes {
+        Notes {
+            shards: [const { RwLock::new(Shard::new()) }; SHARDS],
+            global: true,
+        }
+    }
+
+    #[inline]
+    fn use_epochs(&self) -> bool {
+        self.global && fast_journal_on()
     }
 
     /// The part of `page`, with the journal held alone.
     fn shard_mut(&mut self, page: usize) -> &mut Shard {
-        self.0[shard_of(page)].get_mut().unwrap_or_else(|e| e.into_inner())
+        self.shards[shard_of(page)].get_mut().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A part to read, the journal held shared or alone.
     fn read(&self, shard: usize) -> std::sync::RwLockReadGuard<'_, Shard> {
-        if let Ok(s) = self.0[shard].try_read() {
+        if let Ok(s) = self.shards[shard].try_read() {
             return s;
         }
         let began = std::time::Instant::now();
-        let s = self.0[shard].read().unwrap_or_else(|e| e.into_inner());
+        let s = self.shards[shard].read().unwrap_or_else(|e| e.into_inner());
         port7_waited(P7_PART_WAITS, began);
         s
     }
 
     /// See [`Shard::note`]; the journal held alone.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        self.shard_mut(page).note(page, parts, now)
+        let epochs = self.use_epochs().then_some(&WRITTEN_EPOCHS);
+        self.shard_mut(page).note_with(page, parts, now, epochs)
     }
 
     /// See [`Shard::parts_since`].
@@ -183,6 +342,16 @@ impl Notes {
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
+        if self.use_epochs() {
+            if !WRITTEN_EPOCHS.each(first, last, &mut each) {
+                return false;
+            }
+            if last <= PageEpochs::MAX_PAGES {
+                return true;
+            }
+            let tail_first = first.max(PageEpochs::MAX_PAGES);
+            return (0..SHARDS).all(|shard| self.read(shard).written.range(tail_first..last).all(|(&p, &w)| each(p, w)));
+        }
         match pieces(first, last) {
             Some(mut pieces) => pieces.all(|(from, to)| {
                 let s = self.read(shard_of(from));
@@ -198,6 +367,19 @@ impl Notes {
     /// `floor`, in no order: a part whose largest note is not newer is passed
     /// over without a look. (maren-halv/VIctory-DXR 79a92c7, GPL-3.0.)
     fn all_newer(&self, first: usize, last: usize, floor: u64, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        if self.use_epochs() {
+            if !WRITTEN_EPOCHS.all_newer(first, last, floor, &mut pred) {
+                return false;
+            }
+            if last <= PageEpochs::MAX_PAGES {
+                return true;
+            }
+            let tail_first = first.max(PageEpochs::MAX_PAGES);
+            return (0..SHARDS).all(|shard| {
+                let s = self.read(shard);
+                s.max_written <= floor || s.written.range(tail_first..last).all(|(&p, &w)| w <= floor || pred(p, w))
+            });
+        }
         match pieces(first, last) {
             Some(mut pieces) => pieces.all(|(from, to)| {
                 let s = self.read(shard_of(from));
@@ -217,7 +399,7 @@ impl Notes {
             out.push((p, w));
             true
         });
-        if pieces(first, last).is_none() {
+        if !self.use_epochs() && pieces(first, last).is_none() || (self.use_epochs() && last > PageEpochs::MAX_PAGES) {
             out.sort_unstable();
         }
         out
@@ -227,12 +409,12 @@ impl Notes {
     /// (`write`) or reading. Taken in order: whoever waits for a part holds
     /// only lower ones, so no two holders wait for each other.
     fn hold(&self, shards: u64, write: bool) -> Held<'_> {
-        let mut held = Held { shards, read: Vec::new(), write: Vec::new() };
+        let mut held = Held { shards, read: Vec::new(), write: Vec::new(), use_epochs: self.use_epochs() };
         let mut m = shards;
         while m != 0 {
             let shard = m.trailing_zeros() as usize;
             m &= m - 1;
-            let lock = &self.0[shard];
+            let lock = &self.shards[shard];
             if write {
                 let guard = match lock.try_write() {
                     Ok(g) => g,
@@ -272,6 +454,7 @@ struct Held<'a> {
     shards: u64,
     read: Vec<std::sync::RwLockReadGuard<'a, Shard>>,
     write: Vec<std::sync::RwLockWriteGuard<'a, Shard>>,
+    use_epochs: bool,
 }
 
 impl Held<'_> {
@@ -290,11 +473,29 @@ impl Held<'_> {
     /// See [`Shard::note`]; held for writing.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let at = self.place(page);
-        self.write[at].note(page, parts, now)
+        let epochs = self.use_epochs.then_some(&WRITTEN_EPOCHS);
+        self.write[at].note_with(page, parts, now, epochs)
     }
 
     /// The notes of pages `[first, last)` in page order; their parts held.
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        if self.use_epochs {
+            let mut out = Vec::new();
+            WRITTEN_EPOCHS.each(first, last, |p, w| {
+                out.push((p, w));
+                true
+            });
+            if last > PageEpochs::MAX_PAGES {
+                let tail_first = first.max(PageEpochs::MAX_PAGES);
+                if self.write.is_empty() {
+                    out.extend(self.read.iter().flat_map(|s| s.written.range(tail_first..last)).map(|(&p, &w)| (p, w)));
+                } else {
+                    out.extend(self.write.iter().flat_map(|s| s.written.range(tail_first..last)).map(|(&p, &w)| (p, w)));
+                }
+                out.sort_unstable();
+            }
+            return out;
+        }
         match pieces(first, last) {
             Some(pieces) => pieces
                 .flat_map(|(from, to)| self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)))
@@ -372,7 +573,7 @@ struct Journal {
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
-    notes: Notes::new(),
+    notes: Notes::global(),
     ahead: Ahead::new(),
     ahead_asked: 0,
     kept: false,
@@ -1142,6 +1343,114 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     ask_rest(ranges);
 }
 
+/// `LEONIDA_ASK_FIRST=1` (off by default; with [`once`]): begins a
+/// submission's write-watch asking on a dedicated `leonida-ask` thread right
+/// after taking the submission lock, overlapping with `card_steps` planning
+/// and flight checks, then waits for it where `ask_once` ran before.
+/// Ported from VIctory-NVIDIA (GPL-3.0) merge 'Water light on...'.
+pub(crate) fn first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| once() && crate::switch::on("LEONIDA_ASK_FIRST"))
+}
+
+/// Handle for a submission's write-watch asking begun by [`ask_first`].
+pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, Condvar)>);
+
+impl AskedFirst {
+    /// Waits until the background asking finishes (or exits on panic).
+    pub(crate) fn wait(self) {
+        let done = &*self.0;
+        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*made {
+            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// Starts [`ask_once`] of `ranges` on the dedicated `leonida-ask` thread
+/// (or runs it inline if the thread cannot be spawned).
+pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+    type Job = Box<dyn FnOnce() + Send>;
+    static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
+    let done = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+    let told = done.clone();
+    let job: Job = Box::new(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        told.1.notify_all();
+    });
+    let thread = THREAD.get_or_init(|| {
+        let (send, jobs) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("leonida-ask".into())
+            .spawn(move || {
+                crate::cores::keep_on_fast_cores("leonida-ask");
+                for job in jobs {
+                    job();
+                }
+            })
+            .ok()
+            .map(|_| Mutex::new(send))
+    });
+    match thread {
+        Some(send) => {
+            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+                (job.0)();
+            }
+        }
+        None => job(),
+    }
+    AskedFirst(done)
+}
+
+/// After [`ask_first`] was waited for: asks about any ranges in `ranges` not
+/// already covered by the standing asking (e.g. ranges from `card_steps`),
+/// or runs [`ask_once`] if no asking stands. Returns whether anything was asked.
+pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
+    if !once() {
+        return false;
+    }
+    let mut snap = Vec::new();
+    let kept = {
+        let j = journal();
+        if j.kept {
+            snap.extend_from_slice(&j.ahead.ranges);
+            let ordered = j.ahead.ordered;
+            drop(j);
+            if !ordered && snap.len() > 1 {
+                snap.sort_unstable_by_key(|&(first, last)| (first, std::cmp::Reverse(last)));
+                let mut furthest = None;
+                snap.retain(|&(_, last)| {
+                    if furthest.is_some_and(|f| last <= f) {
+                        return false;
+                    }
+                    furthest = Some(last);
+                    true
+                });
+            }
+            true
+        } else {
+            false
+        }
+    };
+    if !kept {
+        ask_once(ranges);
+        return true;
+    }
+    let all_held = ranges.iter().all(|&(start, end)| {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        start >= end
+            || published(start, end)
+            || refused_as_view(start, end)
+            || ahead_contains(&snap, first, last)
+    });
+    if all_held {
+        return false;
+    }
+    ask_rest(ranges);
+    true
+}
+
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)]) {
@@ -1402,12 +1711,54 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
-/// Whether nothing of `[start, end)` was written that a copy with the notes
-/// `copied` (the asking after which each page from page `base` on was taken)
-/// and `ranged` (the asking after which a range that holds this one was
-/// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
-/// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
+/// Whether the submission's one asking currently stands (`j.kept`).
+pub(crate) fn is_kept() -> bool {
+    journal().kept
+}
+
+/// Copies the current `j.ahead` page ranges into `out` in sorted, non-dominated
+/// order suitable for O(log n) [`ahead_contains`] lookups (reusing `out`'s
+/// allocation).
+pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let j = journal();
+    out.extend_from_slice(&j.ahead.ranges);
+    let ordered = j.ahead.ordered;
+    drop(j);
+    if !ordered && out.len() > 1 {
+        out.sort_unstable_by_key(|&(first, last)| (first, std::cmp::Reverse(last)));
+        let mut furthest = None;
+        out.retain(|&(_, last)| {
+            if furthest.is_some_and(|f| last <= f) {
+                return false;
+            }
+            furthest = Some(last);
+            true
+        });
+    }
+}
+
+#[inline]
+fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let past = ahead.partition_point(|&(a, _)| a <= first);
+    past != 0 && ahead[past - 1].1 >= last
+}
+
+#[inline]
+fn floor_of(taken: &[u64], ranged: u64) -> Option<u64> {
+    if ranged != 0 {
+        return Some(ranged);
+    }
+    let mut oldest = u64::MAX;
+    for &at in taken {
+        if at == 0 {
+            return None;
+        }
+        oldest = oldest.min(at);
+    }
+    Some(oldest)
+}
+
 pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
@@ -1425,19 +1776,75 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     };
     // A note at or under the oldest taking (or the whole range's) is covered
     // by every page's own, so a part with nothing newer is not looked at.
-    let floor = if ranged != 0 {
-        ranged
-    } else {
-        let mut oldest = u64::MAX;
-        for &at in taken {
-            if at == 0 {
-                return false;
-            }
-            oldest = oldest.min(at);
-        }
-        oldest
+    let Some(floor) = floor_of(taken, ranged) else {
+        return false;
     };
     j.notes.all_newer(first, last, floor, |page, write| write <= taken[page - first].max(ranged))
+}
+
+/// [`nothing_new`] using a pre-snapshotted `ahead` slice (`LEONIDA_FLUSH_FAST_NOOP=1`),
+/// avoiding `JOURNAL` lock acquisition when `LEONIDA_WATCH_FAST_JOURNAL=1` is active.
+pub(crate) fn nothing_new_with(
+    ahead: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[u64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    if !known && !ahead_contains(ahead, first, last) {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return false;
+    };
+    let Some(floor) = floor_of(taken, ranged) else {
+        return false;
+    };
+    if fast_journal_on() && last <= PageEpochs::MAX_PAGES {
+        return WRITTEN_EPOCHS.all_newer(first, last, floor, |page, write| write <= taken[page - first].max(ranged));
+    }
+    journal().notes.all_newer(first, last, floor, |page, write| write <= taken[page - first].max(ranged))
+}
+
+/// Faster [`nothing_new_with`] for `LEONIDA_FLUSH_FAST_NOOP_V2=1`: checks
+/// `ahead_contains(ahead, first, last)` FIRST (zero locks), falling back to
+/// `published(start, end)` only when not covered by `ahead`.
+pub(crate) fn nothing_new_with_fast(
+    ahead: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    base: usize,
+    copied: &[u64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !ahead_contains(ahead, first, last) {
+        let pub_known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if pub_known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        if !pub_known {
+            return false;
+        }
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return false;
+    };
+    let Some(floor) = floor_of(taken, ranged) else {
+        return false;
+    };
+    if fast_journal_on() && last <= PageEpochs::MAX_PAGES {
+        return WRITTEN_EPOCHS.all_newer(first, last, floor, |page, write| write <= taken[page - first].max(ranged));
+    }
+    journal().notes.all_newer(first, last, floor, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
@@ -4306,6 +4713,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         0
     };
     crate::shadow::write_combined_freed(at, wc_len);
+    crate::shadow::protection_freed(at, wc_len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
@@ -7092,5 +7500,89 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod fast_journal_tests {
+    use super::{PageEpochs, Shard, WHOLE};
+
+    #[test]
+    fn page_epochs_fetch_max_and_queries() {
+        let epochs = PageEpochs::new();
+        assert_eq!(epochs.fetch_max(3, 9), 0);
+        assert_eq!(epochs.fetch_max(3, 5), 9, "monotonic: older epoch does not regress");
+        assert_eq!(epochs.fetch_max(3, 12), 9);
+        assert_eq!(epochs.fetch_max(4096 + 7, 15), 0);
+
+        let mut seen = Vec::new();
+        assert!(epochs.each(0, 5000, |p, w| {
+            seen.push((p, w));
+            true
+        }));
+        assert_eq!(seen, vec![(3, 12), (4103, 15)]);
+
+        assert!(epochs.all_newer(0, 5000, 15, |_, _| false));
+        assert!(!epochs.all_newer(0, 5000, 14, |_, _| false));
+        assert!(epochs.all_newer(0, 5000, 12, |p, w| (p, w) == (4103, 15)));
+    }
+
+    #[test]
+    fn shard_note_with_epochs_skips_btreemap_and_updates_max_written() {
+        let epochs = PageEpochs::new();
+        let mut s = Shard::new();
+        assert_eq!(s.note_with(42, WHOLE, 7, Some(&epochs)), 0);
+        assert!(s.written.is_empty(), "BTreeMap must remain empty under fast journal");
+        assert_eq!(s.max_written, 7);
+        assert_eq!(s.note_with(42, 0b101, 11, Some(&epochs)), 7);
+        assert!(s.written.is_empty());
+        assert_eq!(s.max_written, 11);
+        assert_eq!(s.parts_since(42, 7), 0b101);
+    }
+}
+
+#[cfg(test)]
+mod fast_noop_v2_tests {
+    use super::{PAGE, nothing_new_with_fast};
+
+    #[test]
+    fn nothing_new_with_fast_checks_ahead_and_copied_epochs() {
+        let base = 0x100usize;
+        let start = base * PAGE;
+        let end = start + PAGE;
+        let copied_clean = [u64::MAX];
+        let copied_zero = [0u64];
+
+        assert!(!nothing_new_with_fast(&[], start, end, base, &copied_clean, 0));
+        assert!(nothing_new_with_fast(&[(base, base + 1)], start, end, base, &copied_clean, 0));
+        assert!(!nothing_new_with_fast(&[(base, base + 1)], start, end, base, &copied_zero, 0));
+    }
+}
+
+#[cfg(test)]
+mod ask_first_tests {
+    use super::ask_first;
+
+    #[test]
+    fn ask_first_empty_ranges_completes() {
+        ask_first(Vec::new()).wait();
+    }
+}
+
+#[cfg(test)]
+mod ask_more_tests {
+    use super::{ahead_contains, ahead_snapshot_into, ask_more, is_kept};
+
+    #[test]
+    fn ask_more_handles_empty_ranges_and_ahead_contains_checks_coverage() {
+        ask_more(&[]);
+        let mut snap = Vec::new();
+        ahead_snapshot_into(&mut snap);
+        let _ = is_kept();
+        let ranges = [(0x1000, 0x3000), (0x8000, 0xa000)];
+        assert!(ahead_contains(&ranges, 0x1000, 0x3000));
+        assert!(ahead_contains(&ranges, 0x1500, 0x2500));
+        assert!(!ahead_contains(&ranges, 0x2000, 0x4000));
+        assert!(!ahead_contains(&ranges, 0x0, 0x1000));
     }
 }

@@ -665,7 +665,11 @@ impl Work for Job {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
             // (Met, or a present went ahead of it: the mappings are waited for all the same.)
-            Job::Alias(number) => alias_wait(number),
+            Job::Alias(number) => {
+                let waited = Instant::now();
+                alias_wait(number);
+                STATS[ALIAS_WAIT_US].fetch_add(waited.elapsed().as_micros() as u64, Relaxed);
+            }
             Job::Run(queue, lists, order) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
@@ -727,7 +731,9 @@ impl Work for Job {
                         let st = if *ov_state == u32::MAX { ov.state.load(Relaxed) } else { *ov_state };
                         (&ov.texture, st)
                     });
+                    let presenting = Instant::now();
                     super::show_planes(&texture.texture, state, over, shown);
+                    STATS[PRESENT_US].fetch_add(presenting.elapsed().as_micros() as u64, Relaxed);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
@@ -749,7 +755,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -762,6 +768,10 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+/// Microseconds the line's thread spent in `alias_wait`.
+const ALIAS_WAIT_US: usize = 11;
+/// Microseconds the line's thread spent in `Job::Present` (`show_planes`).
+const PRESENT_US: usize = 12;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`LEONIDA_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -1082,7 +1092,7 @@ pub(super) fn line(frames: f64) {
     }
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (LEONIDA_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
-         when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
+         when one was added (at most {:.0}); that thread worked {:.1} ms (alias_wait {:.1}, present {:.1}); threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
          submissions were prepared together with the one before them (LEONIDA_JOIN_PARTS)",
         s[RUNS] / frames,
@@ -1090,6 +1100,8 @@ pub(super) fn line(frames: f64) {
         s[DEPTH] / s[RUNS].max(1.0),
         s[DEEPEST],
         ms(BUSY),
+        ms(ALIAS_WAIT_US),
+        ms(PRESENT_US),
         ms(ROOM),
         ms(AT_PRESENT),
         ms(DRAINING),

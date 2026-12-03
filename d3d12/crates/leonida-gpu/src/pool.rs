@@ -42,8 +42,10 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
-    let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let shared_pressure = crate::host::shared_vram_pressured(memory, crate::host::shared_vram_cap_bytes());
+    let local_pressure = crate::residency::pressured();
+    let pressure = local_pressure || shared_pressure;
+    let limit = spares(memory, crate::host::keep_freed() && !local_pressure);
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -53,7 +55,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         TEXTURE_BLOCKS.store(pool.blocks(), Ordering::Relaxed);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
+        let staging_limit = if crate::residency::critical_commit() || shared_pressure {
             0
         } else if pressure {
             1
@@ -65,7 +67,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
     small::room(
         tick,
-        if crate::residency::critical_commit() {
+        if crate::residency::critical_commit() || shared_pressure {
             0
         } else if pressure {
             1
@@ -73,6 +75,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             small::KEPT
         },
     );
+    if shared_pressure {
+        crate::shadow::window_spare_trim(0);
+    }
 }
 
 pub(crate) mod small;
@@ -96,6 +101,13 @@ fn now() -> u64 {
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_TEXTURE_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Whether pooled allocations pick the fullest fitting ripe block first
+/// (`LEONIDA_POOL_PACK=1`; off by default) so sparse blocks drain and free.
+fn pack_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_POOL_PACK").is_some_and(|v| v == "1"))
 }
 
 /// How many blocks of textures are made ahead, so that one has been there
@@ -176,6 +188,17 @@ impl Ranges {
             len += size;
         }
         self.0.insert(start, len);
+    }
+
+    fn can_take(&self, len: u64, align: u64) -> bool {
+        self.0.iter().any(|(&start, &size)| {
+            let at = start.next_multiple_of(align);
+            at + len <= start + size
+        })
+    }
+
+    fn free_bytes(&self) -> u64 {
+        self.0.values().sum()
     }
 
     fn whole(&self, size: u64) -> bool {
@@ -271,6 +294,10 @@ impl<B: Clone> Pool<B> {
     /// block should be made ahead now), or that a block is needed first, so
     /// that the caller can make it with no lock held ([`grow_unlocked`]).
     fn take_or_need(&mut self, len: u64, align: u64, now: u64, ripe: Ripe) -> Taken<B> {
+        self.take_or_need_with_pack(len, align, now, ripe, pack_on())
+    }
+
+    fn take_or_need_with_pack(&mut self, len: u64, align: u64, now: u64, ripe: Ripe, pack: bool) -> Taken<B> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
         if len == 0 || len > if ripe.ahead > 0 { BLOCK } else { BLOCK / 2 } {
@@ -278,13 +305,33 @@ impl<B: Clone> Pool<B> {
         }
         self.rested(now);
         let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
+        if pack {
+            let mut best: Option<(usize, u64)> = None;
+            for (i, block) in self.blocks.iter().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && block.free.can_take(len, align)
+                {
+                    let free = block.free.free_bytes();
+                    if best.is_none_or(|(_, best_free)| free < best_free) {
+                        best = Some((i, free));
+                    }
+                }
+            }
+            if let Some((i, _)) = best
+                && let Some(start) = self.blocks[i].as_mut().and_then(|b| b.free.take(len, align))
             {
                 found = Some((i, start));
-                break;
+            }
+        } else {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && ripe.is(block)
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
             }
         }
         if found.is_none() && ripe.ahead > 0 {
@@ -609,6 +656,17 @@ static TEXTURE_BLOCKS: AtomicUsize = AtomicUsize::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (TEXTURE_BLOCKS.load(Ordering::Relaxed) as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// Lock-free MiB snapshot for `LEONIDA_MEM_LINE_10S`:
+/// `[texture_blocks_mb, texture_held_mb, staging_blocks_mb]`.
+pub(crate) fn mem_line_stats() -> [u64; 3] {
+    let mb = BLOCK >> 20;
+    [
+        TEXTURE_BLOCKS.load(Ordering::Relaxed) as u64 * mb,
+        HELD.load(Ordering::Relaxed) >> 20,
+        STAGING_BLOCKS.load(Ordering::Relaxed) as u64 * mb,
+    ]
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -1344,5 +1402,43 @@ mod tests {
         drop(second_ref);
         assert!(!RECENT.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.0 == raw));
         assert!(!UNSEEN.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&raw));
+    }
+}
+
+#[cfg(test)]
+mod pool_pack_tests {
+    use super::{Pool, Ripe, Taken};
+
+    #[test]
+    fn pool_pack_prefers_fuller_block_so_sparse_block_can_drain_and_free() {
+        const ALIGN: u64 = 64 << 10;
+        const MIB16: u64 = 16 << 20;
+        let mut pool: Pool<u32> = Pool::new(0);
+        pool.add(1, 0);
+        pool.add(2, 0);
+        let Taken::Piece(b0_a, _, _, _) = pool.take_or_need_with_pack(MIB16, ALIGN, 0, Ripe::ALL, false) else {
+            panic!("block 0 piece");
+        };
+        assert_eq!(b0_a.block, 0);
+        let Taken::Piece(b0_tmp1, _, _, _) = pool.take_or_need_with_pack(MIB16 * 2, ALIGN, 0, Ripe::ALL, false) else {
+            panic!("tmp1");
+        };
+        let Taken::Piece(b0_tmp2, _, _, _) = pool.take_or_need_with_pack(MIB16, ALIGN, 0, Ripe::ALL, false) else {
+            panic!("tmp2");
+        };
+        let Taken::Piece(b1_a, _, _, _) = pool.take_or_need_with_pack(MIB16 * 2, ALIGN, 0, Ripe::ALL, false) else {
+            panic!("block 1 piece");
+        };
+        assert_eq!(b1_a.block, 1);
+        pool.give_at(b0_tmp1, 0);
+        pool.give_at(b0_tmp2, 0);
+        pool.reclaim(0, 0, true);
+        let Taken::Piece(packed, _, _, _) = pool.take_or_need_with_pack(MIB16, ALIGN, 0, Ripe::ALL, true) else {
+            panic!("packed piece");
+        };
+        assert_eq!(packed.block, 1);
+        pool.give_at(b0_a, 0);
+        pool.reclaim(0, 0, true);
+        assert_eq!(pool.blocks(), 1);
     }
 }

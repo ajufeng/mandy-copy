@@ -1111,6 +1111,25 @@ pub fn upscale(this: *const std::ffi::c_void, up: &Upscale) -> bool {
     upscale_now(this, up)
 }
 
+/// Synchronizes upscale inputs (depth twin / title-written colour upload) and
+/// outputs (post-upscale UAV barrier + `host_write_listed`) in [`upscale_now`]
+/// (`LEONIDA_UPSCALE_SYNC=1`; off by default).
+#[cfg(windows)]
+fn upscale_sync_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_UPSCALE_SYNC"))
+}
+
+/// Decides which pre-upscale host sync steps run for `LEONIDA_UPSCALE_SYNC=1`:
+/// `(upload_colour, sync_depth)`.
+#[cfg(windows)]
+fn upscale_sync_plan(sync: bool, colour_title_written: bool, depth: u64) -> (bool, bool) {
+    if !sync {
+        return (false, false);
+    }
+    (colour_title_written, depth != 0)
+}
+
 /// [`upscale`], recorded now on the host list behind `this`.
 #[cfg(windows)]
 pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
@@ -1118,6 +1137,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
     const UNORDERED: u32 = 0x8;
     let t = |a: u64| -> This { a as This };
     let (colour, output) = (t(up.colour), t(up.output));
+    let sync = upscale_sync_on();
     let mut done = false;
     with_state(this, |list, state| {
         let (Some(to), Some(from), Some(host)) = (
@@ -1127,6 +1147,13 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         ) else {
             return;
         };
+        let (upload_colour, sync_depth) = upscale_sync_plan(sync, crate::texture::title_written(from), up.depth);
+        if upload_colour {
+            crate::texture::upload(list, colour, from);
+        }
+        if sync_depth {
+            list.twin_use(t(up.depth), false, false);
+        }
         ensure_state(list, colour, SHADER_READ);
         ensure_state(list, output, UNORDERED);
         #[cfg(feature = "dlss")]
@@ -1168,6 +1195,14 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         }
         if done {
             crate::texture::host_written(output);
+            if sync {
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                // SAFETY: `UAV_BARRIER` has the exact layout of `D3D12_RESOURCE_BARRIER`.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: `list.list` is an open host command list.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+                crate::texture::host_write_listed(list, output, to);
+            }
         }
         // Diagnostics (the black world of DLSS on Series X): for the first upscales, the output's title memory
         // and every title texture placed in it, through which later passes may read what the upscale wrote.
@@ -1412,12 +1447,49 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        if copy_subresource_fix_on() {
+            if !crate::texture::host_wrote(dst as usize) {
+                crate::resource::want_level(dst, 0);
+            }
+            if !crate::texture::host_wrote(src as usize) {
+                crate::resource::want_level(src, 0);
+            }
+        }
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         ) {
             if unlike(dst, src) {
                 return;
+            }
+            if copy_subresource_fix_on() || copy_guard_on() {
+                // SAFETY: live textures.
+                let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+                let layout_mismatch = (a.Dimension, a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.SampleDesc.Count)
+                    != (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.SampleDesc.Count);
+                let fmt_mismatch = copy_guard_on()
+                    && crate::resource::family(a.Format.0 as u32) != crate::resource::family(b.Format.0 as u32);
+                if layout_mismatch || fmt_mismatch {
+                    if copy_guard_on() {
+                        note_copy_guard("CopyResource", || {
+                            format!(
+                                "dst={dst:?}({}x{}x{} m{} s{} f{}) src={src:?}({}x{}x{} m{} s{} f{})",
+                                a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.SampleDesc.Count, a.Format.0,
+                                b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.SampleDesc.Count, b.Format.0,
+                            )
+                        });
+                    } else {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| {
+                            tracing::info!(
+                                ?dst,
+                                ?src,
+                                "LEONIDA_COPY_SUBRESOURCE_FIX=1: skipped CopyResource between mismatched host texture layouts (held levels)"
+                            );
+                        });
+                    }
+                    return;
+                }
             }
             // Two title textures over the same memory have one host
             // texture between them: the copy would be of that texture onto
@@ -1460,6 +1532,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
+            if copy_guard_on() {
+                list.note_guarded_cmd(1, dst as usize);
+            }
             unsafe { list.list.CopyResource(to, from) };
             // Into title memory too, as the console's copy (`crate::texback`).
             if crate::texture::title_written(to) {
@@ -1515,7 +1590,27 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let dst_fix = copy_subresource_fix_on() && dst.kind != FOOTPRINT;
+        if dst_fix
+            && crate::resource::host_resource(dst.resource).is_some()
+            && !crate::texture::host_wrote(dst.resource as usize)
+        {
+            crate::resource::want_level(dst.resource, 0);
+        }
+        let mut dst_host_sub = dst.footprint.offset as u32;
+        let Some(to) = (if dst_fix {
+            if crate::resource::host_resource(dst.resource).is_some() {
+                let Some((tex, sub)) = crate::resource::host_target(dst.resource, dst_host_sub) else {
+                    return;
+                };
+                dst_host_sub = sub;
+                Some(tex)
+            } else {
+                None
+            }
+        } else {
+            crate::resource::host_resource(dst.resource)
+        }) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1590,17 +1685,27 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
-                return;
+            let (texture, src_host_sub) = if copy_subresource_fix_on() {
+                if !crate::texture::host_wrote(src.resource as usize) {
+                    crate::resource::want_level(src.resource, 0);
+                }
+                let Some((tex, sub)) = crate::resource::host_target(src.resource, src.footprint.offset as u32) else {
+                    return;
+                };
+                (tex, sub)
+            } else {
+                let Some(tex) = crate::resource::host_resource(src.resource) else {
+                    return;
+                };
+                (tex, src.footprint.offset as u32)
             };
             // The same subresource of one host texture on both sides (two
             // title textures over one memory): not a copy the host allows.
             // The states and the copy are left out below; the rest is
             // noted as before.
             same = texture.as_raw() == to.as_raw()
-                && src.kind != FOOTPRINT
                 && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+                && src_host_sub == dst_host_sub;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1613,6 +1718,9 @@ extern "system" fn copy_texture_region(
                 source_desc = Some(unsafe { texture.GetDesc() });
             }
             from.resource = texture.as_raw().cast_const().cast();
+            if copy_subresource_fix_on() {
+                from.footprint.offset = u64::from(src_host_sub);
+            }
         }
         // A depth texture shaders also write: what they wrote, first (the
         // source above too).
@@ -1664,6 +1772,9 @@ extern "system" fn copy_texture_region(
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        if dst_fix {
+            to_location.footprint.offset = u64::from(dst_host_sub);
+        }
         let mut host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         // A region larger than the destination level, cut to it
         // (`copy_clip`); the cut box lives until the copy is recorded.
@@ -1758,6 +1869,58 @@ extern "system" fn copy_texture_region(
         }
         const _: () =
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        if copy_guard_on() {
+            // SAFETY: `to` is a live texture; `host_box` is null or a valid 6-u32 box.
+            let (to_desc, box_arr) = unsafe {
+                (to.GetDesc(), host_box.map(|b| b.cast::<[u32; 6]>().read_unaligned()))
+            };
+            let dst_sub = to_location.footprint.offset as u32;
+            let Some((dst_ext, dst_plane_fmt)) = host_subresource_layout(&to_desc, dst_sub) else {
+                note_copy_guard("CopyTextureRegion", || {
+                    format!("dst={:?} invalid subresource {dst_sub} (mips={} array={})", dst.resource, to_desc.MipLevels, to_desc.DepthOrArraySize)
+                });
+                return;
+            };
+            if from.kind == FOOTPRINT {
+                let Some(resolved_fmt) = validate_footprint_for_target(
+                    dst.resource,
+                    dst_ext,
+                    dst_plane_fmt,
+                    [x, y, z],
+                    from.footprint,
+                    box_arr,
+                    "CopyTextureRegion(footprint)",
+                ) else {
+                    return;
+                };
+                from.footprint.set_format(resolved_fmt);
+            } else if let Some(src_tex) = crate::resource::host_resource(src.resource) {
+                // SAFETY: `src_tex` is a live texture.
+                let src_desc = unsafe { src_tex.GetDesc() };
+                let src_sub = from.footprint.offset as u32;
+                let Some((src_ext, src_plane_fmt)) = host_subresource_layout(&src_desc, src_sub) else {
+                    note_copy_guard("CopyTextureRegion", || {
+                        format!("src={:?} invalid subresource {src_sub}", src.resource)
+                    });
+                    return;
+                };
+                if crate::resource::family(dst_plane_fmt) != crate::resource::family(src_plane_fmt)
+                    && !crate::resource::same_block_layout(dst_plane_fmt, src_plane_fmt)
+                {
+                    note_copy_guard("CopyTextureRegion", || {
+                        format!("format mismatch dst_f={dst_plane_fmt} src_f={src_plane_fmt}")
+                    });
+                    return;
+                }
+                if !copy_box_fits((dst_ext, dst_plane_fmt), [x, y, z], (src_ext, src_plane_fmt), box_arr) {
+                    note_copy_guard("CopyTextureRegion", || {
+                        format!("box out of bounds dst={dst_ext:?} at={:?} src={src_ext:?} box={box_arr:?}", [x, y, z])
+                    });
+                    return;
+                }
+            }
+            list.note_guarded_cmd(2, dst.resource as usize);
+        }
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's or `cut_box` (same layout).
         unsafe {
@@ -1778,6 +1941,204 @@ extern "system" fn copy_texture_region(
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
+}
+
+/// Translates title subresource indices to host subresource indices and checks
+/// layout compatibility in `CopyResource`, `CopyTextureRegion`, and `read_back`
+/// when a texture's host copy starts at `base > 0` (`LEONIDA_HELD_LEVELS`),
+/// preventing `HostList::close()` `0x80070057` (`LEONIDA_COPY_SUBRESOURCE_FIX=1`;
+/// off by default).
+#[cfg(windows)]
+fn copy_subresource_fix_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_COPY_SUBRESOURCE_FIX"))
+}
+
+/// Validates D3D12 copy, resolve, and clear parameters before recording into a
+/// `HostList` (format/family compatibility, `GetCopyableFootprints` extent and
+/// pitch checks, box/rect bounds, and `HostList::close()` diagnostics) to
+/// prevent `0x80070057` (`LEONIDA_COPY_GUARD=1`; off by default).
+#[cfg(windows)]
+pub(crate) fn copy_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_COPY_GUARD"))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn cmd_kind_name(kind: u32) -> &'static str {
+    match kind {
+        0 => "none",
+        1 => "CopyResource",
+        2 => "CopyTextureRegion",
+        3 => "CopyTextureRegion(placed_twin)",
+        4 => "CopyTextureRegion(read_back)",
+        5 => "ResolveSubresource",
+        6 => "ClearRenderTargetView",
+        7 => "ClearDepthStencilView",
+        _ => "other",
+    }
+}
+
+#[cfg(windows)]
+fn note_copy_guard(why: &'static str, detail: impl FnOnce() -> String) {
+    static SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::warn!(
+            skips = n,
+            why,
+            detail = %detail(),
+            "LEONIDA_COPY_GUARD=1: skipped invalid D3D12 command"
+        );
+    }
+}
+
+/// Queries D3D12 for the exact extent `(width, height, depth)` and concrete
+/// (never-typeless, plane-aware) DXGI format of host subresource `sub` of `d`.
+#[cfg(windows)]
+fn host_subresource_layout(
+    d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    sub: u32,
+) -> Option<((u32, u32, u32), u32)> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    };
+    let mips = u32::from(d.MipLevels).max(1);
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize).max(1)
+    };
+    let planes = crate::resource::format_planes(d.Format.0 as u32);
+    let total_subs = mips.checked_mul(slices)?.checked_mul(planes)?;
+    if sub >= total_subs {
+        return None;
+    }
+    let host = crate::host::host()?;
+    let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut total = 0u64;
+    // SAFETY: `d` is a valid resource desc, `sub < total_subs`, output pointers are ours.
+    unsafe {
+        host.device.GetCopyableFootprints(d, sub, 1, 0, Some(&mut fp), None, None, Some(&mut total));
+    }
+    if total == u64::MAX || fp.Footprint.Format.0 <= 0 {
+        return None;
+    }
+    let f = fp.Footprint;
+    Some(((f.Width, f.Height, f.Depth.max(1)), f.Format.0 as u32))
+}
+
+#[cfg(windows)]
+fn validate_footprint_for_target(
+    target_res: This,
+    dst_ext: (u32, u32, u32),
+    dst_plane_fmt: u32,
+    dst_at: [u32; 3],
+    fp: crate::resource::PlacedFootprint,
+    box_arr: Option<[u32; 6]>,
+    op: &'static str,
+) -> Option<u32> {
+    let pitch = fp.row_pitch();
+    let dims = fp.dims();
+    if pitch == 0 || !pitch.is_multiple_of(256) {
+        note_copy_guard(op, || {
+            format!("target={target_res:?} invalid footprint pitch={pitch} dims={dims:?}")
+        });
+        return None;
+    }
+    let fp_fmt = crate::resource::pc_format(fp.format());
+    let resolved_fmt = if crate::resource::family(fp_fmt) == crate::resource::family(dst_plane_fmt) {
+        if crate::resource::is_typeless(fp_fmt) {
+            dst_plane_fmt
+        } else {
+            fp_fmt
+        }
+    } else if crate::resource::same_block_layout(fp_fmt, dst_plane_fmt) {
+        dst_plane_fmt
+    } else {
+        note_copy_guard(op, || {
+            format!("target={target_res:?} footprint format mismatch dst_plane_f={dst_plane_fmt} fp_f={fp_fmt}")
+        });
+        return None;
+    };
+    if let Some(min_row) = crate::resource::min_row_bytes(resolved_fmt, dims.0)
+        && u64::from(pitch) < min_row
+    {
+        note_copy_guard(op, || {
+            format!("target={target_res:?} pitch={pitch} < min_row={min_row} for f={resolved_fmt} w={}", dims.0)
+        });
+        return None;
+    }
+    if !copy_box_fits((dst_ext, dst_plane_fmt), dst_at, (dims, resolved_fmt), box_arr) {
+        note_copy_guard(op, || {
+            format!(
+                "target={target_res:?} footprint box out of bounds ext={dst_ext:?} f={dst_plane_fmt} at={dst_at:?} fp={dims:?} box={box_arr:?}"
+            )
+        });
+        return None;
+    }
+    Some(resolved_fmt)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn copy_box_fits(
+    dst: ((u32, u32, u32), u32),
+    dst_at: [u32; 3],
+    src: ((u32, u32, u32), u32),
+    source_box: Option<[u32; 6]>,
+) -> bool {
+    let (dst_ext, dst_fmt) = dst;
+    let [x, y, z] = dst_at;
+    let (src_ext, src_fmt) = src;
+    if dst_ext.0 == 0
+        || dst_ext.1 == 0
+        || dst_ext.2 == 0
+        || src_ext.0 == 0
+        || src_ext.1 == 0
+        || src_ext.2 == 0
+    {
+        return false;
+    }
+    let (dbw, dbh) = crate::resource::block_extent(dst_fmt);
+    let (sbw, sbh) = crate::resource::block_extent(src_fmt);
+    let (Some(dst_w_al), Some(dst_h_al)) = (
+        dst_ext.0.checked_next_multiple_of(dbw),
+        dst_ext.1.checked_next_multiple_of(dbh),
+    ) else {
+        return false;
+    };
+    let (Some(src_w_al), Some(src_h_al)) = (
+        src_ext.0.checked_next_multiple_of(sbw),
+        src_ext.1.checked_next_multiple_of(sbh),
+    ) else {
+        return false;
+    };
+    if !x.is_multiple_of(dbw) || !y.is_multiple_of(dbh) {
+        return false;
+    }
+    let (cw, ch, cd) = match source_box {
+        Some([l, t, f, r, b, ba]) => {
+            if l >= r || t >= b || f >= ba {
+                return false;
+            }
+            if r > src_w_al || b > src_h_al || ba > src_ext.2 {
+                return false;
+            }
+            if !l.is_multiple_of(sbw) || !t.is_multiple_of(sbh) {
+                return false;
+            }
+            if (!r.is_multiple_of(sbw) && r != src_ext.0)
+                || (!b.is_multiple_of(sbh) && b != src_ext.1)
+            {
+                return false;
+            }
+            (r - l, b - t, ba - f)
+        }
+        None => (src_w_al, src_h_al, src_ext.2),
+    };
+    x.checked_add(cw).is_some_and(|e| e <= dst_w_al)
+        && y.checked_add(ch).is_some_and(|e| e <= dst_h_al)
+        && z.checked_add(cd).is_some_and(|e| e <= dst_ext.2)
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -1811,7 +2172,16 @@ fn read_back(
     // The title's buffer holds every row at its own pitch.
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let (texture, src_host_sub) = if copy_subresource_fix_on() {
+        if !crate::texture::host_wrote(src.resource as usize) {
+            crate::resource::want_level(src.resource, 0);
+        }
+        crate::resource::host_target(src.resource, src.footprint.offset as u32)
+            .ok_or("source subresource not held")?
+    } else {
+        let tex = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+        (tex, src.footprint.offset as u32)
+    };
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1822,6 +2192,9 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    if copy_subresource_fix_on() {
+        from.footprint.offset = u64::from(src_host_sub);
+    }
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -1836,6 +2209,32 @@ fn read_back(
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
+    if copy_guard_on() {
+        // SAFETY: `texture` is a live resource; `host_box` is null or a valid 6-u32 box.
+        let (src_desc, box_arr) = unsafe {
+            (texture.GetDesc(), host_box.map(|b| b.cast::<[u32; 6]>().read_unaligned()))
+        };
+        let src_sub = from.footprint.offset as u32;
+        let Some((src_ext, src_plane_fmt)) = host_subresource_layout(&src_desc, src_sub) else {
+            note_copy_guard("CopyTextureRegion(read_back)", || {
+                format!("res={:?} sub={src_sub} out of bounds", src.resource)
+            });
+            return Err("read_back source subresource out of bounds");
+        };
+        let Some(resolved_fmt) = validate_footprint_for_target(
+            src.resource,
+            src_ext,
+            src_plane_fmt,
+            [0, 0, 0],
+            to.footprint,
+            box_arr,
+            "CopyTextureRegion(read_back)",
+        ) else {
+            return Err("read_back footprint rejected by LEONIDA_COPY_GUARD");
+        };
+        to.footprint.set_format(resolved_fmt);
+        list.note_guarded_cmd(4, src.resource as usize);
+    }
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
@@ -1899,6 +2298,23 @@ extern "system" fn resolve(
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
+            if copy_guard_on() {
+                if b.SampleDesc.Count <= 1
+                    || a.SampleDesc.Count != 1
+                    || crate::resource::is_typeless(format.0 as u32)
+                    || host_subresource_layout(&a, dst_sub).is_none()
+                    || host_subresource_layout(&b, src_sub).is_none()
+                {
+                    note_copy_guard("ResolveSubresource", || {
+                        format!(
+                            "dst={dst:?}(s={} sub={dst_sub}) src={src:?}(s={} sub={src_sub}) fmt={}",
+                            a.SampleDesc.Count, b.SampleDesc.Count, format.0
+                        )
+                    });
+                    return;
+                }
+                list.note_guarded_cmd(5, dst as usize);
+            }
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
@@ -1965,7 +2381,7 @@ extern "system" fn clear_rtv(
         };
         let rects = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+            unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
@@ -1979,7 +2395,26 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
-            list.list.ClearRenderTargetView(rtv, color, rects);
+            if copy_guard_on() {
+                if let Some(rs) = rects {
+                    let valid: Vec<windows::Win32::Foundation::RECT> = rs
+                        .iter()
+                        .copied()
+                        .filter(|r| r.left < r.right && r.top < r.bottom)
+                        .collect();
+                    if valid.is_empty() {
+                        note_copy_guard("ClearRenderTargetView", || format!("res={:?} all rects empty/inverted", record.resource));
+                        return;
+                    }
+                    list.note_guarded_cmd(6, record.resource as usize);
+                    list.list.ClearRenderTargetView(rtv, color, Some(&valid));
+                } else {
+                    list.note_guarded_cmd(6, record.resource as usize);
+                    list.list.ClearRenderTargetView(rtv, color, None);
+                }
+            } else {
+                list.list.ClearRenderTargetView(rtv, color, rects);
+            }
         }
     }
     #[cfg(not(windows))]
@@ -2012,7 +2447,7 @@ extern "system" fn clear_dsv(
         };
         let rects = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
-            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+            unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
         // A depth texture shaders also write: what they wrote, first (the
@@ -2025,8 +2460,32 @@ extern "system" fn clear_dsv(
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
-            list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            let clear_flags = flags & 3;
+            if copy_guard_on() {
+                if clear_flags == 0 {
+                    note_copy_guard("ClearDepthStencilView", || format!("res={:?} empty clear flags", record.resource));
+                    return;
+                }
+                if let Some(rs) = rects {
+                    let valid: Vec<windows::Win32::Foundation::RECT> = rs
+                        .iter()
+                        .copied()
+                        .filter(|r| r.left < r.right && r.top < r.bottom)
+                        .collect();
+                    if valid.is_empty() {
+                        note_copy_guard("ClearDepthStencilView", || format!("res={:?} all rects empty/inverted", record.resource));
+                        return;
+                    }
+                    list.note_guarded_cmd(7, record.resource as usize);
+                    list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags as i32), depth, stencil, Some(&valid));
+                } else {
+                    list.note_guarded_cmd(7, record.resource as usize);
+                    list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags as i32), depth, stencil, None);
+                }
+            } else {
+                list.list
+                    .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags as i32), depth, stencil, rects);
+            }
         };
     }
     #[cfg(not(windows))]
@@ -3208,5 +3667,38 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod copy_guard_tests {
+    use super::copy_box_fits;
+
+    #[test]
+    fn copy_box_fits_checks_bc_alignment_and_bounds() {
+        // DXGI_FORMAT_BC7_UNORM = 98 (4x4 block)
+        assert!(copy_box_fits(((128, 128, 1), 98), [0, 0, 0], ((128, 128, 1), 98), Some([0, 0, 0, 64, 64, 1])));
+        // Unaligned origin on BC7 must fail
+        assert!(!copy_box_fits(((128, 128, 1), 98), [2, 0, 0], ((128, 128, 1), 98), Some([0, 0, 0, 64, 64, 1])));
+        // 4x4 box on 2x2 BC7 tail mip is allowed by D3D12
+        assert!(copy_box_fits(((2, 2, 1), 98), [0, 0, 0], ((2, 2, 1), 98), Some([0, 0, 0, 4, 4, 1])));
+        // Overflowing destination fails
+        assert!(!copy_box_fits(((64, 64, 1), 98), [32, 0, 0], ((64, 64, 1), 98), Some([0, 0, 0, 64, 64, 1])));
+        // Inverted box fails
+        assert!(!copy_box_fits(((64, 64, 1), 28), [0, 0, 0], ((64, 64, 1), 28), Some([10, 0, 0, 10, 10, 1])));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod upscale_sync_tests {
+    use super::upscale_sync_plan;
+
+    #[test]
+    fn upscale_sync_plan_gates_colour_upload_and_depth_twin_sync() {
+        assert_eq!(upscale_sync_plan(false, true, 0x1000), (false, false));
+        assert_eq!(upscale_sync_plan(true, false, 0), (false, false));
+        assert_eq!(upscale_sync_plan(true, true, 0), (true, false));
+        assert_eq!(upscale_sync_plan(true, false, 0x1000), (false, true));
+        assert_eq!(upscale_sync_plan(true, true, 0x1000), (true, true));
     }
 }

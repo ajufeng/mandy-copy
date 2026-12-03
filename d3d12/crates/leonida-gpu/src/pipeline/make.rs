@@ -468,6 +468,27 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
 /// The pipeline with a pixel shader for the console's sample mask (`super::host_pipeline_masked`)
 /// for the bound targets. Finish its first build before recording the draw. Rendering with the
 /// ordinary pipeline while the twin compiles lets both fading levels write the same pixels.
+/// Compiles newly encountered mesh pipelines and sample-masked twins on the
+/// background pipeline workers without blocking the recording thread
+/// (`LEONIDA_PIPELINE_ASYNC_MESH=1`; off by default).
+fn async_mesh_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("LEONIDA_PIPELINE_ASYNC_MESH");
+        if on {
+            tracing::info!(
+                "async mesh & masked pipeline builds enabled (LEONIDA_PIPELINE_ASYNC_MESH=1): draws skip 1-2 frames while workers compile in parallel"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `wait()` should skip blocking for a non-screen mesh pipeline.
+fn skip_mesh_wait(async_mesh: bool, screen: bool, has_mesh_stage: bool) -> bool {
+    async_mesh && !screen && has_mesh_stage
+}
+
 pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Option<&'a HostPipeline> {
     let p = match p.graphics.as_deref() {
         Some(g) if variants_on() && p.formats != *bound && super::host::formats_differ(&p.formats, bound) => {
@@ -477,6 +498,9 @@ pub(crate) fn masked_for<'a>(p: &'a Arc<Pending>, bound: &TargetFormats) -> Opti
     };
     if p.left_out.is_some() {
         return None;
+    }
+    if async_mesh_on() {
+        return ready(p);
     }
     note_use(p);
     if p.made.get().is_none() {
@@ -775,6 +799,9 @@ fn wait(p: &Pending, frame: u64) {
     static WAITS: [Mutex<FrameWait>; 2] = [const { Mutex::new(FrameWait::new(0)) }; 2];
     static TOLD: AtomicBool = AtomicBool::new(false);
     let class = class_of(p, screens_first());
+    if skip_mesh_wait(async_mesh_on(), matches!(class, Class::Screen), p.shaders.iter().any(|s| s.stage == "mesh")) {
+        return;
+    }
     let budget = match class {
         Class::Screen => screen_budget(),
         Class::World => wait_budget(),
@@ -2166,5 +2193,18 @@ mod tests {
         assert_eq!(queue.push(&second, REQUESTED), Some(true));
         assert!(queue.promote(&second));
         in_order(&mut queue, true, &[&second, &first]);
+    }
+}
+
+#[cfg(test)]
+mod async_mesh_tests {
+    use super::skip_mesh_wait;
+
+    #[test]
+    fn skip_mesh_wait_skips_only_non_screen_mesh_pipelines_when_enabled() {
+        assert!(!skip_mesh_wait(false, false, true));
+        assert!(!skip_mesh_wait(true, true, true));
+        assert!(!skip_mesh_wait(true, false, false));
+        assert!(skip_mesh_wait(true, false, true));
     }
 }

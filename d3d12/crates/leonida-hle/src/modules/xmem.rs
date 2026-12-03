@@ -204,6 +204,9 @@ pub extern "system" fn XMemVirtualAlloc(
             // the part is said all the same: the five parts of its 32-bit graphics heap,
             // which carry most of the bytes sent up and fetched a frame, come this way.)
             note_protection(asked, kind, flags, base as usize, size);
+            if !base.is_null() {
+                leonida_gpu::title_memory_protection(base as usize, size, asked);
+            }
             if !base.is_null() && asked & 0x400 != 0 {
                 leonida_gpu::title_memory_write_combined(base as usize, size);
             }
@@ -282,6 +285,9 @@ pub extern "system" fn XMemVirtualAlloc(
     // Write-combined (the console's 0x400): memory the title's CPU writes and
     // does not read (`LEONIDA_WC_NO_BACK`; trustno1-coder/VIctory-NVIDIA
     // 50c15a1, GPL-3.0).
+    if !at.is_null() {
+        leonida_gpu::title_memory_protection(at as usize, size, asked);
+    }
     if !at.is_null() && asked & 0x400 != 0 {
         leonida_gpu::title_memory_write_combined(at as usize, size);
     }

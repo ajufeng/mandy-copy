@@ -742,6 +742,34 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
     }
 }
 
+/// Whether two DXGI formats have identical storage block bytes and dimensions
+/// (e.g. BC3 and BC7 are both 16 bytes per 4x4 block), allowing a buffer
+/// `PlacedFootprint` to be reinterpreted in the destination texture's format.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn same_block_layout(a: u32, b: u32) -> bool {
+    element(a).is_some_and(|ba| element(b) == Some(ba))
+}
+
+/// Block width and height in texels for `format` (`(1, 1)` if unknown).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn block_extent(format: u32) -> (u32, u32) {
+    element(format).map_or((1, 1), |(_, b)| (b as u32, b as u32))
+}
+
+/// Minimum row byte width for a `width`-texel row in `format`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn min_row_bytes(format: u32, width: u32) -> Option<u64> {
+    let (bytes, block) = element(format)?;
+    Some(u64::from(width).div_ceil(block) * bytes)
+}
+
+/// Whether `format` is a DXGI `*_TYPELESS` format (not valid for
+/// `PlacedFootprint` or `ResolveSubresource`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn is_typeless(format: u32) -> bool {
+    format != 0 && family(format) == format && family(format + 1) == format
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlacedFootprint {
@@ -754,6 +782,25 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn format(&self) -> u32 {
+        self.format
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn dims(&self) -> (u32, u32, u32) {
+        (self.width, self.height, self.depth)
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn row_pitch(&self) -> u32 {
+        self.row_pitch
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn set_format(&mut self, format: u32) {
+        self.format = format;
+    }
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -1281,10 +1328,11 @@ pub(crate) struct HostTexture {
     pub(crate) castable_r9g9b9e5: bool,
 }
 
-/// What a host copy was filled with last: the first level of it and the
-/// hash of the title memory it was read from.
+/// What a host copy was filled with last: the first level of it, the full
+/// hash of the title memory it was read from, and its 48 KiB sampled
+/// fingerprint (`0` when unset; used by `LEONIDA_TEXTURE_FAST_QUEUE=1`).
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest, u64)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -2164,6 +2212,15 @@ fn tighter_keep(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
 /// gives it ([`room_percent`] says another share; `LEONIDA_TEXTURE_BUDGET_MB`
 /// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
 /// which ended runs 20 and 24.
+/// Whether DXGI local (dedicated) VRAM usage (`memory[1]`) is at or above 90 %
+/// of its budget (`memory[0]`). Evicting dedicated-VRAM textures when local
+/// VRAM still has plenty of headroom cannot reduce CPU-side shared VRAM and
+/// only causes texture thrashing.
+#[cfg(any(windows, test))]
+fn local_vram_pressured(memory: Option<[u64; 4]>) -> bool {
+    matches!(memory, Some([budget, used, ..]) if budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 90)
+}
+
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2171,12 +2228,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = texture_budget_bytes() {
-        return filled < limit;
-    }
+    let shared_tex_pressured = crate::host::shared_vram_pressured(memory, crate::host::shared_vram_cap_bytes())
+        && local_vram_pressured(memory);
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    if let Some(limit) = texture_budget_bytes() {
+        return filled < limit && (filled < floor || !shared_tex_pressured);
+    }
     if filled < floor {
         return true;
+    }
+    if shared_tex_pressured {
+        return false;
     }
     match memory {
         // What is kept for card copies of title buffers not made yet
@@ -2663,6 +2725,18 @@ pub(crate) fn let_go_idle() {
     if let Some(limit) = texture_budget_bytes() {
         let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
         policy = tighter_keep(policy, crate::host::vram_keep(limit, filled));
+    }
+    if local_vram_pressured(memory)
+        && let (Some([budget, _, _, shared_used]), Some(cap)) = (memory, crate::host::shared_vram_cap_bytes())
+    {
+        let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+        let floor = texture_floor_bytes(Some(budget));
+        let above_floor = filled.saturating_sub(floor);
+        if above_floor > 0 {
+            let (ms, trim) = crate::host::vram_keep(cap, shared_used);
+            let bounded = if trim == u64::MAX { trim } else { trim.min(above_floor) };
+            policy = tighter_keep(policy, (ms, bounded));
+        }
     }
     let (idle_ms, most) = policy;
     // For the trail (`crate::host::trail`): how many went, their bytes,
@@ -3985,9 +4059,69 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 
 /// From which level on the title texture's host copy was filled, and from
 /// which bytes (diagnostics).
+/// Translates a title subresource index `sub` to the host texture's subresource
+/// index when the host copy starts at mip `base` (`LEONIDA_HELD_LEVELS`).
+pub(crate) fn host_subresource(sub: u32, levels: u32, base: u32, host_levels: u32) -> Option<u32> {
+    let (levels, host_levels) = (levels.max(1), host_levels.max(1));
+    let (level, slice_and_plane) = (sub % levels, sub / levels);
+    let held = level.checked_sub(base)?;
+    (held < host_levels).then_some(held + slice_and_plane * host_levels)
+}
+
+/// Whether level `host_level` of a host texture of `host` (width, height) has
+/// the same extent as level `level` of a title texture of `title`.
+pub(crate) fn same_extent(title: (u64, u32), level: u32, host: (u64, u32), host_level: u32) -> bool {
+    let side = |v: u64, l: u32| (v >> l.min(63)).max(1);
+    side(title.0, level) == side(host.0, host_level)
+        && side(u64::from(title.1), level) == side(u64::from(host.1), host_level)
+}
+
+#[cfg(windows)]
+pub(crate) fn format_planes(dxgi_format: u32) -> u32 {
+    match dxgi_format {
+        // R32G8X24 / D32_FLOAT_S8X24, R24G8 / D24_UNORM_S8, NV12 / P010 / P016
+        19..=22 | 44..=47 | 103..=105 => 2,
+        _ => 1,
+    }
+}
+
+/// The host copy of title texture `this` and its subresource index holding
+/// title subresource `sub`, verifying extent compatibility (`LEONIDA_COPY_SUBRESOURCE_FIX=1`).
+#[cfg(windows)]
+pub(crate) fn host_target<'a>(
+    this: This,
+    sub: u32,
+) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> {
+    use windows::core::Interface;
+    let texture = host_resource(this)?;
+    let copy = made_copy(this)?;
+    if copy.texture.as_raw() != texture.as_raw() {
+        return None;
+    }
+    let r = resource(this);
+    let levels = u32::from(r.desc.mip_levels).max(1);
+    // SAFETY: a live texture.
+    let d = unsafe { texture.GetDesc() };
+    let host_levels = u32::from(d.MipLevels).max(1);
+    let slices = if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize).max(1)
+    };
+    let planes = format_planes(d.Format.0 as u32);
+    let host_sub = host_subresource(sub, levels, copy.base, host_levels)?;
+    (host_sub / host_levels < slices * planes
+        && same_extent((r.desc.width, r.desc.height), sub % levels, (d.Width, d.Height), host_sub % host_levels))
+    .then_some((texture, host_sub))
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    made_copy(resource)?
+        .holds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map(|(first, hash, _)| (first, hash))
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -6423,5 +6557,42 @@ float4 lit() : SV_Target { return 1.0; }
             assert!(asked.iter().all(Result::is_ok));
             crate::object::release_boxed::<Resource>(image);
         }
+    }
+}
+
+#[cfg(test)]
+mod copy_subresource_fix_tests {
+    use super::{host_subresource, same_extent};
+
+    #[test]
+    fn host_subresource_translates_held_levels() {
+        // 10 title mips, host holds from base=2 (8 mips), slice 1, title mip 3 -> host mip 1 of slice 1 = 9
+        assert_eq!(host_subresource(13, 10, 2, 8), Some(9));
+        // Below base -> None
+        assert_eq!(host_subresource(1, 10, 2, 8), None);
+        // Extent check: 1024x512 title mip 2 == 256x128 host mip 0
+        assert!(same_extent((1024, 512), 2, (256, 128), 0));
+        assert!(!same_extent((1024, 512), 1, (256, 128), 0));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod shared_vram_eviction_tests {
+    use super::{local_vram_pressured, tighter_keep};
+
+    #[test]
+    fn shared_vram_cap_tightens_texture_eviction_only_when_local_vram_is_also_pressured() {
+        const MIB: u64 = 1 << 20;
+        assert!(!local_vram_pressured(None));
+        assert!(!local_vram_pressured(Some([0, 10_000 * MIB, 15_571 * MIB, 4_200 * MIB])));
+        let calm_mem = Some([15_000 * MIB, 11_800 * MIB, 15_571 * MIB, 4_200 * MIB]);
+        assert!(!local_vram_pressured(calm_mem));
+        let pressured_mem = Some([15_000 * MIB, 13_800 * MIB, 15_571 * MIB, 4_200 * MIB]);
+        assert!(local_vram_pressured(pressured_mem));
+        let local_policy = crate::host::vram_keep(15_000 * MIB, 13_800 * MIB);
+        let shared_over = crate::host::vram_keep(4_096 * MIB, 4_200 * MIB);
+        let combined = tighter_keep(local_policy, shared_over);
+        assert_eq!(combined.0, 1_500);
+        assert!(combined.1 > 0 && combined.1 < u64::MAX);
     }
 }

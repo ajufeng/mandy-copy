@@ -227,7 +227,7 @@ fn demote_overlapping(start: u64, len: u64, skip: u64, why: &'static str) {
         let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
         carded
             .values()
-            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(|(_, _, w)| w.upgrade())
             .filter(|s| s.id != skip && s.start < end && s.start.saturating_add(s.len) > start)
             .collect()
     };

@@ -513,6 +513,93 @@ static AHEAD_NONE: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static AHEAD_WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Decoupled textures half of the ahead pass (`LEONIDA_AHEAD_BUFFERS_ONLY=1`;
+/// off by default): `state` is 0 idle, 1 recording on `leonida-ahead-textures`,
+/// 2 ready to submit on the next submission without blocking `leonida-submit`.
+///
+/// Sending the textures list up to one frame later is safe because buffer views
+/// (`AheadPart::Buffers`) still run synchronously before the frame's first
+/// submission (so geometry, bones and constants are never stale), while texture
+/// slots keep showing their previous texture or neutral placeholder under
+/// `LEONIDA_SHOW_AFTER=1` / `LEONIDA_KEEP_SHOWN` until the upload list runs.
+/// If a new frame begins while `state == 1` (the previous texture pass is still
+/// recording), skipping that launch is harmless: the in-flight pass is already
+/// draining the texture queue and the next frame starts a fresh pass once
+/// `drain_ahead_textures` resets `state` to 0.
+#[cfg(windows)]
+struct AheadTex<T = crate::list::Detached> {
+    state: u8,
+    list: Option<T>,
+}
+
+#[cfg(windows)]
+impl<T> AheadTex<T> {
+    const fn new() -> Self {
+        Self { state: 0, list: None }
+    }
+
+    fn try_start(&mut self) -> bool {
+        if self.state == 0 {
+            self.state = 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish(&mut self, list: Option<T>) {
+        self.list = list;
+        self.state = 2;
+    }
+
+    fn abort(&mut self) {
+        self.state = 0;
+    }
+
+    fn take_ready(&mut self) -> Option<Option<T>> {
+        if self.state != 2 {
+            return None;
+        }
+        self.state = 0;
+        Some(self.list.take())
+    }
+}
+
+// SAFETY: a closed host list handed from `leonida-ahead-textures` to `leonida-submit`.
+#[cfg(windows)]
+unsafe impl Send for AheadTex {}
+
+#[cfg(windows)]
+static AHEAD_TEX: std::sync::Mutex<AheadTex> = std::sync::Mutex::new(AheadTex::new());
+
+#[cfg(windows)]
+static AHEAD_TEX_READY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn ahead_buffers_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_AHEAD_BUFFERS_ONLY"))
+}
+
+#[cfg(windows)]
+fn drain_ahead_textures(host: &crate::host::Host) {
+    if !AHEAD_TEX_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let list = {
+        let mut tex = lock(&AHEAD_TEX);
+        let Some(taken) = tex.take_ready() else {
+            return;
+        };
+        AHEAD_TEX_READY.store(false, Ordering::Release);
+        taken
+    };
+    if let Some(list) = list {
+        AHEAD_WAITED[1].fetch_add(1, Ordering::Relaxed);
+        host.execute_late(vec![list], vec![0]);
+    }
+}
+
 /// Ahead of the first submission since the last present, and of a present
 /// nothing was submitted before: the list of the frame's passes over the
 /// heap's views (`crate::draw::passes_ahead`), sent as a submission of its
@@ -523,7 +610,13 @@ static AHEAD_WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// (GPL-3.0, as this); there the queues' own threads sent it.
 #[cfg(windows)]
 fn ahead_of_frame(host: &crate::host::Host) {
-    if !crate::draw::passes_ahead() || AHEAD_SENT.swap(true, Ordering::Relaxed) {
+    if !crate::draw::passes_ahead() {
+        return;
+    }
+    if ahead_buffers_only() {
+        drain_ahead_textures(host);
+    }
+    if AHEAD_SENT.swap(true, Ordering::Relaxed) {
         return;
     }
     let began = std::time::Instant::now();
@@ -566,7 +659,43 @@ fn record_ahead_split() -> std::thread::Result<Vec<crate::list::Detached>> {
     // (as `Ahead` hands it on).
     unsafe impl Send for Sent {}
     let began = std::time::Instant::now();
-    let (buffers, textures) = if ahead_kept_thread() {
+    let (buffers, textures) = if ahead_kept_thread() && ahead_buffers_only() {
+        let kept = AHEAD_BESIDE
+            .get_or_init(|| {
+                beside::Kept::new("leonida-ahead-textures", || {
+                    crate::cores::keep_on_fast_cores("leonida-ahead-textures");
+                    // As the thread it helps: the line waits for it, so it does not wait for the line.
+                    behind::no_drain_here();
+                })
+                .ok()
+            })
+            .as_ref();
+        if let Some(kept) = kept {
+            let start_tex = lock(&AHEAD_TEX).try_start();
+            if start_tex && kept.start(|| {
+                let res = catch_unwind(AssertUnwindSafe(|| crate::list::ahead_of_frame_part(AheadPart::Textures)));
+                let mut tex = lock(&AHEAD_TEX);
+                match res {
+                    Ok(list) => {
+                        tex.finish(list);
+                        AHEAD_TEX_READY.store(true, Ordering::Release);
+                    }
+                    Err(_) => {
+                        tex.abort();
+                    }
+                }
+            }).is_none() {
+                lock(&AHEAD_TEX).abort();
+            }
+            let buffers = catch_unwind(AssertUnwindSafe(|| crate::list::ahead_of_frame_part(AheadPart::Buffers)));
+            (buffers, Ok(None))
+        } else {
+            // No kept thread: fall back to recording both halves inline, as in the coupled branch.
+            let buffers = catch_unwind(AssertUnwindSafe(|| crate::list::ahead_of_frame_part(AheadPart::Buffers)));
+            let textures = catch_unwind(AssertUnwindSafe(|| crate::list::ahead_of_frame_part(AheadPart::Textures)));
+            (buffers, textures)
+        }
+    } else if ahead_kept_thread() {
         // Leonida: the textures' half on the thread kept for it ([`AHEAD_BESIDE`]).
         let pending = AHEAD_BESIDE
             .get_or_init(|| {
@@ -1749,5 +1878,29 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ahead_tex_tests {
+    use super::AheadTex;
+
+    #[test]
+    fn ahead_tex_state_machine_skips_while_busy_and_recovers_on_abort() {
+        let mut tex: AheadTex<u32> = AheadTex::new();
+        assert!(tex.take_ready().is_none());
+        assert!(tex.try_start());
+        // A second frame starting while the previous texture pass is still recording skips cleanly.
+        assert!(!tex.try_start());
+        assert!(tex.take_ready().is_none());
+        // Panic/start failure resets to idle so later frames resume.
+        tex.abort();
+        assert!(tex.try_start());
+        tex.finish(Some(42));
+        // Still blocked from starting a new pass until `take_ready` drains the finished list.
+        assert!(!tex.try_start());
+        assert_eq!(tex.take_ready(), Some(Some(42)));
+        assert!(tex.take_ready().is_none());
+        assert!(tex.try_start());
     }
 }

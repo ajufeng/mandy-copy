@@ -1601,6 +1601,14 @@ fn queue_spared(site: usize) {
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
+/// Whether the texture pass prioritizes un-uploaded slots ahead of speculative
+/// rechecks and fast-fails `texture::unchanged` with a 48 KiB fingerprint
+/// (`LEONIDA_TEXTURE_FAST_QUEUE=1`; off by default).
+pub(crate) fn texture_fast_queue_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_TEXTURE_FAST_QUEUE"))
+}
+
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
@@ -1701,13 +1709,32 @@ impl TextureQueue {
     ///   at waited 300 to 1,500 frames: faces whose textures are picked by
     ///   index read an empty slot (black) or an older view (red, noise).
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
+        self.due_with_mode(frame, max, texture_fast_queue_on())
+    }
+
+    fn due_with_mode(&self, frame: u64, max: usize, fast_queue: bool) -> Vec<(u32, u64)> {
+        if max == 0 {
+            return Vec::new();
+        }
         let mut again: Vec<(u64, u32, u64)> = Vec::new();
         let mut fresh: Vec<(u64, u32, u64)> = Vec::new();
+        let mut rechecks: Vec<(u64, u32, u64)> = Vec::new();
         // (By the index of what is due: the order is the writes' below.)
-        for w in self.by_due.range(..=(frame, u32::MAX)).filter_map(|&(_, index)| self.slots.get(&index).map(|w| (index, w))) {
-            let (index, w) = w;
-            let class = if w.looks > 0 || w.mapped > 0 { &mut again } else { &mut fresh };
-            class.push((w.written, index, w.write));
+        for (index, w) in self
+            .by_due
+            .range(..=(frame, u32::MAX))
+            .filter_map(|&(_, index)| self.slots.get(&index).map(|w| (index, w)))
+        {
+            // With `LEONIDA_TEXTURE_FAST_QUEUE=1`, defer speculative rechecks
+            // of already-uploaded textures (`w.checked.2 != 0`) behind both
+            // un-uploaded retries (`again`) and never-uploaded `fresh` slots.
+            if fast_queue && w.checked.2 != 0 {
+                rechecks.push((w.written, index, w.write));
+            } else if w.looks > 0 || w.mapped > 0 {
+                again.push((w.written, index, w.write));
+            } else {
+                fresh.push((w.written, index, w.write));
+            }
         }
         // By the number of the write, counted over the run.
         let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
@@ -1724,23 +1751,34 @@ impl TextureQueue {
             }
         }
         let mut again_order = again.iter().map(|&(_, index, write)| (index, write));
-        if !fair_due() {
+        let mut order = if !fair_due() {
             let mut order: Vec<(u32, u64)> = again_order.collect();
             order.extend(fresh_order);
             order.truncate(max);
-            return order;
-        }
-        let mut fresh_order = fresh_order.into_iter();
-        let mut order = Vec::with_capacity(max.min(fresh.len() + again.len()));
-        while order.len() < max {
-            let (a, b) = (again_order.next(), fresh_order.next());
-            if a.is_none() && b.is_none() {
-                break;
+            order
+        } else {
+            let mut fresh_order = fresh_order.into_iter();
+            let mut order = Vec::with_capacity(max.min(fresh.len() + again.len() + rechecks.len()));
+            while order.len() < max {
+                let (a, b) = (again_order.next(), fresh_order.next());
+                if a.is_none() && b.is_none() {
+                    break;
+                }
+                order.extend(a);
+                order.extend(b);
             }
-            order.extend(a);
-            order.extend(b);
+            order.truncate(max);
+            order
+        };
+        let need = max - order.len();
+        if need > 0 && !rechecks.is_empty() {
+            if rechecks.len() > need {
+                rechecks.select_nth_unstable_by_key(need, |e| std::cmp::Reverse(e.2));
+                rechecks.truncate(need);
+            }
+            rechecks.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+            order.extend(rechecks.into_iter().map(|(_, index, write)| (index, write)));
         }
-        order.truncate(max);
         order
     }
 
@@ -9044,5 +9082,37 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+}
+
+#[cfg(test)]
+mod fast_queue_tests {
+    use super::TextureQueue;
+
+    #[test]
+    fn fast_queue_serves_fresh_uploads_before_speculative_rechecks() {
+        let mut q = TextureQueue::default();
+        // Two already-uploaded slots scheduled for speculative recheck (`checked.2 != 0`).
+        q.written(10, 1, 1, false);
+        let w10 = q.slots[&10].write;
+        q.recheck(10, w10, 1, (0x1000, 0x20000), 0x1111, 0, 1);
+        q.written(11, 1, 1, false);
+        let w11 = q.slots[&11].write;
+        q.recheck(11, w11, 1, (0x2000, 0x20000), 0x2222, 1, 2);
+        // One un-uploaded retry (`looks > 0`, `checked.2 == 0`).
+        q.written(12, 1, 1, false);
+        let w12 = q.slots[&12].write;
+        q.later(12, w12, 0, 16);
+        // Two never-uploaded fresh slots.
+        q.written(20, 1, 1, false);
+        q.written(21, 1, 1, false);
+
+        let fast = q.due_with_mode(10, 4, true);
+        let fast_slots: Vec<u32> = fast.iter().map(|&(i, _)| i).collect();
+        // Un-uploaded retry (12) and both fresh slots (20, 21) come before any recheck (10, 11).
+        assert!(fast_slots[..3].contains(&12), "un-uploaded retry must precede rechecks: {fast_slots:?}");
+        assert!(fast_slots[..3].contains(&20), "fresh slot 20 must precede rechecks: {fast_slots:?}");
+        assert!(fast_slots[..3].contains(&21), "fresh slot 21 must precede rechecks: {fast_slots:?}");
+        assert!(fast_slots[3] == 10 || fast_slots[3] == 11, "recheck fills remaining slot: {fast_slots:?}");
     }
 }

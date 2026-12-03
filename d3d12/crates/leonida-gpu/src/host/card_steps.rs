@@ -924,6 +924,32 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Descriptor slots filled by a submission's card steps, deferred to the
+/// `leonida-send` thread when `LEONIDA_OFF_LINE=1` (ported from VIctory-NVIDIA
+/// (GPL-3.0) / Biskwit 821867c).
+pub(super) struct Slots {
+    ops: Vec<(usize, u32, u64, u32)>,
+    between: ID3D12Resource,
+    parts: usize,
+}
+
+// SAFETY: D3D12 resources are free-threaded; each `Slots` is written once on
+// the sender thread in submission order before the lists are executed.
+unsafe impl Send for Slots {}
+
+impl Slots {
+    pub(super) fn write(self) {
+        let Slots { ops, between, parts } = self;
+        crate::land::each_under(parts, &|part| {
+            for &(heap, index, addr, len) in &ops {
+                if index as usize / 4 % parts == part {
+                    crate::descriptor::constant_slot(heap, index, &between, addr, len);
+                }
+            }
+        });
+    }
+}
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
@@ -931,11 +957,18 @@ pub(super) struct Taken {
     own: Own,
     steps: Steps,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    /// Slots deferred for `LEONIDA_OFF_LINE=1` to write on the sender thread.
+    slots: Option<Slots>,
 }
 
 impl Taken {
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
+    }
+
+    /// Takes deferred slots so the sender (or fallback) writes them before execution.
+    pub(super) fn slots(&mut self) -> Option<Slots> {
+        self.slots.take()
     }
 
     /// Whether step `i` of `list` is done by this.
@@ -966,7 +999,7 @@ impl Host {
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
+    pub(super) fn card_steps(&self, runs: &[&HostList], later: bool) -> Option<Taken> {
         // Leonida: `LEONIDA_AB=<s>,LEONIDA_CARD_STEPS_ON` measures what the planning costs against what it saves
         // (off: no plan, the old wait for the flights where a step reads what they write).
         if stage() == 0 || !relay_exact() || !crate::toggled!("LEONIDA_CARD_STEPS_ON") {
@@ -983,7 +1016,7 @@ impl Host {
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, later)
         };
         match taken {
             Ok(taken) => taken,
@@ -997,7 +1030,7 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], later: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
@@ -1175,21 +1208,37 @@ impl Host {
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
-        spent.next("steps on the card: the slots");
-        // (11,000 slots a frame in a street, two descriptors each: on
-        // several threads, a slot always on the same one, in the steps'
-        // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+        let slots = if later {
+            let slot_ops: Vec<(usize, u32, u64, u32)> = ops
+                .iter()
+                .filter_map(|op| match &op.to {
+                    To::Slot(heap, index) => Some((*heap, *index, gpu + op.at, op.len as u32)),
+                    _ => None,
+                })
+                .collect();
+            (!slot_ops.is_empty()).then(|| Slots {
+                ops: slot_ops,
+                between: own.between.clone(),
+                parts,
+            })
+        } else {
+            spent.next("steps on the card: the slots");
+            // (11,000 slots a frame in a street, two descriptors each: on
+            // several threads, a slot always on the same one, in the steps'
+            // order.)
+            crate::land::each_under(parts, &|part| {
+                for op in &ops {
+                    if let To::Slot(heap, index) = &op.to
+                        && *index as usize / 4 % parts == part
+                    {
+                        // (A heap that is gone: nothing can read the slot.)
+                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                    }
                 }
-            }
-        });
+            });
+            None
+        };
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1197,7 +1246,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
-        Ok(Some(Taken { own, steps: taken, copied }))
+        Ok(Some(Taken { own, steps: taken, copied, slots }))
     }
 
     /// A list of ours open for recording, and its buffer.
@@ -1834,5 +1883,23 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+}
+
+#[cfg(test)]
+mod off_line_tests {
+    #[test]
+    fn slot_partitions_cover_every_index_once() {
+        let parts = 4usize;
+        let indices: Vec<u32> = (0..32).collect();
+        let mut seen = vec![0usize; indices.len()];
+        for part in 0..parts {
+            for &index in &indices {
+                if index as usize / 4 % parts == part {
+                    seen[index as usize] += 1;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&c| c == 1));
     }
 }

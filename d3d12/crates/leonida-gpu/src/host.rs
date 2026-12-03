@@ -534,6 +534,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    mem_line::tick(now);
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1862,6 +1863,10 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// How often the list was reset: what it keeps ([`HostList::keep_once`]) is kept until the next.
     resets: std::sync::atomic::AtomicU64,
+    /// Most recent guarded command recorded (`LEONIDA_COPY_GUARD=1`), logged
+    /// if `Close()` fails.
+    last_cmd_kind: std::sync::atomic::AtomicU32,
+    last_cmd_res: std::sync::atomic::AtomicU64,
     /// Leonida: the number of the copy of the picture without the interface the list recorded
     /// (`crate::fg::before_target_draw`), 0: none; taken when the list is submitted.
     hudless: std::sync::atomic::AtomicU64,
@@ -4311,6 +4316,22 @@ struct Sent {
     writes: Vec<(usize, crate::queue::Written, usize)>,
 }
 
+/// Whether submission snapshots (`crate::shadow::take_snapshots`) run on the
+/// kept worker threads while the submitting thread prepares card copies
+/// (`LEONIDA_SNAP_BESIDE=1`; off by default). Ported from VIctory-NVIDIA (GPL-3.0)
+/// merge 'Water light on...'.
+fn snap_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_SNAP_BESIDE"))
+}
+
+/// Whether `card_steps` descriptor slots for a published submission are written
+/// on the `leonida-send` thread (`LEONIDA_SUBMIT_SENDER=1` + `LEONIDA_OFF_LINE=1`;
+/// off by default). Ported from VIctory-NVIDIA (GPL-3.0) / Biskwit 821867c.
+fn off_line() -> bool {
+    crate::asked!("LEONIDA_OFF_LINE")
+}
+
 /// Overlap preparation with ordered sends, adapted from readmet3xt-lab/foxhound 662ed95.
 /// The card upload and cross-copies have already gone to the graphics queue. Its ordinary
 /// closed lists, compare and markers follow after the heap records. Every resource named by
@@ -4326,6 +4347,7 @@ struct Handoff {
     gated: u64,
     heaps_on: bool,
     heaps: crate::descriptor::SyncedHeaps,
+    slots: Option<card_steps::Slots>,
 }
 
 fn sender_ready() -> bool {
@@ -4346,6 +4368,8 @@ static SENDS_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 /// microseconds it worked, of them waiting for landings; microseconds other
 /// submissions waited for it ([`wait_sent`]).
 static SEND_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+/// High-water mark of `line.landed.len()` observed while `LEONIDA_SEND_SKIP_LAND=1`.
+static LANDED_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A submission is published ([`Host::send_late`]): the sender sends it.
 fn publish(handoff: Box<Handoff>) {
@@ -5833,9 +5857,15 @@ fn late_line(frames: f64) {
         let n = CROSS_SETTLES.swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!("relay cross settles per frame (LEONIDA_RELAY_CROSS=1): {n:.1}");
     }
-    let [sent, work, _, waited] = std::array::from_fn(|i| SEND_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    if sent > 0.0 {
-        tracing::info!("submission sender per frame: {sent:.1} sends, {:.2} ms working, {:.2} ms waiting for previous sends", work / 1000.0, waited / 1000.0);
+    let [sent, work, land_us, waited] = std::array::from_fn(|i| SEND_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let landed_peak = LANDED_PEAK.swap(0, Ordering::Relaxed);
+    if sent > 0.0 || land_us > 0.0 {
+        tracing::info!(
+            "submission sender per frame: {sent:.1} sends, {:.2} ms working, {:.2} ms waiting for previous sends, {:.2} ms send_late land (landed peak {landed_peak})",
+            work / 1000.0,
+            waited / 1000.0,
+            land_us / 1000.0,
+        );
     }
     cross::line_stats(frames);
     ownstamps::line(frames);
@@ -6006,6 +6036,8 @@ mod menu;
 // Leonida: the trainer menu laid over the picture (`leonida-menu`, F4).
 mod trainer;
 mod place;
+mod mem_line;
+pub(crate) use mem_line::{shared_vram_cap_bytes, shared_vram_pressured};
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 // For the frame line, with `LEONIDA_SEND_TAKE_BESIDE=check` (`crate::copystat`).
@@ -6494,6 +6526,8 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 resets: std::sync::atomic::AtomicU64::new(0),
+                last_cmd_kind: std::sync::atomic::AtomicU32::new(0),
+                last_cmd_res: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 gbuffer: Mutex::new(None),
                 gate: std::sync::atomic::AtomicU64::new(0),
@@ -7744,6 +7778,9 @@ impl Host {
         drop(h.heaps);
         crate::port_journal::heaps_waited(waited.elapsed().as_nanos() as u64, h.heaps_on);
         crate::descriptor::make_waiting();
+        if let Some(slots) = h.slots.take() {
+            slots.write();
+        }
         // The compare left to this thread ([`compare_on_sender`]): after the lists, as on the
         // submitting thread (before the timing lists are put around them).
         if let Some(pending) = h.compare.take() {
@@ -7780,10 +7817,10 @@ impl Host {
 
     /// With `LEONIDA_SUBMIT_SENDER=1`, prepare the next submission while the sender queues the previous lists in order.
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        let overlap = crate::asked!("LEONIDA_SUBMIT_SENDER") && relay_exact() && relay_copy()
+            && send::own() && self.relay_copying().is_some() && sender_ready();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            let overlap = crate::asked!("LEONIDA_SUBMIT_SENDER") && relay_exact() && relay_copy()
-                && send::own() && self.relay_copying().is_some() && sender_ready();
             self.submit_for(&runs, parts, true, overlap)
         };
         let Some((mut submitted, sent)) = sent else {
@@ -7836,8 +7873,18 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        if !(overlap && crate::asked!("LEONIDA_SEND_SKIP_LAND")) {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            let landing = std::time::Instant::now();
+            land();
+            SEND_STATS[2].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+        } else {
+            // `relay_land()` sets `line.poke = true` and notifies `LINE_MOVED`, waking
+            // `late_helper` to call `land()` off the submitting thread. Track the peak
+            // pending count so logs confirm landed lists do not pile up.
+            let pending = line().landed.len() as u64;
+            LANDED_PEAK.fetch_max(pending, Ordering::Relaxed);
+        }
     }
 
     /// Leonida: [`Host::execute_own`] of `list`, a closed list of ours (none: nothing to run), and a
@@ -8230,20 +8277,42 @@ impl Host {
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        // `LEONIDA_ASK_FIRST=1`: begin the submission's write-watch asking on
+        // `leonida-ask` before `card_steps` planning and flight waits.
+        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
+            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            for list in runs {
+                for step in &list.deferred().copies {
+                    if let Step::Refresh(shadow, address, len) = step
+                        && shadow.asked_ahead()
+                    {
+                        let span = spans
+                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                            .or_insert((*address, *address + *len));
+                        *span = (span.0.min(*address), span.1.max(*address + *len));
+                    }
+                }
+            }
+            let first_ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            crate::watch::ask_first(first_ranges)
+        });
         stage.next("submit: steps given to the card");
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let mut own = if late { self.card_steps(runs, overlap && off_line()) } else { None };
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        let mut waited_for_flights = false;
         if !late {
+            waited_for_flights = true;
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
         {
+            waited_for_flights = true;
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
@@ -8265,6 +8334,9 @@ impl Host {
             0 => crate::descriptor::begin_sync_heaps(),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
         };
+        // `LEONIDA_OFF_LINE`: slots `card_steps` left to write, taken before
+        // `runs` borrows `own`; written after `make_waiting` below.
+        let own_slots = own.as_mut().and_then(card_steps::Taken::slots);
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
         let runs = match &own {
@@ -8292,6 +8364,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            waited_for_flights = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -8392,7 +8465,18 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            if let Some(first) = asked_first {
+                first.wait();
+                if waited_for_flights {
+                    crate::watch::ask_once(&ranges);
+                } else {
+                    // Always call `ask_more` even when `own.is_none()` so any span added
+                    // after `ask_first` started is still covered; already-asked spans are a no-op.
+                    crate::watch::ask_more(&ranges);
+                }
+            } else {
+                crate::watch::ask_once(&ranges);
+            }
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -8462,6 +8546,7 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
+        batch.begin_kept_ahead();
         stage.next("submit: refreshes ahead of writes");
         if refresh_front() {
             batch.refresh_front(runs, &parts);
@@ -8494,6 +8579,7 @@ impl Host {
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
+        batch.invalidate_kept_ahead();
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
@@ -8501,13 +8587,27 @@ impl Host {
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
+        let mut snapping = None;
         {
             #[cfg(feature = "diagnostics")]
             let snapshots = std::time::Instant::now();
-            crate::shadow::take_snapshots();
+            if snap_beside() {
+                snapping = Some(crate::shadow::snapshots_beside());
+            } else {
+                crate::shadow::take_snapshots();
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        let snapped = |snapping: &mut Option<crate::shadow::Beside>| {
+            if let Some(s) = snapping.take() {
+                #[cfg(feature = "diagnostics")]
+                let waiting = std::time::Instant::now();
+                s.join();
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::SnapshotUs, waiting.elapsed().as_micros() as u64);
+            }
+        };
         #[cfg(feature = "diagnostics")]
         split.part(3);
         stage.next("submit: copies in the card's memory");
@@ -8521,6 +8621,7 @@ impl Host {
         }
         let flown = late && relay();
         if flown && self.card_results_low() {
+            snapped(&mut snapping);
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
@@ -8533,6 +8634,8 @@ impl Host {
         }
         let declared = declared_writes(runs);
         let mut card = self.card_before(&declared, &picked, flown, &crossing, overlap && compare_on_sender());
+        // Wait for async snapshots before placed copies write CPU sides or lists execute.
+        snapped(&mut snapping);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -8557,9 +8660,11 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().readback_ranges());
             }
             let writes = runs.iter().flat_map(|list| list.deferred().writes.clone()).collect();
+            let slots = own_slots;
             let compare = card.as_mut().and_then(|c| c.pending.take());
             let handoff = Handoff {
                 lists, firsts, parts, compare_at, compare, gated, heaps_on, heaps: heaps_synced, fence: *submitted,
+                slots,
             };
             let sent = Sent { number: this_submission, card, back, own, texture_back_ranges, writes,
                 handoff: Some(Box::new(handoff)) };
@@ -8578,6 +8683,12 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        if let Some(slots) = own_slots {
+            // Drain any earlier overlapping submission on `leonida-send` before writing
+            // slots inline so older deferred descriptors can never overwrite newer ones.
+            wait_sent();
+            slots.write();
+        }
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -9220,6 +9331,16 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            if crate::list::copy_guard_on() {
+                let kind = self.last_cmd_kind.load(Ordering::Acquire);
+                let res = self.last_cmd_res.load(Ordering::Relaxed);
+                tracing::error!(
+                    error = %e,
+                    last_cmd = crate::list::cmd_kind_name(kind),
+                    last_res = format_args!("{res:#x}"),
+                    "LEONIDA_COPY_GUARD=1: HostList::close() failed"
+                );
+            }
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -9257,11 +9378,20 @@ impl HostList {
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
     }
 
+    /// Records the most recent guarded command for `LEONIDA_COPY_GUARD=1` diagnostics.
+    #[cfg(windows)]
+    pub(crate) fn note_guarded_cmd(&self, kind: u32, res: usize) {
+        self.last_cmd_res.store(res as u64, Ordering::Relaxed);
+        self.last_cmd_kind.store(kind, Ordering::Release);
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
         self.changed_something();
         self.resets.fetch_add(1, Ordering::Relaxed);
+        self.last_cmd_kind.store(0, Ordering::Relaxed);
+        self.last_cmd_res.store(0, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
@@ -10633,6 +10763,7 @@ impl HostList {
                     crate::port::filled(src, len);
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
+                        batch.fill_bytes = batch.fill_bytes.saturating_add(len);
                         bytes += len as u64;
                         continue;
                     }
@@ -10641,7 +10772,7 @@ impl HostList {
                     (started, len)
                 }
                 Step::Placed(p) => {
-                    let started = std::time::Instant::now();
+                    let mut started = std::time::Instant::now();
                     crate::shadow::elide::cpu_read(p.src, p.len);
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
@@ -10652,6 +10783,9 @@ impl HostList {
                     batch.fill();
                     if free || titles {
                         batch.title_written_at(p.dst, p.len);
+                    }
+                    if copies_fills_fast_on() {
+                        started = std::time::Instant::now();
                     }
                     if titles {
                         static TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -10696,6 +10830,7 @@ impl HostList {
                     // submission's one asking ends, later refreshes ask anew.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        batch.invalidate_kept_ahead();
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -11490,9 +11625,23 @@ struct Batch {
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
+    /// Total bytes across `fills` (O(1) threshold check for `LEONIDA_COPIES_FILLS_FAST=1`).
+    fill_bytes: usize,
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
+    /// Reusable snapshot of `watch`'s `ahead` ranges across flushes (`LEONIDA_FLUSH_FAST_NOOP=1`).
+    ahead_snap: Vec<(usize, usize)>,
+    /// Whether `ahead_snap` is valid for the current `ask_once` submission (`LEONIDA_FLUSH_FAST_NOOP=1`).
+    ahead_snap_valid: bool,
+    /// Whether `Batch::add` may skip no-op spans immediately against `ahead_snap` (`LEONIDA_FLUSH_FAST_NOOP=1`).
+    fast_noop_ready: bool,
+    /// Whether `LEONIDA_FLUSH_FAST_NOOP_V2=1` is active for this submission (pre-sifted `spans`, `last_clean`).
+    fast_noop_v2: bool,
+    /// 1-entry register cache `(shadow_key, from, to)` for consecutive clean `Step::Refresh`es.
+    last_clean: (usize, usize, usize),
+    /// No-op spans skipped early in `Batch::add` since the last `flush()` (folded into `FLUSHES[1..=2]`).
+    fast_noop_skipped: u64,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -12155,10 +12304,87 @@ mod written_spans_tests {
 /// lists name them).
 ///
 /// They are 7,000 to 12,000 a frame, some 500 bytes each, 5 ms of the
-/// submitting thread. Each reads title memory and writes memory of its own
-/// that the card alone reads, when the lists run; they are done before the
-/// next step that writes title memory or runs code of ours, and before the
-/// submission goes on from its steps.
+/// Opt-in early no-op filtering and per-submission `ahead_snap` caching in
+/// `Batch::add` / `Batch::flush_all` (`LEONIDA_FLUSH_FAST_NOOP=1`; off by default):
+/// avoids cloning `Arc<Shadow>`, inserting into `Batch::index`, re-locking
+/// `watch::JOURNAL`, and waking `wide_each` for no-op spans across flushes.
+fn flush_fast_noop_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_FLUSH_FAST_NOOP"))
+}
+
+/// Opt-in next step over `LEONIDA_FLUSH_FAST_NOOP=1` (`LEONIDA_FLUSH_FAST_NOOP_V2=1`;
+/// off by default): checks `ahead_contains` before `published` (zero lock on
+/// write-watched spans), pre-sifts unique clean `self.spans` into `self.ahead`,
+/// and adds a 1-entry `last_clean` cache in `Batch::add`.
+fn flush_fast_noop_v2_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_FLUSH_FAST_NOOP_V2"))
+}
+
+/// Safely updates a cached clean interval `(from, to)` with a newly verified
+/// clean interval `(address, end)`: merges only when overlapping/adjacent,
+/// never bridging an unchecked gap.
+#[inline]
+fn update_clean_interval(cur: &mut (usize, usize), address: usize, end: usize) {
+    if address <= cur.1 && end >= cur.0 {
+        cur.0 = cur.0.min(address);
+        cur.1 = cur.1.max(end);
+    } else if end.saturating_sub(address) >= cur.1.saturating_sub(cur.0) {
+        *cur = (address, end);
+    }
+}
+
+fn copies_fills_fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_COPIES_FILLS_FAST"))
+}
+
+/// Packs `(dst, src, len)` fills into disjoint byte-balanced chunks of at most
+/// `chunk_bytes` each, returning `(pieces, tasks)` where each task is a slice
+/// `(lo, hi)` into `pieces`.
+fn pack_fill_tasks(
+    fills: &[(usize, usize, usize)],
+    chunk_bytes: usize,
+) -> (Vec<(usize, usize, usize)>, Vec<(usize, usize)>) {
+    let mut pieces = Vec::with_capacity(fills.len());
+    let mut tasks = Vec::new();
+    let mut task_start = 0usize;
+    let mut task_bytes = 0usize;
+    for &(dst, src, len) in fills {
+        if len == 0 {
+            continue;
+        }
+        if len > chunk_bytes {
+            if task_start < pieces.len() {
+                tasks.push((task_start, pieces.len()));
+                task_bytes = 0;
+            }
+            let mut off = 0usize;
+            while off < len {
+                let take = (len - off).min(chunk_bytes);
+                let idx = pieces.len();
+                pieces.push((dst + off, src + off, take));
+                tasks.push((idx, idx + 1));
+                off += take;
+            }
+            task_start = pieces.len();
+        } else {
+            if task_start < pieces.len() && task_bytes + len > chunk_bytes {
+                tasks.push((task_start, pieces.len()));
+                task_start = pieces.len();
+                task_bytes = 0;
+            }
+            pieces.push((dst, src, len));
+            task_bytes += len;
+        }
+    }
+    if task_start < pieces.len() {
+        tasks.push((task_start, pieces.len()));
+    }
+    (pieces, tasks)
+}
+
 fn wide_fills() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_WIDE_FILLS").is_none_or(|v| v != "0") && wide_refresh())
@@ -12200,8 +12426,14 @@ impl Batch {
         self.due.clear();
         self.placed.clear();
         self.fills.clear();
+        self.fill_bytes = 0;
         self.ahead.clear();
         self.front = false;
+        self.ahead_snap_valid = false;
+        self.fast_noop_ready = false;
+        self.fast_noop_v2 = false;
+        self.last_clean = (0, 0, 0);
+        self.fast_noop_skipped = 0;
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
@@ -12253,11 +12485,77 @@ impl Batch {
         stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
     }
 
+    /// Snapshots `watch::ahead` (and pre-sifts clean `spans` under
+    /// `LEONIDA_FLUSH_FAST_NOOP_V2=1`) once for the entire `ask_once` submission.
+    fn begin_kept_ahead(&mut self) {
+        self.fast_noop_skipped = 0;
+        self.last_clean = (0, 0, 0);
+        let v2 = flush_fast_noop_v2_on();
+        if (flush_fast_noop_on() || v2) && crate::watch::light() && crate::watch::is_kept() {
+            crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
+            self.ahead_snap_valid = true;
+            self.fast_noop_ready = true;
+            self.fast_noop_v2 = v2;
+            if v2 && !refresh_front() && !self.spans.is_empty() {
+                let ahead_snap = &self.ahead_snap;
+                for (shadow, from, to) in &self.spans {
+                    if *from < *to && shadow.nothing_new_with_fast(ahead_snap, *from, *to - *from) {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        self.ahead.insert(key, (*from, *to));
+                    }
+                }
+            }
+        } else {
+            self.ahead_snap_valid = false;
+            self.fast_noop_ready = false;
+            self.fast_noop_v2 = false;
+        }
+    }
+
+    fn invalidate_kept_ahead(&mut self) {
+        self.ahead_snap_valid = false;
+        self.fast_noop_ready = false;
+        self.fast_noop_v2 = false;
+        self.last_clean = (0, 0, 0);
+    }
+
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if self.fast_noop_v2
+            && key == self.last_clean.0
+            && self.last_clean.1 <= address
+            && end <= self.last_clean.2
+        {
             return;
+        }
+        if let Some(&(from, to)) = self.ahead.get(&key)
+            && from <= address
+            && end <= to
+        {
+            if self.fast_noop_v2 {
+                self.last_clean = (key, from, to);
+            }
+            return;
+        }
+        if self.fast_noop_ready {
+            let noop = if self.fast_noop_v2 {
+                shadow.nothing_new_with_fast(&self.ahead_snap, address, len)
+            } else {
+                shadow.nothing_new_with(&self.ahead_snap, address, len)
+            };
+            if noop {
+                let entry = self
+                    .ahead
+                    .entry(key)
+                    .and_modify(|cur| update_clean_interval(cur, address, end))
+                    .or_insert((address, end));
+                if self.fast_noop_v2 {
+                    self.last_clean = (key, entry.0, entry.1);
+                }
+                self.fast_noop_skipped += 1;
+                return;
+            }
         }
         match self.index.get(&key) {
             Some(&at) => {
@@ -12277,7 +12575,11 @@ impl Batch {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            self.ahead.remove(&key);
+            if self.last_clean.0 == key {
+                self.last_clean = (0, 0, 0);
+            }
         }
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
@@ -12289,7 +12591,13 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+        let same = crate::watch::light()
+            && if self.fast_noop_v2 && self.ahead_snap_valid {
+                shadow.nothing_new_with_fast(&self.ahead_snap, from, to - from)
+            } else {
+                shadow.nothing_new(from, to - from)
+            };
+        if !same {
             Self::update(&shadow, from, to);
         }
         #[cfg(feature = "diagnostics")]
@@ -12325,6 +12633,7 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+        self.invalidate_kept_ahead();
     }
 
     /// [`Batch::title_written`] before a step that writes title memory
@@ -12339,6 +12648,7 @@ impl Batch {
         self.flush();
         self.textures.clear();
         self.forget_ahead(written_places(at, len).as_deref());
+        self.invalidate_kept_ahead();
     }
 
     /// The copies refreshed ahead whose range touches `places` (in order,
@@ -12356,6 +12666,7 @@ impl Batch {
         }
         let before = self.ahead.len();
         self.ahead.retain(|_, &mut (from, to)| !touches(places, from, to));
+        self.last_clean = (0, 0, 0);
         SCOPED[0].fetch_add(1, Ordering::Relaxed);
         SCOPED[1].fetch_add(self.ahead.len() as u64, Ordering::Relaxed);
         SCOPED[3].fetch_add((before - self.ahead.len()) as u64, Ordering::Relaxed);
@@ -12653,7 +12964,26 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
-        if self.fills.len() < FEW {
+        let total_bytes = std::mem::take(&mut self.fill_bytes);
+        if copies_fills_fast_on() && (self.fills.len() >= FEW || total_bytes >= (256 << 10)) {
+            const CHUNK_BYTES: usize = 128 << 10;
+            let (pieces, tasks) = pack_fill_tasks(&self.fills, CHUNK_BYTES);
+            self.fills.clear();
+            let n_tasks = tasks.len();
+            if n_tasks > 1 {
+                let work = std::sync::Arc::new((pieces, tasks));
+                crate::shadow::wide_each(n_tasks, move |i| {
+                    let (p_lo, p_hi) = work.1[i];
+                    for &(dst, src, len) in &work.0[p_lo..p_hi] {
+                        copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    }
+                });
+            } else {
+                for &(dst, src, len) in &pieces {
+                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                }
+            }
+        } else if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
@@ -12690,19 +13020,31 @@ impl Batch {
     fn flush(&mut self) {
         self.refresh_textures();
         self.index.clear();
+        let early_skipped = std::mem::take(&mut self.fast_noop_skipped);
         if self.refreshes.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            if early_skipped != 0 {
+                FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+                FLUSHES[1].fetch_add(early_skipped, Ordering::Relaxed);
+                FLUSHES[2].fetch_add(early_skipped, Ordering::Relaxed);
+            }
+            let _ = early_skipped;
             return;
         }
         #[cfg(feature = "diagnostics")]
-        let (began, all) = (std::time::Instant::now(), self.refreshes.len());
+        let (began, all) = (std::time::Instant::now(), self.refreshes.len() as u64 + early_skipped);
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
         #[cfg(feature = "diagnostics")]
         {
             SPLIT[6].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
             FLUSHES[0].fetch_add(1, Ordering::Relaxed);
-            FLUSHES[1].fetch_add(all as u64, Ordering::Relaxed);
+            FLUSHES[1].fetch_add(all, Ordering::Relaxed);
+            if early_skipped != 0 {
+                FLUSHES[2].fetch_add(early_skipped, Ordering::Relaxed);
+            }
         }
+        let _ = early_skipped;
     }
 
     fn flush_all(&mut self) {
@@ -12714,7 +13056,7 @@ impl Batch {
         let light = crate::watch::light();
         // Renderer port #6: looked at on the threads beside, below.
         let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
-        if light && self.refreshes.len() <= FEW && !beside {
+        if light && !self.fast_noop_ready && self.refreshes.len() <= FEW && !beside {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
@@ -12747,10 +13089,11 @@ impl Batch {
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
                 // A number to a free thread, not a job to each copy.
+                let check_noop = !self.fast_noop_ready;
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                    if check_noop && (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
@@ -13510,6 +13853,7 @@ impl Meter {
         split_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            crate::shadow::class_line(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let [ro_declared, ro_left] =
                 [0, 1].map(|i| crate::shadow::GPU_RO_DECLARED[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
@@ -16030,3 +16374,65 @@ mod gate_tests {
     }
 }
 
+
+#[cfg(test)]
+mod copies_fills_fast_tests {
+    use super::pack_fill_tasks;
+
+    #[test]
+    fn pack_fill_tasks_splits_large_and_groups_small() {
+        let chunk = 128 << 10;
+        let fills = vec![
+            (0x1000, 0x2000, 64 << 10),
+            (0x11000, 0x12000, 64 << 10),
+            (0x21000, 0x22000, 300 << 10),
+            (0x70000, 0x80000, 0),
+            (0x90000, 0xa0000, 32 << 10),
+        ];
+        let (pieces, tasks) = pack_fill_tasks(&fills, chunk);
+        // First two 64 KiB fills pack into 1 task; 300 KiB splits into 128 + 128 + 44 (3 tasks);
+        // 0-byte fill is skipped; final 32 KiB is 1 task -> 5 tasks total.
+        assert_eq!(tasks.len(), 5);
+        assert_eq!(tasks[0], (0, 2));
+        let total: usize = pieces.iter().map(|p| p.2).sum();
+        assert_eq!(total, (64 + 64 + 300 + 32) << 10);
+        // Verify large fill chunks are contiguous and disjoint.
+        assert_eq!(pieces[2], (0x21000, 0x22000, 128 << 10));
+        assert_eq!(pieces[3], (0x21000 + (128 << 10), 0x22000 + (128 << 10), 128 << 10));
+        assert_eq!(pieces[4], (0x21000 + (256 << 10), 0x22000 + (256 << 10), 44 << 10));
+    }
+}
+
+#[cfg(test)]
+mod flush_fast_noop_v2_tests {
+    use super::update_clean_interval;
+
+    #[test]
+    fn update_clean_interval_never_bridges_unchecked_gaps() {
+        let mut cur = (0usize, 100usize);
+        // Adjacent merges cleanly.
+        update_clean_interval(&mut cur, 100, 150);
+        assert_eq!(cur, (0, 150));
+        // Disjoint smaller interval must NOT bridge [150, 200).
+        update_clean_interval(&mut cur, 200, 250);
+        assert_eq!(cur, (0, 150));
+        // Disjoint wider interval replaces without bridging.
+        update_clean_interval(&mut cur, 300, 600);
+        assert_eq!(cur, (300, 600));
+    }
+}
+
+#[cfg(test)]
+mod send_skip_land_tests {
+    use super::LANDED_PEAK;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn landed_peak_tracks_high_water_mark_and_resets_on_swap() {
+        LANDED_PEAK.store(0, Ordering::Relaxed);
+        LANDED_PEAK.fetch_max(3, Ordering::Relaxed);
+        LANDED_PEAK.fetch_max(1, Ordering::Relaxed);
+        assert_eq!(LANDED_PEAK.swap(0, Ordering::Relaxed), 3);
+        assert_eq!(LANDED_PEAK.load(Ordering::Relaxed), 0);
+    }
+}

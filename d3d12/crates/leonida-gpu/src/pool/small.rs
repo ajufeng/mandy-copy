@@ -26,7 +26,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -40,6 +40,12 @@ use super::{BLOCK, Piece, Pool, Ripe, Taken, now};
 pub(crate) const UPLOAD: usize = 0;
 /// Buffers in the PC's memory that the CPU maps write-back and shaders write.
 pub(crate) const SHARED: usize = 1;
+/// Large shared buffers (`> SHARED_SPLIT`, e.g. 4 MiB loose windows) kept in
+/// separate 64 MiB heaps when `LEONIDA_SMALL_POOL_SPLIT=1` so long-lived small
+/// buffers do not pin empty window heaps.
+const SHARED_LARGE: usize = 2;
+/// Split boundary between small and large shared pools (1 MiB).
+const SHARED_SPLIT: u64 = 1 << 20;
 
 /// The largest buffer placed in a block.
 pub(crate) const MOST: u64 = 4 << 20;
@@ -56,6 +62,22 @@ const ALIGN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
 /// 70; private memory and commit no different (2026-11-28, RTX 4060 Ti).
 pub(crate) fn on() -> bool {
     crate::toggled!("LEONIDA_SMALL_BUFFER_POOL")
+}
+
+/// Whether shared small buffers larger than 1 MiB (such as 4 MiB loose
+/// windows) use dedicated 64 MiB blocks (`LEONIDA_SMALL_POOL_SPLIT=1`; off by
+/// default).
+fn split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_SMALL_POOL_SPLIT").is_some_and(|v| v == "1"))
+}
+
+fn small_slot(kind: usize, len: u64, split: bool) -> usize {
+    if split && kind == SHARED && len > SHARED_SPLIT {
+        SHARED_LARGE
+    } else {
+        kind
+    }
 }
 
 /// The bytes a buffer of `size` takes in a block, if it is placed in one.
@@ -75,6 +97,8 @@ pub(crate) struct Small {
     back: Mutex<Vec<Piece>>,
     /// Bytes of the pieces buffers hold now.
     held: AtomicU64,
+    /// Blocks currently owned by this pool (refreshed on grow and in [`room`], lock-free read).
+    blocks: AtomicUsize,
 }
 
 impl Small {
@@ -85,6 +109,7 @@ impl Small {
             grow: Mutex::new(()),
             back: Mutex::new(Vec::new()),
             held: AtomicU64::new(0),
+            blocks: AtomicUsize::new(0),
         }
     }
 
@@ -112,6 +137,7 @@ fn take_with<B: Clone>(
     pool: &Mutex<Pool<B>>,
     back: &Mutex<Vec<Piece>>,
     grow: &Mutex<()>,
+    blocks: Option<&AtomicUsize>,
     len: u64,
     make: impl FnOnce() -> Option<B>,
 ) -> Option<(Piece, B, bool)> {
@@ -131,6 +157,9 @@ fn take_with<B: Clone>(
     match memory {
         Some(memory) => {
             pool.add(memory, 0);
+            if let Some(count) = blocks {
+                count.store(pool.blocks(), Ordering::Relaxed);
+            }
             match pool.take_or_need(len, ALIGN, now(), Ripe::ALL) {
                 Taken::Piece(piece, memory, again, _) => Some((piece, memory, again)),
                 _ => None,
@@ -143,7 +172,7 @@ fn take_with<B: Clone>(
     }
 }
 
-static SMALL: [Small; 2] = [Small::new(UPLOAD), Small::new(SHARED)];
+static SMALL: [Small; 3] = [Small::new(UPLOAD), Small::new(SHARED), Small::new(SHARED_LARGE)];
 
 /// A buffer's piece on its way back: in its pool's [`Small::back`] when
 /// dropped.
@@ -286,7 +315,7 @@ fn block(device: &ID3D12Device, kind: usize) -> Option<ID3D12Heap> {
 fn place(device: &ID3D12Device, small: &'static Small, size: u64, gone: fn(&'static Small, Piece)) -> Option<(ID3D12Resource, *mut u8, Piece)> {
     let len = piece_len(size)?;
     let kind = small.kind;
-    let (piece, heap, again) = take_with(&small.pool, &small.back, &small.grow, len, || block(device, kind))?;
+    let (piece, heap, again) = take_with(&small.pool, &small.back, &small.grow, Some(&small.blocks), len, || block(device, kind))?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -344,10 +373,12 @@ fn place(device: &ID3D12Device, small: &'static Small, size: u64, gone: fn(&'sta
 /// is small enough; `None`: the caller makes one of its own.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn buffer(device: &ID3D12Device, kind: usize, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if !on() || piece_len(size).is_none() {
+    if !on() {
         return None;
     }
-    place(device, &SMALL[kind], size, retired).map(|(buffer, data, _)| (buffer, data))
+    let len = piece_len(size)?;
+    let slot = small_slot(kind, len, split_on());
+    place(device, &SMALL[slot], size, retired).map(|(buffer, data, _)| (buffer, data))
 }
 
 /// Makes free what came back and lets go of empty blocks past `limit` (asked
@@ -361,6 +392,7 @@ pub(crate) fn room(tick: u64, limit: usize) {
                     pool.give_at(piece, 0);
                 }
                 pool.reclaim(tick, limit, true);
+                small.blocks.store(pool.blocks(), Ordering::Relaxed);
                 Vec::new()
             }
             Err(_) => back,
@@ -370,12 +402,30 @@ pub(crate) fn room(tick: u64, limit: usize) {
     }
 }
 
+/// Lock-free MiB snapshot for `LEONIDA_MEM_LINE_10S`:
+/// `[upload_blocks_mb, shared_blocks_mb, upload_held_mb, shared_held_mb]`.
+pub(crate) fn mem_line_stats() -> [u64; 4] {
+    let mb = BLOCK >> 20;
+    let upload_blocks = SMALL[UPLOAD].blocks.load(Ordering::Relaxed) as u64 * mb;
+    let shared_blocks =
+        (SMALL[SHARED].blocks.load(Ordering::Relaxed) + SMALL[SHARED_LARGE].blocks.load(Ordering::Relaxed)) as u64 * mb;
+    let upload_held = SMALL[UPLOAD].held.load(Ordering::Relaxed) >> 20;
+    let shared_held =
+        (SMALL[SHARED].held.load(Ordering::Relaxed) + SMALL[SHARED_LARGE].held.load(Ordering::Relaxed)) >> 20;
+    [upload_blocks, shared_blocks, upload_held, shared_held]
+}
+
 /// For the memory line: MiB of blocks of upload and of shared buffers, and
 /// MiB of their pieces buffers hold.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 4] {
     let blocks = |s: &'static Small| lock(&s.pool).blocks() as u64 * (BLOCK >> 20);
-    [blocks(&SMALL[UPLOAD]), blocks(&SMALL[SHARED]), SMALL[UPLOAD].held.load(Ordering::Relaxed) >> 20, SMALL[SHARED].held.load(Ordering::Relaxed) >> 20]
+    [
+        blocks(&SMALL[UPLOAD]),
+        blocks(&SMALL[SHARED]) + blocks(&SMALL[SHARED_LARGE]),
+        SMALL[UPLOAD].held.load(Ordering::Relaxed) >> 20,
+        (SMALL[SHARED].held.load(Ordering::Relaxed) + SMALL[SHARED_LARGE].held.load(Ordering::Relaxed)) >> 20,
+    ]
 }
 
 #[cfg(test)]
@@ -406,7 +456,7 @@ mod tests {
         std::thread::scope(|scope| {
             // 1. Park the growing worker inside `make()` while holding `grow` alone.
             let grower = scope.spawn(|| {
-                take_with(&pool, &back, &grow, ALIGN, || {
+                take_with(&pool, &back, &grow, None, ALIGN, || {
                     assert!(pool.try_lock().is_ok(), "heap creation must not own the pool lock");
                     made.fetch_add(1, Ordering::Relaxed);
                     entered.send(()).unwrap();
@@ -420,7 +470,7 @@ mod tests {
             // 2. While `grow` is held and no other workers can steal from block 1,
             //    return `a` and reuse the full existing half-block via the fast path.
             back.lock().unwrap().push(a);
-            let reused = take_with(&pool, &back, &grow, BLOCK / 2, || panic!("free memory needs no growth")).unwrap();
+            let reused = take_with(&pool, &back, &grow, None, BLOCK / 2, || panic!("free memory needs no growth")).unwrap();
             assert_eq!(reused.1, 1);
             assert!(reused.2);
 
@@ -435,7 +485,7 @@ mod tests {
                 let waiters_ready = &waiters_ready;
                 workers.push(scope.spawn(move || {
                     waiters_ready.wait();
-                    take_with(pool, back, grow, ALIGN, || panic!("concurrent misses must share one grown block"))
+                    take_with(pool, back, grow, None, ALIGN, || panic!("concurrent misses must share one grown block"))
                         .unwrap()
                 }));
             }
@@ -459,12 +509,35 @@ mod tests {
         let pool = Mutex::new(Pool::new(KEPT));
         let back = Mutex::new(Vec::new());
         let grow = Mutex::new(());
-        assert!(take_with(&pool, &back, &grow, ALIGN, || None::<u32>).is_none());
+        assert!(take_with(&pool, &back, &grow, None, ALIGN, || None::<u32>).is_none());
         // Use a deterministic future deadline even if the test was descheduled.
         pool.lock().unwrap().retry_growth_at = u64::MAX;
-        assert!(take_with(&pool, &back, &grow, ALIGN, || panic!("growth is backed off")).is_none());
+        assert!(take_with(&pool, &back, &grow, None, ALIGN, || panic!("growth is backed off")).is_none());
         pool.lock().unwrap().add(7, 0);
-        assert_eq!(take_with(&pool, &back, &grow, ALIGN, || panic!("existing block")).unwrap().1, 7);
+        assert_eq!(take_with(&pool, &back, &grow, None, ALIGN, || panic!("existing block")).unwrap().1, 7);
+    }
+
+    #[test]
+    fn small_slot_separates_large_shared_buffers_when_split_enabled() {
+        assert_eq!(small_slot(UPLOAD, MOST, true), UPLOAD);
+        assert_eq!(small_slot(SHARED, 64 << 10, true), SHARED);
+        assert_eq!(small_slot(SHARED, SHARED_SPLIT, true), SHARED);
+        assert_eq!(small_slot(SHARED, SHARED_SPLIT + ALIGN, true), SHARED_LARGE);
+        assert_eq!(small_slot(SHARED, MOST, true), SHARED_LARGE);
+        assert_eq!(small_slot(SHARED, MOST, false), SHARED);
+    }
+
+    #[test]
+    fn split_shared_pools_reclaim_large_blocks_despite_pinned_small_buffer() {
+        let mut small_pool: Pool<u32> = Pool::new(0);
+        let mut large_pool: Pool<u32> = Pool::new(0);
+        let (_pinned_small, _, _) = small_pool.take(64 << 10, ALIGN, 0, || Some(1)).unwrap();
+        let (window, _, _) = large_pool.take(MOST, ALIGN, 0, || Some(2)).unwrap();
+        assert_eq!((small_pool.blocks(), large_pool.blocks()), (1, 1));
+        large_pool.give_at(window, 0);
+        large_pool.reclaim(0, 0, true);
+        assert_eq!(small_pool.blocks(), 1);
+        assert_eq!(large_pool.blocks(), 0);
     }
 
     /// Buffers of up to [`MOST`] take whole 64 KiB; larger ones are their own.

@@ -350,9 +350,9 @@ $settings = @{
     # A copy at its place in a list into bytes no shader wrote lately is the title's own: what reads it in the same
     # submission does not wait for every flight to land (host.rs, placed_is_titles). '0' in -More: waited for.
     LEONIDA_PLACED_TITLE = '1'
-    # Wait for new shaders rather than skip their draws (each pipeline is waited for at most once). The F1 menu's
+    # Wait up to 50 ms for a new shader, then skip its draws until it is made (each pipeline is waited for at most once): 10000 froze frames for seconds on new mesh pipelines. The F1 menu's
     # SHADER WAIT MS changes it: 0 never waits, things then show up as their shaders are done.
-    LEONIDA_PIPELINE_WAIT_MS = '10000'
+    LEONIDA_PIPELINE_WAIT_MS = '50'
     # NVIDIA caps the shader-visible view heap at 1,000,000: without more dynamic slots thousands of draws a frame
     # are dropped (descriptor/host.rs dynamic_slots).
     LEONIDA_DYNAMIC_SLOTS = '524288'
@@ -385,6 +385,36 @@ $settings = @{
     # p90 139.3 -> 113.9; title memory held for mapping changes 43.2 -> 8.9 ms a frame, the mapping thread 46.2 ->
     # 20.7. Sections of 2 MiB measured the same (91.7, 91.8, 111.4). '0' in -More: one section, as before.
     LEONIDA_SECTION_MB = '16'
+    # Switches ported from VIctory-NVIDIA (GPL-3.0), on by default here (override any with -More @{LEONIDA_<NAME>='0'}).
+    LEONIDA_TEXTURE_FAST_QUEUE = '1'
+    LEONIDA_COPIES_FILLS_FAST = '1'
+    LEONIDA_WATCH_FAST_JOURNAL = '1'
+    LEONIDA_FLUSH_FAST_NOOP = '1'
+    LEONIDA_FLUSH_FAST_NOOP_V2 = '1'
+    LEONIDA_UNIFIED_ALIAS_RANGE = '1'
+    LEONIDA_OFF_LINE = '1'
+    LEONIDA_COPY_GUARD = '1'
+    LEONIDA_COPY_SUBRESOURCE_FIX = '1'
+    LEONIDA_ASK_FIRST = '1'
+    LEONIDA_SNAP_BESIDE = '1'
+    LEONIDA_LATE_WAIT_LISTS = '384'
+    LEONIDA_UPSCALE_SYNC = '1'
+    LEONIDA_UNIFIED_ALIAS_TRACK = '1'
+    LEONIDA_AHEAD_BUFFERS_ONLY = '1'
+    LEONIDA_SEND_SKIP_LAND = '1'
+    LEONIDA_PIPELINE_ASYNC_MESH = '1'
+    LEONIDA_TEXTURE_STAGE_MS = '8'
+    LEONIDA_REAPER_LIMIT = '16384'
+    LEONIDA_GUARD_HOT = '100'
+    LEONIDA_SPANS_QUICK = '1'
+    # Memory pressure: savings measured without an FPS cost (no blanket small-buffer cutoff, no reserved-but-unused VRAM).
+    LEONIDA_ALLOCATOR_TRIM = '1'
+    LEONIDA_MEM_LINE_10S = '1'
+    LEONIDA_SMALL_POOL_SPLIT = '1'
+    LEONIDA_WINDOW_REUSE_MB = '128'
+    LEONIDA_POOL_PACK = '1'
+    LEONIDA_SHARED_VRAM_CAP_MB = '5120'
+    LEONIDA_CARD_BUFFERS_SMALL_CAP_PCT = '50'
 }
 # The card's own memory, from its driver's key (HardwareInformation.qwMemorySize, 64-bit; Win32_VideoController's
 # AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown.

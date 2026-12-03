@@ -162,7 +162,7 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_secti
 #[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_read_only, title_memory_is_gpu_read_only, title_memory_is_write_combined,
-    title_memory_write_combined,
+    title_memory_protection, title_memory_write_combined,
 };
 #[cfg(windows)]
 pub use watch::{
