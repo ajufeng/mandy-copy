@@ -6,14 +6,19 @@
 //! reads by address has no more (`leonida_shader`'s `Lower::memory`): memory
 //! from the process heap lies above 2^40 and was read at another address, as
 //! zeros. So this memory is taken in blocks of 64 KiB out of arenas in
-//! [4 GiB, 2^37), as upstream VIctory 0f637570 and 6d021fe3 place it (there
-//! an allocation of its own each). An arena is a title buffer to the host
-//! copies ([`crate::shadow`]) and lives as long as the process: the directory
-//! of memory by address ([`crate::memory`]) keeps the copy it found at an
+//! [4 GiB, 2^37 - 64 KiB) (the title's range, [`crate::title_range`]), as
+//! upstream VIctory 0f637570 and 6d021fe3 place it (there an allocation of its
+//! own each); where no arena can be had, from the process heap (read as zeros
+//! by address, but not null). An arena is a title buffer to the host copies
+//! ([`crate::shadow`]) and lives as long as the process: the directory of
+//! memory by address ([`crate::memory`]) keeps the copy it found at an
 //! address for good, so the same addresses must stay the same copy.
 //! `LEONIDA_UPLOAD_LOW=0`: from the process heap, as before.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+use crate::title_range::{self, Miss, Range, Where};
 
 /// What blocks are cut on: a page of the directory of memory by address.
 const BLOCK: usize = 64 << 10;
@@ -54,18 +59,63 @@ fn gap(taken: &[bool], n: usize) -> Option<usize> {
     None
 }
 
-/// Fresh zeroed memory in [4 GiB, 2^37) (where the directory of memory by
-/// address reaches, `MEMORY_PAGES`), write-watched as the title's own
-/// pools are (copies then take only written pages).
+/// Fresh zeroed memory in [4 GiB, 2^37 - 64 KiB) (where the directory of
+/// memory by address reaches, `MEMORY_PAGES`, short of its empty last page),
+/// write-watched as the title's own pools are (copies then take only written
+/// pages): in the title's range ([`crate::title_range`]) where it is held.
 pub(crate) fn reserve(len: usize) -> Option<usize> {
+    reserve_in(title_range::kept(), len)
+}
+
+fn reserve_in(range: &Mutex<Option<Range>>, len: usize) -> Option<usize> {
+    let anywhere = Where::Anywhere {
+        lowest: title_range::LOW,
+        highest: title_range::HIGH - 1,
+        top_down: false,
+    };
+    match title_range::place(range, len, 0, anywhere, |from, to| allocate(len, from, to)) {
+        Ok(at) => return Some(at),
+        Err(Miss::NotOurs) => {}
+        Err(miss) => {
+            static MISSED: AtomicU64 = AtomicU64::new(0);
+            let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    len,
+                    times = n,
+                    ?miss,
+                    "an arena was not placed in the title's range; asked of the host below 2^37"
+                );
+            }
+        }
+    }
+    let at = allocate(len, title_range::LOW, title_range::HIGH);
+    if at == 0 {
+        static NONE: AtomicU64 = AtomicU64::new(0);
+        let n = NONE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(
+                len,
+                times = n,
+                %error,
+                "no arena below 2^37, where shaders reach memory by address"
+            );
+        }
+    }
+    (at != 0).then_some(at)
+}
+
+/// `len` bytes committed and watched in [from, to): the address, or 0.
+fn allocate(len: usize, from: usize, to: usize) -> usize {
     use windows_sys::Win32::System::Memory::{
         MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_RESERVE, MemExtendedParameterAddressRequirements,
         PAGE_READWRITE, VirtualAlloc2,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
-        LowestStartingAddress: (1usize << 32) as *mut _,
-        HighestEndingAddress: ((1usize << 37) - 1) as *mut _,
+        LowestStartingAddress: from as *mut _,
+        HighestEndingAddress: (to - 1) as *mut _,
         Alignment: 0,
     };
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
@@ -83,8 +133,8 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
             &mut parameter,
             1,
         )
-    } as usize;
-    (at != 0).then_some(at)
+    };
+    at as usize
 }
 
 impl Upload {
@@ -92,14 +142,39 @@ impl Upload {
         if !low() {
             return Some(Upload(Kind::Heap(vec![0; len])));
         }
-        let n = len.max(1).div_ceil(BLOCK);
         let mut arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+        Upload::new_in(&mut arenas, len, reserve)
+    }
+
+    /// An upload of `len` bytes from `arenas`, with a new one from `reserve` if it must, else
+    /// from the process heap; `None` only if the heap has no room either.
+    fn new_in(
+        arenas: &mut Vec<Arena>,
+        len: usize,
+        reserve: impl FnOnce(usize) -> Option<usize>,
+    ) -> Option<Upload> {
+        let n = len.max(1).div_ceil(BLOCK);
         let found = arenas.iter().enumerate().find_map(|(a, arena)| Some((a, gap(&arena.taken, n)?)));
         let (a, first) = match found {
             Some(place) => place,
             None => {
                 let blocks = n.max(ARENA / BLOCK);
-                let at = reserve(blocks * BLOCK)?;
+                let Some(at) = reserve(blocks * BLOCK) else {
+                    // Memory shaders read as zeros by address, rather than null: the title
+                    // writes through what it is handed.
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(
+                            len,
+                            "lists' uploads from the process heap: no arena below 2^37 (shaders \
+                             that read them by address read zeros)"
+                        )
+                    });
+                    let mut block = Vec::new();
+                    block.try_reserve_exact(len).ok()?;
+                    block.resize(len, 0);
+                    return Some(Upload(Kind::Heap(block)));
+                };
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
                 arenas.push(Arena { at, taken: vec![false; blocks] });
@@ -167,6 +242,40 @@ mod tests {
         // SAFETY: the bytes were handed out.
         unsafe { d.start().add(ARENA).write(1) };
         drop(b);
+    }
+
+    #[test]
+    fn uploads_come_from_the_heap_when_no_arena_can_be_had() {
+        let mut arenas = Vec::new();
+        let mut upload = Upload::new_in(&mut arenas, 100, |_| None)
+            .expect("no arena could be had and allocate_upload would hand out null");
+        let start = upload.start();
+        assert!(!start.is_null());
+        assert!(matches!(upload.0, Kind::Heap(_)));
+        // SAFETY: 100 bytes were handed out.
+        assert!(unsafe { std::slice::from_raw_parts(start, 100) }.iter().all(|&x| x == 0));
+        assert!(arenas.is_empty());
+    }
+
+    #[test]
+    fn arenas_take_the_held_range_and_keep_others_out() {
+        use crate::title_range::tests::{release, reserve_within, test_range};
+        let (range, lo) = test_range(1 << 30, 88 << 30);
+        let range = Mutex::new(Some(range));
+        let at = reserve_in(&range, ARENA).expect("an arena");
+        let held = lo..lo + (1 << 30);
+        assert!(held.contains(&at), "the arena {at:#x} is not in the held range at {lo:#x}");
+        // As CUDA's `cuInit` asks, anywhere in the range: refused.
+        let foreign = reserve_within(lo, lo + (1 << 30), 256 << 20);
+        assert_eq!(foreign, 0, "another reservation was let into the range");
+        release(at);
+    }
+
+    #[test]
+    fn without_a_held_range_arenas_come_from_the_host_below_the_directory_end() {
+        let at = reserve_in(&Mutex::new(None), BLOCK).expect("an arena");
+        assert!(at >= title_range::LOW && at + BLOCK <= title_range::HIGH, "{at:#x}");
+        crate::title_range::tests::release(at);
     }
 
     #[test]

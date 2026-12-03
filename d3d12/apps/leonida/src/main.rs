@@ -245,6 +245,10 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // The addresses translated shaders reach, held for the title's memory before a
+            // library in the process takes them (`LEONIDA_TITLE_RANGE`).
+            #[cfg(windows)]
+            leonida_gpu::title_range::keep();
             leonida_hle::runtime::set_title_args(title_args);
             // What this run was started with, in its log.
             leonida_hle::runtime::log_settings(&leonida::settings_line(std::env::vars(), &renamed));
