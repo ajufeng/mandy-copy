@@ -39,6 +39,81 @@ public class FakePython {
 
 
 class WinLaunchersTests(unittest.TestCase):
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_windows_cap_and_card_line_by_ram(self) -> None:
+        """The launcher's own title memory windows cap: on PCs of under 48 GB, unless the card has under 6 GB, by
+        the PC's RAM and the card's memory (both faked here, in MiB as Windows and drivers report them); on a PC of 20
+        GB or more with the line under which the runtime keeps them off its card (12 GB: the card's memory is the
+        textures'), which only the runtime can judge; a cap typed on the command line wins, with no line."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ BuildNumber = '26100' } }
+    if ($ClassName -eq 'Win32_ComputerSystem') { return [pscustomobject]@{ TotalPhysicalMemory = [uint64]$env:TEST_RAM_MB * 1MB } }
+    throw "Unexpected CIM query: $ClassName"
+}
+function Get-ChildItem {
+    if ("$args" -like '*{4d36e968-e325-11ce-bfc1-08002be10318}*') {
+        return @([pscustomobject]@{ PSPath = 'fake-card' })
+    }
+    Microsoft.PowerShell.Management\Get-ChildItem @args
+}
+function Get-ItemProperty {
+    param($Path, $Name)
+    if ($Path -eq 'fake-card') { return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$env:TEST_VRAM_MB * 1MB } }
+    Microsoft.PowerShell.Management\Get-ItemProperty @PSBoundParameters
+}
+$typed = @{}
+if ($env:TEST_BAR) { $typed.WindowsBarMB = [int]$env:TEST_BAR }
+& $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoPrecompile @typed
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable))
+            # (RAM MiB, VRAM MiB, typed cap, the cap set, the runtime's card line): as reported, a little under what
+            # was sold. The largest card's memory feeds only the launcher's small-card rule (every card under 6 GB);
+            # the line is set here and judged by the runtime on the card it takes.
+            cases = [
+                (16_062, 10_240, "", "3072", "6144"),   # a 16 GB PC: its memory runs out first, the 6 GB line only
+                (19_000, 10_240, "", "3072", "6144"),   # under 19 GiB
+                (19_600, 10_240, "", "3072", "11776"),  # a PC sold as 20 GB
+                (32_606, 10_240, "", "3072", "11776"),  # a 32 GB PC: the runtime keeps the windows off a 10 GB card
+                (24_400, 8_188, "", "3072", "11776"),   # 24 GB as reported
+                (32_606, 16_376, "", "3072", "11776"),  # a 16 GB card: the runtime lets them on
+                (32_606, 6_144, "", "3072", "11776"),   # 6 GB exactly: not the small-card rule
+                (32_606, 4_096, "", None, None),        # every card under 6 GB: never
+                (49_151, 16_376, "", "3072", "11776"),  # just under 48 GiB
+                (49_152, 16_376, "", None, None),       # 48 GiB: never
+                (65_200, 16_376, "", None, None),       # 64 GB: never
+                (0, 10_240, "", None, None),            # RAM unknown: as on main, no cap
+                (32_606, 10_240, "3072", "3072", None),  # typed: it wins, no line
+            ]
+            for ram, vram, typed, cap, line in cases:
+                with self.subTest(ram=ram, vram=vram, typed=typed):
+                    result = subprocess.run(
+                        [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                        env={**env, "TEST_RAM_MB": str(ram), "TEST_VRAM_MB": str(vram), "TEST_BAR": typed},
+                        check=True,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=30,
+                    )
+                    for name, value in (("LEONIDA_WINDOWS_BAR_MB", cap), ("LEONIDA_WINDOWS_BAR_CARD_MIN_MB", line)):
+                        lines = [entry for entry in result.stdout.splitlines() if entry.startswith(f"{name}=")]
+                        self.assertEqual(lines, [f"{name}={value}"] if value else [], result.stdout)
+                    # One line about the windows where the launcher set the cap, none where it did not.
+                    said = result.stdout.count("title memory windows in the card's memory")
+                    self.assertEqual(said, 1 if cap and not typed else 0, result.stdout)
+
     @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
     def test_d3d12_precompile_modes(self) -> None:
         command = r"""
@@ -192,11 +267,10 @@ if ($again -contains "LEONIDA_TEST_QUOTED=$quoted") { 'again quoted value kept' 
             self.assertIn("again quoted value kept", lines, result.stdout + result.stderr)
 
     @unittest.skipUnless(POWERSHELL, "requires PowerShell")
-    def test_nvidia_windows_cap_and_card_line_by_ram(self) -> None:
-        """The launcher's own title memory windows cap: on PCs of under 48 GB, unless the card has under 6 GB, by
-        the PC's RAM and the card's memory (both faked here, in MiB as Windows and drivers report them); on a PC of 20
-        GB or more with the line under which the runtime keeps them off its card (12 GB: the card's memory is the
-        textures'), which only the runtime can judge; a cap typed on the command line wins, with no line."""
+    def test_nvidia_frame_generation_with_ray_tracing(self) -> None:
+        """Frame generation with hardware ray tracing: kept (and LEONIDA_FG_WITH_RT=1 set for the runtime's guard)
+        except on the Series X profile under 20 GB of video memory; -More LEONIDA_FG_WITH_RT=1 keeps it there too,
+        and LEONIDA_FG_WITH_RT=0 leaves it off anywhere. The card's memory is a stubbed registry value."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             scripts = root / "scripts"
@@ -205,66 +279,80 @@ if ($again -contains "LEONIDA_TEST_QUOTED=$quoted") { 'again quoted value kept' 
             shutil.copyfile(NVIDIA_LAUNCHER, launcher)
             executable = root / "synthetic title.exe"
             executable.touch()
+            streamline = root / "streamline"
+            streamline.mkdir()
+            (streamline / "sl.interposer.dll").touch()
+
             command = r"""
 $ErrorActionPreference = 'Stop'
 function Get-CimInstance {
     param([string]$ClassName)
-    if ($ClassName -eq 'Win32_OperatingSystem') { return [pscustomobject]@{ BuildNumber = '26100' } }
-    if ($ClassName -eq 'Win32_ComputerSystem') { return [pscustomobject]@{ TotalPhysicalMemory = [uint64]$env:TEST_RAM_MB * 1MB } }
-    throw "Unexpected CIM query: $ClassName"
+    if ($ClassName -eq 'Win32_VideoController') { return [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 4070' } }
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '26100' }
 }
+# The display class key: one adapter whose memory is $global:vram.
 function Get-ChildItem {
-    if ("$args" -like '*{4d36e968-e325-11ce-bfc1-08002be10318}*') {
-        return @([pscustomobject]@{ PSPath = 'fake-card' })
-    }
-    Microsoft.PowerShell.Management\Get-ChildItem @args
+    param([Parameter(Position = 0)]$Path, [Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    if ("$Path" -like 'HKLM:*{4d36e968*') { return [pscustomobject]@{ PSPath = 'stub' } }
+    Microsoft.PowerShell.Management\Get-ChildItem -Path $Path @Rest
 }
 function Get-ItemProperty {
-    param($Path, $Name)
-    if ($Path -eq 'fake-card') { return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$env:TEST_VRAM_MB * 1MB } }
-    Microsoft.PowerShell.Management\Get-ItemProperty @PSBoundParameters
+    param([Parameter(Position = 0)]$Path, [string]$Name, [Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    if ("$Path" -eq 'stub') { return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = [uint64]$global:vram } }
+    Microsoft.PowerShell.Management\Get-ItemProperty -Path $Path -Name $Name @Rest
 }
-$typed = @{}
-if ($env:TEST_BAR) { $typed.WindowsBarMB = [int]$env:TEST_BAR }
-& $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoPrecompile @typed
+$options = @{
+    Exe = $env:TEST_NVIDIA_EXE
+    DryRun = $true
+    NoPrecompile = $true
+    WindowsBarMB = 0
+    HardwareRT = $true
+    FrameGen = 2
+    StreamlineDir = $env:TEST_STREAMLINE
+}
+function Show-Case([string]$name, [uint64]$memory, [hashtable]$extra) {
+    $global:vram = $memory
+    $lines = & $env:TEST_NVIDIA_LAUNCHER @options @extra
+    $fg = ($lines | Where-Object { $_ -like 'LEONIDA_FRAME_GEN=*' }) -replace '^LEONIDA_FRAME_GEN=', ''
+    $rt = ($lines | Where-Object { $_ -like 'LEONIDA_FG_WITH_RT=*' }) -replace '^LEONIDA_FG_WITH_RT=', ''
+    "CASE $name fg=$fg with_rt=$rt"
+}
+Show-Case 'S-8' 8GB @{}
+Show-Case 'X-8' 8GB @{ SeriesX = $true }
+Show-Case 'X-16' 16GB @{ SeriesX = $true }
+Show-Case 'X-24' 24GB @{ SeriesX = $true }
+Show-Case 'X-8-unlocked' 8GB @{ SeriesX = $true; More = @{ LEONIDA_FG_WITH_RT = '1' } }
+Show-Case 'S-8-off' 8GB @{ More = @{ LEONIDA_FG_WITH_RT = '0' } }
+Show-Case 'X-unknown' 0 @{ SeriesX = $true }
+# No -FrameGen: the automatic 2x of RTX 40/50 (with -Lowest) never comes with ray tracing, and does without it.
+$options.Remove('FrameGen')
+Show-Case 'S-auto-hwrt' 8GB @{ Lowest = '1080' }
+$options.Remove('HardwareRT')
+Show-Case 'S-auto-rt' 8GB @{ Lowest = '1080'; RayTracing = $true }
+Show-Case 'S-auto-none' 8GB @{ Lowest = '1080' }
 """
             env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
-            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable))
-            # (RAM MiB, VRAM MiB, typed cap, the cap set, the runtime's card line): as reported, a little under what
-            # was sold. The largest card's memory feeds only the launcher's small-card rule (every card under 6 GB);
-            # the line is set here and judged by the runtime on the card it takes.
-            cases = [
-                (16_062, 10_240, "", "3072", "6144"),   # a 16 GB PC: its memory runs out first, the 6 GB line only
-                (19_000, 10_240, "", "3072", "6144"),   # under 19 GiB
-                (19_600, 10_240, "", "3072", "11776"),  # a PC sold as 20 GB
-                (32_606, 10_240, "", "3072", "11776"),  # a 32 GB PC: the runtime keeps the windows off a 10 GB card
-                (24_400, 8_188, "", "3072", "11776"),   # 24 GB as reported
-                (32_606, 16_376, "", "3072", "11776"),  # a 16 GB card: the runtime lets them on
-                (32_606, 6_144, "", "3072", "11776"),   # 6 GB exactly: not the small-card rule
-                (32_606, 4_096, "", None, None),        # every card under 6 GB: never
-                (49_151, 16_376, "", "3072", "11776"),  # just under 48 GiB
-                (49_152, 16_376, "", None, None),       # 48 GiB: never
-                (65_200, 16_376, "", None, None),       # 64 GB: never
-                (0, 10_240, "", None, None),            # RAM unknown: as on main, no cap
-                (32_606, 10_240, "3072", "3072", None),  # typed: it wins, no line
-            ]
-            for ram, vram, typed, cap, line in cases:
-                with self.subTest(ram=ram, vram=vram, typed=typed):
-                    result = subprocess.run(
-                        [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
-                        env={**env, "TEST_RAM_MB": str(ram), "TEST_VRAM_MB": str(vram), "TEST_BAR": typed},
-                        check=True,
-                        capture_output=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=30,
-                    )
-                    for name, value in (("LEONIDA_WINDOWS_BAR_MB", cap), ("LEONIDA_WINDOWS_BAR_CARD_MIN_MB", line)):
-                        lines = [entry for entry in result.stdout.splitlines() if entry.startswith(f"{name}=")]
-                        self.assertEqual(lines, [f"{name}={value}"] if value else [], result.stdout)
-                    # One line about the windows where the launcher set the cap, none where it did not.
-                    said = result.stdout.count("title memory windows in the card's memory")
-                    self.assertEqual(said, 1 if cap and not typed else 0, result.stdout)
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable),
+                       TEST_STREAMLINE=str(streamline))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            cases = dict(line.split(" ", 2)[1:] for line in result.stdout.splitlines() if line.startswith("CASE "))
+            self.assertEqual(cases, {
+                "S-8": "fg=2 with_rt=1",            # Series S: kept, the runtime's guard told
+                "X-8": "fg= with_rt=",              # Series X under 20 GB: left off
+                "X-16": "fg= with_rt=",             # 16 GB too (it passed its budget after about 5 minutes)
+                "X-24": "fg=2 with_rt=1",           # Series X with 20 GB or more: kept
+                "X-8-unlocked": "fg=2 with_rt=1",   # -More LEONIDA_FG_WITH_RT=1 keeps it under 20 GB
+                "S-8-off": "fg= with_rt=0",         # LEONIDA_FG_WITH_RT=0 leaves it off
+                "X-unknown": "fg=2 with_rt=1",      # memory unknown (0): not held back
+                "S-auto-hwrt": "fg= with_rt=",      # ray tracing on: no automatic frame generation
+                "S-auto-rt": "fg= with_rt=",        # the same with software ray tracing
+                "S-auto-none": "fg=2 with_rt=",     # without ray tracing the automatic 2x stays
+            }, result.stdout + result.stderr)
 
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")
