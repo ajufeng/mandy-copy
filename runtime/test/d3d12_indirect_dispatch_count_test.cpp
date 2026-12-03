@@ -432,8 +432,8 @@ int main(int argc, char** argv) {
     const auto fixture = testfiles::temp_dir() /
                          ("leonida_indirect_dispatch_count_" + std::to_string(GetCurrentProcessId()));
     std::filesystem::create_directories(fixture);
-    std::filesystem::copy_file(vktest::shader_fixture_path(LEONIDA_TEST_INDIRECT_COUNT_SPV),
-                               fixture / "count.spv", std::filesystem::copy_options::overwrite_existing);
+    if (!testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_TEST_INDIRECT_COUNT_SPV), fixture / "count.spv"))
+        return 1;
     {
         std::ofstream index(fixture / "index.json", std::ios::binary);
         index << "{\"count\":{\"stage\":\"cs\",\"fssm_sha256\":\"" << leonida::sha256_hex(program)

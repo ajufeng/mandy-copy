@@ -35,9 +35,11 @@
 # -PresentScale    fit (the 16:9 picture centred, black bars beside it: the default with -Aspect) or stretch
 # -Quality         fewer stretched/jumping bodies, slower (relay stage 1, no card steps)
 # -RayTracing      the title's real ray tracing (the structure builder runs). Shaders build for minutes the
-#                  first time, and DLSS frame generation is left off with it (the two together do not work yet).
+#                  first time. Frame generation runs with it, except on the Series X profile with under 20 GB of
+#                  video memory (below).
 # -HardwareRT      a trial: the title's rays on the card's ray-tracing cores (DXR 1.1, LEONIDA_HW_RT=1), in place of
-#                  -RayTracing. The ray-tracing shaders are translated again the first time.
+#                  -RayTracing. The ray-tracing shaders are translated again the first time. Frame generation as with
+#                  -RayTracing.
 # -SkipNoHitRayPasses  skip the ray-resolve and ray-activation passes when ray tracing is off (see docs/running.md)
 # -Resolution      the older path: the game renders at this height (2160, 1440, 1080, 720, 540 or 480) and the
 #                  title's own upscaler does the rest, without DLSS. The play-S-*.ps1 and play-X-*.ps1 scripts use it.
@@ -102,6 +104,10 @@ param(
     [string[]]$Typed,
     # Set by the F1 menu's SAVE AND RESTART: the switches are the last start's again, so the menu's values win.
     [switch]$MenuRestart,
+    # The switches (this script's names) the card cannot run, from the launcher on an AMD or Intel card: NoDlss,
+    # NoFrameGen, NoSmoothMotion. The F1 menu's values for their settings are left out of this start only, and stay in
+    # the menu file for a later start on an NVIDIA card; NoFrameGen also keeps the automatic DLSS frame generation off.
+    [string[]]$CardMask,
     [switch]$PrecompileUsed
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -110,6 +116,17 @@ if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render he
 if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; return }
 if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; return }
 $Exe = (Resolve-Path $Exe).Path
+# The folders typed are read from where this start was made. The runtime runs from $root, and so does the F1 menu's
+# SAVE AND RESTART (LEONIDA_MENU_ARGS), so a relative one would point under it there: each is made whole here, both
+# the value and the switch replayed. A folder that is not there yet stays named as typed, made whole.
+foreach ($name in 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
+    if (-not $PSBoundParameters[$name]) { continue }
+    # A drive that is not there cannot be made whole: the folder stays as typed, for the checks below to name.
+    try { $whole = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PSBoundParameters[$name]) }
+    catch { continue }
+    Set-Variable -Name $name -Value $whole
+    $PSBoundParameters[$name] = $whole
+}
 
 # NVIDIA's own files: where they are (Get-NVIDIA-DLSS.cmd puts them in nvidia-sdk\). Nothing is downloaded here.
 if (-not $DlssDir) { $DlssDir = $env:LEONIDA_DLSS_DIR }
@@ -385,13 +402,18 @@ $settings = @{
 # The card's own memory, from its driver's key (HardwareInformation.qwMemorySize, 64-bit; Win32_VideoController's
 # AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown.
 $vram = 0
-try {
-    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction Stop |
-        ForEach-Object {
-            $q = (Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
-            if ($q -and [uint64]$q -gt $vram) { $vram = [uint64]$q }
-        }
-} catch { }
+# A size is an integer (REG_QWORD, REG_DWORD) or exactly eight little-endian bytes (REG_BINARY, as some drivers write
+# it), the launcher's card_memory too: anything else (a shorter or longer array, a string) is no size. Each adapter is
+# read in its own try and the class is listed without stopping at an error, so one unreadable or odd adapter skips
+# that adapter only, never the ones after it.
+foreach ($key in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue)) {
+    try {
+        $q = (Get-ItemProperty $key.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction Stop).'HardwareInformation.qwMemorySize'
+        if ($q -is [byte[]]) { $q = if ($q.Length -eq 8) { [BitConverter]::ToUInt64($q, 0) } else { $null } }
+        elseif ($q -isnot [int] -and $q -isnot [long] -and $q -isnot [uint32] -and $q -isnot [uint64]) { $q = $null }
+        if ($q -and [uint64]$q -gt $vram) { $vram = [uint64]$q }
+    } catch { }
+}
 # Under 6 GB of it (a 4 GB card) the limits above, measured on large cards, are more than the card has: 1536 MiB of
 # buffer copies and 3 GB of windows on a 3.2 GB budget put 5.5 GB on the card, which the system pages out
 # (GTX 1050 Ti, 2026-11-28). There the runtime sizes the copies to its budget (`shadow.rs` default_card_limits_mb:
@@ -441,8 +463,18 @@ if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
 # Streamline files are here and the title upscales by itself (-Resolution: its depth and motion vectors are the
 # G-buffer pass's, fg.rs). Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
 # shown. It generates only while the game's window has the focus. -NoFrameGen leaves it off (Smooth Motion then).
-if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -not $RayTracing -and $StreamlineDir) {
-    $card = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) -join ';' } catch { '' }
+# Never by itself with ray tracing (software or hardware): turning ray tracing on does not turn frame generation on;
+# with it, frame generation runs only when asked for (-FrameGen, the F1 menu, LEONIDA_FRAME_GEN), rules below.
+if (-not $FrameGen -and -not $NoFrameGen -and -not (@($CardMask) -contains 'NoFrameGen') -and ($Resolution -or $Lowest) -and -not $RayTracing -and -not $HardwareRT -and $StreamlineDir) {
+    # The card the title runs on: with -Adapter, the cards whose name holds it (any case, as the runtime picks it;
+    # every card when none does), so an AMD card chosen beside an RTX 40 gets no DLSS frame generation (review of
+    # #3272); without it, every card, as before.
+    $cardNames = @(try { Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { "$($_.Name)" } } catch { })
+    if ($Adapter) {
+        $picked = @($cardNames | Where-Object { $_.IndexOf($Adapter, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        if ($picked.Count) { $cardNames = $picked }
+    }
+    $card = $cardNames -join ';'
     if ($card -match 'RTX\s*(40|50)\d\d') {
         $settings.LEONIDA_FRAME_GEN = '2'
         # Reflex holds the frames shown to 28 a second (14 rendered, 71.4 ms apart), so that the made frames fall
@@ -619,7 +651,11 @@ $fromLine.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 foreach ($k in $More.Keys) { $fromLine[$k] = "$($More[$k])" }
 $menu = Read-SettingsFile $menuFile
 $menuRead = $menu.Count
-$fromMenu = @(); $replaced = @()
+# -CardMask: the settings of the switches the card cannot run. The menu's values for them stay in its file and are
+# not used by this start.
+$masked = @{}
+foreach ($name in @($CardMask | Where-Object { $_ })) { foreach ($k in @($switchSettings[$name])) { if ($k) { $masked[$k] = $name } } }
+$fromMenu = @(); $replaced = @(); $heldBack = @()
 foreach ($k in @($menu.Keys)) {
     $v = $menu[$k]
     if ($chosenNow.ContainsKey($k)) {
@@ -628,6 +664,7 @@ foreach ($k in @($menu.Keys)) {
         $menu.Remove($k)
         continue
     }
+    if ($masked.ContainsKey($k)) { $heldBack += "$k=$(if ($v) { $v } else { '(unset)' })"; continue }
     $fromMenu += "$k=$(if ($v) { $v } else { '(unset)' })"
     if ($k -eq 'LEONIDA_MENU_SMOOTH_MOTION') { $smooth = $v -ne '0'; continue }
     if ($k -eq 'LEONIDA_MENU_CONSOLE') { if ($v) { $console = $v }; continue }
@@ -635,6 +672,7 @@ foreach ($k in @($menu.Keys)) {
 }
 if ($fromMenu) { Write-Host "F1 menu settings (leonida-settings.txt, for what the command line did not set): $($fromMenu -join ', ')" }
 if ($replaced) { Write-Host "Command line over the F1 menu's saved values: $($replaced -join ', ')" }
+if ($heldBack) { Write-Host "F1 menu settings this card cannot run, kept in the menu file but not used now: $($heldBack -join ', ')" }
 # The menu file keeps the rest as it was; a value the command line set leaves it. If the file cannot be written, this
 # start still runs with the command line's values and the file stays whole, so nothing saved is lost.
 if (-not $DryRun -and $menu.Count -ne $menuRead) {
@@ -680,18 +718,44 @@ if ($console -eq 'series-s' -and $menu['LEONIDA_UPSCALE'] -eq 'dlss' -and $setti
     $settings.Remove('LEONIDA_OWN_UPSCALER')
     $settings.Remove('LEONIDA_RENDER_SCALE')
 }
-# DLSS frame generation and real ray tracing do not work together yet (0.1 frames a second): with ray tracing
-# on, frame generation is left off and Smooth Motion can do the extra frames.
-if (($settings.LEONIDA_BVH_BUILDER -eq '1' -or $settings.LEONIDA_HW_RT -eq '1') -and $settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FG_WITH_RT -ne '1') {
-    Write-Host 'Ray tracing is on: DLSS frame generation is left off (the two together do not work yet).'
-    $settings.Remove('LEONIDA_FRAME_GEN')
+# Leonida: frame generation (DLSS's and FSR 3's) runs with ray tracing, software (LEONIDA_BVH_BUILDER) or on the
+# card's ray-tracing cores (LEONIDA_HW_RT), except on the Series X profile with under 20 GB of video memory, where it
+# is left off. It was left off with ray tracing everywhere ("0.1 frames a second", a measure of the software walk
+# from before this renderer). RTX 4070 Laptop, 8 GB, main 45dc41f95 (2026-12-02), walking 240 s, one run each:
+# Series S, -HardwareRT -FrameGen 2: 21 frames rendered and 43 shown once warm, frames generated; Series S,
+# -RayTracing -FrameGen 2: 10-11 rendered and 21 shown; Series X, -HardwareRT -Dlss quality -FrameGen 2: 5 a second,
+# no generated frame and Streamline's eWarnOutOfVRAM (its 3840x2160 copies, the structures and DLSS fill 8 GB).
+# A player's 16 GB card on the Series X profile with -HardwareRT -Dlss quality -FrameGen 2: no out-of-memory warning,
+# frames generated part of the time. An RTX 3090 24 GB (#3182, MFG unlocker): frames generated from about 10 s into
+# the world on both profiles, the process at most 14.4 GB of the card's memory on Series X and 10.6 GB on Series S.
+# The same player's 7-minute run (RTX 5080 16 GB, Series X, -HardwareRT -Dlss quality -FrameGen 2, LEONIDA_FG_WITH_RT=1,
+# 2026-12-02): frames generated, then about 5 minutes in the process passed the card's budget (13.0 GB of 12.95, up
+# to 14.2 GB), Streamline reported eWarnOutOfVRAM and frames over 100 ms went from 8-15 to 46-53 a minute. The 3090's
+# Series X run with the unlocker reached 18.6 GB (#3182). Hence 20 GB, just above it: 16 GB cards keep frame
+# generation with ray tracing on Series S, and on Series X only with LEONIDA_FG_WITH_RT=1. Two cards, one run each.
+# This start, Series S -HardwareRT -FrameGen 2 with no -More on this script (8 GB card, 300 s walking): 22-24
+# rendered and 45-48 shown, frames generated, no device lost. LEONIDA_FG_WITH_RT tells the runtime's own guard
+# (fg.rs) to start it with ray tracing: -More @{LEONIDA_FG_WITH_RT='1'} keeps it on the Series X profile under
+# 20 GB too, '0' leaves it off.
+$rayTracing = $settings.LEONIDA_BVH_BUILDER -eq '1' -or $settings.LEONIDA_HW_RT -eq '1'
+$fgWanted = $settings.LEONIDA_FRAME_GEN -or $settings.LEONIDA_FSR_FRAMEGEN -eq '1'
+if ($rayTracing -and $fgWanted) {
+    if ($settings.LEONIDA_FG_WITH_RT -eq '0') {
+        Write-Host 'Ray tracing is on and LEONIDA_FG_WITH_RT=0: frame generation is left off.'
+        $settings.Remove('LEONIDA_FRAME_GEN'); $settings.Remove('LEONIDA_FSR_FRAMEGEN')
+    } elseif ($settings.LEONIDA_FG_WITH_RT -ne '1' -and $console -eq 'series-x' -and $vram -gt 0 -and $vram -lt 20GB) {
+        Write-Host "Ray tracing on the Series X profile with under 20 GB of video memory: frame generation is left off (it runs out of video memory there after a few minutes); -More @{LEONIDA_FG_WITH_RT='1'} turns it on anyway."
+        $settings.Remove('LEONIDA_FRAME_GEN'); $settings.Remove('LEONIDA_FSR_FRAMEGEN')
+    } else {
+        $settings.LEONIDA_FG_WITH_RT = '1'
+    }
 }
 if ($settings.LEONIDA_FRAME_GEN -and -not $StreamlineDir) {
     Write-Host 'Frame generation needs the Streamline files (Get-NVIDIA-DLSS.cmd): left off.'
     $settings.Remove('LEONIDA_FRAME_GEN')
 }
 # Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR 3 FRAME GEN), in place of DLSS's: never
-# both, and not with ray tracing (as DLSS's). Its DLLs are checked for here; the layer checks their signatures.
+# both; with ray tracing as DLSS's (above). Its DLLs are checked for here; the layer checks their signatures.
 if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
     if (-not $FidelityFxDir) { $FidelityFxDir = $env:LEONIDA_FIDELITYFX_DIR }
     if (-not $FidelityFxDir) { $FidelityFxDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
@@ -699,9 +763,6 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
     if ($fsrFiles | Where-Object { -not (Test-Path $_) }) {
         Write-Host "FSR 3 frame generation needs AMD's amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll"
         Write-Host "in $FidelityFxDir (the FidelityFX SDK's bin folder, from AMD's GitHub): left off."
-        $settings.Remove('LEONIDA_FSR_FRAMEGEN')
-    } elseif ($settings.LEONIDA_BVH_BUILDER -eq '1' -and $settings.LEONIDA_FG_WITH_RT -ne '1') {
-        Write-Host 'Ray tracing is on: FSR 3 frame generation is left off (as DLSS frame generation is).'
         $settings.Remove('LEONIDA_FSR_FRAMEGEN')
     } else {
         $settings.LEONIDA_FIDELITYFX_DIR = $FidelityFxDir
@@ -744,16 +805,23 @@ $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $precompileUsedOnly = if ($PSBoundParameters.ContainsKey('PrecompileAll')) { -not $PrecompileAll } else { $PrecompileUsed }
-$again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
+# A value in single quotes for the restart's command line. PowerShell also takes the typographic quotes (U+2018,
+# U+2019, U+201A, U+201B) for one, so each is doubled, not only the ASCII one: a folder named with one ended the string.
+function ConvertTo-Quoted([string]$text) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($text) + "'" }
+$again = @("-Exe $(ConvertTo-Quoted $Exe)", "-Build $Build")
 foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'HardwareRT', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 if ($precompileUsedOnly) { $again += '-PrecompileUsed' }
 if ($SkipNoHitRayPasses) { $again += '-SkipNoHitRayPasses' }
-foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
-    if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
+    if ($PSBoundParameters[$s]) { $again += "-$s $(ConvertTo-Quoted $PSBoundParameters[$s])" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
+# -CardMask too: a card that cannot run the menu's DLSS, DLSS frame generation or Smooth Motion cannot run them after
+# a SAVE AND RESTART either (review of #3272). Its names are switch names, quoted all the same.
+$cardMaskNames = @($CardMask | Where-Object { $_ })
+if ($cardMaskNames.Count) { $again += '-CardMask ' + (@($cardMaskNames | ForEach-Object { "'$($_ -replace "'", "''")'" }) -join ',') }
 # -More too (the launcher's frame limit and advanced options, LEONIDA_FG_WITH_RT ...): without it a SAVE AND RESTART
 # started the game without them. The menu runs these words with -Command, so the table goes as a PowerShell literal,
 # every quote doubled (PowerShell takes the typographic single quotes U+2018 to U+201B for ' too).
@@ -823,7 +891,11 @@ if ((Test-Path $glyphTool) -and $python) {
     $glyphArgs = @('-I', $glyphTool, '--game', (Split-Path $Exe))
     if ($python.Name -eq 'py.exe') { $glyphArgs = @('-3') + $glyphArgs }
     if ($PcGlyphs) { $glyphArgs += @('--pc-glyphs', $PcGlyphs) }
-    $quoted = $glyphArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    # Quoted as CommandLineToArgvW reads them back: the backslashes in front of a quote or of the closing quote are
+    # doubled, else a folder such as "C:\My glyphs\" would escape its closing quote. An empty one is "" (or it is gone).
+    $quoted = $glyphArgs | ForEach-Object {
+        if ($_ -match '^$|[\s"]') { '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)\z', '$1$1') + '"' } else { $_ }
+    }
     try {
         $glyphRun = Start-Process -FilePath $python.Source -ArgumentList $quoted -NoNewWindow -PassThru -ErrorAction Stop
         if (-not $glyphRun.WaitForExit(120000)) {

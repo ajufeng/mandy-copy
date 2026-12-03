@@ -15,6 +15,7 @@
 #include "../src/title_mirror.h"
 #include "../src/title_mirror_space.h"
 #include "vk_device_pick.h"
+#include "shader_fixture_path.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -54,7 +55,7 @@ DEVICE_FUNCTIONS(DECLARE)
 constexpr std::uint64_t kPage = leonida::TitleMirror::kPage;
 
 std::vector<std::uint32_t> load_spirv(const char* path) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(vktest::shader_fixture_path(path), std::ios::binary | std::ios::ate);
     if (!file) return {};
     const auto bytes = static_cast<std::size_t>(file.tellg());
     std::vector<std::uint32_t> words(bytes / 4);

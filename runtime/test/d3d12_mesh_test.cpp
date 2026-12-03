@@ -22,6 +22,7 @@
 // No game data. Set LEONIDA_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation.
 #include "test_temp_dir.h"
 #include "vk_test_device.h"
+#include "shader_fixture_path.h"
 #include "d3d12_test_shaders.h"
 #include "../shims/d3d12_com.h"
 #include "../shims/d3d12_xs_device.h"
@@ -132,12 +133,15 @@ int main(int argc, char** argv) {
     const auto vs_container = shader_container(vs_program);
     const auto library = testfiles::temp_dir() / "leonida_mesh_test";
     std::filesystem::create_directories(library);
-    std::filesystem::copy_file(LEONIDA_TEST_MS_SPV, library / "ms_draw.spv", std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::copy_file(LEONIDA_TEST_MS_SPV, library / "ms_old.spv", std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::copy_file(LEONIDA_TEST_PS_SPV, library / "ps_draw.spv", std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::copy_file(LEONIDA_TEST_PS_SPV, library / "ps_offset.spv", std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::copy_file(LEONIDA_TEST_VS_FULLSCREEN_SPV, library / "vs_fullscreen.spv",
-                               std::filesystem::copy_options::overwrite_existing);
+    const auto ms_spv = vktest::shader_fixture_path(LEONIDA_TEST_MS_SPV);
+    const auto ps_spv = vktest::shader_fixture_path(LEONIDA_TEST_PS_SPV);
+    if (!testfiles::copy_file(ms_spv, library / "ms_draw.spv") ||
+        !testfiles::copy_file(ms_spv, library / "ms_old.spv") ||
+        !testfiles::copy_file(ps_spv, library / "ps_draw.spv") ||
+        !testfiles::copy_file(ps_spv, library / "ps_offset.spv") ||
+        !testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_TEST_VS_FULLSCREEN_SPV),
+                              library / "vs_fullscreen.spv"))
+        return 1;
     {
         std::ofstream index(library / "index.json", std::ios::binary);
         index << "{\"ms_draw\": {\"stage\": \"ms\", \"fssm_sha256\": \"" << leonida::sha256_hex(ms_program)

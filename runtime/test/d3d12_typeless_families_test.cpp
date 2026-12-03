@@ -13,6 +13,7 @@
 // Synthetic data only. LEONIDA_VK_VALIDATION=1 runs it under VK_LAYER_KHRONOS_validation.
 #include "test_temp_dir.h"
 #include "vk_test_device.h"
+#include "shader_fixture_path.h"
 #include "host_wine.h"
 #include "../shims/d3d12_com.h"
 #if defined(LEONIDA_TYPELESS_VS_SPV)
@@ -265,9 +266,9 @@ int main() {
     const auto ps_uint_container = d3d12test::shader_container(ps_uint_program);
     const testfiles::ScratchDir scratch("leonida_typeless_families_test");
     const auto& library = scratch.path();
-    if (!testfiles::copy_file(LEONIDA_TYPELESS_VS_SPV, library / "vs.spv") ||
-        !testfiles::copy_file(LEONIDA_TYPELESS_PS_FLOAT_SPV, library / "ps_float.spv") ||
-        !testfiles::copy_file(LEONIDA_TYPELESS_PS_UINT_SPV, library / "ps_uint.spv"))
+    if (!testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_TYPELESS_VS_SPV), library / "vs.spv") ||
+        !testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_TYPELESS_PS_FLOAT_SPV), library / "ps_float.spv") ||
+        !testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_TYPELESS_PS_UINT_SPV), library / "ps_uint.spv"))
         return 1;
     {
         std::ofstream index(library / "index.json", std::ios::binary);

@@ -18,6 +18,7 @@
 // D24S8 resolve of one plane writes both. So WARP skips those and is compared on the plane resolved.
 #include "test_temp_dir.h"
 #include "vk_test_device.h"
+#include "shader_fixture_path.h"
 #include "host_adapter.h"
 #include "host_wine.h"
 #include "../shims/d3d12_com.h"
@@ -391,8 +392,10 @@ int main() {
         edge_container = d3d12test::shader_container(program);
         const auto library = testfiles::temp_dir() / "leonida_depth_resolve_test";
         std::filesystem::create_directories(library);
-        std::filesystem::copy_file(LEONIDA_DEPTH_EDGE_VS_SPV, library / "vs.spv",
-                                   std::filesystem::copy_options::overwrite_existing);
+        // The compiled path is the build machine's; an extracted CI artifact has it under generated/ instead.
+        if (!testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_DEPTH_EDGE_VS_SPV),
+                                  library / "vs.spv"))
+            return 1;
         std::ofstream index(library / "index.json", std::ios::binary);
         index << "{\"vs\": {\"stage\": \"vs\", \"fssm_sha256\": \"" << leonida::sha256_hex(program)
               << "\", \"bindings\": [], \"push_constant_bytes\": 144, \"input_signature\": []}}";

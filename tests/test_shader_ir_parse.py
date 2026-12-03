@@ -62,6 +62,25 @@ class ShaderIRParseTests(unittest.TestCase):
         f64 = shader_ir.parse_line("\tv_add_f64 v[0:1], v[2:3], 0x1")
         self.assertTrue(f64["args"][2].get("f64_literal"))
 
+    def test_branch_and_call_targets_can_match_modifier_names(self):
+        for line, target in (
+            ("s_cbranch_scc1 done ; plain comment", "done"),
+            ("s_branch .done", ".done"),
+            ("s_cbranch_execz glc", "glc"),
+            ("s_call_b64 s[0:1], vm", "vm"),
+        ):
+            with self.subTest(line=line):
+                ins = shader_ir.parse_line(line)
+                self.assertEqual(ins["args"][-1:], [{"k": "raw", "t": target}])
+                self.assertEqual(ins["mods"], [])
+        self.assertEqual(shader_ir.parse_line("s_branch -2")["args"], [{"k": "imm", "v": -2}])
+
+    def test_export_still_parses_done_and_vm_modifiers(self):
+        ins = shader_ir.parse_line("exp mrt0 v0, v1, v2, v3 done vm")
+        self.assertEqual(ins["mods"], ["done", "vm"])
+        self.assertEqual(ins["args"][0], {"k": "target", "t": "mrt0"})
+        self.assertEqual([arg["r"] for arg in ins["args"][1:]], [0, 1, 2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -116,6 +116,9 @@ How maintainers review and merge pull requests.
 **Don't**
 
 - Push directly to `main`; every change lands through a branch and pull request.
+- Merge a pull request that changes the launcher (`tools/leonida_launcher.py`, `tools/launcher_i18n/`,
+  `Launcher.bat`, `docs/launcher.md`, `launcher/`, the launcher workflow and tests) without
+  @OreoFR's review or written OK.
 - Merge your own pull request (exceptions: a fix for a regression a merge just caused, or something important).
 - Post game content (logs, screenshots, shader dumps).
 - Forget to say you used AI.
