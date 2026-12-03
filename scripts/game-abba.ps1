@@ -27,6 +27,10 @@
 # themselves), -WorldSeconds (300), -MaxMinutes (45), -More (both arms), -PlayArgs, -Retry (1, 0 or more), -Python,
 # -DryRun (prints the plan and every gate command, checks no folder, starts and deletes nothing). Two arms at 4 pairs
 # and 300 s are 11 or 12 runs: about an hour.
+# The gate's memory stops (docs/game_gate.md), given to every gate run of both arms when given here: -StopPrivateMB,
+# -StopCommitLeftMB, -StopOverBudgetSeconds. Left out, each gate run takes the gate's own default, as before. On a PC
+# with 16 GB of memory that default private-bytes cap (1.25 x its memory) is under what the title holds in the world,
+# so every measured run there fails its gate without -StopPrivateMB.
 param(
     [string]$Game = '',
     [string]$DataTemplate = '',
@@ -45,8 +49,16 @@ param(
     [string]$PlayArgs = '',
     [int]$Retry = 1,
     [string]$Python = '',
+    [int]$StopPrivateMB,
+    [int]$StopCommitLeftMB,
+    [int]$StopOverBudgetSeconds,
     [switch]$DryRun
 )
+# Only the memory stops given here go to the gate: a gate run without one keeps the gate's own default for it.
+$memoryStops = [ordered]@{}
+foreach ($name in 'StopPrivateMB', 'StopCommitLeftMB', 'StopOverBudgetSeconds') {
+    if ($PSBoundParameters.ContainsKey($name)) { $memoryStops[$name] = $PSBoundParameters[$name] }
+}
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $compare = Join-Path $repo 'tools\d3d12_ab_compare.py'
@@ -133,6 +145,7 @@ $slots = @($order.warm_up_and_discarded | ForEach-Object { [pscustomobject]@{ Ki
 # machine's: the record is a local file, like the runs' own run.json.
 $record = [ordered]@{ schema = $schema; builds = $builds; pairs = $Pairs; world_seconds = $WorldSeconds;
     max_minutes = $MaxMinutes; retry = $Retry; more = $More; more_a = $MoreA; more_b = $MoreB; play_args = $PlayArgs;
+    memory_stops = $memoryStops;
     game = $inputs['-Game']; data_template = $inputs['-DataTemplate']; checkout_a = $CheckoutA; checkout_b = $CheckoutB;
     data_a = (Get-FolderPath $DataA); data_b = (Get-FolderPath $DataB); runs = @() }
 function Save-Record { Write-TextFile (Join-Path $Out 'abba.json') ($record | ConvertTo-Json -Depth 5) }
@@ -190,8 +203,10 @@ foreach ($slot in $slots) {
         # PowerShell 7.0 to 7.2 drop an empty argument to a program: the gate would read the next name as its value.
         if ($settings) { $gateArgs += @('-More', $settings) }
         if ($PlayArgs) { $gateArgs += @('-PlayArgs', $PlayArgs) }
+        $stopArgs = @(foreach ($stop in $memoryStops.GetEnumerator()) { "-$($stop.Key)"; "$($stop.Value)" })
+        $gateArgs += $stopArgs
         if ($DryRun) {
-            "$index $($slot.Kind) $($slot.Arm): $gate run -Name $label -Data $armData -More '$settings'"
+            "$index $($slot.Kind) $($slot.Arm): $gate run -Name $label -Data $armData -More '$settings'$(if ($stopArgs) { ' ' + ($stopArgs -join ' ') })"
             if ($slot.Kind -eq 'measured') { $measured += "$($slot.Arm):$dir" }
             break
         }

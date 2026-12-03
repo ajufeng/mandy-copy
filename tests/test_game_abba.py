@@ -21,11 +21,13 @@ PWSH = shutil.which("pwsh")
 # another value) or nofps (a PASS without a frame rate); any other run passes.
 STUB_GATE = r"""param([Parameter(Position = 0)][string]$Verb, [string]$Game, [string]$Data, [string]$DataTemplate,
     [string]$Name, [string]$RunRoot, [string]$RunDir, [int]$WorldSeconds, [int]$MaxMinutes, [string]$More,
-    [string]$PlayArgs, [string]$Python)
+    [string]$PlayArgs, [string]$Python, [int]$StopPrivateMB, [int]$StopCommitLeftMB, [int]$StopOverBudgetSeconds)
 $ErrorActionPreference = 'Stop'
 $stub = Get-Content (Join-Path $PSScriptRoot 'stub.json') -Raw | ConvertFrom-Json -AsHashtable
 $bound = ($PSBoundParameters.Keys | Sort-Object) -join ','
-Add-Content (Join-Path $PSScriptRoot 'calls.txt') "$Name|$More|$PlayArgs|$bound"
+$stops = (@('StopPrivateMB', 'StopCommitLeftMB', 'StopOverBudgetSeconds') | Where-Object { $PSBoundParameters.ContainsKey($_) } |
+    ForEach-Object { "$_=$($PSBoundParameters[$_])" }) -join ','
+Add-Content (Join-Path $PSScriptRoot 'calls.txt') "$Name|$More|$PlayArgs|$bound|$stops"
 New-Item -ItemType Directory -Force (Join-Path $RunDir 'data') | Out-Null
 Set-Content (Join-Path $RunDir 'data' "$($stub.tag).txt") 'saves'
 $how = if ($stub.runs.ContainsKey($Name)) { $stub.runs[$Name] } else { 'PASS' }
@@ -295,8 +297,9 @@ class StubGate(unittest.TestCase):
         if os.path.exists(calls):
             with open(calls, encoding="utf-8") as f:
                 for line in f.read().splitlines():
-                    name, more, play, bound = line.split("|")
-                    made.append({"name": name, "more": more, "play": play, "bound": bound.split(",")})
+                    name, more, play, bound, stops = line.split("|")
+                    made.append({"name": name, "more": more, "play": play, "bound": bound.split(","),
+                                 "stops": dict(s.split("=") for s in stops.split(",") if s)})
         return r, made
 
     def read_json(self, name):
@@ -348,6 +351,33 @@ class StubGate(unittest.TestCase):
         # Each was written beside itself and moved over: no part is left.
         parts = [os.path.join(base, n) for base, _dirs, names in os.walk(self.out) for n in names if n.endswith(".part")]
         self.assertEqual(parts, [])
+
+    def test_the_memory_stops_given_go_to_every_gate_run(self):
+        # On a 16 GB PC the gate's default private-bytes cap is under what the title holds: without these the measured
+        # runs fail their gate and there is never a comparison. Given here, each gate run of both arms gets them, a
+        # negative value too (the gate's "work it out"), and the record keeps them.
+        stops = {"-StopPrivateMB": "25000", "-StopCommitLeftMB": "-1", "-StopOverBudgetSeconds": "0"}
+        r, made = self.run_abba("first", opts=stops)
+        self.assert_compared(r)
+        self.assertEqual(len(made), 9)
+        for call in made:
+            self.assertEqual(call["stops"], {"StopPrivateMB": "25000", "StopCommitLeftMB": "-1",
+                                             "StopOverBudgetSeconds": "0"}, call["name"])
+        self.assertEqual(self.read_json("abba.json")["memory_stops"],
+                         {"StopPrivateMB": 25000, "StopCommitLeftMB": -1, "StopOverBudgetSeconds": 0})
+        # Only those given: one alone goes alone, and the gate keeps its own default for the other two.
+        r, made = self.run_abba("second", opts={"-StopPrivateMB": "25000"})
+        self.assert_compared(r)
+        self.assertEqual({tuple(call["stops"].items()) for call in made}, {(("StopPrivateMB", "25000"),)})
+        self.assertEqual(self.read_json("abba.json")["memory_stops"], {"StopPrivateMB": 25000})
+
+    def test_without_memory_stops_the_gate_keeps_its_defaults(self):
+        r, made = self.run_abba("first")
+        self.assert_compared(r)
+        for call in made:
+            self.assertEqual(call["stops"], {}, call["name"])
+            self.assertFalse({"StopPrivateMB", "StopCommitLeftMB", "StopOverBudgetSeconds"} & set(call["bound"]))
+        self.assertEqual(self.read_json("abba.json")["memory_stops"], {})
 
     def test_a_run_into_the_same_out_starts_clean(self):
         # The first run leaves 06-measured-B out; in the second it passes and must count, with nothing kept from the
