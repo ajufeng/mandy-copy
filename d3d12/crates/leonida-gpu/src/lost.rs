@@ -11,7 +11,6 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// `LEONIDA_EXIT_DEVICE_LOST`: the process status of a run that lost the host
@@ -154,14 +153,17 @@ const MARKER_BYTES: usize = 4096;
 
 /// The marker path the run was given by `run.rs`.
 static FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
-/// The marker is written once: concurrent callers do not race each other.
-static WRITTEN: AtomicBool = AtomicBool::new(false);
+/// The marker is written once. A second caller **waits** for the first write
+/// to finish before it returns, so no concurrent scheduler can terminate the
+/// process while the marker is still being published.
+static WRITTEN: Mutex<bool> = Mutex::new(false);
 
 /// Sets the marker's path (`LEONIDA_DEVICE_LOST_FILE`, else the data folder's
 /// `device-lost.txt`) and lets the next run write it once.
 pub fn use_file(path: PathBuf) {
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     *FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
-    WRITTEN.store(false, Ordering::SeqCst);
+    *written = false;
 }
 
 /// Removes a stale marker and any half-written temp file, before title code.
@@ -174,7 +176,11 @@ pub fn clear() {
 /// Writes the marker once; `true` when this call wrote it (so the stable line
 /// is logged once too). No path set: nothing is written.
 pub fn write(report: &Report) -> bool {
-    if WRITTEN.swap(true, Ordering::SeqCst) {
+    // Hold the claim for the whole write, not just the decision: a parallel
+    // caller blocks here until the marker is published, so it cannot exit 75
+    // and leave the launcher without one.
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    if *written {
         return false;
     }
     if let Some(path) = file()
@@ -182,6 +188,7 @@ pub fn write(report: &Report) -> bool {
     {
         tracing::error!(error = %e, path = %path.display(), "device lost: no marker written");
     }
+    *written = true;
     true
 }
 
@@ -448,5 +455,41 @@ mod tests {
             i += 1;
         }
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_concurrent_caller_returns_only_after_the_marker_exists() {
+        use std::sync::{Arc, Barrier};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device-lost.txt");
+        for _ in 0..64 {
+            use_file(path.clone());
+            clear();
+            let barrier = Arc::new(Barrier::new(2));
+            let mut threads = Vec::new();
+            for _ in 0..2 {
+                let barrier = Arc::clone(&barrier);
+                let path = path.clone();
+                threads.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    let wrote = write(&Report::new(
+                        DXGI_ERROR_DEVICE_REMOVED,
+                        "Present failed",
+                        1,
+                    ));
+                    if !wrote {
+                        assert!(
+                            path.exists(),
+                            "a losing caller returned before the marker was published"
+                        );
+                    }
+                }));
+            }
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert!(path.exists());
+        }
+        clear();
     }
 }
