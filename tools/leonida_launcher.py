@@ -4453,8 +4453,10 @@ def run_gui() -> int:
             self.root.destroy()
 
         # ---- Settings
-        def scrolled(self, page):
-            """A frame in `page` that scrolls with the wheel when it is taller than the window."""
+        def scrolled(self, page, name="Settings"):
+            """A frame in `page` that scrolls with the wheel when it is taller than the window. `name` is the page's
+            key: one wheel handler serves every scrolled page and scrolls the one shown (a second page binding its own
+            handler for the whole window used to replace the first, so Settings' wheel moved the hidden Controls)."""
             canvas = tk.Canvas(page, bg=BG, highlightthickness=0)
             bar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
             canvas.configure(yscrollcommand=bar.set)
@@ -4467,15 +4469,19 @@ def run_gui() -> int:
 
             # The wheel scrolls the page wherever the pointer is on it (over a card too): bound for the whole
             # window, it acts only while this page is shown.
+            canvases = self.__dict__.setdefault("scroll_canvases", {})
+            canvases[name] = canvas
+
             def wheel(event):
-                if self.current != "Settings" or canvas.yview() == (0.0, 1.0):
+                shown = canvases.get(self.current)
+                if shown is None or shown.yview() == (0.0, 1.0):
                     return
                 if isinstance(event.widget, tk.Misc) and event.widget.winfo_toplevel() is not self.root:
                     return   # another window's (Advanced mode scrolls its own list)
                 if getattr(event, "num", 0) in (4, 5):
-                    canvas.yview_scroll(-1 if event.num == 4 else 1, "units")
+                    shown.yview_scroll(-1 if event.num == 4 else 1, "units")
                 elif event.delta:
-                    canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+                    shown.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
             for name in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
                 self.root.bind_all(name, wheel)
                 # Tk's own Combobox binding steps a read-only list's value on the wheel: a player scrolling the page
@@ -5441,7 +5447,7 @@ def run_gui() -> int:
             page = self.pages["Controls"]
             page.columnconfigure(0, weight=1)
             page.rowconfigure(0, weight=1)
-            inner = self.scrolled(page)
+            inner = self.scrolled(page, "Controls")
             inner.columnconfigure(0, weight=1)
             head = tk.Frame(inner, bg=BG)
             head.grid(row=0, column=0, sticky="ew", padx=px(24), pady=(px(24), px(16)))
