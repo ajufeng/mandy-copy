@@ -142,44 +142,67 @@ impl Ripe {
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch.
-struct Ranges(BTreeMap<u64, u64>);
+struct Ranges {
+    map: BTreeMap<u64, u64>,
+    free_bytes: u64,
+}
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]))
+        Ranges { map: BTreeMap::from([(0, size)]), free_bytes: size }
+    }
+
+    fn free_bytes(&self) -> u64 {
+        self.free_bytes
+    }
+
+    /// The lowest `(range_start, aligned_at)` fitting `len` bytes at a multiple
+    /// of `align`, without mutating the map.
+    fn find(&self, len: u64, align: u64) -> Option<(u64, u64)> {
+        if self.free_bytes < len {
+            return None;
+        }
+        self.map.iter().find_map(|(&start, &size)| {
+            let at = start.next_multiple_of(align);
+            let end = at.checked_add(len)?;
+            (end <= start + size).then_some((start, at))
+        })
+    }
+
+    fn take_at(&mut self, range_start: u64, at: u64, len: u64) {
+        let size = self.map.remove(&range_start).expect("range_start returned by Ranges::find");
+        if at > range_start {
+            self.map.insert(range_start, at - range_start);
+        }
+        if at + len < range_start + size {
+            self.map.insert(at + len, range_start + size - at - len);
+        }
+        self.free_bytes -= len;
     }
 
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
-            let at = start.next_multiple_of(align);
-            (at + len <= start + size).then_some((start, size, at))
-        })?;
-        self.0.remove(&start);
-        if at > start {
-            self.0.insert(start, at - start);
-        }
-        if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
-        }
+        let (range_start, at) = self.find(len, align)?;
+        self.take_at(range_start, at, len);
         Some(at)
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
-        if let Some((&before, &size)) = self.0.range(..start).next_back()
+        self.free_bytes += len;
+        if let Some((&before, &size)) = self.map.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.map.remove(&before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.map.remove(&(start + len)) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.map.insert(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
-        self.0.get(&0) == Some(&size)
+        self.free_bytes == size && self.map.get(&0) == Some(&size)
     }
 }
 
@@ -194,6 +217,8 @@ pub(crate) struct Piece {
 struct Block<B> {
     memory: B,
     free: Ranges,
+    /// Bytes currently held by live pieces (not yet returned via [`Pool::give_at`]).
+    live_bytes: u64,
     /// The end of the highest piece ever taken: above it the memory is as
     /// it was made (zeros).
     used_to: u64,
@@ -277,16 +302,35 @@ impl<B: Clone> Pool<B> {
             return Taken::Refused;
         }
         self.rested(now);
-        let mut found = None;
-        for (i, block) in self.blocks.iter_mut().enumerate() {
-            if let Some(block) = block
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        // Pack into the fullest live ripe block first so sparse, draining (0 live bytes),
+        // and empty blocks are left undisturbed to drain and be reclaimed instead of being
+        // re-pinned by lower-index first-fit allocation.
+        let mut best: Option<((u8, u64, u64, std::cmp::Reverse<usize>), usize, u64, u64)> = None;
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(block) = block else { continue };
+            if !ripe.is(block) || block.free.free_bytes() < len {
+                continue;
+            }
+            let tier = if block.live_bytes > 0 {
+                2
+            } else if !block.free.whole(BLOCK) {
+                1
+            } else {
+                0
+            };
+            let key = (tier, block.live_bytes, BLOCK - block.free.free_bytes(), std::cmp::Reverse(i));
+            if best.is_some_and(|(best_key, ..)| key <= best_key) {
+                continue;
+            }
+            if let Some((range_start, start)) = block.free.find(len, align) {
+                best = Some((key, i, range_start, start));
             }
         }
+        let mut found = best.map(|(_, i, range_start, start)| {
+            let block = self.blocks[i].as_mut().expect("selected block exists");
+            block.free.take_at(range_start, start, len);
+            (i, start)
+        });
         if found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
             let mut unripe: Vec<(u64, usize)> =
@@ -314,6 +358,7 @@ impl<B: Clone> Pool<B> {
         let Some(block) = self.blocks[i].as_mut() else { return Taken::Refused };
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
+        block.live_bytes += len;
         Taken::Piece(Piece { block: i, start, len }, block.memory.clone(), again, ahead)
     }
 
@@ -342,7 +387,14 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block {
+            memory,
+            free: Ranges::new(BLOCK),
+            live_bytes: 0,
+            used_to: 0,
+            made,
+            since: crate::host::now_ms(),
+        });
         i
     }
 
@@ -354,6 +406,9 @@ impl<B: Clone> Pool<B> {
     /// pieces that waited for their submissions elsewhere, [`small`]: at
     /// once).
     fn give_at(&mut self, piece: Piece, ready: u64) {
+        if let Some(block) = self.blocks.get_mut(piece.block).and_then(Option::as_mut) {
+            block.live_bytes = block.live_bytes.saturating_sub(piece.len);
+        }
         self.resting.push_back((ready, piece));
     }
 
@@ -1011,6 +1066,76 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn new_pieces_pack_into_fullest_live_block_and_let_sparse_blocks_drain() {
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        let next = std::cell::Cell::new(0u32);
+        let make = || {
+            next.set(next.get() + 1);
+            Some(next.get())
+        };
+        let q = BLOCK / 4;
+        // Fill 3 blocks (4 quarters each): blocks 0, 1, 2.
+        let mut b = [[Piece { block: 0, start: 0, len: 0 }; 4]; 3];
+        for block in &mut b {
+            for slot in block {
+                *slot = pool.take(q, 65536, 0, make).unwrap().0;
+            }
+        }
+        assert_eq!(pool.blocks(), 3);
+        // Empty block 0 completely, leave block 1 sparse (1/4 live), leave block 2 fuller (3/4 live).
+        for p in b[0] {
+            pool.give(p, 0);
+        }
+        for p in &b[1][1..] {
+            pool.give(*p, 0);
+        }
+        pool.give(b[2][3], 0);
+        // Let the freed pieces finish resting while keeping spares so block 0 stays empty at index 0.
+        pool.reclaim(REST, SPARE_KEPT, true);
+        assert_eq!(pool.blocks(), 3);
+
+        // New piece must pack into fullest live block (block 2), NOT empty block 0 or sparse block 1.
+        let (packed, _, _) = pool.take(q, 65536, REST, make).unwrap();
+        assert_eq!(packed.block, b[2][0].block, "should pack into fullest live block instead of poisoning empty/sparse lower-index blocks");
+
+        // Now block 1's last remaining live texture leaves; both block 0 and block 1 drain and reclaim.
+        pool.give(b[1][0], REST);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.blocks(), 1, "empty block 0 and drained sparse block 1 must both be reclaimed");
+    }
+
+    #[test]
+    fn draining_block_with_only_resting_pieces_is_not_repinned_while_live_block_fits() {
+        let mut pool: Pool<u32> = Pool::new(SPARE_KEPT);
+        let next = std::cell::Cell::new(0u32);
+        let make = || {
+            next.set(next.get() + 1);
+            Some(next.get())
+        };
+        let q = BLOCK / 4;
+        // Fill block 0 (4 quarters) and block 1 (2 quarters).
+        let b0: Vec<_> = (0..4).map(|_| pool.take(q, 65536, 0, make).unwrap().0).collect();
+        let b1: Vec<_> = (0..2).map(|_| pool.take(q, 65536, 0, make).unwrap().0).collect();
+        assert_eq!(pool.blocks(), 2);
+
+        // Free 1 quarter of block 0 at t=0 and let it rest so block 0 has free space,
+        // then free the remaining 3 quarters at t=REST so block 0 has 0 live bytes (draining).
+        pool.give(b0[0], 0);
+        pool.reclaim(REST, SPARE_KEPT, true);
+        for &p in &b0[1..] {
+            pool.give(p, REST);
+        }
+
+        // Before block 0 finishes draining, a new allocation must go into live block 1, not re-pin block 0.
+        let (placed, _, _) = pool.take(q, 65536, REST + 1, make).unwrap();
+        assert_eq!(placed.block, b1[0].block, "draining block with 0 live bytes must not be re-pinned");
+
+        // Once the resting pieces expire, block 0 is completely empty and reclaimed.
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.blocks(), 1, "draining block 0 must be reclaimed once its resting pieces expire");
     }
 
     #[test]
