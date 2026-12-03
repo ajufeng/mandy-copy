@@ -402,9 +402,10 @@ const TRACKER_QUERY: u64 = 0x5F92_5840_40AF_FA8B;
 const TRACKER_SET_A: u64 = 0xBAF4_5734_DD93_7C4E;
 const TRACKER_SET_B: u64 = 0xF8D9_720A_B963_3C40;
 
-/// Remove tracker: the current vehicle's "tracker" slot (the query gave `advanced_tracker` for a spawned car), then each
-/// unnamed setter given the slot's kind and 0 (empty), then the kind and the tracker it holds, asking again after
-/// each and stopping at the first that changes the answer. Each step is logged.
+/// Remove tracker (experimental: unnamed natives, argument shapes guessed): the current vehicle's "tracker" slot (the
+/// query gave `advanced_tracker` for a spawned car), then each unnamed setter given the slot's kind and 0 (empty),
+/// then the kind and the tracker it holds, asking again after each and stopping only once the slot reads empty (a
+/// change to another tracker is not a removal). Each step is logged, and the line says whether the slot ended empty.
 unsafe fn tracker(game: &Game) -> Result<String, String> {
     // SAFETY: forwarded from this function's contract.
     let car = unsafe { game.vehicle_ref() }?;
@@ -431,11 +432,11 @@ unsafe fn tracker(game: &Game) -> Result<String, String> {
         unsafe { game.native(setter, &args) }?;
         let after = ask()?;
         line += &format!("; {setter:#018x}{rest:x?} -> {after:#010x}");
-        if after != before {
-            break;
+        if after == 0 {
+            return Ok(line + " (removed)");
         }
     }
-    Ok(line)
+    Ok(line + " (still held)")
 }
 
 /// After a spawn: the update until which the next vehicle the player gets into has its tracker taken out (0: none),
