@@ -13,6 +13,8 @@ check) and by Mandy Setup (tools/mandy_setup.py), so both look in the same place
 Standard library only; every probe takes its lookups as arguments, so the tests replace them.
 
     python -I tools/mandy_deps.py        prints what is missing, one name a line (exit 1 when something is)
+    python -I tools/mandy_deps.py --install git rust build_tools
+                                         installs those from their official installers (no winget needed)
 """
 from __future__ import annotations
 
@@ -111,10 +113,177 @@ def winget_args(name: str) -> list[str]:
     return args
 
 
-def install_plan(names, winget: str) -> list[list[str]]:
-    """The winget commands that install `names`, in ORDER (Git first, the Build Tools, which ask for administrator
-    rights, last)."""
+def install_plan(names, winget: str | None) -> list[list[str]]:
+    """The steps that install `names`, in ORDER (Git first, the Build Tools, which ask for administrator rights,
+    last): winget's commands, or without winget ([DIRECT, name]) the official installer each (direct_install)."""
+    if not winget:
+        return [[DIRECT, name] for name in ORDER if name in names]
     return [[winget, *winget_args(name)] for name in ORDER if name in names]
+
+
+# ---------------------------------------------------------------- without winget: the official installers
+
+DIRECT = "direct"   # install_plan's marker for a step direct_install runs
+GIT_RELEASES_API = "https://api.github.com/repos/git-for-windows/git/releases/latest"
+RUSTUP_URL = "https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe"
+BUILD_TOOLS_URL = "https://aka.ms/vs/17/release/vs_BuildTools.exe"
+DIRECT_FILES = {GIT: "Git-64-bit.exe", RUST: "rustup-init.exe", BUILD_TOOLS: "vs_BuildTools.exe"}
+DIRECT_ARGS = {GIT: ["/VERYSILENT", "/NORESTART", "/NOCANCEL", "/SP-"],
+               RUST: ["-y", "--default-toolchain", "stable", "--profile", "minimal"],
+               BUILD_TOOLS: ["--passive", "--wait", "--norestart", "--add", "Microsoft.VisualStudio.Workload.VCTools",
+                             "--includeRecommended"]}
+# Who signs each installer (Authenticode, the signer's subject as read on the files on 2026-12-03). rustup-init.exe
+# is not signed: it is checked against the SHA-256 rust-lang publishes beside it (RUSTUP_URL + ".sha256") instead.
+PUBLISHERS = {GIT: "Johannes Schindelin", BUILD_TOOLS: "Microsoft Corporation"}
+USER_AGENT = "Mandy-Setup"
+
+
+class DirectFailure(Exception):
+    """A direct install that did not run: `kind` is "network" (the download), "signature" (the check refused the
+    file, which is not run) or "start" (Windows did not start it)."""
+
+    def __init__(self, kind: str, detail: str = ""):
+        super().__init__(detail or kind)
+        self.kind = kind
+
+
+def _open(url: str, urlopen=None, timeout: int = 60):
+    import urllib.request
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    return (urlopen or urllib.request.urlopen)(request, timeout=timeout)
+
+
+def git_asset_url(release: dict) -> str | None:
+    """The 64-bit Git for Windows installer (Git-<version>-64-bit.exe) among a GitHub release's assets."""
+    import re
+    for asset in release.get("assets") or []:
+        if re.fullmatch(r"Git-[0-9][0-9A-Za-z.]*-64-bit\.exe", str(asset.get("name", ""))):
+            return asset.get("browser_download_url")
+    return None
+
+
+def direct_url(name: str, urlopen=None) -> str:
+    """Where `name`'s official installer is downloaded from (Git: the latest release, through GitHub's API)."""
+    if name == RUST:
+        return RUSTUP_URL
+    if name == BUILD_TOOLS:
+        return BUILD_TOOLS_URL
+    import json
+    try:
+        with _open(GIT_RELEASES_API, urlopen) as r:
+            url = git_asset_url(json.loads(r.read().decode("utf-8")))
+    except (OSError, ValueError) as e:
+        raise DirectFailure("network", str(e)) from e
+    if not url:
+        raise DirectFailure("network", "no 64-bit installer in Git for Windows' latest release")
+    return url
+
+
+def download(url: str, dest: str, urlopen=None, on_progress=None) -> str:
+    """`url` to `dest` over https; on_progress(done_bytes, total_bytes or 0) as it comes."""
+    try:
+        with _open(url, urlopen, timeout=120) as r, open(dest, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0) if getattr(r, "headers", None) else 0
+            done = 0
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if on_progress:
+                    on_progress(done, total)
+    except OSError as e:
+        raise DirectFailure("network", str(e)) from e
+    return dest
+
+
+def authenticode(path: str, run=None) -> tuple[str, str]:
+    """Windows' verdict on `path`'s Authenticode signature: (status, signer subject), e.g. ("Valid", "CN=...")."""
+    run = run or subprocess.run
+    script = ("$s = Get-AuthenticodeSignature -LiteralPath $env:MANDY_FILE; "
+              "Write-Output $s.Status; Write-Output $s.SignerCertificate.Subject")
+    env = dict(os.environ, MANDY_FILE=path)
+    try:
+        done = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], env=env,
+                   capture_output=True, text=True, timeout=60, check=False,
+                   creationflags=0x08000000 if WINDOWS else 0)
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    lines = [line.strip() for line in (done.stdout or "").splitlines()]
+    return (lines[0] if lines else ""), (lines[1] if len(lines) > 1 else "")
+
+
+def sha256_of(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify(name: str, path: str, run=None, urlopen=None) -> tuple[bool, str]:
+    """Whether `path` is `name`'s genuine installer, and what was found: Git and the Build Tools by their
+    Authenticode signer (Valid, and the expected publisher), rustup-init.exe by rust-lang's published SHA-256."""
+    if name == RUST:
+        try:
+            with _open(RUSTUP_URL + ".sha256", urlopen) as r:
+                expected = r.read().decode("ascii", "replace").split()[0].lower()
+        except (OSError, IndexError) as e:
+            raise DirectFailure("network", str(e)) from e
+        actual = sha256_of(path)
+        return actual == expected, f"SHA-256 {actual}"
+    status, subject = authenticode(path, run)
+    return status == "Valid" and PUBLISHERS[name] in subject, f"{status or 'no verdict'}: {subject or 'no signer'}"
+
+
+def direct_command(name: str, exe: str) -> list[str]:
+    """How `exe` (name's official installer) runs, nothing asked. The Build Tools need administrator rights: started
+    through PowerShell's RunAs verb (Windows' prompt), waited for, their exit code passed on."""
+    args = DIRECT_ARGS[name]
+    if name not in NEEDS_ADMIN:
+        return [exe, *args]
+    quoted = ",".join("'" + a.replace("'", "''") + "'" for a in args)
+    script = (f"$p = Start-Process -FilePath '{exe.replace(chr(39), chr(39) * 2)}' -ArgumentList {quoted} "
+              "-Verb RunAs -Wait -PassThru; exit $p.ExitCode")
+    return ["powershell", "-NoProfile", "-NonInteractive", "-Command", script]
+
+
+def direct_install(name: str, workdir: str, runner, on_line=None, on_phase=None, urlopen=None, run=None) -> int:
+    """`name` from its official installer, without winget: downloaded into `workdir`, checked (verify), then run
+    with `runner(args, on_line)` (the caller's, which streams the output); its exit code. on_phase("download" |
+    "verify" | "install") names each step. Raises DirectFailure when the file is not downloaded or not genuine (it is
+    then not run) or does not start. Nothing is retried here."""
+    on_line = on_line or (lambda _line: None)
+    on_phase = on_phase or (lambda _phase: None)
+    os.makedirs(workdir, exist_ok=True)
+    on_phase("download")
+    url = direct_url(name, urlopen)
+    dest = os.path.join(workdir, DIRECT_FILES[name])
+    on_line(f"Downloading {url}")
+    last = [-1]
+
+    def progress(done, total):
+        mb = done >> 20
+        if mb // 10 != last[0]:
+            last[0] = mb // 10
+            on_line(f"{mb} MB" + (f" / {total >> 20} MB" if total else ""))
+    download(url, dest, urlopen, progress)
+    on_phase("verify")
+    ok, found = verify(name, dest, run, urlopen)
+    on_line(f"Check: {found}")
+    if not ok:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise DirectFailure("signature", found)
+    on_phase("install")
+    try:
+        return runner(direct_command(name, dest), on_line)
+    except OSError as e:
+        raise DirectFailure("start", str(e)) from e
 
 
 def labels(names) -> list[str]:
@@ -338,7 +507,40 @@ def png_to_ico(png: bytes, largest: int = 256) -> bytes:
     return struct.pack("<HHH", 0, 1, 1) + entry + png
 
 
+def install_missing(names, winget=None, workdir=None, runner=None, out=print) -> int:
+    """`--install`: the launcher's banner without winget (Mandy.exe --run-python mandy_deps.py --install ...): each
+    named tool from its official installer, one after the other, a line each; 0 when all of them went in."""
+    import tempfile
+
+    def stream(args, on_line):
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                errors="replace")
+        for line in proc.stdout:
+            if line.strip():
+                on_line(line.rstrip())
+        return proc.wait()
+    runner = runner or stream
+    workdir = workdir or os.path.join(tempfile.gettempdir(), "Mandy-tools")
+    failed = 0
+    for name in [n for n in ORDER if n in names]:
+        out(f"== {LABELS[name]}")
+        try:
+            code = direct_install(name, workdir, runner, out)
+        except DirectFailure as e:
+            out(f"{LABELS[name]} was not installed ({e.kind}): {e}")
+            failed += 1
+            continue
+        out(f"{LABELS[name]}: " + ("installed" if code == 0 else f"the installer ended with code {code}"))
+        failed += code != 0
+    return 1 if failed else 0
+
+
 def main(argv: list[str]) -> int:
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    if argv[:1] == ["--install"]:
+        return install_missing([n for n in argv[1:] if n in ORDER])
     gone = missing()
     for name in gone:
         print(LABELS[name])
@@ -346,4 +548,8 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     raise SystemExit(main(sys.argv[1:]))

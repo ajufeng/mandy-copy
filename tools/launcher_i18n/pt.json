@@ -425,7 +425,6 @@
   "Python's install": "a instalação do Python",
   "Remember my choice": "Lembrar minha escolha",
   "Rust and the C++ Build Tools the runtime is built with, with winget (about 5 GB)": "O Rust e as Build Tools de C++ com que o runtime é compilado, com o winget (cerca de 5 GB)",
-  "Rust and the C++ build tools are missing, and winget (Windows' package manager) is not here to install them: see docs/launcher.md.": "Faltam o Rust e as ferramentas de compilação C++, e o winget (o gerenciador de pacotes do Windows) não está aqui para instalá-los: veja docs/launcher.md.",
   "Rust and the C++ build tools are needed to build the runtime.": "O Rust e as ferramentas de compilação C++ são necessários para compilar o runtime.",
   "Still broken? {copy} and paste it in the help channel.": "Ainda com problema? {copy} e cole no canal de ajuda.",
   "Stutter or broken pictures after an update: {clear} in {page}, then start once to rebuild it.": "Engasgos ou imagens quebradas após uma atualização: {clear} em {page}, depois inicie uma vez para reconstruí-lo.",
@@ -456,5 +455,6 @@
   "The shortcut could not be made: {error}": "Não foi possível criar o atalho: {error}",
   "Updating Mandy needs Git, which is not installed. It is installed first with winget, then the update runs (git pull, then a rebuild of the runtime if it changed).\n\nContinue?": "Atualizar o Mandy precisa do Git, que não está instalado. Ele é instalado primeiro com o winget, depois a atualização roda (git pull e, se mudou, uma recompilação do runtime).\n\nContinuar?",
   "the install": "a instalação",
-  "winget (Windows' package manager) is not on this PC, so Mandy cannot install these itself: {names}. Install them, then start the launcher again.": "O winget (o gerenciador de pacotes do Windows) não está neste PC, então o Mandy não pode instalar isto sozinho: {names}. Instale-os e abra o launcher de novo."
+  "winget (Windows' package manager) is not on this PC, so Mandy cannot install these itself: {names}. Install them, then start the launcher again.": "O winget (o gerenciador de pacotes do Windows) não está neste PC, então o Mandy não pode instalar isto sozinho: {names}. Instale-os e abra o launcher de novo.",
+  "winget is not on this PC: Mandy downloads the official installer of {names}, checks each one's signature, then runs it, in the Output panel.": "O winget não está neste PC: o Mandy baixa o instalador oficial de {names}, verifica a assinatura de cada um e o executa, no painel Saída."
 }

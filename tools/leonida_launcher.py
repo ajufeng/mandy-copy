@@ -1208,10 +1208,14 @@ def deps_banner(names, dismissed: bool = False) -> str | None:
     return t("Missing: {names}", names=", ".join(deps.labels(names)))
 
 
-def deps_install_note(names) -> str:
+def deps_install_note(names, winget=True) -> str:
     """What the install does, said before it runs: the Build Tools are the only ones that ask for permission."""
-    note = t("Installs {names} with winget, one after the other, in the Output panel.",
-             names=", ".join(deps.labels(names)))
+    if winget:
+        note = t("Installs {names} with winget, one after the other, in the Output panel.",
+                 names=", ".join(deps.labels(names)))
+    else:
+        note = t("winget is not on this PC: Mandy downloads the official installer of {names}, checks each one's "
+                 "signature, then runs it, in the Output panel.", names=", ".join(deps.labels(names)))
     if deps.BUILD_TOOLS in names:
         note += " " + t("The C++ Build Tools (about 5 GB) ask Windows for administrator rights.")
     return note
@@ -1223,8 +1227,12 @@ def no_winget_text(names) -> str:
              "Install them, then start the launcher again.", names=", ".join(deps.labels(names)))
 
 
-def deps_install_command(names, winget: str) -> list[str]:
-    """One PowerShell run of the winget installs (deps.install_plan), stopping at nothing: each one's result shows."""
+def deps_install_command(names, winget: str | None) -> list[str]:
+    """One PowerShell run of the winget installs (deps.install_plan), stopping at nothing: each one's result shows.
+    Without winget: tools/mandy_deps.py --install, which downloads each tool's official installer, checks it and runs
+    it (as Mandy Setup does), with this launcher's Python."""
+    if not winget:
+        return [*(python_command() or [sys.executable, "-I"]), os.path.abspath(deps.__file__), "--install", *names]
     steps = [f"& {ps_quote(c[0])} " + " ".join(ps_quote(a) for a in c[1:]) for c in deps.install_plan(names, winget)]
     return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(steps)]
 
@@ -1298,7 +1306,7 @@ def tools_plan(tools: bool, built: bool, declined: bool) -> str:
     return "play" if declined else "offer"
 
 
-def build_tools_command(winget: str) -> list[str]:
+def build_tools_command(winget: str | None) -> list[str]:
     """The one-click install of the build tools (Rust and the C++ Build Tools), one after the other."""
     return deps_install_command([deps.RUST, deps.BUILD_TOOLS], winget)
 
@@ -4075,10 +4083,7 @@ def run_gui() -> int:
             if not names:
                 return
             winget = find_winget()
-            if winget is None:
-                messagebox.showinfo("Mandy", no_winget_text(names))
-                return
-            if not messagebox.askokcancel(t("Install"), deps_install_note(names) + "\n\n" + t("Continue?")):
+            if not messagebox.askokcancel(t("Install"), deps_install_note(names, winget) + "\n\n" + t("Continue?")):
                 return
             self.show("Play")
             self.run(deps_install_command(names, winget), "deps", t("the install"), "Starting")
@@ -4109,10 +4114,6 @@ def run_gui() -> int:
             """Install Rust and the C++ build tools now (True: the install runs)? `need`: no runtime is built, so
             the game cannot start without them; otherwise "Remember my choice" with Not now stops the question."""
             winget = find_winget()
-            if winget is None:
-                messagebox.showinfo("Mandy", t("Rust and the C++ build tools are missing, and winget (Windows' "
-                                               "package manager) is not here to install them: see docs/launcher.md."))
-                return False
             text = t("Install the build tools (about 5 GB)?")
             detail = t("Mandy builds its runtime on this PC (with DLSS on NVIDIA cards): that needs Rust and Visual "
                        "Studio's C++ build tools, installed with winget (Windows asks for permission for the Build "
@@ -4131,11 +4132,7 @@ def run_gui() -> int:
 
         def install_build_tools(self, winget=None):
             """Tools > Install build tools, and PLAY's offer: the installer's winget packages, in the Output panel."""
-            winget = winget or find_winget()
-            if winget is None:
-                messagebox.showinfo("Mandy", t("Rust and the C++ build tools are missing, and winget (Windows' "
-                                               "package manager) is not here to install them: see docs/launcher.md."))
-                return
+            winget = winget or find_winget()   # None: the official installers (deps_install_command)
             if self.settings.get("build_tools") == "no":
                 self.remember_answer("build_tools", "")
             self.show("Play")
@@ -5958,4 +5955,8 @@ def console_streams() -> None:
 
 if __name__ == "__main__":
     console_streams()
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     raise SystemExit(main())

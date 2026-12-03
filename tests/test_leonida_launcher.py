@@ -2589,6 +2589,12 @@ class DepsBannerTests(unittest.TestCase):
         self.assertEqual(script.count("& 'W:/winget.exe'"), 1)
         self.assertIn("'Rustlang.Rustup'", script)
 
+    def test_without_winget_the_official_installers_run_through_mandy_deps(self):
+        command = launcher.deps_install_command(["rust", "build_tools"], None)
+        self.assertEqual(os.path.basename(command[-4]), "mandy_deps.py")
+        self.assertEqual(command[-3:], ["--install", "rust", "build_tools"])
+        self.assertIn("official installer", launcher.deps_install_note(["rust"], None))
+
     def test_the_path_is_brought_up_to_windows_own(self):
         registry = {("HKEY_LOCAL_MACHINE", "Path"): os.pathsep.join(["C:\\A", "C:\\Git\\cmd"]),
                     ("HKEY_CURRENT_USER", "Path"): "%TESTHOME%\\.cargo\\bin"}
