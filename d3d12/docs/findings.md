@@ -1827,3 +1827,57 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+## Thin list threads and the device lost at world entry on an RX 6800 XT (2026-12-02, #3264)
+
+From the code at d9b618f10 and the two logs of #3264 (RX 6800 XT, b83ad5433: `LEONIDA_THIN=1` at 6 threads, as every
+start at 4 or more, loses the device seconds after the world first draws, and `LEONIDA_THIN=0` runs; on the reporter's
+VIctory build 1 or 2 threads ran too). Nothing here has run on that card yet; each line says what would show it.
+
+- **A host list in another's place did not keep what the one before had kept for its slots (fixed).** With
+  `LEONIDA_KEEP_BY_LIST` (on), a dynamic slot's buffer or texture is kept by its list, once for all of the list's slots,
+  and each thread notes what it had a list keep by the host list's place and its resets (`descriptor/host.rs`
+  `kept_by_list`). A title list's place takes another host list when the list is cut at a wait or, with
+  `LEONIDA_CUT_WRITES=1`, at a value write (`list.rs` `cut`, `value_written`) and when it is submitted
+  (`detach_parts`, `detach`); new host lists start at 0 resets, a list of ours goes back for the next recording
+  (`list/thin.rs` `BACKS`), and a translating thread keeps its note while it waits for work. The next host list there
+  with as many resets was taken for the one before: its slots kept none of what the thread had had the one before keep,
+  and such a buffer or texture could be let go while the list still ran (the sweeps that let host copies go, in
+  `resource.rs` and `shadow.rs`, need `references(..) == 1` among other things). The note now holds the list's epoch at
+  the end of the thread's last bind on it (`KeptSeen`; an epoch is never given twice and changes at every reset), and a
+  bind on a list whose epoch moved since forgets it. Test: `descriptor::host::kept_seen_tests`, which fails without the
+  fix. Not shown to be the cause of #3264: the reporter's VIctory build (Belobug 4eb6cfdf), which lost the device the
+  same way, has no keeping by list. To check on the card: the defaults at 6 threads with the fix, and on the commit
+  before it with `LEONIDA_KEEP_BY_LIST=0`.
+- **Before a list ahead of the frame exists, the heap's buffer pass is recorded by whichever list asks first**
+  (`draw.rs` `heap_buffers`: the `buffer_frame` swap after `done_ahead` returns false). With threads translating, that
+  list may be submitted after others of the frame, which then read last frame's buffers through the heap (the note
+  above `passes_ahead`: 44 dark patches in 25 s, 2 with one thread). In the crash log 7.88 lists a frame were left to
+  make the pass themselves in the window ending 22:57:17 (the first of each frame makes it: 0.4 passes a frame, the
+  frame line's `heap buffers`), and none in the three after it; the line then ran up to 5 s behind the title's presents
+  (the longest wait 4,858 ms in that window, 5,003 ms in the next and 1,834 ms in the one after), so lists translated
+  in it were sent by about 22:57:19.5, some 2 s before the loss. Its known effect is stale pictures; a stale view that
+  reads past its memory into memory given back faults on AMD (`host.rs` `keep_freed`). To check without the game: two
+  thin lists of one frame, the one submitted later translated first, and whether the one submitted first has the pass;
+  with it, a build that skips the swap while `done_ahead` is false, at 6 threads.
+- **The present's look at the shown texture's state races the preludes** (`queue.rs` 1350-1357, `take_copy`, against
+  the `copy.state.swap` of `HostList::prelude`'s barriers in `host.rs`). It sets the state to copy source and back in
+  two swaps: a prelude between them takes copy source for the texture's state, and the second swap puts back the state
+  from before the prelude, so the next barrier starts from a state the texture is not in. With `LEONIDA_THIN=1` the
+  state found is not used (`u32::MAX`), but the swaps still run. Not tied to the thread count. To check without the
+  game: the two swaps on one thread against a third swap, as the prelude's, on another, and the state left after.
+- **The crash log has no removal context.** `fail`, `log_removal_context`, `trail_on` and the `dred_*` switches
+  (`host.rs`) are the same at b83ad5433 as here. With the trail on (the default) and `LEONIDA_D3D12_DRED=faults`
+  (`d3d12/scripts/play-nvidia.ps1`, which `scripts/play-d3d12.ps1` runs), `fail` writes "when the host device went" and
+  the device-removed data with the faulting address before its own error line, unless an earlier call set `SAID`; the
+  other two callers (`draw.rs` 2391, 4731) write an error line first, and the log has neither. Most likely (not shown)
+  another thread had begun `log_removal_context` and not yet written it when the line's thread failed and ended the
+  process: a later caller does not wait for the first, so this run's faulting address was lost with the rest. To check
+  without the game: two threads failing at once, and whether the first one's lines are written before the second ends
+  the process.
+- **Translating threads do not wait for page mappings done behind the title's call** (`LEONIDA_ALIAS_LATER`, on with
+  the line; `queue.rs` `alias_behind`, `queue/behind.rs` `alias_later`). Only the line stands behind a mapping, so a
+  thread may translate calls recorded after one before it is done and read the mapped addresses as they were; the
+  switch's note names only the passes ahead as such readers. More threads keep closer to the title. Not in the
+  reporter's VIctory build, and what a translation does with a page read too early is not traced. To check on the
+  card: `LEONIDA_ALIAS_LATER=0` at 6 threads.

@@ -2408,26 +2408,61 @@ fn keep_by_list() -> bool {
 thread_local! {
     /// The list that binds on this thread now ([`keeping`]); null: none.
     static KEEPER: std::cell::Cell<*const crate::host::HostList> = const { std::cell::Cell::new(std::ptr::null()) };
-    /// The resources this thread had a list keep: (the list, its resets), their addresses.
-    static KEPT_SEEN: std::cell::RefCell<((usize, u64), std::collections::HashSet<usize>)> =
-        std::cell::RefCell::new(((0, 0), std::collections::HashSet::new()));
+    /// The resources this thread had a list keep ([`KeptSeen`]).
+    static KEPT_SEEN: std::cell::RefCell<KeptSeen> = std::cell::RefCell::new(KeptSeen::default());
     static KEEP_BY_LIST_LOCAL: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// The resources this thread had a list keep while it bound on it, by address ([`HostHeap::kept_by_list`]): `list` is
+/// where the host list is and its resets, `ended` its epoch when this thread last stopped binding on it ([`Keeping`]).
+///
+/// Where a host list is and its resets do not tell host lists apart. A title list's place takes another host list
+/// when the list is cut at a wait or a value write and when it is submitted (`crate::list`), and the new one may have
+/// as many resets as the one before; a list of ours (`crate::list::thin`) goes back for the next recording, to
+/// whichever thread translates it. Taken for the one before, its slots kept none of what this thread had had the one
+/// before keep: those buffers and textures could go while it ran. The epoch tells them apart: its numbers are never
+/// given twice and it changes at every reset, so the same epoch at this thread's next bind on the list is the same
+/// host list, keeping all of them still ([`keeping`]). Anything else that moved it only makes this thread ask the
+/// list again (`HostList::keep_once` finds them kept).
+#[cfg(windows)]
+#[derive(Default)]
+struct KeptSeen {
+    list: (usize, u64),
+    ended: u64,
+    resources: std::collections::HashSet<usize>,
 }
 
 /// While it lives, dynamic slots made on this thread have what they show kept by its list ([`keep_by_list`]).
 #[cfg(windows)]
-pub(crate) struct Keeping(*const crate::host::HostList);
+pub(crate) struct Keeping<'a> {
+    list: &'a crate::host::HostList,
+    /// The list that bound on this thread before, bound again when this ends.
+    was: *const crate::host::HostList,
+}
 
-/// See [`Keeping`]: `list` is the one whose tables are being made, which takes the dynamic slots.
+/// See [`Keeping`]: `list` is the one whose tables are being made, which takes the dynamic slots. What this thread had
+/// a list in its place keep counts only for the same host list, unchanged since ([`KeptSeen`]).
 #[cfg(windows)]
-pub(crate) fn keeping(list: &crate::host::HostList) -> Keeping {
-    Keeping(KEEPER.replace(std::ptr::from_ref(list)))
+pub(crate) fn keeping(list: &crate::host::HostList) -> Keeping<'_> {
+    let key = (std::ptr::from_ref(list) as usize, list.resets());
+    KEPT_SEEN.with_borrow_mut(|kept| {
+        if kept.list == key && kept.ended != list.epoch() {
+            kept.resources.clear();
+        }
+    });
+    Keeping { list, was: KEEPER.replace(std::ptr::from_ref(list)) }
 }
 
 #[cfg(windows)]
-impl Drop for Keeping {
+impl Drop for Keeping<'_> {
     fn drop(&mut self) {
-        KEEPER.set(self.0);
+        KEEPER.set(self.was);
+        let list = self.list;
+        KEPT_SEEN.with_borrow_mut(|kept| {
+            if kept.list == (std::ptr::from_ref(list) as usize, list.resets()) {
+                kept.ended = list.epoch();
+            }
+        });
     }
 }
 
@@ -4347,16 +4382,17 @@ impl HostHeap {
             // SAFETY: set by `keeping` from a list borrowed while its guard lives, on this thread; the guard takes
             // it back.
             let list = unsafe { &*list };
-            // What this thread had the list keep since its last reset, asked in this thread's memory: what a list
-            // keeps it keeps until its next reset.
+            // What this thread had the list keep, asked in this thread's memory ([`KeptSeen`]): what a list keeps it
+            // keeps until its next reset.
             let key = (std::ptr::from_ref(list) as usize, list.resets());
             let raw = windows::core::Interface::as_raw(resource) as usize;
-            let fresh = KEPT_SEEN.with_borrow_mut(|seen| {
-                if seen.0 != key {
-                    seen.0 = key;
-                    seen.1.clear();
+            let fresh = KEPT_SEEN.with_borrow_mut(|kept| {
+                if kept.list != key {
+                    kept.list = key;
+                    kept.ended = 0;
+                    kept.resources.clear();
                 }
-                seen.1.insert(raw)
+                kept.resources.insert(raw)
             });
             keep_by_list_counted(fresh && list.keep_once(resource));
         }
@@ -7113,6 +7149,9 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 #[cfg(test)]
 mod listed_raw_tests;
+
+#[cfg(test)]
+mod kept_seen_tests;
 
 #[cfg(test)]
 mod tests {
