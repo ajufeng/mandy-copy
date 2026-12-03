@@ -2672,6 +2672,11 @@ fn sweep_bounded(most: u64, cap: u64) -> bool {
 /// every 256 textures looked at. The next look goes on from the then longest idle.
 /// `elapsed` is read only at those checkpoints: with the bound unset, no room
 /// asked or between checkpoints, the clock is not read at all (review of #3296).
+/// Never before the first candidate (`looked` 0), and `elapsed` is the release
+/// loop's own clock, started after the candidates are gathered and ranked: a
+/// ranking that alone takes 4 ms still lets the look release its first 256
+/// candidates, so every bounded look makes progress (review of #3296;
+/// SWEPT_US keeps the whole look, preparation included).
 #[cfg(any(windows, test))]
 fn sweep_time_up(
     most: u64,
@@ -2679,7 +2684,7 @@ fn sweep_time_up(
     looked: usize,
     elapsed: impl FnOnce() -> std::time::Duration,
 ) -> bool {
-    sweep_bounded(most, cap) && looked.is_multiple_of(256) && elapsed().as_millis() >= 4
+    sweep_bounded(most, cap) && looked > 0 && looked.is_multiple_of(256) && elapsed().as_millis() >= 4
 }
 
 #[cfg(windows)]
@@ -2773,11 +2778,15 @@ pub(crate) fn let_go_idle() {
         // lock held here (`Drop for Resource`).
         let_go_of(unsafe { &*(at as *const Resource) }, ms, frames)
     };
+    // The release loop's own clock for the bound: started here, after the
+    // gathering and ranking, so a slow ranking cannot use up the look before
+    // its first candidate (`began` still times the whole look for SWEPT_US).
+    let releasing = std::time::Instant::now();
     for at in sweep_batch(&all, from, part, crate::toggled!("LEONIDA_SWEEP_WRAP")).chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
-        if sweep_time_up(most, cap, looked, || began.elapsed()) {
+        if sweep_time_up(most, cap, looked, || releasing.elapsed()) {
             SWEPT_BOUNDED[1].fetch_add(1, Relaxed);
             break;
         }
@@ -4427,6 +4436,8 @@ mod tests {
         assert!(!super::sweep_time_up(1 << 30, 256 << 20, 255, || late)); // checked every 256 looks
         assert!(!super::sweep_time_up(1 << 30, 0, 256, || late)); // unset: never
         assert!(!super::sweep_time_up(u64::MAX, 256 << 20, 256, || late)); // no room asked: never
+        // Never before the first candidate, however late: every look makes progress.
+        assert!(!super::sweep_time_up(1 << 30, 256 << 20, 0, || Duration::from_secs(60)));
     }
 
     #[test]
@@ -4451,6 +4462,13 @@ mod tests {
         let gathering = body.find("let mut by_age").expect("the gathering");
         assert!(clock < gathering && clock < ranking, "the clock must start before the candidates");
         assert_eq!(body.matches("let began = std::time::Instant::now();").count(), 1);
+        // The bound's own clock starts after the ranking and is the one the
+        // deadline reads, so a slow ranking cannot stop a look before it
+        // released anything (review of #3296).
+        let releasing = body.find("let releasing = std::time::Instant::now();").expect("the release clock");
+        assert!(releasing > ranking, "the release clock must start after the ranking");
+        assert!(body.contains("sweep_time_up(most, cap, looked, || releasing.elapsed())"));
+        assert!(body.contains("SWEPT_US[1].fetch_add(began.elapsed()"), "SWEPT_US keeps the whole look");
     }
 
     #[test]
