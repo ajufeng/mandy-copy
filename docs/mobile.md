@@ -34,6 +34,14 @@ of the x86-64 → arm64 groundwork.
 | PE census | `tools/recomp_census.py` | walks every `.pdata` function, decodes + translates it, reports coverage %, hazard mnemonics, indirect control flow, unwind-info flags |
 | Tests | `tests/test_x64_recomp.py`, `tests/test_recomp_census.py` | hand-built byte fixtures only; exec tests skip when qemu is absent (`QEMU_AARCH64` names the binary, else `qemu-system-aarch64` on `PATH`) |
 
+The `E4 ib`, `E5 ib`, `E6 ib` and `E7 ib` entries of the primary table (the immediate-port forms
+of `in` and `out`) declared their operands as `sys`, so no immediate byte was consumed and each
+decoded as one byte. A per-instruction differential against `objdump -d` over the retail image's
+`.text` (26,674,180 instructions) finds the form used twice, each one byte short of objdump's two.
+The fix drops both length mismatches (52,638 to 52,636 over `.text`) and adds none; the `EC`-`EF`
+DX-port forms take no immediate and stay one byte. Confirmed with the REA `gnu.objdump`
+section-header evidence `ev_e29cbdffd0dc7c46889b2a1f955011ce9f2795017233c97107ded73f9186dd90`.
+
 ### Translator contract (as implemented)
 
 - Guest regs `rax`–`r15` → host `x19`–`x27`, `x9`–`x15` (`GMAP`); `x28` = guest ctx pointer,
@@ -50,6 +58,18 @@ of the x86-64 → arm64 groundwork.
 
 ## Status and honest limits
 
+- The `0F` SIMD opcode list is generated from opcode ranges, and the ranges skipped eight ModRM
+  forms: `7C`/`7D` (HADDPD/HSUBPD and their `F2` forms), `D0` (ADDSUBPD/PS), `D7` (PMOVMSKB), `E6`
+  (CVTDQ2PD/CVTTPD2DQ/CVTPD2DQ), `E7` (MOVNTDQ), `F0` (LDDQU), `F7` (MASKMOVDQU). Each decoded as
+  the unknown `op0f_XX` of its opcode bytes, so the byte after them was read as the next
+  instruction. Two measurements on the retail image. Walking every `.pdata` function (299,257) with
+  the unfixed decoder, 6 of them stop on one of these opcodes; with the fix they decode 852
+  instructions further and 3 reach the end of the function with no unknown left. A per-instruction
+  differential against objdump over `.text` (objdump's walk and the decoder's walk, lengths
+  compared, 26,674,180 instructions) drops 6 mismatches, 4 `F3 0F E6` and 2 `66 REX.W 0F D7`, and
+  adds none. Confirmed with the REA `gnu.objdump` section-header evidence
+  `ev_e29cbdffd0dc7c46889b2a1f955011ce9f2795017233c97107ded73f9186dd90`, which gives the `.text`
+  and `.pdata` extents both walks read.
 - Hand-written fixtures run end-to-end under qemu: arithmetic, loops, taken/not-taken signed and
   unsigned branches, `setcc`/`cmov`, `adc`/`sbb` carry chains, shifts with CF, `movsx`, high-byte
   regs, `call`/`ret`/`leave`/`pushf`/`popf`, `rep movsb`, `repne scasb`, moffs/LEA memory
