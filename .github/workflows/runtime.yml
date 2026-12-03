@@ -33,6 +33,15 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Install llvm-mc and SPIRV-Tools for the generated shader fixtures
+        id: shader-tools
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-llvm-tools
+            mingw-w64-ucrt-x86_64-spirv-tools
       - name: Set up MSVC x64 developer environment
         shell: pwsh
         run: |
@@ -177,29 +186,61 @@ jobs:
           Copy-Item -LiteralPath (Join-Path $bin 'glslang.exe') -Destination (Join-Path $bin 'glslangValidator.exe')
           Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin -Encoding utf8
       - name: Configure
+        shell: pwsh
         env:
           VULKAN_SDK: ${{ github.workspace }}/.vulkan-headers
-        run: >-
-          cmake -S runtime -B runtime/build -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DLEONIDA_D3D12_SHIM_TESTS=ON
-          -DLEONIDA_REQUIRE_VULKAN=ON
-          -DLEONIDA_REQUIRE_XMA2_DECODER=ON
-          -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+          MSYS2_LOCATION: ${{ steps.shader-tools.outputs.msys2-location }}
+        run: |
+          $bin = Join-Path $env:MSYS2_LOCATION 'ucrt64/bin'
+          $llvmMc = Join-Path $bin 'llvm-mc.exe'
+          $spirvAs = Join-Path $bin 'spirv-as.exe'
+          $spirvVal = Join-Path $bin 'spirv-val.exe'
+          foreach ($tool in @($llvmMc, $spirvAs, $spirvVal)) {
+            if (!(Test-Path -LiteralPath $tool -PathType Leaf)) {
+              throw "Missing shader tool: $tool"
+            }
+          }
+          $targets = & $llvmMc --version
+          if ($LASTEXITCODE -ne 0 -or ($targets -join "`n") -notmatch '(?m)^\s+amdgcn\s+-') {
+            throw "$llvmMc does not provide the AMDGPU target"
+          }
+          # Pass the tools to CMake without changing the MSVC search path.
+          cmake -S runtime -B runtime/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DLEONIDA_D3D12_SHIM_TESTS=ON `
+            -DLEONIDA_REQUIRE_VULKAN=ON `
+            -DLEONIDA_REQUIRE_XMA2_DECODER=ON `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            "-DLEONIDA_LLVM_MC:FILEPATH=$llvmMc" `
+            "-DLEONIDA_SPIRV_AS:FILEPATH=$spirvAs" `
+            "-DLEONIDA_SPIRV_VAL:FILEPATH=$spirvVal"
       - name: Build
         run: cmake --build runtime/build
-      - name: Verify the descriptor test shaders
+      - name: Verify the test shader fixtures
         shell: pwsh
         run: |
-          $shaders = @(
-            'LEONIDA_TEST_CS_SAMPLE_SPV', 'LEONIDA_TEST_MS_FLOAT_SPV',
-            'LEONIDA_TEST_MS_UINT_SPV', 'LEONIDA_TEST_MS_SINT_SPV',
-            'LEONIDA_TEST_MSAA_VERT_SPV', 'LEONIDA_TEST_MSAA_FRAG_SPV'
+          $fixtures = @(
+            'LEONIDA_TEST_CS_SAMPLE_SPV.spv', 'LEONIDA_TEST_MS_FLOAT_SPV.spv',
+            'LEONIDA_TEST_MS_UINT_SPV.spv', 'LEONIDA_TEST_MS_SINT_SPV.spv',
+            'LEONIDA_TEST_MSAA_VERT_SPV.spv', 'LEONIDA_TEST_MSAA_FRAG_SPV.spv',
+            'bindless_shaders/spirv/index.json',
+            'buffer_uav_shaders/spirv/index.json',
+            'm15_shaders/spirv/index.json',
+            'm2_shaders/spirv/index.json',
+            'm2f_shaders/spirv/index.json',
+            'm3_shaders/spirv/index.json',
+            'm4_shaders/spirv/index.json',
+            'quad_shaders/spirv/index.json',
+            'subgroup_shaders/w64_native/spirv/index.json',
+            'subgroup_shaders/w64_emulated/spirv/index.json',
+            'subgroup_shaders/w32_native/spirv/index.json',
+            'subgroup_shaders/ps_w64_native/spirv/index.json',
+            'subgroup_shaders/glsl/cs_sg_probe.comp.spv'
           )
-          foreach ($shader in $shaders) {
-            $path = "runtime/build/generated/$shader.spv"
-            if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
-              throw "The Windows runtime build did not compile $path"
+          foreach ($fixture in $fixtures) {
+            $path = "runtime/build/generated/$fixture"
+            if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+              throw "The Windows runtime build did not generate $path"
             }
           }
       # For the wine job: the test list, the checkout it was made in, and the built executables, DLLs and synthetic
