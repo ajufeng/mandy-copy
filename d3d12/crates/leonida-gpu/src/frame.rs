@@ -5,6 +5,7 @@
 //! kind never end on the same tick: the title polls the origin
 //! with "token on time-out" (starting its next frame at once) and is paced
 //! by a blocking wait for the flip before each present.
+//! With the cap off, each event completes without waiting for a tick.
 //!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
@@ -24,17 +25,17 @@ const ORIGIN: u32 = 0;
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
+const CAP_UNREAD: i64 = -2;
+const CAP_NONE: i64 = -1;
 
-/// LOCAL (11/26): `LEONIDA_FPS_CAP`. Unset: the title's own interval (60 frames a second with the
-/// loader's frame-rate patch, `leonida-loader`'s `vipatch.rs`, which is always on; 30 without it);
-/// `0`: none (ticks half a millisecond apart); `n`: n frames a second. The F1 menu
-/// changes it while running ([`set_cap`]). -1: not read yet; 0: the title's; else microseconds.
-static CAP_US: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+/// `LEONIDA_FPS_CAP` is live. Unset uses the title's interval, `0` skips pacing, and a positive rate has
+/// a frame interval in microseconds. Internally, zero means the title's interval.
+static CAP_US: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(CAP_UNREAD);
 
 fn parse_cap(value: Option<&str>) -> i64 {
     match value.map(str::trim).and_then(|v| v.parse::<u32>().ok()) {
         None => 0,
-        Some(0) => 500,
+        Some(0) => CAP_NONE,
         Some(n) => (1_000_000 / i64::from(n)).max(500),
     }
 }
@@ -42,21 +43,25 @@ fn parse_cap(value: Option<&str>) -> i64 {
 /// The interval ticks are apart: the title's, or the cap's when one is set.
 fn capped(asked: Duration) -> Duration {
     let mut us = CAP_US.load(Ordering::Relaxed);
-    if us < 0 {
+    if us == CAP_UNREAD {
         us = parse_cap(std::env::var("LEONIDA_FPS_CAP").ok().as_deref());
         CAP_US.store(us, Ordering::Relaxed);
     }
-    if us == 0 { asked } else { Duration::from_micros(us as u64) }
+    match us {
+        CAP_NONE => Duration::ZERO,
+        0 => asked,
+        us => Duration::from_micros(us as u64),
+    }
 }
 
 /// The cap changed (the F1 menu): the clock goes on from now with the new interval.
 #[allow(dead_code)]
 pub(crate) fn set_cap(value: &str) {
+    let mut clock = clock();
     CAP_US.store(parse_cap(Some(value).filter(|v| !v.is_empty())), Ordering::Relaxed);
-    let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
-    if let Some(c) = clock().as_mut() {
+    if let Some(c) = clock.as_mut() {
         c.start = Instant::now();
-        c.first = first;
+        c.first = last_tick();
         c.interval = capped(c.asked);
         tracing::info!(asked = ?c.asked, interval = ?c.interval, "frame interval: the cap changed");
     }
@@ -66,7 +71,7 @@ struct Clock {
     start: Instant,
     /// What the title asked for.
     asked: Duration,
-    /// What ticks are apart ([`capped`]).
+    /// What ticks are apart ([`capped`]), or zero when there's no cap.
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
@@ -89,24 +94,19 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    let asked = interval;
+    let mut clock = clock();
     let interval = capped(asked);
     tracing::info!(?asked, ?interval, "frame interval (LEONIDA_FPS_CAP: unset the title's, 0 none, n frames a second)");
     // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
-    *clock() = Some(Clock {
+    *clock = Some(Clock {
         start: Instant::now(),
         asked,
         interval,
-        first,
+        first: last_tick(),
     });
     S_OK
 }
@@ -137,6 +137,10 @@ pub(crate) fn test_advance() {
 /// wait for it ended on.
 static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+fn last_tick() -> u64 {
+    LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0)
+}
+
 fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
@@ -152,8 +156,11 @@ fn next_tick(kind: u32) -> (u64, Duration) {
         interval: capped(SIXTIETH),
         first: 0,
     });
+    if c.interval.is_zero() {
+        return (last(kind).fetch_add(1, Ordering::Relaxed) + 1, Duration::ZERO);
+    }
     let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval.as_nanos().max(1);
+    let interval = c.interval.as_nanos();
     let tick =
         (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
@@ -197,7 +204,9 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -256,6 +265,7 @@ mod tests {
     #[test]
     fn waits_end_on_ticks_and_count_frames() {
         let null = std::ptr::null();
+        set_cap("");
         assert_eq!(set_interval(null, null, 2_000, 1, 0), S_OK);
         let mut first = 0;
         assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut first), S_OK);
@@ -309,5 +319,20 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
+
+        // None makes the event immediately available even for a poll. Each origin wait still gives a new token.
+        set_cap("0");
+        let list = std::ptr::null();
+        assert_eq!(wait(null, ORIGIN, 0, list, 0, &mut token), S_OK);
+        let first_uncapped = token;
+        assert_eq!(wait(null, FLIP, 0, list, 0, &mut token), S_OK);
+        assert_eq!(token, first_uncapped);
+        assert_eq!(wait(null, ORIGIN, 0, list, 0, &mut token), S_OK);
+        assert_eq!(token, first_uncapped + 1);
+
+        // Changing back to the title's cap resumes waits from the most recent event.
+        set_cap("");
+        assert_eq!(wait(null, FLIP, 0, list, 0, &mut token), TIMEOUT);
+        assert!(next_tick(FLIP).0 > flips[3]);
     }
 }

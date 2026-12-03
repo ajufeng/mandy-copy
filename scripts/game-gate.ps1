@@ -147,6 +147,7 @@ Set-Location '$repo'
 $moreText
 }
 & '$play' -Game '$Game' -Data '$Data' -More `$settings $PlayArgs @args
+exit `$LASTEXITCODE
 "@
 
 # The memory stop's limits, from this PC's commit limit unless given (0 turns one off). On a PC with no page file a
@@ -237,7 +238,10 @@ while ($true) {
         }
     }
     if ($title -and $title.HasExited) { break }
-    if (-not $title -and $launcher.HasExited) { break }
+    if (-not $title -and $launcher.HasExited) {
+        Add-Event 'launcher_exited' @{ exit_code = $launcher.ExitCode }
+        break
+    }
     $state = & $Python -I $tool state $RunDir | ConvertFrom-Json
     $stopReason = Get-StopReason -Poll $state -StopFile (Test-Path (Join-Path $RunDir 'STOP')) `
         -Minutes ((Get-Date) - $began).TotalMinutes -TargetSeconds $WorldSeconds -LimitMinutes $MaxMinutes
