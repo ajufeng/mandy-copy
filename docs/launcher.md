@@ -57,6 +57,15 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
     of #3192).
 
   The rail shows the same update state at its bottom, with the time of the last check.
+
+  **Copy info for a bug report** (the Output card and the Tools page; `tools/bug_report_info.py`) puts at most 25
+  short lines of plain text on the clipboard, to paste in Discord or in a GitHub issue: the commit and date, Windows'
+  version, the card the newest `%LOCALAPPDATA%\Leonida\logs\play-*.log` names (the runtime logs no driver version,
+  and the video memory only with `LEONIDA_ADAPTER`: those read "not in the log"), the profile, resolution, upscaler,
+  frame generation, switches and `LEONIDA_*` values PLAY runs with, and up to 10 error lines of that log. Each log
+  line is scrubbed: home folders become `%USERPROFILE%`, hex runs of 8 digits or more, `0x` values, hex-like names
+  after a shader stage word and the values of `program=`, `shader=`, `pipeline=`, `pso=` and `hash=` are removed,
+  and lines are cut at 200 characters. It holds no game data and no paths; read it before pasting anyway.
 - **Settings**: the page of the launcher mockup OreoFR chose: cards in two columns
   with switches, segmented choices and lists, a short line under some options and the longer text when the pointer
   rests on one; saved with **Save** (PLAY saves too):

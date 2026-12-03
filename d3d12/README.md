@@ -83,6 +83,13 @@ RAM. On NVIDIA, set Shader Cache Size to Unlimited.
    `LEONIDA_PIPELINE_BOOK=1` to record the title's pipelines, so the first session in a place still makes that
    place's pipelines as it meets them; from the next start on they are made ahead.
 
+On a Radeon RX 9070 XT with driver 32.0.32029.2010, some compute pipelines fault in
+`amdxc64.dll` while the driver compiles DXIL. Starting Leonida with
+`LEONIDA_SEPARATE_SIZE_HANDLES=1` gives buffer size queries their own heap handles.
+The shader cache distinguishes this setting and rebuilds translations on the next run.
+A prior warm run can leave failed keys in `pipelines/warm-bad.txt` under the cache directory.
+With Leonida closed, move that file aside to retry those pipelines with the new setting.
+
 ---
 
 > **Before you play**
