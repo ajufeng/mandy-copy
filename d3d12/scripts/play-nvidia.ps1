@@ -685,7 +685,12 @@ if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 foreach ($k in $More.Keys) { if (-not ($MenuRestart -and $menu.Contains($k))) { $settings[$k] = $More[$k] } }
 # A typed -NoFrameGen wins over -More's LEONIDA_FRAME_GEN, but not after the menu's SAVE AND RESTART (-MenuRestart):
 # that start replays -NoFrameGen, and there the frame generation the menu saved wins (see "What the F1 menu saved").
-if ($NoFrameGen -and -not $MenuRestart) { $settings.Remove('LEONIDA_FRAME_GEN') }
+# It turns off FSR 3 frame generation too (issue 3322: the F1 menu's saved LEONIDA_FSR_FRAMEGEN=1 came back at each
+# start with frame generation off in the launcher), unless -FsrFrameGen is typed in the same command.
+if ($NoFrameGen -and -not $MenuRestart) {
+    $settings.Remove('LEONIDA_FRAME_GEN')
+    if (-not $FsrFrameGen) { $settings.Remove('LEONIDA_FSR_FRAMEGEN') }
+}
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {

@@ -60,6 +60,9 @@ $result.fsr_opt_out = Read-Launch @{
     FidelityFxDir = $env:LEONIDA_TEST_FIDELITYFX
     NoFrameGen = $true
 }
+Set-Content -LiteralPath $env:LEONIDA_TEST_MENU_FILE -Value 'LEONIDA_FSR_FRAMEGEN=1' -Encoding Ascii
+$result.fsr_saved = Read-Launch @{ FidelityFxDir = $env:LEONIDA_TEST_FIDELITYFX }
+$result.fsr_saved_opt_out = Read-Launch @{ FidelityFxDir = $env:LEONIDA_TEST_FIDELITYFX; NoFrameGen = $true }
 ConvertTo-Json -InputObject $result -Depth 5 -Compress
 """
 
@@ -124,6 +127,10 @@ class PlayNvidiaNoFrameGenTest(unittest.TestCase):
                     fsr = results["fsr_opt_out"]
                     self.assertEqual(fsr["fsr_frame_gen"], ["LEONIDA_FSR_FRAMEGEN=1"])
                     self.assertTrue(fsr["restart_fsr"])
+                    # Issue 3322: FSR 3 frame generation saved by the F1 menu stays on without -NoFrameGen ...
+                    self.assertEqual(results["fsr_saved"]["fsr_frame_gen"], ["LEONIDA_FSR_FRAMEGEN=1"])
+                    # ... and -NoFrameGen turns it off.
+                    self.assertEqual(results["fsr_saved_opt_out"]["fsr_frame_gen"], [])
 
 
 if __name__ == "__main__":
