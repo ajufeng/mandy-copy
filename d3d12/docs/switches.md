@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-684 names; 644 have a sentence of a comment below, the others no comment or only a bare list.
+685 names; 645 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -574,6 +574,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_TIMELINE_AT` | see the code |  |  |  | `leonida-gpu/timeline.rs` +1 | Immediate arming with LEONIDA_TIMELINE_AT=0, uppercase .JSON extension, and non-multiple-of-1000 frequency rounding up. |
 | `LEONIDA_TIMELINE_FRAMES` | see the code |  |  |  | `leonida-gpu/timeline.rs` +1 | Valid stall mode: plain path with spaces, commas and Unicode; default 60s warm-up; LEONIDA_TIMELINE_FRAMES ignored in stall mode. |
 | `LEONIDA_TIMELINE_STALL_MS` | see the code |  |  |  | `leonida-gpu/timeline.rs` +2 | Stall mode (`LEONIDA_TIMELINE_STALL_MS`) feeds the same events into a preallocated rolling `VecDeque` (`ROLLING_CAPACITY` entries, ~4 MiB on x64) behind a non-blocking `Mutex::try_lock()` producer path guarded by a plain... |
+| `LEONIDA_TITLE_MEMORY_SCALE` | see the code |  |  |  | `leonida-gpu/console.rs` | `LEONIDA_TITLE_MEMORY_SCALE=&lt;x&gt;` (1 unless set, 1 to 2.5) tells the title it has that many times as much, both ranges, in whole 2 MiB pages (`title_memory_scale`). |
 | `LEONIDA_TITLE_PRIORITIES` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +3 | `LEONIDA_TITLE_PRIORITIES=0`: as the title sets them. |
 | `LEONIDA_TRAIL` | see the code |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_TRAIL=0`: nothing is kept and nothing is said. |
 | `LEONIDA_TRANSLATOR` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` |  |
