@@ -264,6 +264,10 @@ impl Follow {
         let moved = (f64::from(new) - f64::from(self.limit)).abs();
         if self.limit == 0 || moved > f64::from(self.limit) * KEEP {
             self.limit = new;
+        } else {
+            // A faster try the bounds or `KEEP` left out did not move the limit: it cannot fail and make the
+            // next slow window wait `BACKOFF` (menus at the 60 fps clamp, then a load's stall).
+            self.probed = false;
         }
     }
 }
@@ -336,9 +340,10 @@ mod follow_tests {
 
     #[test]
     fn a_stall_before_any_best_does_not_leave_the_limit_crawling() {
-        // A cold start: the first window is a stall slower than the slowest bound, or the menus' then a load's;
-        // the machine then renders 38 ms apart.
-        for start in [&[150_000][..], &[17_000, 150_000][..]] {
+        // A cold start: a stall slower than the slowest bound comes first, or after one or several windows of
+        // menus at the 60 fps clamp; the machine then renders 38 ms apart.
+        let menus_then_stall = [17_000, 17_000, 17_000, 17_000, 17_000, 150_000];
+        for start in [&[150_000][..], &[17_000, 150_000][..], &menus_then_stall[..]] {
             let mut f = Follow::default();
             for &median in start {
                 f.next(median);
