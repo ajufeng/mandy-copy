@@ -2280,13 +2280,13 @@ fn published(start: usize, end: usize) -> bool {
 /// `VirtualQuery` ns, while `hole_questions` stays their sum
 /// (measured 2026-12-02: which of the two pays the tail's ~13 k questions a frame).
 #[cfg(feature = "diagnostics")]
-static ASKS: [std::sync::atomic::AtomicU64; 31] = [const { std::sync::atomic::AtomicU64::new(0) }; 31];
+static ASKS: [std::sync::atomic::AtomicU64; 30] = [const { std::sync::atomic::AtomicU64::new(0) }; 30];
 /// What of [`ASKS`] the frame line took.
 #[cfg(feature = "diagnostics")]
-static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 31] = [const { std::sync::atomic::AtomicU64::new(0) }; 31];
+static ASKS_TAKEN: [std::sync::atomic::AtomicU64; 30] = [const { std::sync::atomic::AtomicU64::new(0) }; 30];
 /// [`ASKS`]' names, for the A/B counters line (`_ns`: nanoseconds).
 #[cfg(feature = "diagnostics")]
-pub(crate) const ASK_NAMES: [&str; 31] = [
+pub(crate) const ASK_NAMES: [&str; 30] = [
     "kernel_asks",
     "kernel_kib",
     "ranges_by_bits",
@@ -2308,7 +2308,6 @@ pub(crate) const ASK_NAMES: [&str; 31] = [
     "writable_region_asks",
     "kind_of_asks",
     "private_whole_asks",
-    "watch_backoff_skips",
     "alias_protect_calls",
     "alias_protect_ns",
     "run_protect_calls",
@@ -2327,13 +2326,13 @@ pub(crate) fn tally(what: usize, n: u64) {
 
 /// [`ASKS`] since the last take.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn asks() -> [u64; 31] {
+pub(crate) fn asks() -> [u64; 30] {
     crate::ab::take(&ASKS, &ASKS_TAKEN)
 }
 
 /// [`ASKS`] since the start.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn ask_totals() -> [u64; 31] {
+pub(crate) fn ask_totals() -> [u64; 30] {
     crate::ab::load(&ASKS)
 }
 
@@ -3130,8 +3129,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 // itself costs - the question's own `VirtualQuery` time was
                 // booked nowhere. `hole_questions` stays the sum.
                 tally(9, 1);
-                tally(26, 1);
-                tally(28, started.elapsed().as_nanos() as u64);
+                tally(25, 1);
+                tally(27, started.elapsed().as_nanos() as u64);
             }
         }
         if block >= uncommitted_until {
@@ -3440,8 +3439,8 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         // came of it; the block only where it really went read-only (the 2026-12-02 census:
         // the census used to book a block for a call that failed).
         tally(8, started.elapsed().as_nanos() as u64);
-        tally(22, 1);
-        tally(23, started.elapsed().as_nanos() as u64);
+        tally(21, 1);
+        tally(22, started.elapsed().as_nanos() as u64);
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
@@ -3490,7 +3489,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             // census used to book a run's blocks for the call that failed and
             // then book them again block by block).
             tally(8, started.elapsed().as_nanos() as u64);
-            tally(24, 1);
+            tally(23, 1);
             if done {
                 tally(5, (to - from) as u64);
             }
@@ -3511,7 +3510,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     // booked, so the frame line says how often the batched way fails (the
     // 2026-12-02 census: the per-block calls behind the census).
     #[cfg(feature = "diagnostics")]
-    tally(25, 1);
+    tally(24, 1);
     let mut uncommitted_until = from;
     for block in from..to {
         // (Not one question a block of a region that is not there.)
@@ -3528,8 +3527,8 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             {
                 // This site is `protect_here`'s fallback walk (measured 2026-12-02).
                 tally(9, 1);
-                tally(27, 1);
-                tally(29, started.elapsed().as_nanos() as u64);
+                tally(26, 1);
+                tally(28, started.elapsed().as_nanos() as u64);
             }
         }
         if block < uncommitted_until {
@@ -3538,10 +3537,10 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
                 g.held.insert(block);
                 // Measured 2026-12-02: of the holes the walk will now leave
                 // alone, how many the hook's own word named — the population
-                // that saves an ask, read beside ASKS[9]/[26] in a counters window.
+                // that saves an ask, read beside ASKS[9]/[25] in a counters window.
                 #[cfg(feature = "diagnostics")]
                 if hook_named(block) {
-                    tally(30, 1);
+                    tally(29, 1);
                 }
             }
         }
@@ -5144,7 +5143,7 @@ mod tests {
         // (tally 13), and about each hole once as its blocks fail to be made
         // read-only — one question for a run of them, not one a block.
         let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
-        let (walk0, fall0) = (asked(26), asked(27));
+        let (walk0, fall0) = (asked(25), asked(26));
         let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
         println!("ask budget: first refresh reported {} written: {written:?}", written.len());
         assert_eq!(
@@ -5158,7 +5157,7 @@ mod tests {
             (1, 2, 2, 0),
             "the first refresh: one question about the range, one about each hole"
         );
-        let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
+        let (walk, fall) = (asked(25) - walk0, asked(26) - fall0);
         println!("split, first refresh: {walk} by the guards' walk, {fall} by the protection fallback");
         assert_eq!((walk, fall), (0, 2), "a range the guards do not know yet must be asked about by the protection fallback");
         // Nothing was written and asked again, so the next refreshes find the
@@ -5167,7 +5166,7 @@ mod tests {
         // never if Windows named them, once each every refresh if it did not.
         for pass in 1..=3 {
             let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
-            let (walk0, fall0) = (asked(26), asked(27));
+            let (walk0, fall0) = (asked(25), asked(26));
             assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(Vec::new()), "refresh {pass} found work");
             assert_eq!(
                 (asked(13) - range0, asked(9) - hole0, asked(14) - end0, asked(3) - bits0),
@@ -5175,7 +5174,7 @@ mod tests {
                 "refresh {pass} over {} holes",
                 if named == 1 { "named" } else { "unnamed" }
             );
-            let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
+            let (walk, fall) = (asked(25) - walk0, asked(26) - fall0);
             println!("ask budget: refresh {pass} split: {walk} walk, {fall} fallback");
             assert_eq!((walk, fall), (again, 0), "a known hole is re-asked by the guards' walk, never by the fallback");
         }
@@ -5321,7 +5320,7 @@ mod tests {
         // The first refresh still pays once per hole run (the site law:
         // a range's first touch is the fallback's), and seats the holes held.
         let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
-        let (walk0, fall0, named0) = (asked(26), asked(27), asked(30));
+        let (walk0, fall0, named0) = (asked(25), asked(26), asked(29));
         let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
         assert_eq!(
             written,
@@ -5334,11 +5333,11 @@ mod tests {
             "the first refresh: one question about the range, one about each hole run"
         );
         assert_eq!(
-            (asked(26) - walk0, asked(27) - fall0),
+            (asked(25) - walk0, asked(26) - fall0),
             (0, 2),
             "a range the guards do not know yet is asked about by the protection fallback"
         );
-        assert_eq!(asked(30) - named0, 2, "the two hole blocks were seated by the hook's word");
+        assert_eq!(asked(29) - named0, 2, "the two hole blocks were seated by the hook's word");
         {
             let g = guards();
             assert!(
@@ -5351,7 +5350,7 @@ mod tests {
         // the child turns red: `again` would be two questions a pass.
         for pass in 1..=3 {
             let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
-            let (walk0, fall0) = (asked(26), asked(27));
+            let (walk0, fall0) = (asked(25), asked(26));
             assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(Vec::new()), "refresh {pass} found work");
             assert_eq!(
                 (asked(13) - range0, asked(9) - hole0, asked(14) - end0, asked(3) - bits0),
@@ -5359,7 +5358,7 @@ mod tests {
                 "refresh {pass} over a hole the hook itself named"
             );
             assert_eq!(
-                (asked(26) - walk0, asked(27) - fall0),
+                (asked(25) - walk0, asked(26) - fall0),
                 (0, 0),
                 "a hole named by the hook is asked about never again"
             );
@@ -5384,7 +5383,7 @@ mod tests {
         assert!(!hook_named(b2), "the runtime's word did not unname the hook's block");
         for pass in 4..=5 {
             let (hole0, end0) = (asked(9), asked(14));
-            let (walk0, fall0) = (asked(26), asked(27));
+            let (walk0, fall0) = (asked(25), asked(26));
             guard(p, p + BLOCKS * BLOCK);
             assert_eq!(
                 (asked(9) - hole0, asked(14) - end0),
@@ -5392,7 +5391,7 @@ mod tests {
                 "refresh {pass}: the unnamed hole is asked about, the hook's named one is not"
             );
             assert_eq!(
-                (asked(26) - walk0, asked(27) - fall0),
+                (asked(25) - walk0, asked(26) - fall0),
                 (1, 0),
                 "refresh {pass}: the re-ask of the unnamed hole came from the guards' walk, never the fallback"
             );
@@ -5412,7 +5411,7 @@ mod tests {
             );
         }
         let (hole0, end0) = (asked(9), asked(14));
-        let (walk0, fall0, named0) = (asked(26), asked(27), asked(30));
+        let (walk0, fall0, named0) = (asked(25), asked(26), asked(29));
         guard(p, p + BLOCKS * BLOCK);
         assert_eq!(
             (asked(9) - hole0, asked(14) - end0),
@@ -5420,11 +5419,11 @@ mod tests {
             "the freed block joins the still-unnamed block 2 in the asking: both went back to the kernel's own"
         );
         assert_eq!(
-            (asked(26) - walk0, asked(27) - fall0),
+            (asked(25) - walk0, asked(26) - fall0),
             (1, 1),
             "block 2 is re-asked by the walk as ever; the freed block by the fallback, as a range the guards no longer know"
         );
-        assert_eq!(asked(30) - named0, 0, "the freed block was seated held by the hook's word no longer");
+        assert_eq!(asked(29) - named0, 0, "the freed block was seated held by the hook's word no longer");
         // The runtime's word before memory goes (the guards forget it). The
         // views and the placeholder stay, as they do in the tests above: this
         // process is leaving anyway.
@@ -5573,7 +5572,7 @@ mod tests {
         // placeholder check fails the same way the walk's now does, so
         // nothing is held and nothing is seated by the hook's word.
         let (range0, hole0, end0, bits0) = (asked(13), asked(9), asked(14), asked(3));
-        let (walk0, fall0, named0) = (asked(26), asked(27), asked(30));
+        let (walk0, fall0, named0) = (asked(25), asked(26), asked(29));
         let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
         assert_eq!(
             written,
@@ -5586,12 +5585,12 @@ mod tests {
             "the first refresh: one question about the range, one about each hole run"
         );
         assert_eq!(
-            (asked(26) - walk0, asked(27) - fall0),
+            (asked(25) - walk0, asked(26) - fall0),
             (0, 2),
             "the unknown range is asked about by the fallback, switch on or off"
         );
         assert_eq!(
-            asked(30) - named0,
+            asked(29) - named0,
             0,
             "switch off: nothing seated held by the hook's word"
         );
@@ -5601,7 +5600,7 @@ mod tests {
         // ask nothing; under Wine it names nothing and this is the ask budget.
         for pass in 1..=3 {
             let (hole0, end0) = (asked(9), asked(14));
-            let (walk0, fall0) = (asked(26), asked(27));
+            let (walk0, fall0) = (asked(25), asked(26));
             assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(Vec::new()), "refresh {pass} found work");
             assert_eq!(
                 (asked(9) - hole0, asked(14) - end0),
@@ -5609,7 +5608,7 @@ mod tests {
                 "refresh {pass}: the holes the kernel does not name are re-asked, switch off"
             );
             assert_eq!(
-                (asked(26) - walk0, asked(27) - fall0),
+                (asked(25) - walk0, asked(26) - fall0),
                 (2 * (1 - named_kernel), 0),
                 "off switch: a known hole is re-asked by the guards' walk, never the fallback"
             );
@@ -5740,7 +5739,7 @@ mod tests {
         assert!(hook_named(b1) && hook_named(b2), "the hook did not name its own run of two");
         // The first refresh: one question about the run, seated held twice.
         let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
-        let (walk0, fall0, named0) = (asked(26), asked(27), asked(30));
+        let (walk0, fall0, named0) = (asked(25), asked(26), asked(29));
         let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
         assert_eq!(written, (first..last).collect::<Vec<_>>(), "the first refresh reports the whole range");
         assert_eq!(
@@ -5748,8 +5747,8 @@ mod tests {
             (1, 1, 1),
             "the two blocks of hole are one region: one question"
         );
-        assert_eq!((asked(26) - walk0, asked(27) - fall0), (0, 1), "an unknown range is the fallback's");
-        assert_eq!(asked(30) - named0, 2, "both blocks of the hook's run were seated held by the hook's word");
+        assert_eq!((asked(25) - walk0, asked(26) - fall0), (0, 1), "an unknown range is the fallback's");
+        assert_eq!(asked(29) - named0, 2, "both blocks of the hook's run were seated held by the hook's word");
         {
             let g = guards();
             assert!(
@@ -5804,7 +5803,7 @@ mod tests {
         // again, never published. Every cache shape that hides THIS answer
         // is #2391's boot hang.
         let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
-        let (walk0, fall0) = (asked(26), asked(27));
+        let (walk0, fall0) = (asked(25), asked(26));
         let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
         assert_eq!(written, [b1, b2], "the hook-named fill was not reported written");
         assert_eq!(
@@ -5812,7 +5811,7 @@ mod tests {
             (2, 2, 2),
             "the filled run was not asked about again after the rotation"
         );
-        assert_eq!((asked(26) - walk0, asked(27) - fall0), (2, 0), "the fill is SEEN by the walk, not the fallback");
+        assert_eq!((asked(25) - walk0, asked(26) - fall0), (2, 0), "the fill is SEEN by the walk, not the fallback");
         {
             let g = guards();
             assert!(!g.absent.contains(b1) && !g.absent.contains(b2), "a filled hole still known absent");
@@ -5950,7 +5949,7 @@ mod tests {
         // run of two holes, not one a block — the premise a region cache
         // would keep. Nothing is known yet, so the whole range is reported.
         let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
-        let (walk0, fall0) = (asked(26), asked(27));
+        let (walk0, fall0) = (asked(25), asked(26));
         let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
         assert_eq!(written, (first..last).collect::<Vec<_>>(), "the first refresh reports the whole range");
         assert_eq!(
@@ -5958,14 +5957,14 @@ mod tests {
             (1, 1, 1),
             "the two blocks of hole are one region: one question"
         );
-        let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
+        let (walk, fall) = (asked(25) - walk0, asked(26) - fall0);
         println!("fill child, first refresh split: {walk} walk, {fall} fallback");
         assert_eq!((walk, fall), (0, 1), "the unknown range is asked about by the fallback");
         // While it stays a hole, every refresh asks that ONE question again
         // (or none, if Windows named it `held`: the walker's job instead).
         for pass in 1..=2 {
             let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
-            let (walk0, fall0) = (asked(26), asked(27));
+            let (walk0, fall0) = (asked(25), asked(26));
             assert_eq!(guard(p, p + BLOCKS * BLOCK), Some(Vec::new()), "refresh {pass} found work");
             assert_eq!(
                 (asked(13) - range0, asked(9) - hole0, asked(14) - end0),
@@ -5973,7 +5972,7 @@ mod tests {
                 "refresh {pass} over a {} run of two holes",
                 if named == 1 { "named" } else { "unnamed" }
             );
-            let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
+            let (walk, fall) = (asked(25) - walk0, asked(26) - fall0);
             println!("fill child, refresh {pass} split: {walk} walk, {fall} fallback");
             assert_eq!((walk, fall), (1 - named, 0), "the known hole is re-asked by the walk, never the fallback");
         }
@@ -6009,10 +6008,10 @@ mod tests {
         // report both blocks written so a copy takes the new bytes, and hold
         // them foreign so no refresh ever guards or hides them again.
         let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
-        let (walk0, fall0) = (asked(26), asked(27));
+        let (walk0, fall0) = (asked(25), asked(26));
         let written = guard(p, p + BLOCKS * BLOCK).expect("a view");
         let (fills9, fills14) = (asked(9) - hole0, asked(14) - end0);
-        let (fillsWalk, fillsFall) = (asked(26) - walk0, asked(27) - fall0);
+        let (fillsWalk, fillsFall) = (asked(25) - walk0, asked(26) - fall0);
         println!("fill child, at the fill split: {fillsWalk} walk, {fillsFall} fallback");
         assert_eq!((fillsWalk, fillsFall), (2, 0), "the fill is SEEN by the guards' walk, not by the fallback");
         assert_eq!(written, [first + 1, first + 2], "the filled blocks were not reported written");
@@ -6157,7 +6156,7 @@ mod tests {
             // range and costs one look at the range and one question per
             // placeholder region the gap holds.
             let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
-            let (walk0, fall0) = (asked(26), asked(27));
+            let (walk0, fall0) = (asked(25), asked(26));
             let written = guard(p, p + 4 * BLOCK).expect("a view");
             assert_eq!(
                 written,
@@ -6168,7 +6167,7 @@ mod tests {
                 (asked(13) - range0, asked(9) - hole0, asked(14) - end0),
                 (1, regions, regions)
             );
-            let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
+            let (walk, fall) = (asked(25) - walk0, asked(26) - fall0);
             println!("{regions}-region first refresh split: {walk} walk, {fall} fallback");
             assert_eq!((walk, fall), (0, regions), "the unknown range is asked about by the fallback");
             p
@@ -6199,10 +6198,10 @@ mod tests {
         let refresh = |p: usize, pass: &str| (
             {
                 let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
-                let (walk0, fall0) = (asked(26), asked(27));
+                let (walk0, fall0) = (asked(25), asked(26));
                 assert_eq!(guard(p, p + 4 * BLOCK), Some(Vec::new()), "{pass} found work");
                 let asks = (asked(13) - range0, asked(9) - hole0, asked(14) - end0);
-                let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
+                let (walk, fall) = (asked(25) - walk0, asked(26) - fall0);
                 println!("{pass} split: {walk} walk, {fall} fallback");
                 assert_eq!((walk, fall), (asks.1, 0), "{pass} known holes are re-asked by the walk only");
                 asks
@@ -6336,9 +6335,9 @@ mod tests {
         let named = u64::from(super::placeholder(first + 1) && super::placeholder(first + 2));
         let refresh = || {
             let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
-            let (walk0, fall0) = (asked(26), asked(27));
+            let (walk0, fall0) = (asked(25), asked(26));
             let written = guard(p, p + 4 * BLOCK);
-            let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
+            let (walk, fall) = (asked(25) - walk0, asked(26) - fall0);
             let asks = (asked(13) - range0, asked(9) - hole0, asked(14) - end0);
             println!("split: {walk} walk, {fall} fallback, asks {asks:?}");
             (written, asks, (walk, fall))
@@ -6548,10 +6547,10 @@ mod tests {
         let named = u64::from((1..5).all(|block| super::placeholder(first + block)));
         let refresh = || {
             let (range0, hole0, end0) = (asked(13), asked(9), asked(14));
-            let (walk0, fall0) = (asked(26), asked(27));
+            let (walk0, fall0) = (asked(25), asked(26));
             let written = guard(p, p + 6 * BLOCK);
             let asks = (asked(13) - range0, asked(9) - hole0, asked(14) - end0);
-            let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
+            let (walk, fall) = (asked(25) - walk0, asked(26) - fall0);
             println!("split: {walk} walk, {fall} fallback, asks {asks:?}");
             (written, asks, (walk, fall))
         };
@@ -6717,15 +6716,15 @@ mod tests {
         // changes with that measurement, not with a hope.
         let first = p / BLOCK;
         let (d5, d9, d14) = (asked(5), asked(9), asked(14));
-        let (d22, d24, d25) = (asked(22), asked(24), asked(25));
-        let (walk0, fall0) = (asked(26), asked(27));
+        let (d22, d24, d25) = (asked(21), asked(23), asked(24));
+        let (walk0, fall0) = (asked(25), asked(26));
         let written = guard(p, p + 6 * BLOCK);
         assert_eq!(written, Some((0..6).map(|b| first + b).collect::<Vec<_>>()), "not all six reported");
         let (blocks, holes, ends) = (asked(5) - d5, asked(9) - d9, asked(14) - d14);
-        let (walk, fall) = (asked(26) - walk0, asked(27) - fall0);
+        let (walk, fall) = (asked(25) - walk0, asked(26) - fall0);
         println!("fallback child split: {walk} walk, {fall} fallback, {holes} hole questions");
         assert_eq!(walk + fall, holes, "fallback-child questions not booked at a site");
-        let (aliases, calls, fell) = (asked(22) - d22, asked(24) - d24, asked(25) - d25);
+        let (aliases, calls, fell) = (asked(21) - d22, asked(23) - d24, asked(24) - d25);
         assert_eq!(fell, 1, "the run's one protection did not fail and fall back");
         assert_eq!(holes, 4, "the four split placeholders were not four regions: {holes}");
         assert_eq!(ends, holes, "a hole question not paired with the query that ends it");
@@ -6901,7 +6900,7 @@ mod tests {
         // walk and the protection fallback - ask Windows the same way, one
         // `VirtualQuery` through `uncommitted_end`; the tail books ~13.7k of
         // them a frame (ASKS[9]) with no time ever booked. Price the unit here
-        // so the live walk/fallback ns counters (ASKS[28]/[29]) read against a
+        // so the live walk/fallback ns counters (ASKS[27]/[28]) read against a
         // measured floor, and the whole family closes by PRICE if it closes.
         let ask = |block: usize| -> [u64; 3] {
             let mut ns: Vec<u64> = (0..REPEATS)
@@ -7726,17 +7725,17 @@ mod tests {
         #[cfg(feature = "diagnostics")]
         let asked = |what: usize| ASKS[what].load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        let (alias0, alias_ns0, run0) = (asked(22), asked(23), asked(24));
+        let (alias0, alias_ns0, run0) = (asked(21), asked(22), asked(23));
         // The first check takes it in (and every view of its pages).
         assert_eq!(guard(guarded, guarded + SIZE), Some(vec![pages(0), pages(1)]));
         #[cfg(feature = "diagnostics")]
         assert!(
-            asked(24) > run0 && asked(22) > alias0 && asked(23) >= alias_ns0,
+            asked(23) > run0 && asked(21) > alias0 && asked(22) >= alias_ns0,
             "the check booked {} run protection(s) and {} protection(s) of the other \
              view's pages ({:.3} ms of them) as kinds apart",
-            asked(24) - run0,
-            asked(22) - alias0,
-            (asked(23) - alias_ns0) as f64 / 1e6
+            asked(23) - run0,
+            asked(21) - alias0,
+            (asked(22) - alias_ns0) as f64 / 1e6
         );
         assert_eq!(guard(guarded, guarded + SIZE), Some(Vec::new()), "nothing written yet");
         // Writing through the other view faults into the handler, which
