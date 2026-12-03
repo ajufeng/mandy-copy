@@ -44,7 +44,9 @@ APP_ID = "ProjectLeonida.Mandy"         # the launcher's APP_ID: the shortcut an
 PUBLISHER = "Mandy contributors"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Mandy"
 SETUP_EXE = "Mandy-Setup.exe"           # the copy of this installer kept in the install folder, for the uninstall
-APP_ZIP = "mandy-app.zip"               # the frozen launcher's folder, zipped by the release workflow
+APP_ZIP = "mandy-app.zip"
+PREVIEW_FAIL = False                    # --preview-fail: the pretend install ends with Rust not installed
+PREVIEW_STEP_TICKS: dict = {}           # --preview-slow: the pretend Build Tools step lasts long enough to show time               # the frozen launcher's folder, zipped by the release workflow
 CREATE_NO_WINDOW = 0x08000000
 SHOW_NORMAL = 1                         # Mandy.exe is a window: its shortcut opens it normally
 
@@ -371,31 +373,115 @@ def run_streaming(args, on_line) -> int:
     return proc.wait()
 
 
-def install_dependencies(deps, winget: str, runner, report) -> dict:
-    """winget each tool in `deps`; key -> True when it installed. A failure is reported and the next tool goes on:
-    Mandy's install never fails on a dependency (the launcher offers the tools again)."""
-    done = {}
-    for dep in deps:
+def install_dependencies(dependencies, winget: str, runner, report, should_stop=None, recheck=None) -> dict:
+    """winget each tool in `dependencies`, in order. key -> {"state": "done" | "failed" | "skipped", "cause": text,
+    "retry": whether trying again can help}. A failure is reported and the next tool goes on: Mandy's install never
+    fails on a dependency (the launcher offers the tools again). `should_stop()` true between two tools ends the run
+    there, keeping what is done (the rest is "skipped"). `recheck(key)` true after a non-zero exit counts the tool as
+    installed (winget says "already installed" with a failure code)."""
+    results = {}
+    stopped = False
+    for dep in dependencies:
+        if stopped or (should_stop and should_stop()):
+            stopped = True
+            results[dep.key] = {"state": "skipped", "cause": t("Not installed: you stopped the install."),
+                                "retry": True}
+            report("skipped", dep.key, "")
+            continue
         report("start", dep.key, "")
         if not winget:
-            done[dep.key] = False
-            report("failed", dep.key, t("winget is not on this PC: install {name} later from the launcher.",
-                                        name=dep.name))
+            cause, retry = failure_cause(None, "", winget_present=False)
+            results[dep.key] = {"state": "failed", "cause": cause, "retry": retry}
+            report("failed", dep.key, cause)
             continue
+        last = [""]
+
+        def on_line(line, key=dep.key):
+            last[0] = line
+            report("log", key, line)
         try:
-            code = runner(winget_command(winget, dep), lambda line, k=dep.key: report("log", k, line))
-        except OSError as e:
-            code, error = -1, str(e)
-        else:
-            error = ""
-        ok = code == 0
-        done[dep.key] = ok
-        if ok:
+            code = runner(winget_command(winget, dep), on_line)
+        except OSError:
+            code = None
+        if code == 0 or (code is not None and recheck and recheck(dep.key)):
+            results[dep.key] = {"state": "done", "cause": "", "retry": False}
             report("done", dep.key, "")
         else:
-            report("failed", dep.key, error or t("winget stopped with code {code}: the launcher offers {name} again.",
-                                                  code=code, name=dep.name))
-    return done
+            cause, retry = failure_cause(code, last[0])
+            results[dep.key] = {"state": "failed", "cause": cause, "retry": retry}
+            report("failed", dep.key, cause)
+    return results
+
+
+def failure_cause(code, last_line: str, winget_present: bool = True) -> tuple[str, bool]:
+    """A failed tool in plain words, and whether trying again can help, from winget's exit code and its last line."""
+    line = (last_line or "").lower()
+    if not winget_present:
+        return t("winget is not on this PC: the launcher offers this tool again later."), False
+    if code is None:
+        return t("winget could not be started."), False
+    if "1223" in line or "cancel" in line or "denied" in line:
+        return t("Windows' administrator prompt was declined."), True
+    if "no package found" in line or "no applicable" in line:
+        return t("winget did not find this package."), False
+    if "0x8007" in line or "download" in line or "network" in line or "internet" in line:
+        return t("The download failed: check the connection."), True
+    return t("winget stopped with code {code}.", code=code), True
+
+
+def step_text(key: str) -> str:
+    """The step running now, named ("Installing Rust..." rather than "Working")."""
+    names = {"copy": t("Copying Mandy…"), "shortcuts": t("Making the shortcuts…"),
+             "register": t("Adding Mandy to Windows' apps…")}
+    if key in names:
+        return names[key]
+    dep = next((d for d in DEPENDENCIES if d.key == key), None)
+    return t("Installing {name}…", name=dep.name) if dep else ""
+
+
+def elapsed_text(seconds: float) -> str:
+    """How long a step has been running, shown from 10 s on: "42 s", "3 min 12 s"; "" before."""
+    seconds = int(seconds)
+    if seconds < 10:
+        return ""
+    if seconds < 60:
+        return t("{s} s", s=seconds)
+    return t("{m} min {s} s", m=seconds // 60, s=seconds % 60)
+
+
+def changes_line(folder: str, desktop: bool, needed) -> str:
+    """What the install changes on the PC, in one line, shown before Install."""
+    where = t("Start menu and desktop shortcuts") if desktop else t("a Start menu shortcut")
+    tools = ", ".join(dep.name for dep in needed)
+    if tools:
+        return t("On this PC: Mandy in {folder}, {shortcuts}, an entry in Windows' apps, and {tools} through winget.",
+                 folder=folder, shortcuts=where, tools=tools)
+    return t("On this PC: Mandy in {folder}, {shortcuts} and an entry in Windows' apps.", folder=folder,
+             shortcuts=where)
+
+
+def summary(results: dict) -> dict:
+    """The end of an install: how many of Mandy + its tools are in, and each one that is not, with why."""
+    failed = [(dep, results[dep.key]) for dep in DEPENDENCIES if dep.key in results
+              and results[dep.key]["state"] != "done"]
+    total = 1 + len(results)                     # Mandy itself, then each tool it tried
+    return {"total": total, "ok": total - len(failed), "failed": failed}
+
+
+def retry_plan(results: dict) -> list:
+    """The tools a retry installs: only the ones that are not in (failed or skipped), in order."""
+    return [dep for dep in DEPENDENCIES if dep.key in results and results[dep.key]["state"] != "done"]
+
+
+def retry_label(plan_: list) -> str:
+    if len(plan_) == 1:
+        return t("Retry {name}", name=plan_[0].name)
+    return t("Retry {n} tools", n=len(plan_))
+
+
+def uninstall_items(install_dir: str, shortcuts) -> list[str]:
+    """Exactly what the uninstall removes (the launcher's own folder is the separate box)."""
+    return [install_dir] + list(shortcuts) + [t("Mandy's entry in Windows' apps")]
 
 
 # ---------------------------------------------------------------- removing
@@ -504,6 +590,10 @@ def main(argv=None) -> int:
     preview = "--preview" in argv
     if "--uninstall" in argv:
         return uninstall_main(quiet="--quiet" in argv, preview=preview)
+    global PREVIEW_FAIL
+    PREVIEW_FAIL = "--preview-fail" in argv
+    if "--preview-slow" in argv:
+        PREVIEW_STEP_TICKS[deps.BUILD_TOOLS] = 60
     missing_all = "--preview-missing" in argv   # the preview as on a PC that has none of the tools
     window = SetupWindow(preview=preview or missing_all, missing_all=missing_all)
     if window.preview and "--preview-start" in argv:   # the pretend install shown at once (screenshots)
@@ -752,6 +842,15 @@ class SetupWindow(Window):
             note = t("winget is not on this PC: Mandy installs, and the launcher offers the tools later.")
         self.label(deps, note, fg=WARN if (total and not self.winget) else MUTED, size=9,
                    wraplength=px(520)).pack(anchor="w", pady=(px(8), 0))
+        self.changes = self.label(self.body, "", fg=MUTED, size=9, wraplength=px(560))
+        self.changes.pack(anchor="w", pady=(0, px(8)))
+
+        def show_changes(*_):
+            self.changes.configure(text=changes_line(self.install_dir.get(), self.desktop.get(),
+                                                     missing(self.found)))
+        self.install_dir.trace_add("write", show_changes)
+        self.desktop.trace_add("write", show_changes)
+        show_changes()
 
         bottom = tk.Frame(self.body, bg=BG)
         bottom.pack(fill="x", pady=(px(8), 0))
@@ -776,9 +875,15 @@ class SetupWindow(Window):
 
     # -- installing
 
-    def start(self):
+    def start(self, retry=None):
+        """The progress view: every step, its dot and state, the step running named, its elapsed time from 10 s,
+        a one-tone bar over the real steps, Cancel, and the log (folded)."""
+        import time
         tk, px = self.tk, self.px
-        self.steps = plan(self.found, self.desktop.get())
+        self.retrying = retry is not None
+        self.todo = list(retry) if self.retrying else missing(self.found)
+        self.steps = [(dep.key, t("Install {name}", name=dep.name)) for dep in self.todo] if self.retrying \
+            else plan(self.found, self.desktop.get())
         self.clear_body()
         box = self.panel(self.body, t("Installing"))
         self.rows = {}
@@ -798,26 +903,41 @@ class SetupWindow(Window):
                         lightcolor=VIOLET, darkcolor=VIOLET, thickness=px(8))
         self.bar = self.ttk.Progressbar(box, style="Mandy.Horizontal.TProgressbar", maximum=len(self.steps))
         self.bar.pack(fill="x", pady=(px(16), 0))
-        self.detail = self.label(box, "", fg=MUTED, size=9, wraplength=px(520))
-        self.detail.pack(anchor="w", pady=(px(8), 0))
+        self.now = self.label(box, "", fg=TEXT, size=9)
+        self.now.pack(anchor="w", pady=(px(8), 0))
+        self.hint = self.label(box, "", fg=MUTED, size=8, wraplength=px(520))
+        self.hint.pack(anchor="w")
+        foot = tk.Frame(self.body, bg=BG)
+        foot.pack(fill="x")
         self.log_shown = tk.BooleanVar(value=False)
-        self.log_toggle = self.label(self.body, "\u25b8 " + t("Show details"), fg=MUTED, size=9, cursor="hand2")
-        self.log_toggle.pack(anchor="w")
+        self.log_toggle = self.label(foot, "▸ " + t("Show details"), fg=MUTED, size=9, cursor="hand2")
+        self.log_toggle.pack(side="left")
         self.log_toggle.bind("<Button-1>", lambda _e: self.toggle_log())
+        self.cancel = threading.Event()
+        self.cancel_button = self.secondary(foot, t("Cancel"), self.ask_cancel)
+        self.cancel_button.pack(side="right")
         self.log = tk.Text(self.body, height=8, bg="#110f1a", fg=MUTED, relief="flat", font=("Consolas", 8),
                            highlightthickness=1, highlightbackground=LINE, wrap="none")
+        self.running, self.started = "", time.monotonic()
         self.fit()
-        self.failed = []
         threading.Thread(target=self.work, daemon=True).start()
         self.root.after(50, self.pump)
+        self.root.after(1000, self.tick)
+
+    def ask_cancel(self):
+        """Stop after the step running now; what is done stays."""
+        if not self.cancel.is_set():
+            self.cancel.set()
+            self.cancel_button.configure(text=t("Stopping after this step…"), cursor="")
+            self.cancel_button.unbind("<Button-1>")
 
     def toggle_log(self):
         if self.log_shown.get():
             self.log.pack_forget()
-            self.log_toggle.configure(text="\u25b8 " + t("Show details"))
+            self.log_toggle.configure(text="▸ " + t("Show details"))
         else:
             self.log.pack(fill="both", expand=True, pady=(self.px(4), 0))
-            self.log_toggle.configure(text="\u25be " + t("Hide details"))
+            self.log_toggle.configure(text="▾ " + t("Hide details"))
         self.log_shown.set(not self.log_shown.get())
         self.fit()
 
@@ -829,35 +949,53 @@ class SetupWindow(Window):
         import time
         target = self.install_dir.get()
         if self.preview:
-            for key, _text in self.steps:
-                self.post("start", key)
-                for i in range(3):
-                    time.sleep(0.4)
-                    self.post("log", key, "preview: %s step %d" % (key, i + 1))
+            self.preview_work(time)
+            return
+        if not self.retrying:
+            try:
+                self.post("start", "copy")
+                size = extract_app(os.path.join(BUNDLE, APP_ZIP), target)
+                write_icon(target)
+                if FROZEN:
+                    shutil.copy2(sys.executable, os.path.join(target, SETUP_EXE))
+                self.post("done", "copy")
+                self.post("start", "shortcuts")
+                exe, icon = os.path.join(target, "Mandy.exe"), os.path.join(target, "mandy.ico")
+                links = shortcut_paths(self.desktop.get(), shell_folder(CSIDL_PROGRAMS), deps.desktop_dir())
+                kept = [link for link in links if place_shortcut(link, exe, icon) == "kept"]
+                self.post("done", "shortcuts", t("a shortcut named Mandy that starts something else was left as "
+                                                 "it is") if kept else "")
+                self.post("start", "register")
+                write_registry(registry_values(target, version(), size))
+                self.post("done", "register")
+            except (OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as e:
+                self.post("fatal", "", t("Mandy could not be installed: {error}. Close Mandy if it is open, then "
+                                         "try again.", error=e))
+                return
+        probes = {deps.GIT: deps.find_git, deps.RUST: deps.find_cargo, deps.BUILD_TOOLS: deps.msvc_present}
+        self.results = install_dependencies(self.todo, self.winget, run_streaming, self.post,
+                                            should_stop=self.cancel.is_set,
+                                            recheck=lambda key: bool(probes[key]()))
+        self.post("finished")
+
+    def preview_work(self, time):
+        """--preview: the same events with nothing done. --preview-fail makes Rust fail (the partial end)."""
+        for key, _text in self.steps:
+            if key in [dep.key for dep in self.todo] and self.cancel.is_set():
+                self.post("skipped", key)
+                continue
+            self.post("start", key)
+            for i in range(PREVIEW_STEP_TICKS.get(key, 3)):
+                time.sleep(0.4)
+                self.post("log", key, "preview: %s %d" % (key, i + 1))
+            if key == deps.RUST and PREVIEW_FAIL and not self.retrying:
+                self.post("failed", key, failure_cause(1, "download failed: 0x80072efd")[0])
+            else:
                 self.post("done", key)
-            self.post("finished")
-            return
-        try:
-            self.post("start", "copy")
-            size = extract_app(os.path.join(BUNDLE, APP_ZIP), target)
-            write_icon(target)
-            if FROZEN:
-                shutil.copy2(sys.executable, os.path.join(target, SETUP_EXE))
-            self.post("done", "copy")
-            self.post("start", "shortcuts")
-            exe, icon = os.path.join(target, "Mandy.exe"), os.path.join(target, "mandy.ico")
-            links = shortcut_paths(self.desktop.get(), shell_folder(CSIDL_PROGRAMS), deps.desktop_dir())
-            kept = [link for link in links if place_shortcut(link, exe, icon) == "kept"]
-            self.post("done", "shortcuts", t("a shortcut named Mandy that starts something else was left as it is")
-                      if kept else "")
-            self.post("start", "register")
-            write_registry(registry_values(target, version(), size))
-            self.post("done", "register")
-        except (OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as e:
-            self.post("fatal", "", t("Mandy could not be installed: {error}. Close Mandy if it is open, then try "
-                                     "again.", error=e))
-            return
-        install_dependencies(missing(self.found), self.winget, run_streaming, self.post)
+        self.results = {dep.key: {"state": "done", "cause": "", "retry": False} for dep in self.todo}
+        if PREVIEW_FAIL and not self.retrying and deps.RUST in self.results:
+            cause, retry = failure_cause(1, "download failed: 0x80072efd")
+            self.results[deps.RUST] = {"state": "failed", "cause": cause, "retry": retry}
         self.post("finished")
 
     def pump(self):
@@ -871,11 +1009,27 @@ class SetupWindow(Window):
             pass
         self.root.after(50, self.pump)
 
+    def tick(self):
+        """Once a second: the elapsed time of the step running (from 10 s on)."""
+        import time
+        if not getattr(self, "running", ""):
+            return
+        row = self.rows.get(self.running)
+        if row:
+            row[1].configure(text=elapsed_text(time.monotonic() - self.started) or t("Working"))
+        self.root.after(1000, self.tick)
+
     def handle(self, kind, key, text):
+        import time
         row = self.rows.get(key)
         if kind == "start" and row:
+            self.running, self.started = key, time.monotonic()
             row[0].itemconfigure(row[0].item, fill=VIOLET)
             row[1].configure(text=t("Working"))
+            self.now.configure(text=step_text(key))
+            self.hint.configure(text=t("The C++ Build Tools are large: this step can take several minutes.")
+                                if key == deps.BUILD_TOOLS else "")
+            self.fit()
         elif kind == "log":
             self.log.insert("end", text + "\n")
             self.log.see("end")
@@ -886,14 +1040,17 @@ class SetupWindow(Window):
         elif kind == "failed" and row:
             row[0].itemconfigure(row[0].item, fill=DANGER)
             row[1].configure(text=t("Not installed"))
-            self.failed.append(text)
-            self.detail.configure(text=text, fg=DANGER)
             self.advance()
+        elif kind == "skipped" and row:
+            row[1].configure(text=t("Not started"))
         elif kind == "fatal":
-            self.detail.configure(text=text, fg=DANGER)
-            self.secondary(self.body, t("Close"), self.root.destroy).pack(pady=(self.px(12), 0))
+            self.running = ""
+            self.now.configure(text=text, fg=DANGER, wraplength=self.px(520))
+            self.cancel_button.pack_forget()
+            self.secondary(self.body, t("Close"), self.root.destroy).pack(anchor="w", pady=(self.px(12), 0))
             self.fit()
         elif kind == "finished":
+            self.running = ""
             self.finish()
 
     def advance(self):
@@ -901,16 +1058,43 @@ class SetupWindow(Window):
         self.bar["value"] = min(float(self.bar["maximum"]), float(self.bar["value"]) + 1)
 
     def finish(self):
-        px = self.px
-        if self.failed:
-            self.detail.configure(text=t("Mandy is installed. Some tools did not install: the launcher offers them "
-                                         "again when you press Play."), fg=WARN)
-        else:
-            self.detail.configure(text=t("Mandy is installed."), fg=OK)
-        end = self.tk.Frame(self.body, bg=BG)
-        end.pack(fill="x", pady=(px(12), 0))
-        self.pill(end, t("Launch Mandy"), self.launch).pack(side="left")
-        self.secondary(end, t("Close"), self.root.destroy).pack(side="left", padx=(px(16), 0))
+        """All in: Mandy is installed, LAUNCH MANDY. Some out: how many are in, each one that is not and why,
+        RETRY those only (never on its own), Launch Mandy as the second choice."""
+        tk, px = self.tk, self.px
+        self.clear_body()
+        self.previous = {**getattr(self, "previous", {}), **self.results}
+        done = summary(self.previous)
+        if not done["failed"]:
+            box = self.panel(self.body, t("Mandy is installed."))
+            self.label(box, t("Everything Mandy needs is on this PC."), fg=MUTED, size=9).pack(anchor="w")
+            end = tk.Frame(self.body, bg=BG)
+            end.pack(fill="x")
+            self.pill(end, t("Launch Mandy"), self.launch).pack(side="left")
+            self.secondary(end, t("Close"), self.root.destroy).pack(side="left", padx=(px(16), 0))
+            self.fit()
+            return
+        box = self.panel(self.body, t("{ok} of {total} installed", ok=done["ok"], total=done["total"]))
+        self.label(box, t("Mandy is installed and nothing is lost. Not installed:"), fg=MUTED, size=9
+                   ).pack(anchor="w", pady=(0, px(8)))
+        for dep, info in done["failed"]:
+            line = tk.Frame(box, bg=PANEL)
+            line.pack(fill="x", pady=px(4))
+            self.dot(line, DANGER if info["state"] == "failed" else FAINT).pack(side="left", padx=(0, px(12)),
+                                                                                  anchor="n", pady=px(8))
+            names = tk.Frame(line, bg=PANEL)
+            names.pack(side="left", fill="x", expand=True)
+            self.label(names, dep.name, size=10).pack(anchor="w")
+            why = info["cause"] + " " + (t("Trying again can help.") if info["retry"]
+                                         else t("Trying again will not help."))
+            self.label(names, why, fg=MUTED, size=8, wraplength=px(480)).pack(anchor="w")
+        again = retry_plan(self.previous)
+        end = tk.Frame(self.body, bg=BG)
+        end.pack(fill="x")
+        self.pill(end, retry_label(again), lambda: self.start(retry=again)).pack(side="left")
+        self.secondary(end, t("Launch Mandy"), self.launch).pack(side="left", padx=(px(16), 0))
+        self.label(self.body, t("The launcher offers {tools} again when Play needs them.",
+                                tools=", ".join(dep.name for dep in again)), fg=FAINT, size=8
+                   ).pack(anchor="w", pady=(px(8), 0))
         self.fit()
 
     def launch(self):
@@ -924,7 +1108,6 @@ class SetupWindow(Window):
         self.root.destroy()
 
 
-
 class UninstallWindow(Window):
     """Uninstall in the same look: what goes, the box for the launcher's own folder (unticked), Uninstall/Cancel,
     then the result and Close."""
@@ -933,6 +1116,10 @@ class UninstallWindow(Window):
         super().__init__(t("Uninstall Mandy"), preview)
         self.install_dir = install_dir
         self.delete_data = self.tk.BooleanVar(value=False)
+        candidates = shortcut_candidates()
+        exe = os.path.join(install_dir, "Mandy.exe")
+        # The shortcuts that start our Mandy.exe, read now: the list shows exactly what goes.
+        self.shortcuts = [c for c in candidates if os.path.lexists(c)] if preview else our_shortcuts(candidates, exe)
         self.header(t("Uninstall Mandy"), t("Removes Mandy from this PC."))
         self.show_choices()
 
@@ -940,9 +1127,11 @@ class UninstallWindow(Window):
         tk, px = self.tk, self.px
         self.clear_body()
         what = self.panel(self.body, t("What is removed"))
-        self.label(what, self.install_dir, fg=MUTED, size=9).pack(anchor="w")
-        self.label(what, t("Shortcuts and the entry in Windows' apps"), fg=MUTED, size=9).pack(anchor="w",
-                                                                                               pady=(px(2), 0))
+        for item in uninstall_items(self.install_dir, self.shortcuts):
+            line = tk.Frame(what, bg=PANEL)
+            line.pack(fill="x", pady=px(4))
+            self.dot(line, FAINT).pack(side="left", padx=(0, px(12)))
+            self.label(line, item, fg=MUTED, size=9).pack(side="left")
         mine = self.panel(self.body, t("Your Mandy folder"))
         self.check(mine, t("Also delete my Mandy folder (repo, settings)"), self.delete_data).pack(anchor="w")
         self.label(mine, user_data_dir(), fg=FAINT, size=8).pack(anchor="w", padx=(px(24), 0), pady=(px(4), 0))

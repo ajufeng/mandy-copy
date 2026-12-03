@@ -93,30 +93,36 @@ class Plan(unittest.TestCase):
                 self.assertEqual(f.read(4), b"\x00\x00\x01\x00")
 
 
+def states(results):
+    return {key: info["state"] for key, info in results.items()}
+
+
 class Dependencies(unittest.TestCase):
-    def run_install(self, codes, winget="winget"):
+    def run_install(self, codes, winget="winget", lines=None, stop_after=None, recheck=None):
         events = []
         calls = []
 
         def runner(args, on_line):
             calls.append(args)
-            on_line("line from " + args[3])
+            on_line((lines or {}).get(len(calls) - 1, "line from " + args[3]))
             code = codes[len(calls) - 1]
             if isinstance(code, Exception):
                 raise code
             return code
+        stop = (lambda: len(calls) >= stop_after) if stop_after is not None else None
         done = setup.install_dependencies(list(setup.DEPENDENCIES), winget, runner,
-                                          lambda kind, key, text: events.append((kind, key)))
+                                          lambda kind, key, text: events.append((kind, key)),
+                                          should_stop=stop, recheck=recheck)
         return done, events, calls
 
     def test_all_install(self):
         done, events, calls = self.run_install([0, 0, 0])
-        self.assertEqual(done, {deps.GIT: True, deps.RUST: True, deps.BUILD_TOOLS: True})
+        self.assertEqual(states(done), {deps.GIT: "done", deps.RUST: "done", deps.BUILD_TOOLS: "done"})
         self.assertEqual(len(calls), 3)
 
     def test_a_failure_does_not_stop_the_next_one(self):
         done, events, calls = self.run_install([0, 1, OSError("gone")])
-        self.assertEqual(done, {deps.GIT: True, deps.RUST: False, deps.BUILD_TOOLS: False})
+        self.assertEqual(states(done), {deps.GIT: "done", deps.RUST: "failed", deps.BUILD_TOOLS: "failed"})
         self.assertEqual(len(calls), 3)
         self.assertIn(("failed", deps.RUST), events)
         self.assertIn(("failed", deps.BUILD_TOOLS), events)
@@ -125,7 +131,83 @@ class Dependencies(unittest.TestCase):
     def test_no_winget_fails_each_tool_without_running_anything(self):
         done, events, calls = self.run_install([], winget="")
         self.assertEqual(calls, [])
-        self.assertEqual(set(done.values()), {False})
+        self.assertEqual(set(states(done).values()), {"failed"})
+        self.assertFalse(any(info["retry"] for info in done.values()))
+
+    def test_cancel_keeps_what_is_done_and_skips_the_rest(self):
+        done, events, calls = self.run_install([0, 0, 0], stop_after=1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(states(done), {deps.GIT: "done", deps.RUST: "skipped", deps.BUILD_TOOLS: "skipped"})
+        self.assertIn(("skipped", deps.RUST), events)
+        self.assertNotIn(("start", deps.RUST), events)
+        self.assertTrue(done[deps.RUST]["retry"])
+
+    def test_a_tool_found_after_a_failure_code_counts_as_installed(self):
+        done, _events, _calls = self.run_install([0, 1, 0], recheck=lambda key: key == deps.RUST)
+        self.assertEqual(states(done)[deps.RUST], "done")
+
+    def test_failure_causes(self):
+        self.assertTrue(setup.failure_cause(1, "Installer failed: 1223 cancelled by the user")[1])
+        self.assertTrue(setup.failure_cause(1, "download error 0x80072efd")[1])
+        self.assertFalse(setup.failure_cause(1, "No package found matching input criteria.")[1])
+        self.assertFalse(setup.failure_cause(None, "")[1])
+        self.assertFalse(setup.failure_cause(0, "", winget_present=False)[1])
+        cause, retry = setup.failure_cause(-1978335189, "something else")
+        self.assertIn("-1978335189", cause)
+        self.assertTrue(retry)
+
+
+class Progress(unittest.TestCase):
+    def test_each_step_is_named(self):
+        self.assertEqual(setup.step_text("copy"), "Copying Mandy\u2026")
+        self.assertEqual(setup.step_text(deps.RUST), "Installing Rust\u2026")
+        self.assertEqual(setup.step_text(deps.BUILD_TOOLS), "Installing C++ Build Tools\u2026")
+        self.assertEqual(setup.step_text("nothing"), "")
+
+    def test_elapsed_time_from_ten_seconds(self):
+        self.assertEqual(setup.elapsed_text(9.9), "")
+        self.assertEqual(setup.elapsed_text(42), "42 s")
+        self.assertEqual(setup.elapsed_text(192), "3 min 12 s")
+        self.assertEqual(setup.elapsed_text(3600), "60 min 0 s")
+
+    def test_the_line_saying_what_changes(self):
+        line = setup.changes_line(r"C:\P\Mandy", True, list(setup.DEPENDENCIES)[1:])
+        self.assertIn(r"C:\P\Mandy", line)
+        self.assertIn("desktop", line)
+        self.assertIn("Rust, C++ Build Tools", line)
+        self.assertNotIn("Git", line)
+        self.assertNotIn("winget", setup.changes_line(r"C:\P\Mandy", False, []))
+
+
+class End(unittest.TestCase):
+    def results(self, **kinds):
+        return {key: {"state": state, "cause": "c", "retry": state != "failed" or key != deps.BUILD_TOOLS}
+                for key, state in kinds.items()}
+
+    def test_all_in(self):
+        done = setup.summary(self.results(git="done", rust="done", build_tools="done"))
+        self.assertEqual((done["ok"], done["total"], done["failed"]), (4, 4, []))
+        self.assertEqual(setup.retry_plan(self.results(git="done")), [])
+
+    def test_partial_counts_and_retries_only_what_is_out(self):
+        results = self.results(git="done", rust="failed", build_tools="skipped")
+        done = setup.summary(results)
+        self.assertEqual((done["ok"], done["total"]), (2, 4))
+        self.assertEqual([dep.key for dep, _info in done["failed"]], [deps.RUST, deps.BUILD_TOOLS])
+        again = setup.retry_plan(results)
+        self.assertEqual([dep.key for dep in again], [deps.RUST, deps.BUILD_TOOLS])
+        self.assertEqual(setup.retry_label(again[:1]), "Retry Rust")
+        self.assertEqual(setup.retry_label(again), "Retry 2 tools")
+
+    def test_mandy_alone_counts_as_one(self):
+        done = setup.summary({})
+        self.assertEqual((done["ok"], done["total"]), (1, 1))
+
+    def test_the_uninstall_lists_exactly_what_goes(self):
+        items = setup.uninstall_items(r"C:\P\Mandy", [r"C:\S\Mandy.lnk", r"C:\D\Mandy.lnk"])
+        self.assertEqual(items[:3], [r"C:\P\Mandy", r"C:\S\Mandy.lnk", r"C:\D\Mandy.lnk"])
+        self.assertEqual(items[3], "Mandy's entry in Windows' apps")
+        self.assertEqual(len(items), 4)
 
 
 class Files(unittest.TestCase):
