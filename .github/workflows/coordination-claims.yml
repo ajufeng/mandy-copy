@@ -1,0 +1,94 @@
+name: Coordination claims table
+
+# Rewrites one section of the body of the open issue titled "Coordinating who works on what" with the claims that
+# have no `done:` or `released:` line since (tools/coordination_claims.py), so what is taken and what has gone stale
+# can be seen without reading thousands of comments. Daily, and on demand from the Actions tab.
+#
+# Only the text between <!-- claims-table:start --> and <!-- claims-table:end --> is replaced; the rest of the body is
+# kept as it was read. The comments of the newest thread and of the one it says it continues are read (two threads
+# bound the API calls: about 25 requests per 2,500 comments), plus the open pull requests. No pull request code is
+# checked out or run, and no third-party action is used.
+on:
+  schedule:
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # One run at a time; a second one would read the same body and the later edit would win anyway.
+  group: coordination-claims
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Update the claims table in the coordination issue
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/claims"
+          mkdir -p "$work"
+
+          # The newest open issue whose title starts with the name; the thread moves to a new issue when it fills up.
+          # Only an issue opened by an owner, member or collaborator counts, so anyone else's issue with the same title
+          # cannot take the bot over.
+          number=$(gh api -X GET search/issues -f per_page=50 \
+            -f q="repo:$GITHUB_REPOSITORY is:issue is:open in:title \"Coordinating who works on what\"" \
+            --jq '[.items[] | select((.title | startswith("Coordinating who works on what"))
+                    and (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))) | .number] | max // empty')
+          if [ -z "$number" ]; then
+            echo "::error::No open issue titled 'Coordinating who works on what' was found."
+            exit 1
+          fi
+          echo "Coordination issue: #$number"
+          # The body exactly as stored: `--jq .body` adds a newline, and the body would grow by one each day.
+          read_body() {
+            gh issue view "$number" --json body |
+              python3 -I -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["body"] or "")'
+          }
+          read_body > "$work/body.md"
+
+          # The thread this one continues, if its body says so ("Continued from #N", "Continuation of #N").
+          previous=$(grep -oiE '(continued from|continuation of) #[0-9]+' "$work/body.md" | head -n 1 | grep -oE '[0-9]+$' || true)
+
+          threads="$number"
+          if [ -n "$previous" ] && [ "$previous" != "$number" ]; then
+            threads="$previous $number"
+          fi
+          files=()
+          for t in $threads; do
+            echo "Reading the comments of #$t"
+            gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$t/comments?per_page=100" \
+              --jq '.[] | {user: (.user.login // "ghost"), created_at, body}' > "$work/comments-$t.jsonl"
+            files+=("$work/comments-$t.jsonl")
+          done
+
+          gh pr list --state open --limit 1000 --json number,title,body > "$work/prs.json"
+
+          python3 -I tools/coordination_claims.py --comments "${files[@]}" --prs "$work/prs.json" \
+            --update-body "$work/body.md" --out "$work/new_body.md"
+
+          if cmp -s "$work/body.md" "$work/new_body.md"; then
+            echo "The body of #$number is already up to date."
+          elif ! read_body | cmp -s - "$work/body.md"; then
+            # Someone edited the body while the comments were read: keep their edit; the next run redoes the table.
+            echo "::warning::The body of #$number changed during the run; not overwriting it."
+          else
+            gh issue edit "$number" --body-file "$work/new_body.md"
+            echo "Updated the claims table in #$number."
+          fi
