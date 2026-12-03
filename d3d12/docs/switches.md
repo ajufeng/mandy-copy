@@ -674,6 +674,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_SECTION_WINDOW` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_SECTION_WINDOW=0`: a view for each write, as before. |
 | `LEONIDA_STREAM_NOTICE` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | `LEONIDA_STREAM_NOTICE=0`: not told; what is then done is `LEONIDA_PAGE_WRITES`' to say (`leonida_gpu::title_memory_written`). |
 | `LEONIDA_STREAM_PRIORITY` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | Called where that thread maps and submits: lifts a thread that is below normal to above it (`LEONIDA_STREAM_PRIORITY=0`: left as the title set it). |
+| `LEONIDA_TITLE_PRIORITY_MAX` | see the code |  |  |  | `leonida-hle/modules/kernel.rs` | [`title_priority`], with an optional `LEONIDA_TITLE_PRIORITY_MAX=-1\|0\|1\|2` ceiling from below normal through highest. |
 | `LEONIDA_WINDOW_MAX` | see the code |  |  |  | `leonida-hle/modules/lifecycle.rs` | `LEONIDA_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller limit without changing the title's render targets. |
 | `LEONIDA_XMA_DUMP` | see the code |  |  |  | `leonida-hle/modules/audio.rs` | `LEONIDA_XMA_DUMP=&lt;dir&gt;`: saves the context words (`&lt;n&gt;-&lt;index&gt;.ctx`) and input buffer 0 (`.xma`) of the first 32 voices enabled, to test the decoder on a title's streams outside the title. |
 
