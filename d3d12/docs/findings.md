@@ -1848,9 +1848,11 @@ three single frames of 3.6 to 10.1 s, which alone moved its mean pair difference
   clamps 0.8, copies 0.3. No single command reaches 1 ms (the heaviest kind 0.84 ms a frame): the time is spread over
   thousands of commands, not in a few passes. A second tester's timing run on an RTX 4070 Laptop 8 GB with the same
   profile (reported on 2026-12-03, not measured here) gives 43.2 ms, indirect 46 %, dispatch 35 %, mesh 12 %.
-- **What the timing does not see.** On that 4070 the compares and hashes of host copies in the card's memory, about 770
-  passes a frame, carry no timestamp, and about 39 ms a frame of waiting for the card are attributed to nothing
-  (reported by the same tester). Timing those passes is the next measurement; until then their cost is not known.
+- **What the timing does not see, and what our own stamps add.** `LEONIDA_GPU_TIMING` stamps the title's commands, not
+  our own passes. `LEONIDA_OWN_STAMPS=1` (`host/ownstamps.rs`) times those: on this 4060, 330 s on the same main and
+  profile, sends and hashes about 1.5 ms a frame, cross copies 0.03 to 0.3 ms, compares 1.1 to 1.2 ms, about 2.8 ms
+  (5 %) in all; a second tester's 4070 Laptop 8 GB reads about 2.3 ms (4.6 %) the same way (reported, not measured
+  here). So the 39 ms of waiting the 4070's timing run left unattributed is not our compares and hashes.
 - **Switches, on minus off, frame median:**
 
 | Switch | Turns | Result |
@@ -1865,7 +1867,8 @@ three single frames of 3.6 to 10.1 s, which alone moved its mean pair difference
 - **`LEONIDA_GROUP_PACK=4`** (two timing runs compared, one each, not by turns: it changes the translation; the scenes
   were not identical, 3,250 against 3,524 draws a frame): direct dispatches 20.1 ms in 1,261 commands against 19.2 ms in
   1,285 without, 15.9 against 14.9 us each, with packed programs bound (`k=4`); the precompile went to 975 s for the new
-  translation. No gain shown on this card.
+  translation. Only the direct dispatches are compared here: packed programs also run through indirect executions,
+  which these two runs do not compare. No gain shown on this card for direct dispatches.
 - **`LEONIDA_RT_RESOLVE=0` with `LEONIDA_ACTIVATE_RAYS=0`** (the launcher sets both to 1): one run of 330 s, 17.0 fps
   over the last 240 s, where the gate runs of the same main and profile read 15.1 to 17.4: within their range, not shown
   on one run. Players report that these two at 0 end their device losses after 6 to 18 minutes of play (one of them, on
