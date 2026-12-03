@@ -59,6 +59,8 @@ inline ArenaStagingMode parse_arena_staging_mode(const char* env) {
 // full 4094 MiB arena, the former defaults (2048 MiB unstaged, 4096 MiB staged) refused about 50 and 33 windows.
 inline VkDeviceSize parse_external_windows_budget(const char* env) {
     if (!env) return UINT64_MAX;
+    while (std::isspace(static_cast<unsigned char>(*env))) ++env;
+    if (!std::isdigit(static_cast<unsigned char>(*env))) return UINT64_MAX;
     char* end = nullptr;
     const unsigned long long mb = std::strtoull(env, &end, 10);
     return end != env && *end == '\0' && mb && mb <= (UINT64_MAX >> 20) ? VkDeviceSize(mb) << 20 : UINT64_MAX;

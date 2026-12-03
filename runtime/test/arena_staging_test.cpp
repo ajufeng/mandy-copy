@@ -95,6 +95,10 @@ int test_external_windows_budget() {
     CHECK(parse_external_windows_budget("0") == UINT64_MAX);
     CHECK(parse_external_windows_budget("weird") == UINT64_MAX);
     CHECK(parse_external_windows_budget("2G") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("-1") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("-18446744073709551615") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("  -18446744073709551614") == UINT64_MAX);
+    CHECK(parse_external_windows_budget("+2048") == UINT64_MAX);
     CHECK(parse_external_windows_budget("99999999999999999999") == UINT64_MAX);
     CHECK(parse_external_windows_budget("2048") == 2 * GiB);
     CHECK(parse_external_windows_budget("8192") == 8 * GiB);
