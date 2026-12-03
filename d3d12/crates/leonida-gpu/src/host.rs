@@ -441,16 +441,23 @@ pub(crate) fn residency_priority(
     (on_card && (flags & written).0 != 0).then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
 }
 
-/// Gives new memory its residency priority ([`residency_priority`]): committed
-/// resources only (a heap's placed pieces share the heap's, and the blocks of
-/// textures stay normal). A failure changes nothing and is not an error.
+/// Gives new memory its residency priority ([`residency_priority`]). Meant for
+/// committed resources only (a heap's placed pieces share the heap's, and the
+/// blocks of textures stay normal). That rests on the callers: [`resident`] is
+/// handed committed resources, heaps and reserved textures today (a reserved one
+/// is skipped: `GetHeapProperties` fails for it), and a caller that passes a
+/// placed resource must not come through here, since nothing below tells one
+/// from a committed one (`GetHeapProperties` answers for both and fails only
+/// for a reserved resource; a heap is no `ID3D12Resource` and is left alone).
+/// A failure changes nothing and is not an error.
 fn prioritise(device: &ID3D12Device, object: &impl Interface) {
     if !residency_priority_on() {
         return;
     }
     let Ok(resource) = object.cast::<ID3D12Resource>() else { return };
     let mut heap = D3D12_HEAP_PROPERTIES::default();
-    // SAFETY: a live resource; the call fails for placed and reserved ones.
+    // SAFETY: a live resource. The call fails only for a reserved one (it answers for placed and committed
+    // resources alike: the caller's word that this one is committed is what keeps placed pieces out).
     if unsafe { resource.GetHeapProperties(Some(&mut heap), None) }.is_err() {
         return;
     }
