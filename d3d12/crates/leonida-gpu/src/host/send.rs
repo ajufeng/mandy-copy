@@ -118,9 +118,61 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
+/// At most this much is kept while host memory is not pressured.
+const KEPT_CARD: u64 = 256 << 20;
+const KEPT_HOST: u64 = 768 << 20;
+/// Cap under host memory pressure (keeps the hot working send buffer without pinning hundreds of MiB).
+const KEPT_PRESSURED: u64 = 64 << 20;
+
+fn kept_for(card: bool, pressured: bool, critical_commit: bool) -> u64 {
+    if critical_commit {
+        0
+    } else if pressured {
+        KEPT_PRESSURED
+    } else if card {
+        KEPT_CARD
+    } else {
+        KEPT_HOST
+    }
+}
+
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    kept_for(on_card(), crate::residency::pressured(), crate::residency::critical_commit())
+}
+
+/// Evicts the largest items from `spare` until total bytes are at or below `limit`,
+/// returning evicted items so the caller can drop them outside the mutex.
+fn evict_over_limit<T>(spare: &mut Vec<T>, limit: u64, size_of: impl Fn(&T) -> u64) -> Vec<T> {
+    if limit == 0 {
+        return std::mem::take(spare);
+    }
+    spare.sort_by_key(|m| std::cmp::Reverse(size_of(m)));
+    let mut total: u64 = spare.iter().fold(0u64, |acc, m| acc.saturating_add(size_of(m)));
+    let mut keep_from = 0;
+    while keep_from < spare.len() && total > limit {
+        total = total.saturating_sub(size_of(&spare[keep_from]));
+        keep_from += 1;
+    }
+    if keep_from > 0 {
+        spare.drain(..keep_from).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Inserts `item` into `spare` if it can fit within `limit`, then evicts excess
+/// largest entries down to `limit`. Always trims pre-existing entries even when
+/// `limit == 0` or `size_of(&item) > limit`, returning everything to drop outside
+/// the mutex.
+fn return_and_trim<T>(spare: &mut Vec<T>, item: T, limit: u64, size_of: impl Fn(&T) -> u64) -> Vec<T> {
+    if limit == 0 || size_of(&item) > limit {
+        let mut evicted = evict_over_limit(spare, limit, size_of);
+        evicted.push(item);
+        return evicted;
+    }
+    spare.push(item);
+    evict_over_limit(spare, limit, size_of)
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -161,12 +213,25 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
-    }
+    let limit = kept();
+    let evicted = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        return_and_trim(&mut spare, memory, limit, |m| m.size)
+    };
+    drop(evicted);
+}
+
+/// Drops excess idle send buffers when host memory is pressured or system commit is critical.
+pub(super) fn trim() {
+    let limit = kept();
+    let evicted = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.is_empty() {
+            return;
+        }
+        evict_over_limit(&mut spare, limit, |m| m.size)
+    };
+    drop(evicted);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -431,5 +496,49 @@ impl Own {
     /// [`Own::settle`] has not.)
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_for_scales_down_under_pressure_and_zeroes_on_critical_commit() {
+        assert_eq!(kept_for(false, false, false), 768 << 20);
+        assert_eq!(kept_for(true, false, false), 256 << 20);
+        assert_eq!(kept_for(false, true, false), 64 << 20);
+        assert_eq!(kept_for(true, true, false), 64 << 20);
+        assert_eq!(kept_for(false, false, true), 0);
+        assert_eq!(kept_for(false, true, true), 0);
+        assert_eq!(kept_for(true, true, true), 0);
+    }
+
+    #[test]
+    fn evict_over_limit_drops_largest_first_and_zeroes_on_zero_limit() {
+        let mut spare = vec![8u64 << 20, 64 << 20, 32 << 20, 128 << 20, 16 << 20];
+        let evicted = evict_over_limit(&mut spare, KEPT_PRESSURED, |&s| s);
+        assert_eq!(evicted, vec![128 << 20, 64 << 20]);
+        assert_eq!(spare, vec![32 << 20, 16 << 20, 8 << 20]);
+        assert!(spare.iter().sum::<u64>() <= KEPT_PRESSURED);
+
+        let evicted_all = evict_over_limit(&mut spare, 0, |&s| s);
+        assert_eq!(evicted_all, vec![32 << 20, 16 << 20, 8 << 20]);
+        assert!(spare.is_empty());
+    }
+
+    #[test]
+    fn return_and_trim_evicts_cached_entries_when_limit_shrinks() {
+        // Incoming buffer exceeds pressured limit (64 MiB): drop incoming AND trim pre-existing cached buffers.
+        let mut spare = vec![32u64 << 20, 64 << 20, 16 << 20];
+        let evicted = return_and_trim(&mut spare, 128 << 20, KEPT_PRESSURED, |&s| s);
+        assert_eq!(evicted, vec![64 << 20, 128 << 20]);
+        assert_eq!(spare, vec![32 << 20, 16 << 20]);
+        assert!(spare.iter().sum::<u64>() <= KEPT_PRESSURED);
+
+        // Critical commit (limit = 0): drop both incoming and every cached buffer.
+        let evicted_zero = return_and_trim(&mut spare, 8 << 20, 0, |&s| s);
+        assert_eq!(evicted_zero, vec![32 << 20, 16 << 20, 8 << 20]);
+        assert!(spare.is_empty());
     }
 }

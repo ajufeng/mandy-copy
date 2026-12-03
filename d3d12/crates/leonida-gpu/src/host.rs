@@ -529,6 +529,9 @@ fn sweep() {
         trim_spare_chunks();
         trim_spare_backs();
     }
+    if crate::residency::pressured() || crate::residency::critical_commit() {
+        send::trim();
+    }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
