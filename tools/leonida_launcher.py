@@ -57,6 +57,21 @@ def bundle_dir(frozen: bool = FROZEN, meipass: str | None = None, executable: st
     meipass = meipass if meipass is not None else getattr(sys, "_MEIPASS", None)
     return meipass or os.path.dirname(os.path.abspath(executable or sys.executable))
 
+
+def _load_deps():
+    """tools/mandy_deps.py (what Mandy needs on the PC: Git, Rust, the C++ Build Tools), shared with Mandy Setup:
+    the bundle's copy in the installed app, the one beside this file from source. Loaded by path, as the other
+    helper modules (`python -I` leaves this folder off sys.path)."""
+    path = os.path.join(bundle_dir(), "mandy_deps.py")
+    spec = importlib.util.spec_from_file_location("mandy_deps", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("mandy_deps", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+deps = _load_deps()
+
 # Switches of scripts/play-d3d12.ps1 that the Settings page offers, with the value they have by default.
 RESOLUTIONS = ("", "2160", "1440", "1080", "720", "540", "480")
 DLSS_MODES = ("", "quality", "balanced", "performance", "ultra")
@@ -100,6 +115,7 @@ DEFAULTS: dict = {
     "kbm_binds": "",         # the Controls page's binds: LEONIDA_KBM_BINDS, "scope:key=action;..." (kbm.rs syntax)
     "fetch_needed": True,    # PLAY fetches the upscaler and frame generation files the card needs first (needed_files)
     "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
+    "shortcut_offered": False,   # from source: the "Mandy" desktop shortcut was offered once (Add or No thanks)
     "build_tools": "",       # Rust or the C++ build tools missing: "" = offer their install at PLAY, "no" = not again
                              # while a runtime is built (without one, PLAY always says what is missing)
 }
@@ -801,33 +817,9 @@ GIT_WINGET = ["install", "--id", "Git.Git", "-e", "--source", "winget", "--silen
               "--accept-source-agreements"]
 
 
-def find_git(windows: bool = WINDOWS, which=shutil.which, isfile=os.path.isfile, env=None) -> str | None:
-    """git's program: the one on PATH, else (Windows) where Git for Windows installs it, for the machine or for this
-    user. A launcher started before Git was installed (by Update, below) still has the PATH it started with."""
-    found = which("git")
-    if found:
-        return found
-    if not windows:
-        return None
-    env = os.environ if env is None else env
-    for base in (env.get("ProgramFiles"), env.get("ProgramW6432"), env.get("ProgramFiles(x86)"),
-                 os.path.join(env["LOCALAPPDATA"], "Programs") if env.get("LOCALAPPDATA") else None):
-        if base:
-            path = os.path.join(base, "Git", "cmd", "git.exe")
-            if isfile(path):
-                return path
-    return None
-
-
-def find_winget(which=shutil.which, isfile=os.path.isfile, env=None) -> str | None:
-    found = which("winget")
-    if found:
-        return found
-    env = os.environ if env is None else env
-    if not env.get("LOCALAPPDATA"):
-        return None
-    path = os.path.join(env["LOCALAPPDATA"], "Microsoft", "WindowsApps", "winget.exe")
-    return path if isfile(path) else None
+# Git and winget where Mandy Setup looks for them (tools/mandy_deps.py).
+find_git = deps.find_git
+find_winget = deps.find_winget
 
 
 def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProcess:
@@ -1170,27 +1162,10 @@ def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WIN
 
 # The launcher builds the runtime on this PC (build-nvidia.ps1, with DLSS on NVIDIA cards): it needs Rust and
 # Visual Studio's C++ build tools, the same winget packages as Mandy Setup's installer.
-BUILD_TOOLS_WINGET = (
-    ["install", "--id", "Rustlang.Rustup", "-e", "--source", "winget", "--accept-package-agreements",
-     "--accept-source-agreements"],
-    ["install", "--id", "Microsoft.VisualStudio.2022.BuildTools", "-e", "--source", "winget",
-     "--accept-package-agreements", "--accept-source-agreements", "--override",
-     "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"],
-)
-MSVC_COMPONENT = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
-
-
-def cargo_path(which=shutil.which, isfile=os.path.isfile, env=None) -> str | None:
-    """cargo where build-nvidia.ps1 finds it: on PATH, in %CARGO_HOME%/bin, or in rustup's default
-    %USERPROFILE%/.cargo/bin (where it is right after an install that a running program's PATH does not show)."""
-    found = which("cargo")
-    if found:
-        return found
-    env = os.environ if env is None else env
-    name = "cargo.exe" if WINDOWS else "cargo"
-    places = [os.path.join(env["CARGO_HOME"], "bin")] if env.get("CARGO_HOME") else []
-    places.append(os.path.join(env.get("USERPROFILE") or os.path.expanduser("~"), ".cargo", "bin"))
-    return next((os.path.join(p, name) for p in places if isfile(os.path.join(p, name))), None)
+# The packages Mandy Setup installs for the build (tools/mandy_deps.py), and where it finds them.
+BUILD_TOOLS_WINGET = (deps.winget_args(deps.RUST), deps.winget_args(deps.BUILD_TOOLS))
+MSVC_COMPONENT = deps.MSVC_COMPONENT
+cargo_path = deps.find_cargo
 
 
 def add_cargo_to_path(env=None, find=cargo_path) -> None:
@@ -1205,21 +1180,7 @@ def add_cargo_to_path(env=None, find=cargo_path) -> None:
         env["PATH"] = os.pathsep.join([folder] + [p for p in parts if p])
 
 
-def msvc_present(run=None, isfile=os.path.isfile, env=None) -> bool:
-    """Visual Studio's C++ build tools, as vswhere (Visual Studio's installer) finds them, previews included (the
-    build's own preflight does the same)."""
-    env = os.environ if env is None else env
-    base = env.get("ProgramFiles(x86)") or env.get("ProgramFiles") or ""
-    vswhere = os.path.join(base, "Microsoft Visual Studio", "Installer", "vswhere.exe")
-    if not base or not isfile(vswhere):
-        return False
-    command = [vswhere, "-prerelease", "-products", "*", "-requires", MSVC_COMPONENT, "-property", "installationPath"]
-    try:
-        done = (run or (lambda c: subprocess.run(c, capture_output=True, text=True, timeout=30, check=False,
-                                                 stdin=subprocess.DEVNULL)))(command)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode == 0 and bool(done.stdout.strip())
+msvc_present = deps.msvc_present
 
 
 def build_tools_present(cargo=cargo_path, msvc=msvc_present) -> bool:
@@ -1230,6 +1191,92 @@ def build_tools_present(cargo=cargo_path, msvc=msvc_present) -> bool:
 def runtime_built(repo: str = REPO) -> bool:
     """Whether a runtime is built here (target/diag/leonida.exe, where play-d3d12.ps1 and play-nvidia.ps1 take it)."""
     return os.path.isfile(os.path.join(repo, "d3d12", "target", "diag", "leonida.exe"))
+
+
+def deps_banner(names, dismissed: bool = False) -> str | None:
+    """The Play page's banner for what is missing (tools/mandy_deps.py's names), None when nothing is or "Not now"
+    hid it for this session."""
+    if dismissed or not names:
+        return None
+    return t("Missing: {names}", names=", ".join(deps.labels(names)))
+
+
+def deps_install_note(names) -> str:
+    """What the install does, said before it runs: the Build Tools are the only ones that ask for permission."""
+    note = t("Installs {names} with winget, one after the other, in the Output panel.",
+             names=", ".join(deps.labels(names)))
+    if deps.BUILD_TOOLS in names:
+        note += " " + t("The C++ Build Tools (about 5 GB) ask Windows for administrator rights.")
+    return note
+
+
+def no_winget_text(names) -> str:
+    """Without winget: what to install by hand (no link, nothing downloaded)."""
+    return t("winget (Windows' package manager) is not on this PC, so Mandy cannot install these itself: {names}. "
+             "Install them, then start the launcher again.", names=", ".join(deps.labels(names)))
+
+
+def deps_install_command(names, winget: str) -> list[str]:
+    """One PowerShell run of the winget installs (deps.install_plan), stopping at nothing: each one's result shows."""
+    steps = [f"& {ps_quote(c[0])} " + " ".join(ps_quote(a) for a in c[1:]) for c in deps.install_plan(names, winget)]
+    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(steps)]
+
+
+def game_dir_from_repo(repo: str = REPO) -> str:
+    """The game folder make_game.py noted in the repository (game_path.txt, its first line), when the game's
+    executable is there: what an existing copy brings into the installed app at its first start."""
+    try:
+        with open(os.path.join(repo, "game_path.txt"), encoding="utf-8") as f:
+            line = f.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if not line:
+        return ""
+    folder = os.path.dirname(line) if os.path.isfile(line) else line
+    return folder if game_exe_present(folder) else ""
+
+
+def desktop_shortcut(desktop: str | None = None) -> str:
+    """Where the "Mandy" desktop shortcut is (Mandy Setup's, or the one the launcher makes from source)."""
+    return os.path.join(desktop or deps.desktop_dir(), deps.SHORTCUT_NAME)
+
+
+def shortcut_offer_due(settings: dict, lnk_exists: bool, frozen: bool = FROZEN, windows: bool = WINDOWS) -> bool:
+    """Whether the launcher offers the desktop shortcut at this start: from source on Windows, once, and only when
+    the desktop has no Mandy.lnk (the installed app's shortcuts are Mandy Setup's)."""
+    return windows and not frozen and not settings.get("shortcut_offered") and not lnk_exists
+
+
+def shortcut_icon(repo: str = REPO, folder: str | None = None) -> str:
+    """The shortcut's icon: the repository's assets/mandy.ico, else one made once from assets/mandy.png in the
+    launcher's settings folder (deps.png_to_ico); "" when neither can be had (Windows then shows Launcher.bat's)."""
+    ico = os.path.join(repo, "assets", "mandy.ico")
+    if os.path.isfile(ico):
+        return ico
+    made = os.path.join(folder or config_dir(), "mandy.ico")
+    if os.path.isfile(made):
+        return made
+    try:
+        with open(os.path.join(repo, "assets", "mandy.png"), "rb") as f:
+            data = deps.png_to_ico(f.read())
+        os.makedirs(os.path.dirname(made), exist_ok=True)
+        with open(made, "wb") as f:
+            f.write(data)
+    except (OSError, ValueError):
+        return ""
+    return made
+
+
+def make_desktop_shortcut(repo: str = REPO, desktop: str | None = None, create=None, icon=None) -> str:
+    """The "Mandy" desktop shortcut from source: Launcher.bat (its console minimized), started in the repository,
+    Mandy's icon, the AppUserModelID the window and Mandy Setup's shortcuts have. Returns its path; an existing
+    Mandy.lnk is left as it is (FileExistsError). OSError when it could not be written."""
+    lnk = desktop_shortcut(desktop)
+    if os.path.lexists(lnk):
+        raise FileExistsError(lnk)
+    (create or deps.create_shortcut)(lnk, os.path.join(repo, "Launcher.bat"), "", repo,
+                                     (icon or shortcut_icon)(repo), APP_ID, deps.SHOW_MINIMIZED)
+    return lnk
 
 
 def tools_plan(tools: bool, built: bool, declined: bool) -> str:
@@ -1245,9 +1292,8 @@ def tools_plan(tools: bool, built: bool, declined: bool) -> str:
 
 
 def build_tools_command(winget: str) -> list[str]:
-    """The one-click install of the build tools (BUILD_TOOLS_WINGET), one after the other."""
-    steps = [f"& {ps_quote(winget)} " + " ".join(ps_quote(a) for a in args) for args in BUILD_TOOLS_WINGET]
-    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(steps)]
+    """The one-click install of the build tools (Rust and the C++ Build Tools), one after the other."""
+    return deps_install_command([deps.RUST, deps.BUILD_TOOLS], winget)
 
 
 # ---------------------------------------------------------------- the installed app's first start
@@ -1357,6 +1403,11 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
         if code:
             return code
         return rebuild_if_changed(changed, repo, build, windows)
+    if status["kind"] == "nogit" and (install or (ask is not None and ask())):
+        # A git copy on a PC without Git (an older install, or Git removed): Git first, then the update.
+        if (get_git or (lambda: install_git(windows)))() is None:
+            return 1
+        status = update_status(repo, git)
     if status["kind"] not in ("behind", "current"):
         print(update_note(status) or f"Cannot update ({status['kind']}).", flush=True)
         return 1
@@ -3245,6 +3296,9 @@ def run_gui() -> int:
             # comes back to the front (and when a run ends, in finished()).
             root.bind("<FocusIn>", lambda _e: self.render_menu_settings(), add="+")
             self.read_rail()
+            self.deps_missing, self.deps_dismissed = [], False
+            self.check_deps()   # from source too: Launcher.bat players and old zip copies never ran Mandy Setup
+            self.root.after(1500, self.offer_shortcut)
             self.pump()
             # At every start, whatever an older launcher saved: players with the old "Check for updates at start"
             # unticked never saw an update. The check runs off the window's thread; without git or network the
@@ -3437,6 +3491,16 @@ def run_gui() -> int:
             page.columnconfigure(1, weight=1, uniform="play")
             page.rowconfigure(2, weight=1)
             tk.Frame(page, bg=BG, height=px(24)).grid(row=0, column=0, columnspan=2)
+            # What Mandy needs on this PC and lacks (check_deps): "Missing: Git, Rust [Install] [Not now]", over the
+            # page's top margin, hidden while nothing is missing.
+            self.deps_banner = tk.Frame(page, bg=PANEL2, highlightthickness=1, highlightbackground=EDGE)
+            self.deps_text = tk.StringVar(value="")
+            tk.Label(self.deps_banner, textvariable=self.deps_text, bg=PANEL2, fg=TEXT, font=("Segoe UI Semibold", 10),
+                     anchor="w").pack(side="left", padx=px(12), pady=px(6))
+            ttk.Button(self.deps_banner, text=t("Not now"), command=self.dismiss_deps).pack(
+                side="right", padx=(px(4), px(8)), pady=px(4))
+            ttk.Button(self.deps_banner, text=t("Install"), command=self.install_deps).pack(
+                side="right", pady=px(4))
 
             play = self.card(page, 1, 0, t("Play"), t("Runs your own copy of GTA VI \u00b7 Unofficial"))
             self.play_canvas = tk.Canvas(play, bg=PANEL, highlightthickness=0, width=px(260), height=px(64))
@@ -3940,6 +4004,77 @@ def run_gui() -> int:
                 return
             self.start_game(command, card, diagnostic, snapshot)
 
+        def offer_shortcut(self):
+            """From source, once: "Add a Mandy shortcut to your desktop?" (never made without asking)."""
+            try:
+                exists = os.path.lexists(desktop_shortcut())
+            except OSError:
+                return
+            if not shortcut_offer_due(self.settings, exists):
+                return
+            yes, _remember = self.ask_remember(t("Add a Mandy shortcut to your desktop?"),
+                                               t("It starts this launcher (Launcher.bat) with Mandy's icon. Tools > "
+                                                 "Create desktop shortcut adds it later."),
+                                               t("Add"), t("No thanks"), offer_remember=False)
+            self.remember_answer("shortcut_offered", True)
+            if yes:
+                self.create_shortcut()
+
+        def create_shortcut(self):
+            """Tools > Create desktop shortcut, and the offer's Add."""
+            try:
+                lnk = make_desktop_shortcut()
+            except FileExistsError:
+                messagebox.showinfo("Mandy", t("A Mandy shortcut is already on the desktop: it is left as it is."))
+                return
+            except OSError as exc:
+                messagebox.showwarning("Mandy", t("The shortcut could not be made: {error}", error=exc))
+                return
+            self.status_var.set(t("Shortcut added: {path}", path=lnk))
+
+        def check_deps(self):
+            """Git, Rust and the C++ Build Tools, probed off the window's thread (vswhere takes a moment): the
+            Play page's banner (show_deps) names what is missing. Windows only: the installs are winget's."""
+            if not WINDOWS:
+                return
+
+            def work():
+                try:
+                    found = deps.missing()
+                except Exception:   # a broken probe must not take the launcher down: no banner
+                    found = []
+                self.lines.put(("deps", None, found))
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_deps(self, names):
+            self.deps_missing = list(names)
+            text = deps_banner(self.deps_missing, self.deps_dismissed)
+            if text is None:
+                self.deps_banner.grid_remove()
+                return
+            self.deps_text.set(text)
+            self.deps_banner.grid(row=0, column=0, columnspan=2, sticky="ew", padx=self.px(20),
+                                  pady=(self.px(8), 0))
+
+        def dismiss_deps(self):
+            """Not now: the banner goes for this session; PLAY still says what it needs."""
+            self.deps_dismissed = True
+            self.deps_banner.grid_remove()
+
+        def install_deps(self):
+            """The banner's Install: winget installs what is missing, in the Output panel; then the probes again."""
+            names = list(self.deps_missing)
+            if not names:
+                return
+            winget = find_winget()
+            if winget is None:
+                messagebox.showinfo("Mandy", no_winget_text(names))
+                return
+            if not messagebox.askokcancel(t("Install"), deps_install_note(names) + "\n\n" + t("Continue?")):
+                return
+            self.show("Play")
+            self.run(deps_install_command(names, winget), "deps", t("the install"), "Starting")
+
         def with_build_tools(self, then):
             """The runtime is built on this PC (the start script runs build-nvidia.ps1, with DLSS on NVIDIA cards),
             which needs Rust and the C++ build tools. With them, or a runtime already built and the install turned
@@ -4126,6 +4261,9 @@ def run_gui() -> int:
                 if kind == "report":
                     self.show_report(value)
                     continue
+                if kind == "deps":
+                    self.show_deps(value)
+                    continue
                 if kind == "rail":
                     self.rail_seen = value
                     self.rail_info.set(value)
@@ -4158,6 +4296,11 @@ def run_gui() -> int:
             self.status_var.set(text)
             if self.kind == "update":
                 self.check_updates(fetch=False)
+            if self.kind == "deps":
+                # A new git or cargo is found without starting again: PATH as Windows now has it, then the probes.
+                deps.refresh_path()
+                add_cargo_to_path()
+                self.check_deps()
             if self.diagnostic:
                 self.append(t("Diagnostic run over: the logs folder is {folder}", folder=logs_dir()) + "\n")
                 self.open(logs_dir())
@@ -4248,12 +4391,22 @@ def run_gui() -> int:
             if not os.path.exists(os.path.join(REPO, ".git")):
                 self.update_zip()
                 return
-            if not messagebox.askokcancel(t("Update Mandy"), t(
+            missing = find_git() is None
+            if missing:
+                if not WINDOWS or find_winget() is None:
+                    messagebox.showinfo(t("Update Mandy"), no_winget_text([deps.GIT]) if WINDOWS else t(
+                        "Git is not installed: install it with your package manager, then press Update Mandy again."))
+                    return
+                if not messagebox.askokcancel(t("Update Mandy"), t(
+                        "Updating Mandy needs Git, which is not installed. It is installed first with winget, then "
+                        "the update runs (git pull, then a rebuild of the runtime if it changed).\n\nContinue?")):
+                    return
+            elif not messagebox.askokcancel(t("Update Mandy"), t(
                     "This runs git pull in the launcher's folder, then rebuilds the runtime if it changed (a few "
                     "minutes).\n\nContinue?")):
                 return
             self.show("Play")
-            self.run(update_command(), "update", t("the update"), "Updating")
+            self.run(update_command(install_git=missing), "update", t("the update"), "Updating")
 
         def update_zip(self):
             """Update on a zip copy: one question (Git's install included when it is missing), then --update makes
@@ -5479,6 +5632,8 @@ def run_gui() -> int:
                      (t("Install build tools"),
                       t("Rust and the C++ Build Tools the runtime is built with, with winget (about 5 GB)"),
                       self.install_build_tools),
+                     (t("Create desktop shortcut"), t("A \"Mandy\" shortcut that starts this launcher"),
+                      self.create_shortcut),
                      (t("Run in diagnostic mode"), t("PLAY with a log file and crash tracing, then the logs folder"),
                       self.play_diagnostic),
                      (t("Copy my info"), t("Your card, driver, Mandy version and options, to paste in a report"),
@@ -5714,8 +5869,10 @@ def run_gui() -> int:
             threading.Thread(target=work, daemon=True).start()
             root.after(200, wait)
 
-        ttk.Button(buttons, text=t("Use a Mandy folder I have"), command=pick).pack(side="left")
-        ttk.Button(buttons, text=t("Download Mandy"), command=download).pack(side="left", padx=(8, 0))
+        # One under the other, each as wide as its text: side by side, a long translation was cut.
+        ttk.Button(buttons, text=t("Use a Mandy folder I have"), command=pick, width=0).pack(anchor="w", fill="x")
+        ttk.Button(buttons, text=t("Download Mandy"), command=download, width=0).pack(anchor="w", fill="x",
+                                                                                     pady=(8, 0))
         root.protocol("WM_DELETE_WINDOW", root.quit)
         root.mainloop()
         return done["ok"]
@@ -5735,6 +5892,9 @@ def run_gui() -> int:
             # Started again: every default of this module takes the repository from the settings at its start.
             subprocess.Popen(launcher_command())
         return 0
+    if not settings["game_dir"].strip():
+        # A repository made with make_game.py names the game in game_path.txt: the installed app starts from it.
+        settings["game_dir"] = game_dir_from_repo(REPO)
     try:
         Launcher(root, settings)
     except Exception:

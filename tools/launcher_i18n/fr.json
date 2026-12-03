@@ -441,5 +441,20 @@
   "the build tools' install": "l'installation des outils de compilation",
   "the download has no Mandy start scripts": "le téléchargement ne contient pas les scripts de lancement de Mandy",
   "with Git, from {url}": "avec Git, depuis {url}",
-  "{folder} is not empty: empty it or pick your Mandy folder.": "{folder} n'est pas vide : videz-le ou choisissez votre dossier Mandy."
+  "{folder} is not empty: empty it or pick your Mandy folder.": "{folder} n'est pas vide : videz-le ou choisissez votre dossier Mandy.",
+  "A \"Mandy\" shortcut that starts this launcher": "Un raccourci « Mandy » qui ouvre ce lanceur",
+  "A Mandy shortcut is already on the desktop: it is left as it is.": "Un raccourci Mandy est déjà sur le bureau : il est laissé tel quel.",
+  "Add": "Ajouter",
+  "Add a Mandy shortcut to your desktop?": "Ajouter un raccourci Mandy sur votre bureau ?",
+  "Create desktop shortcut": "Créer un raccourci sur le bureau",
+  "Installs {names} with winget, one after the other, in the Output panel.": "Installe {names} avec winget, l'un après l'autre, dans le panneau Sortie.",
+  "It starts this launcher (Launcher.bat) with Mandy's icon. Tools > Create desktop shortcut adds it later.": "Il ouvre ce lanceur (Launcher.bat) avec l'icône de Mandy. Outils > Créer un raccourci sur le bureau l'ajoute plus tard.",
+  "Missing: {names}": "Manquant : {names}",
+  "No thanks": "Non merci",
+  "Shortcut added: {path}": "Raccourci ajouté : {path}",
+  "The C++ Build Tools (about 5 GB) ask Windows for administrator rights.": "Les Build Tools C++ (environ 5 Go) demandent les droits d'administrateur à Windows.",
+  "The shortcut could not be made: {error}": "Le raccourci n'a pas pu être créé : {error}",
+  "Updating Mandy needs Git, which is not installed. It is installed first with winget, then the update runs (git pull, then a rebuild of the runtime if it changed).\n\nContinue?": "La mise à jour de Mandy a besoin de Git, qui n'est pas installé. Il est d'abord installé avec winget, puis la mise à jour se lance (git pull, puis une recompilation du runtime s'il a changé).\n\nContinuer ?",
+  "the install": "l'installation",
+  "winget (Windows' package manager) is not on this PC, so Mandy cannot install these itself: {names}. Install them, then start the launcher again.": "winget (le gestionnaire de paquets de Windows) n'est pas sur ce PC, Mandy ne peut donc pas installer ceux-ci lui-même : {names}. Installez-les, puis relancez le lanceur."
 }

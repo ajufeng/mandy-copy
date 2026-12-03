@@ -55,9 +55,34 @@ and the C++ Build Tools. It installs no repository and no runtime:
   as `LEONIDA_PYTHON`, a JSON list (the path of `Mandy.exe`, then `--run-python`), which `play-nvidia.ps1` uses
   first for the button prompts' tool (`prompt_glyph_movies.py`), before `python` or `py`.
 - **Update Mandy** runs `Mandy.exe --update`, the same update as from the repository.
+- **The game folder.** When the settings have none and the chosen repository has a `game_path.txt` (written by
+  `make_game.py`) naming a folder with the game's executable, the launcher starts from it.
 
 From the repository (`Launcher.bat`, `python -I tools/leonida_launcher.py`) everything is as before, with the same
 build tools check at PLAY.
+
+**What Mandy needs on the PC, checked at every start** (installed app and `Launcher.bat` alike, so players who never
+ran Mandy Setup, or who have an old zip copy, are covered). `tools/mandy_deps.py` holds the probes and the winget
+packages, and Mandy Setup uses the same module:
+
+| | Found when | winget |
+|---|---|---|
+| Git | on `PATH`, or in Git for Windows' folders (Program Files, `%LOCALAPPDATA%\Programs`) | `Git.Git` |
+| Rust | cargo on `PATH`, in `%CARGO_HOME%\bin` or in `%USERPROFILE%\.cargo\bin` | `Rustlang.Rustup` |
+| C++ Build Tools | `vswhere -products * -prerelease -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64` | `Microsoft.VisualStudio.2022.BuildTools` with the VCTools workload (administrator rights) |
+
+The probes run off the window's thread. When something is missing, the Play page shows **Missing: Git, Rust ...**
+with **Install** (winget installs them one after the other in the Output panel; then the launcher reads Windows'
+`PATH` again, so a new git or cargo is found without starting again, and probes once more) and **Not now** (hidden
+for this session; PLAY still says what it needs). Without winget, a message names what to install. Git missing alone
+does not stop PLAY: **Update Mandy** says Git is needed and installs it first.
+
+**The desktop shortcut** (from the repository only; Mandy Setup makes the installed app's). Once, when the desktop
+has no `Mandy.lnk`, the launcher asks **Add a Mandy shortcut to your desktop?** (Add, or No thanks: kept as
+`shortcut_offered`). The shortcut starts `Launcher.bat` in the repository, its console minimized, with Mandy's icon
+(`assets/mandy.ico`, else one made once from `assets/mandy.png` in the settings folder) and the AppUserModelID
+`ProjectLeonida.Mandy`, so it groups with the launcher's window. **Tools > Create desktop shortcut** makes it later.
+An existing `Mandy.lnk` is never changed.
 
 ## Troubleshooting
 

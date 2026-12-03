@@ -441,5 +441,20 @@
   "the build tools' install": "die Installation der Build-Tools",
   "the download has no Mandy start scripts": "der Download enthält keine Startskripte von Mandy",
   "with Git, from {url}": "mit Git, von {url}",
-  "{folder} is not empty: empty it or pick your Mandy folder.": "{folder} ist nicht leer: Leere ihn oder wähle deinen Mandy-Ordner."
+  "{folder} is not empty: empty it or pick your Mandy folder.": "{folder} ist nicht leer: Leere ihn oder wähle deinen Mandy-Ordner.",
+  "A \"Mandy\" shortcut that starts this launcher": "Eine Verknüpfung „Mandy“, die diesen Launcher startet",
+  "A Mandy shortcut is already on the desktop: it is left as it is.": "Auf dem Desktop ist schon eine Mandy-Verknüpfung: Sie bleibt, wie sie ist.",
+  "Add": "Hinzufügen",
+  "Add a Mandy shortcut to your desktop?": "Eine Mandy-Verknüpfung auf dem Desktop anlegen?",
+  "Create desktop shortcut": "Desktop-Verknüpfung anlegen",
+  "Installs {names} with winget, one after the other, in the Output panel.": "Installiert {names} mit winget, eins nach dem anderen, im Ausgabebereich.",
+  "It starts this launcher (Launcher.bat) with Mandy's icon. Tools > Create desktop shortcut adds it later.": "Sie startet diesen Launcher (Launcher.bat) mit Mandys Symbol. Werkzeuge > Desktop-Verknüpfung anlegen fügt sie später hinzu.",
+  "Missing: {names}": "Fehlt: {names}",
+  "No thanks": "Nein danke",
+  "Shortcut added: {path}": "Verknüpfung angelegt: {path}",
+  "The C++ Build Tools (about 5 GB) ask Windows for administrator rights.": "Die C++-Build-Tools (etwa 5 GB) fragen Windows nach Administratorrechten.",
+  "The shortcut could not be made: {error}": "Die Verknüpfung konnte nicht angelegt werden: {error}",
+  "Updating Mandy needs Git, which is not installed. It is installed first with winget, then the update runs (git pull, then a rebuild of the runtime if it changed).\n\nContinue?": "Zum Aktualisieren braucht Mandy Git, das nicht installiert ist. Es wird zuerst mit winget installiert, dann läuft das Update (git pull, danach ein Neubau der Laufzeit, falls sie sich geändert hat).\n\nFortfahren?",
+  "the install": "die Installation",
+  "winget (Windows' package manager) is not on this PC, so Mandy cannot install these itself: {names}. Install them, then start the launcher again.": "winget (die Paketverwaltung von Windows) ist nicht auf diesem PC, daher kann Mandy das nicht selbst installieren: {names}. Installiere es und starte den Launcher dann neu."
 }

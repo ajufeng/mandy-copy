@@ -2550,5 +2550,184 @@ class ReleasePackagingMatchTests(unittest.TestCase):
         self.assertEqual(ids, {launcher.APP_ID})
 
 
+class DepsBannerTests(unittest.TestCase):
+    """What Mandy needs on the PC (tools/mandy_deps.py, shared with Mandy Setup): the Play page's banner, its
+    install, the PATH brought up to date after it, and Not now; from source too (Launcher.bat, old zip copies)."""
+
+    def test_the_probes_name_what_is_missing_in_order(self):
+        deps = launcher.deps
+        self.assertEqual(deps.missing(git=lambda: "g", cargo=lambda: "c", msvc=lambda: True), [])
+        self.assertEqual(deps.missing(git=lambda: None, cargo=lambda: None, msvc=lambda: False),
+                         ["git", "rust", "build_tools"])
+        self.assertEqual(deps.missing(git=lambda: None, cargo=lambda: "c", msvc=lambda: True), ["git"])
+        # The launcher's own probes are the module's (Mandy Setup imports the same).
+        self.assertIs(launcher.find_git, deps.find_git)
+        self.assertIs(launcher.cargo_path, deps.find_cargo)
+        self.assertIs(launcher.msvc_present, deps.msvc_present)
+
+    def test_the_banner_per_missing_set(self):
+        self.assertIsNone(launcher.deps_banner([]))
+        self.assertEqual(launcher.deps_banner(["git"]), "Missing: Git")
+        self.assertEqual(launcher.deps_banner(["build_tools", "rust"]), "Missing: Rust, C++ Build Tools")
+        self.assertEqual(launcher.deps_banner(["git", "rust", "build_tools"]), "Missing: Git, Rust, C++ Build Tools")
+        # Not now: hidden for the session, whatever is missing.
+        self.assertIsNone(launcher.deps_banner(["rust"], dismissed=True))
+        self.assertIn("administrator rights", launcher.deps_install_note(["build_tools"]))
+        self.assertNotIn("administrator rights", launcher.deps_install_note(["git", "rust"]))
+        # No winget: what to install, no link.
+        text = launcher.no_winget_text(["git", "build_tools"])
+        self.assertIn("Git, C++ Build Tools", text)
+        self.assertNotIn("http", text)
+
+    def test_the_install_plan(self):
+        deps = launcher.deps
+        plan = deps.install_plan(["build_tools", "git"], "W")
+        self.assertEqual([c[3] for c in plan], ["Git.Git", "Microsoft.VisualStudio.2022.BuildTools"])
+        self.assertEqual(plan[1][-2:], ["--override", deps.BUILD_TOOLS_OVERRIDE])
+        self.assertNotIn("--override", plan[0])
+        script = launcher.deps_install_command(["rust"], "W:/winget.exe")[-1]
+        self.assertEqual(script.count("& 'W:/winget.exe'"), 1)
+        self.assertIn("'Rustlang.Rustup'", script)
+
+    def test_the_path_is_brought_up_to_windows_own(self):
+        registry = {("HKEY_LOCAL_MACHINE", "Path"): os.pathsep.join(["C:\\A", "C:\\Git\\cmd"]),
+                    ("HKEY_CURRENT_USER", "Path"): "%TESTHOME%\\.cargo\\bin"}
+
+        def read(hive, key, value):
+            if (hive, value) not in registry:
+                raise OSError("no such value")
+            return registry[(hive, value)]
+        env = {"PATH": "C:\\A"}
+        with patch.dict(os.environ, {"TESTHOME": "C:\\Users\\x"}):
+            added = launcher.deps.refresh_path(env, read=read)
+            self.assertEqual(launcher.deps.refresh_path(env, read=read), [])   # nothing new the second time
+        self.assertEqual(added, ["C:\\Git\\cmd", "C:\\Users\\x\\.cargo\\bin"])
+        self.assertEqual(env["PATH"].split(os.pathsep), ["C:\\A", "C:\\Git\\cmd", "C:\\Users\\x\\.cargo\\bin"])
+
+    def test_the_banner_is_wired_from_source_too(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        init = source[source.index("            self.read_rail()\n            self.deps_missing"):][:400]
+        self.assertIn("self.check_deps()", init)
+        self.assertNotIn("FROZEN", init)
+        finished = source[source.index("        def finished(self, code):"):][:2500]
+        self.assertIn("deps.refresh_path()", finished)
+        self.assertIn("self.check_deps()", finished)
+        self.assertIn("self.deps_dismissed = True", source)
+
+
+class GitForUpdateTests(unittest.TestCase):
+    """A git copy on a PC without Git: Update Mandy says Git is needed and installs it first (PLAY does not need it)."""
+
+    def test_update_installs_git_first(self):
+        statuses = iter([{"kind": "nogit", "behind": 0}, {"kind": "current", "behind": 0}])
+        installed = []
+        with patch.object(launcher, "update_status", lambda repo, git: next(statuses)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = launcher.run_update("R", git=lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""),
+                                       install=True, get_git=lambda: installed.append(1) or "git")
+        self.assertEqual(code, 0)
+        self.assertEqual(installed, [1])
+        self.assertIn("Already up to date", out.getvalue())
+        # Without the window's OK (or a console's yes): nothing installed, the note says Git is missing.
+        with patch.object(launcher, "update_status", lambda repo, git: {"kind": "nogit", "behind": 0}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(launcher.run_update("R", get_git=lambda: self.fail("installed")), 1)
+
+    def test_the_update_button_offers_git(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        update = source[source.index("        def update(self):"):source.index("        def update_zip(self):")]
+        self.assertIn("missing = find_git() is None", update)
+        self.assertIn("update_command(install_git=missing)", update)
+        self.assertIn("Updating Mandy needs Git", update)
+
+
+class DesktopShortcutTests(unittest.TestCase):
+    """From source (Launcher.bat), the "Mandy" desktop shortcut: offered once, never over an existing one, never in
+    the installed app (Mandy Setup made its own), and Tools can make it later."""
+
+    def test_offered_once_from_source_only(self):
+        settings = launcher.normalise({})
+        self.assertTrue(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=True))
+        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=True, frozen=False, windows=True))
+        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=True, windows=True))
+        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=False))
+        # Add or No thanks: remembered, not asked again.
+        settings["shortcut_offered"] = True
+        settings = launcher.normalise(settings)
+        self.assertTrue(settings["shortcut_offered"])
+        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=True))
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        offer = source[source.index("        def offer_shortcut(self):"):source.index("        def create_shortcut(self):")]
+        self.assertIn('self.remember_answer("shortcut_offered", True)', offer)
+        self.assertIn('(t("Create desktop shortcut"),', source)
+
+    def test_the_shortcut_s_parameters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            made = []
+            repo = os.path.join(tmp, "repo")
+            lnk = launcher.make_desktop_shortcut(repo, desktop=tmp, create=lambda *a: made.append(a),
+                                                 icon=lambda r: "I.ico")
+            self.assertEqual(lnk, os.path.join(tmp, "Mandy.lnk"))
+            self.assertEqual(made, [(lnk, os.path.join(repo, "Launcher.bat"), "", repo, "I.ico",
+                                     "ProjectLeonida.Mandy", launcher.deps.SHOW_MINIMIZED)])
+            # An existing Mandy.lnk is never touched.
+            Path(lnk).write_bytes(b"theirs")
+            with self.assertRaises(FileExistsError):
+                launcher.make_desktop_shortcut(repo, desktop=tmp, create=lambda *a: self.fail("written"))
+            self.assertEqual(Path(lnk).read_bytes(), b"theirs")
+        command = launcher.deps.shortcut_command("L.lnk", "T.bat", "", "D", "I.ico", "ProjectLeonida.Mandy", 7, "s.ps1")
+        self.assertEqual(command[command.index("-AppId") + 1], "ProjectLeonida.Mandy")
+        self.assertEqual(command[command.index("-Target") + 1], "T.bat")
+        self.assertEqual(command[command.index("-Show") + 1], "7")
+        self.assertIn("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3", launcher.deps._LINK_SCRIPT)   # PKEY_AppUserModel_ID
+
+    def test_the_icon_is_made_once_from_the_png(self):
+        import struct
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, folder = os.path.join(tmp, "repo"), os.path.join(tmp, "cfg")
+            os.makedirs(os.path.join(repo, "assets"))
+            shutil.copyfile(ROOT / "assets" / "mandy.png", os.path.join(repo, "assets", "mandy.png"))
+            ico = launcher.shortcut_icon(repo, folder)
+            self.assertEqual(ico, os.path.join(folder, "mandy.ico"))
+            data = Path(ico).read_bytes()
+            self.assertEqual(struct.unpack("<HHH", data[:6]), (0, 1, 1))
+            self.assertEqual(data[22:30], b"\x89PNG\r\n\x1a\n")
+            width = struct.unpack(">I", data[22 + 16:22 + 20])[0]
+            self.assertLessEqual(width, 256)
+            # The repository's own .ico wins.
+            Path(repo, "assets", "mandy.ico").write_bytes(b"ico")
+            self.assertEqual(launcher.shortcut_icon(repo, folder), os.path.join(repo, "assets", "mandy.ico"))
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
+    def test_a_real_shortcut_carries_the_app_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lnk = os.path.join(tmp, "Mandy.lnk")
+            launcher.deps.create_shortcut(lnk, str(ROOT / "Launcher.bat"), "", str(ROOT), "", "ProjectLeonida.Mandy")
+            data = Path(lnk).read_bytes()
+            self.assertIn("ProjectLeonida.Mandy".encode("utf-16-le"), data)
+            with self.assertRaises(FileExistsError):
+                launcher.deps.create_shortcut(lnk, "x", "", "", "", "x")
+
+
+class GamePathTests(unittest.TestCase):
+    """A repository made with make_game.py names the game in game_path.txt: the installed app starts from it."""
+
+    def test_game_path_fills_an_empty_game_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, game = os.path.join(tmp, "repo"), os.path.join(tmp, "game")
+            os.makedirs(repo)
+            os.makedirs(game)
+            self.assertEqual(launcher.game_dir_from_repo(repo), "")
+            Path(repo, "game_path.txt").write_text(game + "\n", encoding="utf-8")
+            self.assertEqual(launcher.game_dir_from_repo(repo), "")   # no game executable there
+            Path(game, launcher.EXPECTED_EXE).write_bytes(b"")
+            self.assertEqual(launcher.game_dir_from_repo(repo), game)
+            # The executable's own path: its folder.
+            Path(repo, "game_path.txt").write_text(os.path.join(game, launcher.EXPECTED_EXE), encoding="utf-8")
+            self.assertEqual(launcher.game_dir_from_repo(repo), game)
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        self.assertIn('if not settings["game_dir"].strip():\n        # A repository made with make_game.py', source)
+
+
 if __name__ == "__main__":
     unittest.main()
