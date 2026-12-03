@@ -425,11 +425,35 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
-/// [`title_priority`].
+/// The explicit ceiling accepts Windows' ordinary priorities from below
+/// normal through highest. A value outside that range leaves it unset.
+fn title_priority_limit(value: &str) -> Option<i32> {
+    value.trim().parse().ok().filter(|n| (-1..=2).contains(n))
+}
+
+fn effective_title_priority(asked: i32, as_set: bool, limit: Option<i32>) -> i32 {
+    let priority = if as_set { asked } else { title_priority(asked) };
+    match (priority, limit) {
+        // Cap normal, above-normal and highest requests. Time-critical audio
+        // and background mode commands keep their requested values.
+        (0..=2, Some(limit)) => priority.min(limit),
+        _ => priority,
+    }
+}
+
+/// [`title_priority`], with an optional `LEONIDA_TITLE_PRIORITY_MAX=-1|0|1|2`
+/// ceiling from below normal through highest. Time-critical and background
+/// control requests keep their priority. Unset or invalid leaves the cap off.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("LEONIDA_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    static POLICY: std::sync::OnceLock<(bool, Option<i32>)> = std::sync::OnceLock::new();
+    let (as_set, limit) = *POLICY.get_or_init(|| {
+        let as_set = std::env::var_os("LEONIDA_TITLE_PRIORITIES").is_some_and(|v| v == "0");
+        let limit = std::env::var("LEONIDA_TITLE_PRIORITY_MAX")
+            .ok()
+            .and_then(|value| title_priority_limit(&value));
+        (as_set, limit)
+    });
+    let priority = effective_title_priority(priority, as_set, limit);
     // SAFETY: the title passes a thread handle.
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
@@ -699,6 +723,44 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn title_priority_ceiling_only_changes_ordinary_priorities() {
+        let asked = [-15, -2, -1, 0, 1, 2, 3, 15, 0x1_0000, 0x2_0000];
+        let priorities = |as_set, limit| asked.map(|n| effective_title_priority(n, as_set, limit));
+        assert_eq!(priorities(true, None), asked);
+        assert_eq!(
+            priorities(false, None),
+            [-1, -1, -1, 0, 1, 2, 3, 15, 0x1_0000, 0x2_0000]
+        );
+        assert_eq!(
+            priorities(true, Some(0)),
+            [-15, -2, -1, 0, 0, 0, 3, 15, 0x1_0000, 0x2_0000]
+        );
+        assert_eq!(
+            priorities(false, Some(0)),
+            [-1, -1, -1, 0, 0, 0, 3, 15, 0x1_0000, 0x2_0000]
+        );
+        assert_eq!(
+            priorities(false, Some(-1)),
+            [-1, -1, -1, -1, -1, -1, 3, 15, 0x1_0000, 0x2_0000]
+        );
+        assert_eq!(
+            priorities(false, Some(1)),
+            [-1, -1, -1, 0, 1, 1, 3, 15, 0x1_0000, 0x2_0000]
+        );
+        assert_eq!(priorities(true, Some(2)), asked);
+    }
+
+    #[test]
+    fn title_priority_ceiling_requires_an_explicit_valid_value() {
+        for value in -1..=2 {
+            assert_eq!(title_priority_limit(&format!(" {value} ")), Some(value));
+        }
+        for value in ["", "-2", "3", "false", "999999999999"] {
+            assert_eq!(title_priority_limit(value), None);
+        }
     }
 
     #[test]
