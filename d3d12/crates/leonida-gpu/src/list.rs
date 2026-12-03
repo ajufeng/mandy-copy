@@ -913,11 +913,11 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             first: if b.first.is_null() {
                 b.first
             } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
+                // A compatibility depth UAV writes its twin. When a native
+                // texture also has an alias twin the primary is ordered below.
                 match crate::resource::twin_resource(b.first) {
                     Some(twin) => twin.as_raw().cast_const().cast(),
+                    None if crate::resource::deferred_depth_array(b.first) => return None,
                     None => host(b.first)?,
                 }
             },
@@ -927,9 +927,10 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     }
 }
 
-/// Leonida: with the title's unordered access barrier on a depth texture that has a stencil plane, the same
-/// barrier on its depth plane's twin ([`crate::resource::twin_plane_resource`]), which shaders write through
-/// unordered access views of that plane as well; [`host_barrier`] names the colour twin alone.
+/// A title UAV barrier orders all writable views of its depth texture. The main
+/// barrier names the colour twin. A native allocation with a differently typed
+/// alias also orders the primary. A depth-stencil allocation orders its second
+/// twin, the depth plane.
 ///
 /// The tiled lighting writes its material classes through the depth plane, so with the barrier on one twin a
 /// later pass could read classes still being written, or the frame before's, and the deferred lighting shaded
@@ -937,13 +938,22 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
 /// there from sub-north/Subsystem 664d7ec6 ("Wait for a depth plane's twin in a UAV barrier", GPL-3.0), whose
 /// tracer (gtport646, on an RTX 4090) saw the patch in 2 launches of 5 before and in none of 25 after.
 #[cfg(windows)]
-fn plane_twin_barrier(b: &Barrier) -> Option<Barrier> {
+fn additional_depth_uav_barrier(b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
     if b.kind != 2 || b.first.is_null() {
         return None;
     }
-    let plane = crate::resource::twin_plane_resource(b.first)?;
-    Some(Barrier { first: plane.as_raw().cast_const().cast(), ..*b })
+    let twin = crate::resource::twin(b.first)?;
+    let additional = if twin.native_alias {
+        // A barrier can follow shaders writing either view. The first barrier
+        // ordered the colour twin. This one orders the actual depth resource.
+        let primary = crate::resource::host_resource(b.first)?;
+        crate::resource::native_depth_uav_format(primary)?;
+        primary
+    } else {
+        &twin.plane.as_ref()?.texture
+    };
+    Some(Barrier { first: additional.as_raw().cast_const().cast(), ..*b })
 }
 
 /// Whether a wait for every earlier shader write that the title asks for is
@@ -977,10 +987,20 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .flat_map(|b| host_barrier(list, b).into_iter().chain(plane_twin_barrier(b)))
-            .collect();
+        let mut host = Vec::new();
+        for b in barriers {
+            if b.kind == 0 && b.flags & 1 == 0 && !b.first.is_null() && crate::resource::depth_array_candidate(b.first) {
+                let sub = b.second as u32;
+                let (first, count) = if sub == u32::MAX { (0, u32::MAX) } else { (sub, 1) };
+                if let Some(changes) = list.depth_slice_barriers(b.first, first, count, crate::host::texture_state(b.last as u32)) {
+                    // SAFETY: Barrier has the native layout; each borrowed resource is held in the list.
+                    host.extend(changes.iter().map(|change| unsafe { std::mem::transmute_copy::<_, Barrier>(change) }));
+                    continue;
+                }
+            }
+            host.extend(host_barrier(list, b));
+            host.extend(additional_depth_uav_barrier(b));
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it (unless
         // the list has nothing to wait for: `State::wait_for_writes`).
@@ -1231,6 +1251,36 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn ensure_view_state(list: &crate::host::HostList, resource: This, window: Option<(u32, u32)>, state: u32) {
+    if let Some((first, count)) = window
+        && let Some(changes) = list.depth_slice_barriers(resource, first, count, state)
+    {
+        if !changes.is_empty() {
+            // SAFETY: the list owns the live native array while these view subresources are used.
+            unsafe { list.list.ResourceBarrier(&changes); }
+        }
+        return;
+    }
+    ensure_state(list, resource, state);
+}
+
+#[cfg(windows)]
+pub(crate) fn depth_window(desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+    let desc = desc?;
+    if desc.ViewDimension != D3D12_DSV_DIMENSION_TEXTURE2DARRAY { return None; }
+    // SAFETY: ViewDimension selects the array member.
+    let v = unsafe { desc.Anonymous.Texture2DArray };
+    Some((v.FirstArraySlice, v.ArraySize))
+}
+
+#[cfg(windows)]
+pub(crate) fn ensure_depth_state(list: &crate::host::HostList, resource: This,
+    desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>, state: u32) {
+    ensure_view_state(list, resource, depth_window(desc), state);
 }
 
 #[cfg(windows)]
@@ -2015,14 +2065,16 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
+        let view = record.depth_desc();
+        if !record.valid_depth_array_view(view.as_ref()) { return; }
         // A depth texture shaders also write: what they wrote, first (the
         // clear may be of one slice or of some rectangles).
         list.twin_use(record.resource, false, true);
-        ensure_state(list, record.resource, DEPTH_WRITE);
+        ensure_depth_state(list, record.resource, view.as_ref(), DEPTH_WRITE);
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        let dsv = host.dsv(texture, view.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list

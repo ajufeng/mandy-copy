@@ -919,13 +919,59 @@ impl RtvRecord {
         self.host_desc(TEXTURE_2D)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn valid_depth_array_view(&self, desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC>) -> bool {
+        use windows::Win32::Graphics::Direct3D12::*;
+        if !crate::resource::depth_array_candidate(self.resource) { return true; }
+        let Some(copy) = crate::resource::host_copy(self.resource) else { return false; };
+        let layers = u32::from(copy.native_depth_layers);
+        if layers <= 1 { return true; }
+        let Some(desc) = desc else { return false; };
+        if desc.ViewDimension != D3D12_DSV_DIMENSION_TEXTURE2DARRAY { return false; }
+        // SAFETY: the dimension identifies this member.
+        let v = unsafe { desc.Anonymous.Texture2DArray };
+        v.MipSlice == 0 && v.ArraySize > 0 && v.FirstArraySlice.checked_add(v.ArraySize).is_some_and(|end| end <= layers)
+    }
+
     /// The depth view description in the host's type (the same layout).
     #[cfg(windows)]
     pub(crate) fn depth_desc(
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        if self.described == 0 && crate::resource::depth_array_candidate(self.resource) {
+            let copy = crate::resource::host_copy(self.resource)?;
+            if copy.native_depth_layers > 1 {
+                let format = match crate::resource::native_depth_uav_format(&copy.texture)? {
+                    DXGI_FORMAT_R16_UNORM => DXGI_FORMAT_D16_UNORM,
+                    DXGI_FORMAT_R32_FLOAT => DXGI_FORMAT_D32_FLOAT,
+                    _ => return None,
+                };
+                return Some(D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: format, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                        ArraySize: u32::from(copy.native_depth_layers), ..Default::default()
+                    }}, ..Default::default()
+                });
+            }
+        }
         const TEXTURE_2D: u32 = 3;
-        self.host_desc(TEXTURE_2D)
+        let mut desc: D3D12_DEPTH_STENCIL_VIEW_DESC = self.host_desc(TEXTURE_2D)?;
+        if self.described != 0 && desc.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY
+            && crate::resource::depth_array_candidate(self.resource)
+        {
+            // SAFETY: the dimension selects Texture2DArray.
+            let mut window = unsafe { desc.Anonymous.Texture2DArray };
+            if window.ArraySize == u32::MAX
+                && let Some(copy) = crate::resource::host_copy(self.resource)
+                && copy.native_depth_layers > 1
+            {
+                window.ArraySize = u32::from(copy.native_depth_layers).saturating_sub(window.FirstArraySlice);
+                desc.Anonymous.Texture2DArray = window;
+            }
+        }
+        Some(desc)
     }
 
     /// The description words as a host type, the format as the host has it.

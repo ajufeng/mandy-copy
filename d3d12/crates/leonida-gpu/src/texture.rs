@@ -4383,6 +4383,217 @@ mod alias_cast_tests {
         }
     }
 
+    /// Set LEONIDA_TEST_AGILITY_621_DIR to the SDK's x64 DLL directory and run this test alone.
+    /// A second process with LEONIDA_NATIVE_DEPTH_UAV=0 exercises the same commands through twins.
+    #[test]
+    #[ignore = "requires an isolated process, Agility 1.621 and a depth UAV-capable GPU"]
+    fn depth_uav_round_trip() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let _factory = crate::test_agility_621();
+        let host = crate::host::host().expect("D3D12 device");
+        let setting = std::env::var_os("LEONIDA_NATIVE_DEPTH_UAV");
+        let writer = compile_cs(
+            "RWTexture2D<float> depth : register(u0);
+             [numthreads(1,1,1)] void main() { depth[uint2(0,0)] += 0.5; }",
+            &[RootSlot::UavTable], false,
+        );
+        let integer_writer = compile_cs(
+            "RWTexture2D<uint> depth : register(u0);
+             [numthreads(1,1,1)] void main() {
+                 depth[uint2(0,0)] = asuint(asfloat(depth[uint2(0,0)]) + 0.5);
+             }",
+            &[RootSlot::UavTable], false,
+        );
+        let reader = compile_cs(
+            "Texture2D<float> depth : register(t0); RWByteAddressBuffer result : register(u0);
+             [numthreads(1,1,1)] void main() {
+                 result.Store2(0, asuint(float2(depth.Load(int3(0,0,0)), depth.Load(int3(1,0,0)))));
+             }",
+            &[RootSlot::SrvTable, RootSlot::Uav(0)], false,
+        );
+        let (output, mapped) = host.shared_buffer(4096).expect("mapped result");
+        let heap = HostHeap::new(false, 4).unwrap();
+        let slot = heap.dynamic(2).unwrap();
+        // Keeping an aligned guest VA alive mirrors the allocation contract of the normal entry point.
+        #[repr(align(65536))]
+        struct Pages([u8; 65536]);
+        let mut pages = Box::new(Pages([0; 65536]));
+        for (guest, depth, plane, integer_alias) in [
+            (55, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM, false),
+            (40, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, false),
+            (53, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM, false),
+            (39, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, false),
+            (39, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, true),
+        ] {
+            let native = match guest {
+                53 | 39 => setting.as_deref().is_some_and(|v| v == "1"),
+                _ => setting.as_deref().is_none_or(|v| v != "0"),
+            };
+            let resource = make_source_at(pages.0.as_mut_ptr() as u64, &tex_words(3, 4, 4, 1, 1, guest, 6));
+            let texture = crate::resource::host_resource(resource).expect("guest depth resource");
+            assert_eq!(crate::resource::native_depth_uav_format(texture), native.then_some(plane));
+            let mut uav = View::Unordered(resource as usize, 0, Some([plane.0 as u32, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+            let srv = View::Shader(resource as usize, Some([plane.0 as u32, 4, 5768, 0, 0, 1, 0, 0, 0, 0]));
+            heap.make_at(slot, &uav);
+            heap.make_at(slot + 1, &srv);
+            assert_eq!(crate::resource::twin(resource).is_some(), !native);
+            let dsv = host.dsv(texture, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                Format: depth, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D, ..Default::default()
+            }));
+            let list = host.new_list().unwrap();
+            list.twin_use(resource, false, true);
+            crate::list::ensure_state(&list, resource, D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32);
+            // SAFETY: descriptors, pipelines and resources stay live through synchronous execution.
+            unsafe {
+                mapped.cast::<[f32; 2]>().write([f32::NAN; 2]);
+                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.25, 0, None);
+                if integer_alias {
+                    // Only the guest's later integer view needs a twin. The clear must reach it.
+                    uav = View::Unordered(resource as usize, 0, Some([DXGI_FORMAT_R32_UINT.0 as u32, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+                    heap.make_at(slot, &uav);
+                    assert!(crate::resource::twin(resource).is_some());
+                }
+                let writer = if integer_alias { &integer_writer } else { &writer };
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                crate::draw::readable(&list, ResourceType::Uav, &uav);
+                list.list.SetComputeRootSignature(&writer.0);
+                list.list.SetPipelineState(&writer.1);
+                list.list.SetComputeRootDescriptorTable(0, gpu_slot(&heap, slot));
+                list.list.Dispatch(1, 1, 1);
+                // The normal dispatch path publishes writes to colour twins before preparing the next SRV.
+                list.twins_written();
+                crate::draw::readable(&list, ResourceType::Srv, &srv);
+                list.list.SetComputeRootSignature(&reader.0);
+                list.list.SetPipelineState(&reader.1);
+                list.list.SetComputeRootDescriptorTable(0, gpu_slot(&heap, slot + 1));
+                list.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.close();
+            host.execute(&[&list]);
+            // SAFETY: the queue has finished both GPU writes into this mapped buffer.
+            let [changed, untouched] = unsafe { mapped.cast::<[f32; 2]>().read_volatile() };
+            let epsilon = 2.0 / 65535.0;
+            assert!((changed - 0.75).abs() < epsilon && (untouched - 0.25).abs() < epsilon,
+                    "{depth:?} native={native} integer_alias={integer_alias}: read {changed}, {untouched}");
+            crate::object::release(resource);
+        }
+        heap.release(slot, 2);
+        if setting.as_deref().is_some_and(|v| v == "1") {
+            crate::descriptor::host::check_mixed_depth_uav_table(host);
+            check_depth_array_slices(host);
+        }
+    }
+
+    /// Read/write disjoint slices in a dispatch, then check their values on another list.
+    /// For the typeless case, first submit the clears and only then create the colour companion.
+    fn check_depth_array_slices(host: &crate::host::Host) {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let copy = compile_cs(
+            "Texture2DArray<float> src : register(t0); RWTexture2DArray<float> dst : register(u0);
+             [numthreads(1,1,1)] void main() { dst[uint3(0,0,0)] = src.Load(int4(0,0,0,0)) + 0.5; }",
+            &[RootSlot::SrvTable, RootSlot::UavTable], false,
+        );
+        let update = compile_cs(
+            "RWTexture2DArray<float> dst : register(u0);
+             [numthreads(1,1,1)] void main() { dst[uint3(0,0,0)] += 0.5; }",
+            &[RootSlot::UavTable], false,
+        );
+        let read = compile_cs(
+            "Texture2DArray<float> src : register(t0); RWByteAddressBuffer result : register(u0);
+             [numthreads(1,1,1)] void main() {
+                result.Store3(0, asuint(float3(src.Load(int4(0,0,0,0)), src.Load(int4(0,0,1,0)),
+                                               src.Load(int4(1,0,1,0)))));
+             }",
+            &[RootSlot::SrvTable, RootSlot::Uav(0)], false,
+        );
+        let (output, mapped) = host.shared_buffer(4096).unwrap();
+        let heap = HostHeap::new(false, 8).unwrap();
+        let slot = heap.dynamic(3).unwrap();
+        for (guest, depth, plane, deferred) in [
+            (55, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM, false),
+            (40, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, false),
+            (53, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM, true),
+        ] {
+            let resource = make_source_at(alloc_title_pages(256 << 10), &tex_words(3, 4, 4, 2, 1, guest, 6));
+            let texture = crate::resource::host_resource(resource).expect("array depth texture");
+            assert_eq!(crate::resource::native_depth_uav_format(texture), (!deferred).then_some(plane));
+            let srv = |count| View::Shader(resource as usize, Some([plane.0 as u32, 5, 5768, 0, 0, 1, 0, count, 0, 0]));
+            let source = srv(1);
+            let both = srv(2);
+            let dest = View::Unordered(resource as usize, 0, Some([plane.0 as u32, 5, 0, 1, 1, 0, 0, 0, 0, 0]));
+            heap.make_at(slot, &source);
+            heap.make_at(slot + 2, &both);
+            assert!(crate::resource::twin(resource).is_none());
+            let list = host.new_list().unwrap();
+            for (slice, value) in [(0, 0.25), (1, 0.125)] {
+                let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: depth, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                        FirstArraySlice: slice, ArraySize: 1, ..Default::default()
+                    } }, ..Default::default()
+                };
+                let dsv = host.dsv(texture, Some(&desc));
+                list.twin_use(resource, false, true);
+                crate::list::ensure_depth_state(&list, resource, Some(&desc), D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32);
+                // SAFETY: descriptor names a live slice in DEPTH_WRITE.
+                unsafe { list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, value, 0, None) };
+            }
+            let list = if deferred {
+                list.close();
+                host.execute(&[&list]);
+                assert!(crate::resource::twin(resource).is_none());
+                host.new_list().unwrap()
+            } else {
+                crate::draw::readable(&list, ResourceType::Srv, &source);
+                list
+            };
+            heap.make_at(slot + 1, &dest);
+            assert_eq!(crate::resource::twin(resource).is_some(), deferred);
+            crate::draw::readable(&list, ResourceType::Uav, &dest);
+            // SAFETY: all resources and descriptors live until the queue finishes.
+            unsafe {
+                list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                if deferred {
+                    list.list.SetComputeRootSignature(&update.0);
+                    list.list.SetPipelineState(&update.1);
+                    list.list.SetComputeRootDescriptorTable(0, gpu_slot(&heap, slot + 1));
+                } else {
+                    list.list.SetComputeRootSignature(&copy.0);
+                    list.list.SetPipelineState(&copy.1);
+                    list.list.SetComputeRootDescriptorTable(0, gpu_slot(&heap, slot));
+                    list.list.SetComputeRootDescriptorTable(1, gpu_slot(&heap, slot + 1));
+                }
+                list.list.Dispatch(1, 1, 1);
+            }
+            list.twins_written();
+            list.close();
+            host.execute(&[&list]);
+            let verify = host.new_list().unwrap();
+            crate::draw::readable(&verify, ResourceType::Srv, &both);
+            // SAFETY: the mapped output remains live through synchronous execution.
+            unsafe {
+                mapped.cast::<[f32; 3]>().write([f32::NAN; 3]);
+                verify.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+                verify.list.SetComputeRootSignature(&read.0);
+                verify.list.SetPipelineState(&read.1);
+                verify.list.SetComputeRootDescriptorTable(0, gpu_slot(&heap, slot + 2));
+                verify.list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+                verify.list.Dispatch(1, 1, 1);
+            }
+            verify.close();
+            host.execute(&[&verify]);
+            // SAFETY: execute waits for the GPU writes into the mapped output.
+            let actual = unsafe { mapped.cast::<[f32; 3]>().read_volatile() };
+            let written = if deferred { 0.625 } else { 0.75 };
+            for (found, wanted) in actual.into_iter().zip([0.25, written, 0.125]) {
+                assert!((found - wanted).abs() < 2.0 / 65535.0, "{depth:?} guest={guest} read {actual:?}");
+            }
+            crate::object::release(resource);
+        }
+        heap.release(slot, 3);
+    }
+
     /// Placed `R9G9B9E5_SHAREDEXP` views over shader-written `R32_UINT` and `R32_SINT` textures
     /// (2D, 4-mip 2D probe atlas, 6-layer cube sky cache, 3D volume, and `DXGI_FORMAT_UNKNOWN`
     /// default SRVs) read the live GPU-written texels in place with zero `alias` copies and zero

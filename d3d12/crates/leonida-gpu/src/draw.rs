@@ -1117,6 +1117,7 @@ pub(crate) struct State {
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
+    depth_window: Option<(u32, u32)>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -1126,6 +1127,8 @@ pub(crate) struct State {
     topology_set: bool,
     target_handles: Vec<u64>,
     depth_handle: u64,
+    /// Planes the bound DSV will not write, even if the PSO enables writes.
+    depth_read_only_flags: i32,
     targets_set: bool,
     /// LOCAL (fxceless a35c557393): the formats of the views
     /// [`State::set_targets`] bound (eight targets, then depth), for the
@@ -2666,11 +2669,16 @@ impl State {
             keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
+        self.depth_window = None;
         self.depth_state = DEPTH_WRITE;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            let view = record.depth_desc();
+            if !record.valid_depth_array_view(view.as_ref()) { return None; }
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            self.depth_read_only_flags = view.as_ref().map_or(0, |d| d.Flags.0);
+            self.depth_state = depth_state(texture, view.as_ref());
+            self.depth_window = crate::list::depth_window(view.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -3064,8 +3072,10 @@ impl State {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
         }
         if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            // A testing-only draw needs the current depth/stencil contents.
+            // Its backup remains valid across subsequent UAV uses and lists.
+            let writes = self.depth_state != DEPTH_READ && p.dsv_writes & !self.depth_read_only_flags != 0;
+            list.twin_use(self.depth as This, false, writes);
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -3081,7 +3091,7 @@ impl State {
             } else {
                 DEPTH_WRITE
             };
-            crate::list::ensure_state(list, self.depth as This, state);
+            crate::list::ensure_view_state(list, self.depth as This, self.depth_window, state);
         }
         true
     }
@@ -5634,7 +5644,7 @@ impl State {
         }
         // (A view of unordered access a storing stage has that is not gone through here was
         // declared nowhere: `views_untold`.)
-        let check_cast_conflict = WRITTEN_CAST_LEN.get() != 0;
+        let check_cast_conflict = WRITTEN_CAST_LEN.get() != 0 || DEPTH_ALIAS_LEN.get() != 0;
         let cast_conflict = |handle: u64| -> bool {
             if !check_cast_conflict {
                 return false;
@@ -5642,6 +5652,9 @@ impl State {
             let Some(view) = crate::descriptor::view(handle) else {
                 return false;
             };
+            if private_depth_uav(&view) {
+                return true;
+            }
             let placed = crate::descriptor::host::placed_texture(&view);
             let Some(&View::Shader(r, _)) = placed.as_ref().or(Some(&view)) else {
                 return false;
@@ -5655,7 +5668,7 @@ impl State {
                 let group = &plan.groups[g];
                 if !selected_slot(&fresh, group.slot) {
                     let u = &group.entries[e];
-                    if u.kind == ResourceType::Srv
+                    if matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
                         && let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot))
                         && let Some(handle) = self.checked_view_handle(table, u64::from(u.table_offset_dwords) * 4)
                         && cast_conflict(handle)
@@ -5755,6 +5768,12 @@ impl State {
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 self.views_untold |= untold;
+                if DEPTH_ALIAS_LEN.get() != 0 {
+                    // A shared table could bind the native depth plane and
+                    // its twin together. The caller handles an unavailable
+                    // private table just as when table_slots has no room.
+                    made.push((slot, u32::MAX));
+                }
                 continue;
             }
             // The table and what its entries hold (record words); with [`content_tables`] the heap in place of the
@@ -7659,15 +7678,19 @@ impl RecordHash {
 thread_local! {
     static WRITTEN_CAST_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITTEN_CAST_SOURCES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DEPTH_ALIAS_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DEPTH_ALIASES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-struct WrittenCastGuard(usize);
+struct WrittenCastGuard(usize, usize);
 
 impl Drop for WrittenCastGuard {
     fn drop(&mut self) {
         let prev = self.0;
         WRITTEN_CAST_SOURCES.with(|s| s.borrow_mut().truncate(prev));
         WRITTEN_CAST_LEN.set(prev);
+        DEPTH_ALIASES.with(|s| s.borrow_mut().truncate(self.1));
+        DEPTH_ALIAS_LEN.set(self.1);
     }
 }
 
@@ -7678,6 +7701,36 @@ impl Drop for WrittenCastGuard {
 pub(crate) fn draw_writes_texture(source: This) -> bool {
     WRITTEN_CAST_LEN.get() != 0
         && WRITTEN_CAST_SOURCES.with(|s| s.borrow().contains(&(source as usize)))
+}
+
+/// During a draw with an alternate typed depth UAV, every declared UAV of
+/// that same texture uses its one colour twin. Only private descriptor-table
+/// snapshots are replaced. Previously recorded lists can still use the
+/// canonical depth descriptor in the shared heap.
+pub(crate) fn private_depth_uav(view: &View) -> bool {
+    DEPTH_ALIAS_LEN.get() != 0 && matches!(view, View::Unordered(r, ..)
+        if DEPTH_ALIASES.with(|aliases| aliases.borrow().contains(r)))
+}
+
+fn note_depth_alias(r: usize, words: Option<&[u32; 10]>, start: usize) {
+    // Ordinary buffers and colour UAVs cannot need a depth twin.
+    if !words.is_some_and(|w| matches!(w[1], 4 | 5)
+        && matches!(crate::resource::pc_format(w[0]), 42 | 43 | 54 | 57..=59))
+        || !crate::resource::depth_and_unordered(r as This)
+    {
+        return;
+    }
+    let alias = crate::resource::host_resource(r as This)
+        .and_then(|t| crate::descriptor::host::native_depth_uav(t, words));
+    if matches!(alias, Some(crate::descriptor::host::NativeDepthUav::Twin(_))) {
+        DEPTH_ALIASES.with(|aliases| {
+            let mut aliases = aliases.borrow_mut();
+            if !aliases[start..].contains(&r) {
+                aliases.push(r);
+                DEPTH_ALIAS_LEN.set(aliases.len());
+            }
+        });
+    }
 }
 
 impl State {
@@ -7696,11 +7749,16 @@ impl State {
 
     fn begin_written_cast_sources(&self, p: &HostPipeline, compute: bool) -> WrittenCastGuard {
         let prev = WRITTEN_CAST_LEN.get();
-        if !crate::texture::alias_cast() {
-            return WrittenCastGuard(prev);
+        let prev_aliases = DEPTH_ALIAS_LEN.get();
+        let guard = WrittenCastGuard(prev, prev_aliases);
+        let cast_aliases = crate::texture::alias_cast();
+        if !cast_aliases && !crate::host::host().is_some_and(|h|
+            h.supports_native_depth_uav(39) || h.supports_native_depth_uav(53))
+        {
+            return guard;
         }
         let push = |r: usize| {
-            if r != 0 && crate::resource::is_castable_alias_source(r as This) {
+            if cast_aliases && r != 0 && crate::resource::is_castable_alias_source(r as This) {
                 WRITTEN_CAST_SOURCES.with(|s| {
                     let mut v = s.borrow_mut();
                     if !v[prev..].contains(&r) {
@@ -7715,10 +7773,15 @@ impl State {
                 push(t);
             }
         }
+        let note_uav = |view: View| {
+            let View::Unordered(r, _, words) = view else { return };
+            push(r);
+            note_depth_alias(r, words.as_ref(), prev_aliases);
+        };
         for stage in &p.stages {
             let plan = &stage.translated().tables;
             for group in &plan.groups {
-                if !group.has_uav {
+                if !group.has_uav && group.indexed.is_empty() {
                     continue;
                 }
                 let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
@@ -7732,9 +7795,9 @@ impl State {
                         && u.table_offset_dwords.is_multiple_of(8)
                         && let Some(handle) = table.checked_add(u64::from(u.table_offset_dwords) * 4)
                         && heap.index(handle).is_some()
-                        && let Some(View::Unordered(r, _, _)) = crate::descriptor::view(handle)
+                        && let Some(view) = crate::descriptor::view(handle)
                     {
-                        push(r);
+                        note_uav(view);
                     }
                 }
                 for index in &group.indexed {
@@ -7747,14 +7810,14 @@ impl State {
                     let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
                     if let Some(handle) = table.checked_add(u64::from(k) * 32)
                         && heap.index(handle).is_some()
-                        && let Some(View::Unordered(r, _, _)) = crate::descriptor::view(handle)
+                        && let Some(view) = crate::descriptor::view(handle)
                     {
-                        push(r);
+                        note_uav(view);
                     }
                 }
             }
         }
-        WrittenCastGuard(prev)
+        guard
     }
 }
 
@@ -7769,12 +7832,20 @@ pub(crate) fn test_state_for_table(heap: This, table: u64) -> State {
 #[cfg(test)]
 pub(crate) fn with_test_written_cast_source<R>(source: This, run: impl FnOnce() -> R) -> R {
     let prev = WRITTEN_CAST_LEN.get();
-    let _guard = WrittenCastGuard(prev);
+    let _guard = WrittenCastGuard(prev, DEPTH_ALIAS_LEN.get());
     WRITTEN_CAST_SOURCES.with(|s| {
         let mut v = s.borrow_mut();
         v.push(source as usize);
         WRITTEN_CAST_LEN.set(v.len());
     });
+    run()
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_depth_alias<R>(resource: This, words: &[u32; 10], run: impl FnOnce() -> R) -> R {
+    let start = DEPTH_ALIAS_LEN.get();
+    let _guard = WrittenCastGuard(WRITTEN_CAST_LEN.get(), start);
+    note_depth_alias(resource as usize, Some(words), start);
     run()
 }
 
@@ -7808,7 +7879,7 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
         }
     }
     match (view, kind) {
-        (View::Shader(resource, _), ResourceType::Srv) => {
+        (View::Shader(resource, desc), ResourceType::Srv) => {
             if let Some((held_source, _)) = crate::resource::cast_alias_of(*resource as This) {
                 let source = held_source.get();
                 #[cfg(feature = "diagnostics")]
@@ -7857,7 +7928,8 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
             } else {
                 SHADER_RESOURCE
             };
-            crate::list::ensure_state(list, *resource as This, state);
+            let window = desc.as_ref().and_then(crate::descriptor::host::srv_array_window);
+            crate::list::ensure_view_state(list, *resource as This, window, state);
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -7873,14 +7945,53 @@ pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool
                 }
             }
         }
-        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+        (View::Unordered(resource, _, desc), ResourceType::Uav) => {
+            use crate::descriptor::host::NativeDepthUav;
+            let resource = *resource as This;
             #[cfg(feature = "diagnostics")]
-            crate::capture::note_target(*resource as This);
+            crate::capture::note_target(resource);
             // Some compute-written textures are also read by the title CPU.
-            list.texture_written(*resource as This);
-            // Unordered access to a depth texture is its colour twin's.
-            if !list.twin_use(*resource as This, true, true) {
-                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+            list.texture_written(resource);
+            let native = if crate::resource::depth_and_unordered(resource) {
+                crate::resource::host_resource(resource)
+                    .and_then(|t| crate::descriptor::host::native_depth_uav(t, desc.as_ref()))
+            } else {
+                None
+            };
+            match native {
+                Some(NativeDepthUav::Direct(v)) if !private_depth_uav(view) => {
+                    // A prior pass may have used a differently typed view on the twin.
+                    list.twin_use(resource, false, true);
+                    let window = if v.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY {
+                        // SAFETY: classify_depth_uav verified this array view and its bounds.
+                        let range = unsafe { v.Anonymous.Texture2DArray };
+                        Some((range.FirstArraySlice, range.ArraySize))
+                    } else { None };
+                    crate::list::ensure_view_state(list, resource, window, UNORDERED_ACCESS);
+                    static DIRECT: std::sync::Once = std::sync::Once::new();
+                    DIRECT.call_once(|| tracing::info!(format = v.Format.0, "direct depth UAV used"));
+                }
+                Some(binding @ (NativeDepthUav::Direct(_) | NativeDepthUav::Twin(_))) => {
+                    // The draw can prepare the view before its descriptor is materialized.
+                    if crate::resource::ensure_depth_uav_twin(resource).is_some() {
+                        list.twin_use(resource, true, true);
+                        if let NativeDepthUav::Direct(v) = binding {
+                            static MIXED: std::sync::Once = std::sync::Once::new();
+                            MIXED.call_once(|| tracing::info!(format = v.Format.0,
+                                "mixed declared depth UAVs bound to one colour twin"));
+                        }
+                    }
+                }
+                Some(NativeDepthUav::Invalid) => {}
+                None => {
+                    if crate::resource::deferred_depth_array(resource)
+                        && crate::resource::ensure_depth_uav_twin(resource).is_none() {
+                        return alias;
+                    }
+                    if !list.twin_use(resource, true, true) {
+                        crate::list::ensure_state(list, resource, UNORDERED_ACCESS);
+                    }
+                }
             }
         }
         _ => {}

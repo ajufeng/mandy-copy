@@ -604,6 +604,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Depth/stencil planes this PSO can change, using the DSV read-only flag bits.
+    pub(crate) dsv_writes: i32,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -624,6 +626,24 @@ pub(crate) struct HostPipeline {
     /// Leonida: a mesh pipeline made again with the amplification stage in front of its mesh stage,
     /// and the root parameter of the record that stage reads (`crate::indirect::amplify`).
     pub(crate) amplify: Option<(ID3D12PipelineState, u32)>,
+}
+
+fn dsv_writes(depth: &D3D12_DEPTH_STENCIL_DESC) -> i32 {
+    let mut writes = 0;
+    if depth.DepthEnable.as_bool() && depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO {
+        writes |= D3D12_DSV_FLAG_READ_ONLY_DEPTH.0;
+    }
+    let modifies = |face: &D3D12_DEPTH_STENCILOP_DESC| {
+        face.StencilFailOp != D3D12_STENCIL_OP_KEEP
+            || face.StencilDepthFailOp != D3D12_STENCIL_OP_KEEP
+            || face.StencilPassOp != D3D12_STENCIL_OP_KEEP
+    };
+    if depth.StencilEnable.as_bool() && depth.StencilWriteMask != 0
+        && (modifies(&depth.FrontFace) || modifies(&depth.BackFace))
+    {
+        writes |= D3D12_DSV_FLAG_READ_ONLY_STENCIL.0;
+    }
+    writes
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -883,6 +903,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                dsv_writes: 0,
                 pso,
                 root,
                 stages: bound,
@@ -973,6 +994,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                dsv_writes: dsv_writes(&g.depth),
                 pso,
                 root,
                 stages: bound,
@@ -1096,6 +1118,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            dsv_writes: dsv_writes(&g.depth),
             pso,
             root,
             stages: bound,
@@ -1424,6 +1447,23 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    #[test]
+    fn depth_and_stencil_tests_only_invalidate_planes_the_pipeline_can_write() {
+        let mut d = GraphicsState::default().depth;
+        assert_eq!(dsv_writes(&d), D3D12_DSV_FLAG_READ_ONLY_DEPTH.0);
+        d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        d.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        d.StencilEnable = true.into();
+        assert_eq!(dsv_writes(&d), 0, "depth equality and KEEP on both faces");
+        d.BackFace.StencilDepthFailOp = D3D12_STENCIL_OP_REPLACE;
+        assert_eq!(dsv_writes(&d), D3D12_DSV_FLAG_READ_ONLY_STENCIL.0);
+        d.StencilWriteMask = 0;
+        assert_eq!(dsv_writes(&d), 0);
+        d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        d.DepthEnable = false.into();
+        assert_eq!(dsv_writes(&d), 0);
+    }
 
     /// The root SRVs a shader reads with a bias are known with the pipeline
     /// as a draw found them: by a user-data word of that kind for the title's

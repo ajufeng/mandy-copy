@@ -39,6 +39,7 @@ const RTV_RING: u32 = 1024;
 pub(crate) struct Host {
     relay_copying: OnceLock<Option<(Prelude, ID3D12CommandQueue)>>,
     pub(crate) device: ID3D12Device,
+    native_depth_uav: OnceLock<depth_uav::Support>,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
@@ -1569,6 +1570,7 @@ fn create() -> windows::core::Result<Host> {
         Ok(Host {
             relay_copying: OnceLock::new(),
             device,
+            native_depth_uav: OnceLock::new(),
             queue,
             fence,
             submitted: Mutex::new(0),
@@ -1930,7 +1932,30 @@ type Note = (String, Option<(u64, u64)>);
 
 /// By host copy, as every table of a list that is asked at each draw: the
 /// keys are addresses of ours ([`AddressHash`]).
-type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+#[derive(Default)]
+struct States {
+    textures: ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>,
+    /// Only an array accessed through a slice view needs per-subresource state while recording.
+    arrays: ByCopy<Box<[u32]>>,
+    /// Depth writes recorded before an ordinary typeless array first acquired its colour twin.
+    early_depth_writes: ByCopy<std::sync::Arc<AtomicU32>>,
+}
+
+impl States {
+    fn wrote_before_twin(&mut self, dirty: &std::sync::Arc<AtomicU32>) {
+        self.early_depth_writes.entry(std::sync::Arc::as_ptr(dirty) as usize).or_insert_with(|| dirty.clone());
+    }
+
+    fn take_early_write(&mut self, dirty: &std::sync::Arc<AtomicU32>) -> bool {
+        self.early_depth_writes.remove(&(std::sync::Arc::as_ptr(dirty) as usize)).is_some()
+    }
+
+    fn publish_early_writes(&self) {
+        for dirty in self.early_depth_writes.values() {
+            dirty.store(2, Ordering::Relaxed);
+        }
+    }
+}
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -1952,6 +1977,32 @@ struct TwinUse {
     /// The depth plane's twin holds what the plane lacks although the list
     /// copied the twins since: the plane's pass waits for the list's close.
     late: bool,
+}
+
+/// Which side must be refreshed before this list, and which side is stale
+/// after it. The incoming state is known only at submission, including replay.
+fn twin_submission(real: u32, needs: [bool; 2], recorded: [Option<bool>; 2]) -> (Option<usize>, u32) {
+    let copy = (0..2).find(|&side| needs[side] && real & (1 << side) != 0);
+    let after_copy = if copy.is_some() { 0 } else { real };
+    let stale = [0, 1].map(|side| recorded[side].unwrap_or(after_copy & (1 << side) != 0));
+    (copy, u32::from(stale[0]) | (u32::from(stale[1]) << 1))
+}
+
+#[cfg(test)]
+#[test]
+fn a_stencil_twin_refreshes_after_a_writer_but_not_after_a_testing_only_draw() {
+    // twin_use on a DSV always reads the primary, and only a writing draw
+    // marks the backup stale. The next list first uses the colour twin.
+    for (writes, expected_copy) in [(false, None), (true, Some(1))] {
+        let recorded = [Some(false), writes.then_some(true)];
+        let (first_copy, after_draw) = twin_submission(0, [true, false], recorded);
+        assert_eq!(first_copy, None);
+        assert_eq!(twin_submission(after_draw, [false, true], [None, Some(false)]), (expected_copy, 0));
+    }
+    // A testing draw cannot erase an older writer's outstanding change.
+    assert_eq!(twin_submission(2, [true, false], [Some(false), None]), (None, 2));
+    // If the primary is the stale side, a read-only draw must still update it.
+    assert_eq!(twin_submission(1, [true, false], [Some(false), None]), (Some(0), 0));
 }
 
 /// The pass that draws the twin of a depth plane into the plane: one
@@ -6033,6 +6084,7 @@ pub(crate) mod buffers_made;
 mod card_steps;
 // Leonida: refreshes that cross a flight's writes through another copy, mended on the card.
 mod cross;
+mod depth_uav;
 // Leonida: what our own lists take of the card (`LEONIDA_OWN_STAMPS=1`).
 mod ownstamps;
 #[cfg(any(test, feature = "diagnostics"))]
@@ -9269,6 +9321,7 @@ impl HostList {
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
         self.textures_back();
+        self.finish_native_depth();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
@@ -9346,7 +9399,11 @@ impl HostList {
         self.gate.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        states.textures.clear();
+        states.arrays.clear();
+        states.early_depth_writes.clear();
+        drop(states);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -9418,7 +9475,7 @@ impl HostList {
     /// recorded into this list since creation or its last [`HostList::reset`].
     pub(crate) fn has_recorded_work(&self) -> bool {
         !self.deferred().copies.is_empty()
-            || !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.states.lock().unwrap_or_else(|e| e.into_inner()).textures.is_empty()
     }
 
     /// Moves a title texture's host copy to `wanted` (a host state) in this
@@ -9436,7 +9493,10 @@ impl HostList {
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        if copy.native_depth_layers > 1 {
+            self.unify_depth_slices(&mut states, &copy, wanted);
+        }
+        match states.textures.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy));
                 self.changed_something();
@@ -9464,7 +9524,10 @@ impl HostList {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
+        if copy.native_depth_layers > 1 {
+            self.unify_depth_slices(&mut states, copy, wanted);
+        }
+        let before = match states.textures.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
                 None
@@ -9486,6 +9549,30 @@ impl HostList {
         }
     }
 
+    /// A later list can sample depth through a bindless descriptor without an
+    /// explicit texture use. Publish the same readable state as the twin path.
+    fn finish_native_depth(&self) {
+        let readable = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut barriers = Vec::new();
+        // Uniform boundaries let the ordinary prelude reconcile separately recorded lists.
+        for (key, mut slices) in std::mem::take(&mut states.arrays) {
+            let (_, last, copy) = states.textures.get_mut(&key).unwrap();
+            depth_uav::slice_barriers(&copy.texture, &mut slices, 0, readable.0 as u32, &mut barriers);
+            *last = readable.0 as u32;
+        }
+        for (_, last, copy) in states.textures.values_mut() {
+            if copy.native_depth_uav() && (*last & readable.0 as u32) != readable.0 as u32 {
+                barriers.push(transition(&copy.texture, D3D12_RESOURCE_STATES(*last as i32), readable));
+                *last = readable.0 as u32;
+            }
+        }
+        if !barriers.is_empty() {
+            // SAFETY: the open direct list and the texture references in states are live.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
+    }
+
     /// A use of title texture `resource` about to be recorded, if it is a
     /// depth texture with a colour twin (false if it is not): of the twin
     /// (`colour`: unordered access) or of the depth texture (depth target,
@@ -9496,10 +9583,9 @@ impl HostList {
     /// unordered access state; the caller moves the depth texture to the
     /// state its use needs, as for any texture. A twin still ahead when the
     /// list closes is copied then (`twins_to_depth`).
-    /// shortcut: every depth target bound for a draw counts as written
-    /// (also when the draw only tests), and every unordered access view a
-    /// shader names as written; views a shader picks from the heap by a
-    /// computed index are not seen here at all.
+    /// A draw marks the primary written only if its PSO and DSV permit it.
+    /// Every unordered access view a shader names counts as written; views
+    /// a shader picks from the heap by a computed index are not seen here.
     pub(crate) fn twin_use(
         &self,
         resource: crate::object::This,
@@ -9509,12 +9595,23 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
+            if !colour && write && crate::resource::deferred_depth_array(resource)
+                && let Some(copy) = crate::resource::host_copy(resource)
+                && let Some(bits) = &copy.deferred_twin
+            {
+                let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+                states.wrote_before_twin(bits);
+            }
             return false;
         };
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
         let side = usize::from(colour);
+        // If this list already recorded a clear or draw before the descriptor was materialized,
+        // copy after that write here. Otherwise the normal submission-order dirty bits apply.
+        let early_write = depth.deferred_twin.is_some() && self.states.lock().unwrap_or_else(|e| e.into_inner())
+            .take_early_write(&twin.behind);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
@@ -9522,13 +9619,17 @@ impl HostList {
                 depth: depth.clone(),
                 twin: twin.clone(),
                 needs: [false; 2],
-                behind: [None; 2],
+                behind: if early_write { [Some(false), Some(true)] } else { [None; 2] },
                 writing: false,
                 late: false,
             });
         let was = (u.needs, u.behind, u.writing);
         let copy = match u.behind[side] {
             Some(behind) => behind,
+            // A previously recorded native-only list can write the primary
+            // before this list executes or replays. Refresh a lazy alias at
+            // its first use here, after any native writes on this list.
+            None if colour && twin.native_alias => true,
             None => {
                 u.needs[side] = true;
                 false
@@ -9723,22 +9824,19 @@ impl HostList {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
-        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let states_guard = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let states = &states_guard.textures;
+        states_guard.publish_early_writes();
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values() {
             let real = u.twin.behind.load(Ordering::Relaxed);
-            let mut behind = [real & 1 != 0, real & 2 != 0];
-            for side in [0, 1] {
-                if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
-                    behind = [false; 2];
-                }
+            let (copy, left) = twin_submission(real, u.needs, u.behind);
+            if let Some(side) = copy {
+                syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
             }
-            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
-            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
             u.twin.behind.store(left, Ordering::Relaxed);
         }
         drop(twins);
@@ -9927,7 +10025,7 @@ impl HostList {
                 return false;
             }
         }
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).textures.is_empty()
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 

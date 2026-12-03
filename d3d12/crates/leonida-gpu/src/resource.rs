@@ -395,7 +395,7 @@ pub(crate) fn stands_in(this: This) -> bool {
 }
 
 /// Depth textures the title also asks unordered access for (the console
-/// allows both; the host copy loses the unordered access): how many were
+/// allows both): how many were
 /// made, and how often such a texture was bound as the depth target,
 /// cleared as depth, and asked for an unordered access view the host could
 /// not give. Measured to decide what such textures need (a colour twin, or
@@ -407,6 +407,34 @@ pub(crate) static DEPTH_UNORDERED: [std::sync::atomic::AtomicU64; 4] =
 #[cfg(windows)]
 pub(crate) fn depth_and_unordered(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 6 == 6
+}
+
+/// The typed UAV view of a host allocation that actually retained both depth
+/// and unordered access. A failed native allocation can still have both flags
+/// in its guest description, so descriptor creation must ask the host copy.
+#[cfg(windows)]
+pub(crate) fn native_depth_uav_format(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) -> Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    // SAFETY: the caller holds the live host resource.
+    let desc = unsafe { texture.GetDesc() };
+    let flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if !desc.Flags.contains(flags)
+        || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.MipLevels != 1
+        || desc.DepthOrArraySize == 0
+        || desc.SampleDesc.Count != 1
+        || desc.SampleDesc.Quality != 0
+    {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R16_TYPELESS | DXGI_FORMAT_D16_UNORM => Some(DXGI_FORMAT_R16_UNORM),
+        DXGI_FORMAT_R32_TYPELESS | DXGI_FORMAT_D32_FLOAT => Some(DXGI_FORMAT_R32_FLOAT),
+        _ => None,
+    }
 }
 
 /// The colour twin of a depth texture the title also writes as unordered
@@ -429,7 +457,11 @@ pub(crate) struct Twin {
     pub(crate) colour: std::sync::Arc<HostTexture>,
     /// Which side lacks what the other was written last, after the lists
     /// submitted so far: bit 0 the depth texture, bit 1 the twin.
-    pub(crate) behind: std::sync::atomic::AtomicU32,
+    pub(crate) behind: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    /// The primary also has native float/unorm UAVs. A guest asking for an
+    /// integer alias creates this twin later, potentially after a command list
+    /// has already recorded a write to the primary.
+    pub(crate) native_alias: bool,
     /// For a depth texture with a stencil plane, `colour` is the twin of
     /// that plane (8 bits a texel) and this the buffer the two are copied
     /// through: no colour format shares a family with a depth-stencil
@@ -473,6 +505,27 @@ pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
         return None;
     }
     hosted(this, true).and_then(|made| made.1)
+}
+
+/// Resolve a non-native UAV view of a depth texture. For a native host copy,
+/// create its typeless colour twin only when a guest view needs another type.
+/// The write lock publishes one shared twin to descriptor and list threads.
+#[cfg(windows)]
+pub(crate) fn ensure_depth_uav_twin(this: This) -> Option<std::sync::Arc<Twin>> {
+    if !depth_and_unordered(this) {
+        return None;
+    }
+    let (copy, existing) = hosted(this, true)?;
+    if existing.is_some() || !(copy.native_depth_uav() || deferred_depth_array(this)) {
+        return existing;
+    }
+    let resource = resource(this);
+    let mut made = resource.host.alone();
+    let (copy, twin) = made.as_mut()?;
+    if twin.is_none() {
+        *twin = twin_texture(&resource.desc, &copy.texture, copy.native_depth_uav(), copy.deferred_twin.as_ref());
+    }
+    twin.clone()
 }
 
 /// The twin's texture, for the unordered access views of `this`.
@@ -521,6 +574,8 @@ pub(crate) fn twin_plane_resource<'a>(
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    native_alias: bool,
+    shared_behind: Option<&std::sync::Arc<std::sync::atomic::AtomicU32>>,
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -659,7 +714,8 @@ fn twin_texture(
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
-        behind: std::sync::atomic::AtomicU32::new(0),
+        behind: shared_behind.cloned().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicU32::new(if native_alias { 2 } else { 0 }))),
+        native_alias,
         through,
         plane,
     }))
@@ -1275,6 +1331,11 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Native depth arrays have one mip and plane, so each slice is a subresource.
+    pub(crate) native_depth_layers: u16,
+    /// The ordinary twin's dirty bits exist before its GPU allocation. Early command lists
+    /// publish their depth writes into these same bits in execution order, including replays.
+    pub(crate) deferred_twin: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
     /// Made via `CreateCommittedResource3` or `CreatePlacedResource2` with
     /// `DXGI_FORMAT_R9G9B9E5_SHAREDEXP` in `pCastableFormats`, so placed
     /// `R9G9B9E5` views can read it in place.
@@ -2004,7 +2065,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                     || crate::descriptor::host::next_start(start, start.saturating_add(bytes)).is_some()
                     || crate::descriptor::host::first_viewed(start).is_some_and(|first| first > 0));
             let reserved = if partly {
-                host_texture_as(&r.desc, r.host.state, clear, true)
+                host_texture_as(&r.desc, r.host.state, clear, TextureAllocation::Reserved)
                     .ok()
                     .map(|made| made.0)
             } else {
@@ -2056,7 +2117,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if r.host.no_room.swap(0, Relaxed) != 0 {
             MADE_AFTER_NO_ROOM.fetch_add(1, Relaxed);
         }
-        let twin = twin_texture(&r.desc, &texture);
+        let native_depth_uav = r.desc.flags & 6 == 6 && native_depth_uav_format(&texture).is_some();
+        let defer_array = deferred_depth_array(this);
+        let twin = if native_depth_uav || defer_array { None } else { twin_texture(&r.desc, &texture, false, None) };
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -2064,6 +2127,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             tracing::info!(
                 resource = ?this,
                 desc = ?r.desc,
+                native_depth_uav,
                 twin = twin.is_some(),
                 "depth texture with unordered access"
             );
@@ -2075,6 +2139,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => HostTexture::new(texture, state),
         };
         host.castable_r9g9b9e5 = castable_r9g9b9e5;
+        if defer_array {
+            host.deferred_twin = Some(std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)));
+        }
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -3042,11 +3109,18 @@ impl HostTexture {
         self.flags
     }
 
+    /// Only a native depth UAV allocation keeps both host flags. These are
+    /// cached from the finished allocation, including after a fallback.
+    pub(crate) fn native_depth_uav(&self) -> bool {
+        self.flags & 6 == 6
+    }
+
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -3061,6 +3135,8 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            native_depth_layers: if flags & 6 == 6 { desc.DepthOrArraySize } else { 0 },
+            deferred_twin: None,
             castable_r9g9b9e5: false,
         }
     }
@@ -3087,6 +3163,8 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            native_depth_layers: 0,
+            deferred_twin: None,
             castable_r9g9b9e5: false,
         }
     }
@@ -3207,17 +3285,67 @@ fn host_texture(
     state: u32,
     clear: *const c_void,
 ) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, Option<u32>), NoTexture> {
-    host_texture_as(desc, state, clear, false)
+    if desc.flags & 6 == 6 {
+        DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if native_depth_uav_shape(desc)
+            && crate::host::host().is_some_and(|host| host.supports_native_depth_uav(desc.format))
+            && let Ok(texture) = host_texture_as(desc, state, clear, TextureAllocation::NativeDepthUav)
+        {
+            return Ok(texture);
+        }
+    }
+    host_texture_as(desc, state, clear, TextureAllocation::Committed)
 }
 
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
-/// tiles level by level (`crate::tiles`).
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextureAllocation {
+    Committed,
+    Reserved,
+    NativeDepthUav,
+}
+
+/// Native arrays use typed guest depth and one independently tracked subresource per slice.
+#[cfg(windows)]
+fn native_depth_uav_shape(desc: &ResourceDesc) -> bool {
+    depth_uav_shape(desc) && (desc.depth_or_array_size == 1 || matches!(desc.format, 40 | 55))
+}
+
+#[cfg(windows)]
+fn depth_uav_shape(desc: &ResourceDesc) -> bool {
+    desc.dimension == 3 && desc.flags & 0xf == 6 && matches!(desc.format, 39 | 40 | 53 | 55)
+        && desc.sample_count == 1 && desc.sample_quality == 0 && desc.mip_levels == 1 && desc.depth_or_array_size > 0
+}
+
+/// Typeless arrays allow bindless integer and float views of one backing. Allocate their
+/// shared compatibility twin when the first UAV descriptor or declared UAV needs it.
+#[cfg(windows)]
+fn deferred_depth_array_desc(desc: &ResourceDesc) -> bool {
+    matches!(desc.format, 39 | 53) && desc.depth_or_array_size > 1 && depth_uav_shape(desc)
+}
+
+#[cfg(windows)]
+pub(crate) fn deferred_depth_array(this: This) -> bool {
+    if this.is_null() { return false; }
+    let desc = &resource(this).desc;
+    deferred_depth_array_desc(desc)
+        && crate::host::host().is_some_and(|host| host.supports_native_depth_uav(if desc.format == 53 { 55 } else { 40 }))
+}
+
+#[cfg(windows)]
+pub(crate) fn depth_array_candidate(this: This) -> bool {
+    if this.is_null() { return false; }
+    let desc = &resource(this).desc;
+    desc.depth_or_array_size > 1 && matches!(desc.format, 40 | 55) && depth_uav_shape(desc)
+}
+
+/// [`host_texture`]. Reserved textures receive tiles level by level (`crate::tiles`).
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
-    reserved: bool,
+    allocation: TextureAllocation,
 ) -> Result<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool, Option<u32>), NoTexture> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -3229,16 +3357,12 @@ fn host_texture_as(
     d.layout = 0;
     d.alignment = 0;
     d.flags &= PC_FLAGS;
-    // PC refuses depth targets that are also unordered-access (the console
-    // allows both; the title's shadow maps ask for it).
-    // The host copy loses the unordered access: shaders write a colour
-    // twin instead ([`Twin`]).
+    let reserved = allocation == TextureAllocation::Reserved;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
-    if d.flags & DEPTH != 0 {
-        if d.flags & UNORDERED != 0 {
-            DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+    // The fallback exposes UAVs through a colour twin. State filtering below
+    // follows these host flags for both the native and fallback allocations.
+    if d.flags & DEPTH != 0 && allocation != TextureAllocation::NativeDepthUav {
         d.flags &= !UNORDERED;
     }
     d.format = pc_format(d.format);
@@ -5115,6 +5239,31 @@ mod tests {
         let _ = before;
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn native_depth_uavs_require_supported_shader_readable_depth_shapes() {
+        let desc = ResourceDesc { flags: 6, ..texture(32, 32, 53, 1) };
+        for format in [39, 40, 53, 55] {
+            assert!(native_depth_uav_shape(&ResourceDesc { format, ..desc }));
+            let array = ResourceDesc { format, depth_or_array_size: 4, ..desc };
+            assert_eq!(native_depth_uav_shape(&array), matches!(format, 40 | 55));
+            assert_eq!(deferred_depth_array_desc(&array), matches!(format, 39 | 53));
+        }
+        for other in [
+            ResourceDesc { format: 45, ..desc },
+            ResourceDesc { format: 56, ..desc },
+            ResourceDesc { mip_levels: 2, ..desc },
+            ResourceDesc { depth_or_array_size: 2, ..desc },
+            ResourceDesc { sample_count: 2, ..desc },
+            ResourceDesc { flags: 2, ..desc },
+            ResourceDesc { flags: 6 | 8, ..desc },
+            ResourceDesc { dimension: 2, ..desc },
+            ResourceDesc { dimension: TEXTURE_3D, ..desc },
+        ] {
+            assert!(!native_depth_uav_shape(&other), "{other:?}");
+        }
+    }
+
     /// A 16-bit depth texture the title also asks unordered access for gets
     /// a colour twin, and the host copies one into the other, both ways: a
     /// pattern put into the twin is copied to the depth texture, the twin
@@ -5151,13 +5300,23 @@ mod tests {
             S_OK
         );
         let host_depth = host_resource(depth).unwrap();
+        let native = native_depth_uav_format(host_depth);
+        if let Some(format) = native {
+            assert_eq!(format, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM);
+            assert!(twin(depth).is_none());
+            if let Some(alias) = ensure_depth_uav_twin(depth) {
+                assert!(alias.native_alias);
+                assert_eq!(alias.behind.load(std::sync::atomic::Ordering::Relaxed), 2);
+                assert!(std::sync::Arc::ptr_eq(&alias, &ensure_depth_uav_twin(depth).unwrap()));
+            }
+        }
         let Some(twin) = twin_resource(depth) else {
             return; // twins are turned off
         };
         // SAFETY: live resources.
         let (d, t) = unsafe { (host_depth.GetDesc(), twin.GetDesc()) };
         // Both R16 typeless: one a depth texture, one with unordered access.
-        assert_eq!((d.Format.0, d.Flags.0), (53, 2));
+        assert_eq!((d.Format.0, d.Flags.0), (53, if native.is_some() { 6 } else { 2 }));
         assert_eq!((t.Format.0, t.Flags.0), (53, 4));
 
         // Four rows of four 16-bit texels, 256 bytes apart as copies place

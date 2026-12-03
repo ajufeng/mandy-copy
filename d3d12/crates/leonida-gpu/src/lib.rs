@@ -15,6 +15,25 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// Select the supplied retail SDK before the isolated hardware test creates a device.
+#[cfg(all(test, windows))]
+pub(crate) fn test_agility_621() -> windows::Win32::Graphics::Direct3D12::ID3D12DeviceFactory {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::PCSTR;
+
+    let directory = std::env::var("LEONIDA_TEST_AGILITY_621_DIR").expect("explicit Agility 1.621 DLL directory");
+    let directory = std::ffi::CString::new(format!("{directory}\\")).unwrap();
+    // SAFETY: the directory string is live and the test runs alone before device creation.
+    unsafe {
+        let mut config: Option<ID3D12SDKConfiguration1> = None;
+        D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config).unwrap();
+        let factory: ID3D12DeviceFactory = config.unwrap()
+            .CreateDeviceFactory(621, PCSTR(directory.as_ptr().cast())).unwrap();
+        factory.ApplyToGlobalState().unwrap();
+        factory
+    }
+}
+
 // With `mimalloc` the process allocates through mimalloc. On Windows with
 // diagnostics, copystat's counting allocator wraps the same backend instead.
 #[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
