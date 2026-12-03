@@ -2660,6 +2660,13 @@ fn sweep_bound(most: u64, idle_ms: u64, cap: u64) -> u64 {
     }
 }
 
+/// Whether a look of [`let_go_idle`] runs bounded: `LEONIDA_SWEEP_MB` set and
+/// room asked (pressure). The looks that do are counted ([`SWEPT_BOUNDED`]).
+#[cfg(any(windows, test))]
+fn sweep_bounded(most: u64, cap: u64) -> bool {
+    cap != 0 && most != u64::MAX
+}
+
 /// Whether a bounded look of [`let_go_idle`] stops here: with a bound asked
 /// (`cap` not 0) and room asked (`most` not `u64::MAX`), after 4 ms, checked
 /// every 256 textures looked at. The next look goes on from the then longest idle.
@@ -2672,7 +2679,7 @@ fn sweep_time_up(
     looked: usize,
     elapsed: impl FnOnce() -> std::time::Duration,
 ) -> bool {
-    cap != 0 && most != u64::MAX && looked.is_multiple_of(256) && elapsed().as_millis() >= 4
+    sweep_bounded(most, cap) && looked.is_multiple_of(256) && elapsed().as_millis() >= 4
 }
 
 #[cfg(windows)]
@@ -2717,6 +2724,13 @@ pub(crate) fn let_go_idle() {
     // `LEONIDA_SWEEP_MB` (off unless set): a bound on one look's part.
     let cap = sweep_bytes_per_look();
     let most = sweep_bound(most, idle_ms, cap);
+    // The look's clock starts here, before the candidates are gathered and
+    // ranked: the 4 ms bound and SWEPT_US cover the whole look, preparation
+    // included (review of #3296).
+    let began = std::time::Instant::now();
+    if sweep_bounded(most, cap) {
+        SWEPT_BOUNDED[0].fetch_add(1, Relaxed);
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2751,7 +2765,6 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
-    let began = std::time::Instant::now();
     // Lets go of the host copy of the texture at `at` if it has been out of
     // use for `ms` and `frames` and only its title texture holds it: its
     // bytes, if it went ([`let_go_of`]).
@@ -2765,6 +2778,7 @@ pub(crate) fn let_go_idle() {
             break;
         }
         if sweep_time_up(most, cap, looked, || began.elapsed()) {
+            SWEPT_BOUNDED[1].fetch_add(1, Relaxed);
             break;
         }
         looked += 1;
@@ -2958,6 +2972,12 @@ fn idle_rank(used: u64, remade: u32) -> u64 {
 /// longest one's.
 #[cfg(windows)]
 pub(crate) static SWEPT_US: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Since the start: looks of [`let_go_idle`] that ran bounded under pressure
+/// (`LEONIDA_SWEEP_MB` set and room asked), and those of them the 4 ms check
+/// stopped. An A/B tells the looks the bound touched from the others.
+#[cfg(windows)]
+pub(crate) static SWEPT_BOUNDED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// For the memory line: the host copies the sweep never lets go
 /// ([`let_go_idle`] takes only copies of textures the title fills that the
@@ -4407,6 +4427,30 @@ mod tests {
         assert!(!super::sweep_time_up(1 << 30, 256 << 20, 255, || late)); // checked every 256 looks
         assert!(!super::sweep_time_up(1 << 30, 0, 256, || late)); // unset: never
         assert!(!super::sweep_time_up(u64::MAX, 256 << 20, 256, || late)); // no room asked: never
+    }
+
+    #[test]
+    fn only_a_set_bound_under_pressure_counts_as_bounded() {
+        assert!(super::sweep_bounded(1 << 30, 256 << 20));
+        assert!(!super::sweep_bounded(1 << 30, 0)); // unset
+        assert!(!super::sweep_bounded(u64::MAX, 256 << 20)); // no room asked
+    }
+
+    /// The look's clock starts before its candidates are gathered and ranked,
+    /// so the 4 ms bound and SWEPT_US cover the preparation too (review of
+    /// #3296): read from the function's own source.
+    #[test]
+    fn the_sweep_clock_starts_before_the_ranking() {
+        let src = include_str!("resource.rs");
+        let start = src.find("pub(crate) fn let_go_idle()").expect("let_go_idle");
+        // The function alone: up to its closing brace at the start of a line.
+        let end = start + src[start..].find("\n}").expect("its end");
+        let body = &src[start..end];
+        let clock = body.find("let began = std::time::Instant::now();").expect("the clock");
+        let ranking = body.find("by_age.sort_unstable()").expect("the ranking");
+        let gathering = body.find("let mut by_age").expect("the gathering");
+        assert!(clock < gathering && clock < ranking, "the clock must start before the candidates");
+        assert_eq!(body.matches("let began = std::time::Instant::now();").count(), 1);
     }
 
     #[test]
