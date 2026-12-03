@@ -144,6 +144,184 @@ $options = @{
             for args in restart_args[1:]:
                 self.assertNotRegex(args, r"(?:^| )-MotionBlur(?: |$)")
 
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_menu_restart_replays_more(self) -> None:
+        """SAVE AND RESTART starts the script again with LEONIDA_MENU_ARGS: the -More table (the launcher's options,
+        LEONIDA_FG_WITH_RT) comes back with it, quotes included, and a value the F1 menu saved wins there."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            (root / "leonida-settings.txt").write_text("LEONIDA_FG_LIMIT_FPS=90\n", encoding="utf-8")
+
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '26100' }
+}
+$quoted = $env:TEST_QUOTED
+$more = @{ LEONIDA_FG_WITH_RT = '1'; LEONIDA_FG_LIMIT_FPS = '60'; LEONIDA_TEST_QUOTED = $quoted }
+$first = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoPrecompile -WindowsBarMB 0 -More $more
+$first | Where-Object { $_ -like 'LEONIDA_FG_*' } | ForEach-Object { "first $_" }
+$replay = ($first | Where-Object { $_ -like 'LEONIDA_MENU_ARGS=*' }) -replace '^LEONIDA_MENU_ARGS=', ''
+$again = & ([scriptblock]::Create("& '$($env:TEST_NVIDIA_LAUNCHER -replace "'", "''")' $replay -DryRun"))
+$again | Where-Object { $_ -like 'LEONIDA_FG_*' } | ForEach-Object { "again $_" }
+if ($again -contains "LEONIDA_TEST_QUOTED=$quoted") { 'again quoted value kept' }
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable),
+                       TEST_QUOTED="it's ’ $(x) ; }")
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            lines = [line.strip() for line in result.stdout.splitlines()]
+            # The command line's -More wins over the menu at a normal start ...
+            self.assertIn("first LEONIDA_FG_LIMIT_FPS=60", lines, result.stdout)
+            self.assertIn("first LEONIDA_FG_WITH_RT=1", lines, result.stdout)
+            # ... and on the restart the table is back, while the menu's saved value stands.
+            self.assertIn("again LEONIDA_FG_WITH_RT=1", lines, result.stdout)
+            self.assertIn("again LEONIDA_FG_LIMIT_FPS=90", lines, result.stdout)
+            self.assertIn("again quoted value kept", lines, result.stdout + result.stderr)
+
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_frame_generation_with_ray_tracing(self) -> None:
+        """Frame generation with hardware ray tracing: kept (and LEONIDA_FG_WITH_RT=1 set for the runtime's guard)
+        except on the Series X profile under 20 GB of video memory; -More LEONIDA_FG_WITH_RT=1 keeps it there too,
+        and LEONIDA_FG_WITH_RT=0 leaves it off anywhere. The card's memory is a stubbed registry value: an integer or
+        the eight little-endian bytes some drivers write, and with several adapters the largest one counts."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            streamline = root / "streamline"
+            streamline.mkdir()
+            (streamline / "sl.interposer.dll").touch()
+
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_VideoController') { return [pscustomobject]@{ Name = 'NVIDIA GeForce RTX 4070' } }
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '26100' }
+}
+# The display class key: one adapter per value of $global:vram, each an integer, a byte array, a string, or 'THROW'
+# (reading it throws, a terminating error); $global:listError makes the listing report an error (not terminating) before the adapters.
+function Get-ChildItem {
+    [CmdletBinding()]
+    param([Parameter(Position = 0)]$Path, [Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    if ("$Path" -like 'HKLM:*{4d36e968*') {
+        if ($global:listError) { Write-Error 'Requested registry access is not allowed.' }
+        return @(for ($i = 0; $i -lt @($global:vram).Count; $i++) { [pscustomobject]@{ PSPath = "stub$i" } })
+    }
+    Microsoft.PowerShell.Management\Get-ChildItem -Path $Path @Rest
+}
+function Get-ItemProperty {
+    [CmdletBinding()]
+    param([Parameter(Position = 0)]$Path, [string]$Name, [Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    if ("$Path" -like 'stub*') {
+        $value = @($global:vram)[[int]("$Path".Substring(4))]
+        if ($value -is [string] -and $value -eq 'THROW') { throw [System.Security.SecurityException]::new('Requested registry access is not allowed.') }
+        return [pscustomobject]@{ 'HardwareInformation.qwMemorySize' = $value }
+    }
+    Microsoft.PowerShell.Management\Get-ItemProperty -Path $Path -Name $Name @Rest
+}
+function Bytes([uint64]$memory, [int]$length = 8) {
+    $all = [BitConverter]::GetBytes($memory) + [byte[]]::new(8)
+    ,[byte[]]$all[0..($length - 1)]
+}
+$options = @{
+    Exe = $env:TEST_NVIDIA_EXE
+    DryRun = $true
+    NoPrecompile = $true
+    WindowsBarMB = 0
+    HardwareRT = $true
+    FrameGen = 2
+    StreamlineDir = $env:TEST_STREAMLINE
+}
+function Show-Case([string]$name, $memory, [hashtable]$extra) {
+    # A byte array is one adapter's value: kept whole, not one adapter per byte.
+    if ($memory -is [byte[]]) { $global:vram = @(,$memory) } else { $global:vram = $memory }
+    $lines = & $env:TEST_NVIDIA_LAUNCHER @options @extra
+    $fg = ($lines | Where-Object { $_ -like 'LEONIDA_FRAME_GEN=*' }) -replace '^LEONIDA_FRAME_GEN=', ''
+    $rt = ($lines | Where-Object { $_ -like 'LEONIDA_FG_WITH_RT=*' }) -replace '^LEONIDA_FG_WITH_RT=', ''
+    "CASE $name fg=$fg with_rt=$rt"
+}
+Show-Case 'S-8' 8GB @{}
+Show-Case 'X-8' 8GB @{ SeriesX = $true }
+Show-Case 'X-16' 16GB @{ SeriesX = $true }
+Show-Case 'X-24' 24GB @{ SeriesX = $true }
+Show-Case 'X-8-unlocked' 8GB @{ SeriesX = $true; More = @{ LEONIDA_FG_WITH_RT = '1' } }
+Show-Case 'S-8-off' 8GB @{ More = @{ LEONIDA_FG_WITH_RT = '0' } }
+Show-Case 'X-unknown' 0 @{ SeriesX = $true }
+# The value as eight bytes (REG_BINARY), alone and after an integer one.
+Show-Case 'X-8-bytes' (Bytes 8GB) @{ SeriesX = $true }
+Show-Case 'X-24-bytes' (Bytes 24GB) @{ SeriesX = $true }
+Show-Case 'X-8-int-24-bytes' @([uint64]8GB, (Bytes 24GB)) @{ SeriesX = $true }
+Show-Case 'X-24-bytes-8-int' @((Bytes 24GB), [uint64]8GB) @{ SeriesX = $true }
+# Not a size: a shorter or longer array, a string (the launcher's card_memory says the same).
+Show-Case 'X-8-short-bytes' (Bytes 8GB 5) @{ SeriesX = $true }
+Show-Case 'X-8-long-bytes' (Bytes 8GB 9) @{ SeriesX = $true }
+Show-Case 'X-8-string' ('' + 8GB) @{ SeriesX = $true }
+Show-Case 'X-8-int-24-short' @([uint64]8GB, (Bytes 24GB 5)) @{ SeriesX = $true }
+Show-Case 'X-8-int-24-long' @([uint64]8GB, (Bytes 24GB 9)) @{ SeriesX = $true }
+# An adapter that cannot be read, and a listing that reports an error: the adapters after them still count.
+Show-Case 'X-throw-8' @('THROW', [uint64]8GB) @{ SeriesX = $true }
+$global:listError = $true
+Show-Case 'X-list-error-8' ([uint64]8GB) @{ SeriesX = $true }
+$global:listError = $false
+# No -FrameGen: the automatic 2x of RTX 40/50 (with -Lowest) never comes with ray tracing, and does without it.
+$options.Remove('FrameGen')
+Show-Case 'S-auto-hwrt' 8GB @{ Lowest = '1080' }
+$options.Remove('HardwareRT')
+Show-Case 'S-auto-rt' 8GB @{ Lowest = '1080'; RayTracing = $true }
+Show-Case 'S-auto-none' 8GB @{ Lowest = '1080' }
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable),
+                       TEST_STREAMLINE=str(streamline))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            cases = dict(line.split(" ", 2)[1:] for line in result.stdout.splitlines() if line.startswith("CASE "))
+            self.assertEqual(cases, {
+                "S-8": "fg=2 with_rt=1",            # Series S: kept, the runtime's guard told
+                "X-8": "fg= with_rt=",              # Series X under 20 GB: left off
+                "X-16": "fg= with_rt=",             # 16 GB too (it passed its budget after about 5 minutes)
+                "X-24": "fg=2 with_rt=1",           # Series X with 20 GB or more: kept
+                "X-8-unlocked": "fg=2 with_rt=1",   # -More LEONIDA_FG_WITH_RT=1 keeps it under 20 GB
+                "S-8-off": "fg= with_rt=0",         # LEONIDA_FG_WITH_RT=0 leaves it off
+                "X-unknown": "fg=2 with_rt=1",      # memory unknown (0): not held back
+                "X-8-bytes": "fg= with_rt=",        # eight bytes are read as the size: 8 GB, left off
+                "X-24-bytes": "fg=2 with_rt=1",     # 24 GB as bytes: kept
+                "X-8-int-24-bytes": "fg=2 with_rt=1",   # the largest adapter counts, whatever its value's type
+                "X-24-bytes-8-int": "fg=2 with_rt=1",
+                "X-8-short-bytes": "fg=2 with_rt=1",    # no size read: memory unknown, not held back
+                "X-8-long-bytes": "fg=2 with_rt=1",
+                "X-8-string": "fg=2 with_rt=1",
+                "X-8-int-24-short": "fg= with_rt=",     # the 8 GB integer is the only size: left off
+                "X-8-int-24-long": "fg= with_rt=",
+                "X-throw-8": "fg= with_rt=",            # the adapter after the unreadable one counts: 8 GB, off
+                "X-list-error-8": "fg= with_rt=",       # the listing's error does not stop the walk: 8 GB, off
+                "S-auto-hwrt": "fg= with_rt=",      # ray tracing on: no automatic frame generation
+                "S-auto-rt": "fg= with_rt=",        # the same with software ray tracing
+                "S-auto-none": "fg=2 with_rt=",     # without ray tracing the automatic 2x stays
+            }, result.stdout + result.stderr)
+
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")
         mods_txt = MODS_BAT.read_text(encoding="utf-8")

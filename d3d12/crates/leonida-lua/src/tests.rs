@@ -28,15 +28,47 @@ struct Fake {
     logs: RefCell<Vec<String>>,
     /// The buffer standing for the title's image; its last 16 bytes are
     /// read-only.
-    memory: RefCell<Vec<u8>>,
+    memory: RefCell<Image>,
     base: Cell<usize>,
 }
 
 const READ_ONLY: usize = 16;
 
+/// The size of the fake image, and of a page.
+const IMAGE: usize = 4096;
+
+/// A buffer of `IMAGE` bytes that starts on a page, as a real image does: a
+/// scan reads by pages where a stretch is not all readable, and a page only
+/// part of which is the buffer would be skipped whole.
+struct Image {
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl Image {
+    fn new() -> Image {
+        let buf = vec![0u8; 2 * IMAGE];
+        let at = buf.as_ptr().align_offset(IMAGE);
+        Image { buf, at }
+    }
+}
+
+impl std::ops::Deref for Image {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.at..self.at + IMAGE]
+    }
+}
+
+impl std::ops::DerefMut for Image {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[self.at..self.at + IMAGE]
+    }
+}
+
 impl Fake {
     fn new() -> Rc<Fake> {
-        let memory = vec![0u8; 4096];
+        let memory = Image::new();
         let base = memory.as_ptr() as usize;
         Rc::new(Fake {
             keys: RefCell::default(),
@@ -602,6 +634,18 @@ fn a_scan_without_a_size_reaches_the_end_of_the_image() {
 }
 
 #[test]
+fn the_fake_image_starts_on_a_page_like_a_real_one() {
+    // A scan reads by pages when a stretch is not all readable, and a page that
+    // is only partly the fake's buffer is not readable at all: on a real image,
+    // which is pages, that never happens. A buffer starting anywhere in a page
+    // made `a_scan_without_a_size_reaches_the_end_of_the_image` fail about one run in twenty.
+    let fake = Fake::new();
+    let (base, size) = fake.image().unwrap();
+    assert_eq!(base % 4096, 0, "the image starts at {base:#x}");
+    assert_eq!(size % 4096, 0);
+}
+
+#[test]
 fn drawing_is_a_list_cleared_every_frame_and_free_when_nothing_is_drawn() {
     let (_d, fake, mut rt) = rig(&[(
         "a",
@@ -1086,7 +1130,7 @@ fn a_link_to_nothing_is_not_written_through() {
         return;
     }
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
     let log = fake.of("a");
     for (i, (made, key, name)) in [
