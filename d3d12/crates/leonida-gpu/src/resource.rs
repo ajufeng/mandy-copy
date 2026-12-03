@@ -2663,9 +2663,16 @@ fn sweep_bound(most: u64, idle_ms: u64, cap: u64) -> u64 {
 /// Whether a bounded look of [`let_go_idle`] stops here: with a bound asked
 /// (`cap` not 0) and room asked (`most` not `u64::MAX`), after 4 ms, checked
 /// every 256 textures looked at. The next look goes on from the then longest idle.
+/// `elapsed` is read only at those checkpoints: with the bound unset, no room
+/// asked or between checkpoints, the clock is not read at all (review of #3296).
 #[cfg(any(windows, test))]
-fn sweep_time_up(most: u64, cap: u64, looked: usize, elapsed: std::time::Duration) -> bool {
-    cap != 0 && most != u64::MAX && looked.is_multiple_of(256) && elapsed.as_millis() >= 4
+fn sweep_time_up(
+    most: u64,
+    cap: u64,
+    looked: usize,
+    elapsed: impl FnOnce() -> std::time::Duration,
+) -> bool {
+    cap != 0 && most != u64::MAX && looked.is_multiple_of(256) && elapsed().as_millis() >= 4
 }
 
 #[cfg(windows)]
@@ -2757,7 +2764,7 @@ pub(crate) fn let_go_idle() {
         if bytes >= most {
             break;
         }
-        if sweep_time_up(most, cap, looked, began.elapsed()) {
+        if sweep_time_up(most, cap, looked, || began.elapsed()) {
             break;
         }
         looked += 1;
@@ -4395,11 +4402,30 @@ mod tests {
         use std::time::Duration;
         let late = Duration::from_millis(5);
         let early = Duration::from_millis(1);
-        assert!(super::sweep_time_up(1 << 30, 256 << 20, 256, late));
-        assert!(!super::sweep_time_up(1 << 30, 256 << 20, 256, early));
-        assert!(!super::sweep_time_up(1 << 30, 256 << 20, 255, late)); // checked every 256 looks
-        assert!(!super::sweep_time_up(1 << 30, 0, 256, late)); // unset: never
-        assert!(!super::sweep_time_up(u64::MAX, 256 << 20, 256, late)); // no room asked: never
+        assert!(super::sweep_time_up(1 << 30, 256 << 20, 256, || late));
+        assert!(!super::sweep_time_up(1 << 30, 256 << 20, 256, || early));
+        assert!(!super::sweep_time_up(1 << 30, 256 << 20, 255, || late)); // checked every 256 looks
+        assert!(!super::sweep_time_up(1 << 30, 0, 256, || late)); // unset: never
+        assert!(!super::sweep_time_up(u64::MAX, 256 << 20, 256, || late)); // no room asked: never
+    }
+
+    #[test]
+    fn the_clock_is_read_only_at_enabled_checkpoints() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let count = |most: u64, cap: u64| {
+            let reads = Cell::new(0u32);
+            for looked in 1..=8192usize {
+                super::sweep_time_up(most, cap, looked, || {
+                    reads.set(reads.get() + 1);
+                    Duration::ZERO
+                });
+            }
+            reads.get()
+        };
+        assert_eq!(count(1 << 30, 0), 0); // the bound unset
+        assert_eq!(count(u64::MAX, 256 << 20), 0); // no room asked
+        assert_eq!(count(1 << 30, 256 << 20), 32); // every 256th of 8192
     }
 
     #[test]
