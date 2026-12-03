@@ -157,6 +157,27 @@ def refresh_path(env=None, read=None) -> list[str]:
     return added
 
 
+# ---------------------------------------------------------------- the windows' title bar (the launcher's and Mandy Setup's)
+
+def dark_title_bar(window, windows: bool = WINDOWS, dll=None) -> bool:
+    """Windows' dark title bar on a Tk window, once it is mapped (DWMWA_USE_IMMERSIVE_DARK_MODE: 20, 19 before
+    Windows 10 20H1). True when Windows took it; `dll` (ctypes.windll) is replaced in the tests."""
+    if not windows:
+        return False
+    try:
+        import ctypes
+        dll = dll or ctypes.windll
+        window.update_idletasks()
+        hwnd = dll.user32.GetParent(window.winfo_id())
+        on = ctypes.c_int(1)
+        for attribute in (20, 19):
+            if dll.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(on), ctypes.sizeof(on)) == 0:
+                return True
+    except (OSError, AttributeError):
+        pass
+    return False
+
+
 # ---------------------------------------------------------------- shortcuts (the launcher's and Mandy Setup's)
 
 SHORTCUT_NAME = "Mandy.lnk"

@@ -72,6 +72,13 @@ def _load_deps():
 
 deps = _load_deps()
 
+
+def dark_window(window) -> None:
+    """Windows' dark title bar on one of the launcher's windows (the main one, its dialogs), once Tk has mapped it:
+    the same call as Mandy Setup's (deps.dark_title_bar). Windows only; nothing elsewhere."""
+    if WINDOWS:
+        window.after(0, lambda: deps.dark_title_bar(window))
+
 # Switches of scripts/play-d3d12.ps1 that the Settings page offers, with the value they have by default.
 RESOLUTIONS = ("", "2160", "1440", "1080", "720", "540", "480")
 DLSS_MODES = ("", "quality", "balanced", "performance", "ultra")
@@ -2709,6 +2716,7 @@ def run_gui() -> int:
             self.hint_font = tkfont.Font(family="Consolas", size=9)
 
             win = self.win = tk.Toplevel(app.root)
+            dark_window(win)
             win.title(t("Advanced mode") + " · Mandy")
             win.configure(bg=BG)
             width = min(px(1000), int(win.winfo_screenwidth() * 0.9))
@@ -4144,6 +4152,7 @@ def run_gui() -> int:
             """A question with Yes/No buttons named `yes_label`/`no_label` and "Remember my choice": (yes, remember)."""
             px = self.px
             win = tk.Toplevel(self.root)
+            dark_window(win)
             win.title("Mandy")
             win.transient(self.root)
             ttk.Label(win, text=text, font=("Segoe UI Semibold", 12), wraplength=px(460),
@@ -5223,6 +5232,7 @@ def run_gui() -> int:
         def save_dialog(self, title):
             """A small modal window over the launcher, in its colours."""
             win = self.import_dialog = tk.Toplevel(self.root)
+            dark_window(win)
             win.title(title)
             win.configure(bg=BG)
             win.transient(self.root)
@@ -5399,6 +5409,7 @@ def run_gui() -> int:
                 messagebox.showerror(t("Saves"), str(exc))
                 return
             window = tk.Toplevel(self.root)
+            dark_window(window)
             window.title(t("{name} / {blob} (read only)", name=got[0].name, blob=got[1].name))
             window.configure(bg=BG)
             window.geometry(f"{self.px(820)}x{self.px(560)}")
@@ -5885,6 +5896,7 @@ def run_gui() -> int:
     STRINGS.update(load_strings(pick_language(settings["language"], system_language())))
     root = tk.Tk()
     apply_icon(root)
+    dark_window(root)   # the first start's window and the launcher's: the same root
     if FROZEN and not is_mandy_repo(REPO):
         chosen = first_run(root)
         root.destroy()

@@ -2729,5 +2729,69 @@ class GamePathTests(unittest.TestCase):
         self.assertIn('if not settings["game_dir"].strip():\n        # A repository made with make_game.py', source)
 
 
+class DarkTitleBarTests(unittest.TestCase):
+    """The launcher's windows get Windows' dark title bar as Mandy Setup's does (deps.dark_title_bar)."""
+
+    class Window:
+        def __init__(self):
+            self.later = []
+
+        def update_idletasks(self):
+            pass
+
+        def winfo_id(self):
+            return 1234
+
+        def after(self, ms, call):
+            self.later.append(call)
+
+    def dll(self, codes):
+        calls = []
+
+        class User32:
+            @staticmethod
+            def GetParent(child):
+                calls.append(("GetParent", child))
+                return 99
+
+        class Dwm:
+            @staticmethod
+            def DwmSetWindowAttribute(hwnd, attribute, value, size):
+                calls.append(("Dwm", hwnd, attribute, size))
+                return codes.pop(0)
+
+        class Dll:
+            user32, dwmapi = User32, Dwm
+        return Dll, calls
+
+    def test_attribute_20_then_19(self):
+        dll, calls = self.dll([0])
+        self.assertTrue(launcher.deps.dark_title_bar(self.Window(), windows=True, dll=dll))
+        self.assertEqual(calls[0], ("GetParent", 1234))
+        self.assertEqual([c[2] for c in calls[1:]], [20])
+        # Windows 10 before 20H1 refuses 20 and takes 19.
+        dll, calls = self.dll([1, 0])
+        self.assertTrue(launcher.deps.dark_title_bar(self.Window(), windows=True, dll=dll))
+        self.assertEqual([c[2] for c in calls[1:]], [20, 19])
+        self.assertEqual(calls[1][1], 99)   # the frame's handle, not Tk's child
+        dll, calls = self.dll([1, 1])
+        self.assertFalse(launcher.deps.dark_title_bar(self.Window(), windows=True, dll=dll))
+        self.assertFalse(launcher.deps.dark_title_bar(self.Window(), windows=False, dll=dll))
+
+    def test_every_launcher_window_asks_for_it_once_mapped(self):
+        window = self.Window()
+        with patch.object(launcher, "WINDOWS", True),                 patch.object(launcher.deps, "dark_title_bar", lambda w: w.later.append("dark")):
+            launcher.dark_window(window)
+            self.assertEqual(len(window.later), 1)   # after Tk maps it, not now
+            window.later[0]()
+        self.assertEqual(window.later[-1], "dark")
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        titled = source.count("tk.Toplevel(") - source.count("wm_overrideredirect(True)")
+        import re
+        calls = re.findall(r"(?m)^ {12}dark_window\((?:win|window)\)$", source)
+        self.assertEqual(len(calls), titled)
+        self.assertIn("    dark_window(root)", source)
+
+
 if __name__ == "__main__":
     unittest.main()
