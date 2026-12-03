@@ -119,6 +119,17 @@ if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render he
 if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; return }
 if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; return }
 $Exe = (Resolve-Path $Exe).Path
+# The folders typed are read from where this start was made. The runtime runs from $root, and so does the F1 menu's
+# SAVE AND RESTART (LEONIDA_MENU_ARGS), so a relative one would point under it there: each is made whole here, both
+# the value and the switch replayed. A folder that is not there yet stays named as typed, made whole.
+foreach ($name in 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
+    if (-not $PSBoundParameters[$name]) { continue }
+    # A drive that is not there cannot be made whole: the folder stays as typed, for the checks below to name.
+    try { $whole = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PSBoundParameters[$name]) }
+    catch { continue }
+    Set-Variable -Name $name -Value $whole
+    $PSBoundParameters[$name] = $whole
+}
 
 # NVIDIA's own files: where they are (Get-NVIDIA-DLSS.cmd puts them in nvidia-sdk\). Nothing is downloaded here.
 if (-not $DlssDir) { $DlssDir = $env:LEONIDA_DLSS_DIR }
@@ -858,7 +869,7 @@ foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX'
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 if ($precompileUsedOnly) { $again += '-PrecompileUsed' }
-foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'AspectRatio', 'Ultrawide', 'HudPosition', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'AspectRatio', 'Ultrawide', 'HudPosition', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
@@ -952,7 +963,11 @@ if ((Test-Path $glyphTool) -and $python) {
     $glyphArgs = @('-I', $glyphTool, '--game', (Split-Path $Exe))
     if ($python.Name -eq 'py.exe') { $glyphArgs = @('-3') + $glyphArgs }
     if ($PcGlyphs) { $glyphArgs += @('--pc-glyphs', $PcGlyphs) }
-    $quoted = $glyphArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    # Quoted as CommandLineToArgvW reads them back: the backslashes in front of a quote or of the closing quote are
+    # doubled, else a folder such as "C:\My glyphs\" would escape its closing quote. An empty one is "" (or it is gone).
+    $quoted = $glyphArgs | ForEach-Object {
+        if ($_ -match '^$|[\s"]') { '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)\z', '$1$1') + '"' } else { $_ }
+    }
     try {
         $glyphRun = Start-Process -FilePath $python.Source -ArgumentList $quoted -NoNewWindow -PassThru -ErrorAction Stop
         if (-not $glyphRun.WaitForExit(120000)) {

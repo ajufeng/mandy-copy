@@ -39,3 +39,4 @@ Push-Location $root
 try { cargo build --locked --profile diag -p leonida --features $features } finally { Pop-Location }
 if ($LASTEXITCODE -eq 0) { Set-Content -Path (Join-Path $root 'target\diag\built-with.txt') -Value $features -Encoding ascii }
 if ($LASTEXITCODE -eq 0) { Write-Host "Built: $(Join-Path $root 'target\diag\leonida.exe'). Next: scripts\play-nvidia.ps1 -Exe <your copy's executable>" }
+exit $LASTEXITCODE

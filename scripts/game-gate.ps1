@@ -100,7 +100,9 @@ function Get-RunningGame {
 if ($Verb -eq 'start') {
     if (Get-RunningGame) { throw 'a leonida run is already running' }
     $pwsh = (Get-Process -Id $PID).Path
-    $quote = { param($s) '"' + ($s -replace '"', '\"') + '"' }
+    # One argument of a Windows command line, as CommandLineToArgvW reads it back: the backslashes in front of a quote
+    # or of the closing quote are doubled, else D:\runs\ would escape its closing quote and swallow what follows.
+    $quote = { param($s) '"' + (($s -replace '(\\*)"', '$1$1\"') -replace '(\\+)\z', '$1$1') + '"' }
     $line = @(& $quote $pwsh; '-NoProfile'; '-ExecutionPolicy'; 'Bypass'; '-File'; & $quote $PSCommandPath; 'run'
         '-Game'; & $quote $Game; '-Data'; & $quote $Data; '-DataTemplate'; & $quote $DataTemplate; '-Name'; & $quote $Name
         '-RunRoot'; & $quote $RunRoot; '-RunDir'; & $quote $RunDir; '-WorldSeconds'; $WorldSeconds; '-MaxMinutes'; $MaxMinutes
@@ -177,7 +179,10 @@ $gpu = Get-CimInstance Win32_VideoController | Sort-Object { [uint64]$_.AdapterR
 } | ConvertTo-Json | Set-Content (Join-Path $RunDir 'run.json')
 
 & pwsh -NoProfile -ExecutionPolicy Bypass -File $launch -DryRun *> (Join-Path $RunDir 'settings.txt')
-$launcher = Start-Process pwsh -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launch) -WindowStyle Hidden -PassThru `
+# Start-Process joins its arguments with spaces and quotes none of them: the path is quoted here, or a run folder
+# with a space in it (the default is under -Data) hands -File half a path. It ends in launch.ps1 and holds no quote.
+$launchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$launch`"")
+$launcher = Start-Process pwsh -ArgumentList $launchArgs -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $RunDir 'launcher.txt') -RedirectStandardError (Join-Path $RunDir 'leonida.log')
 Add-Event 'started' @{ launcher = $launcher.Id }
 
