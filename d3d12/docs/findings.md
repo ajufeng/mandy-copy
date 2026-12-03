@@ -1919,3 +1919,21 @@ three single frames of 3.6 to 10.1 s, which alone moved its mean pair difference
     LEONIDA_PIPELINE_WORKERS=2 LEONIDA_FPS_CAP=30`: the opening cutscene, then walking at about 10 fps on a cold cache,
     card 46 to 53 % busy, 5.8 of 6 GB of card memory. Killing the game left a kernel thread freeing about 26 GB for over
     25 min, and a reboot was needed; whether closing the window avoids it is not known.
+
+## What players report, by kind (public channels, 2026-12-03)
+
+Counted by hand from the project's public `#error-logs` and `#chat` channels on 2026-12-03 (reports, not measurements;
+no names, nothing of the game). Each line says how often the same report came back that day and what it points to.
+
+| Report | Seen | Points to |
+|---|---|---|
+| Exits at start with code 3221225620 (`0xC0000094`, divide by zero) | 10 | the upscaler context refused at a 2x ratio; fixed by #3022 (before/after on an RTX 4060) |
+| Device removed `0x887A0005` (code 2289696773), after 6 to 18 min | 8 | NVIDIA and AMD; setting `LEONIDA_RT_RESOLVE=0` and `LEONIDA_ACTIVATE_RAYS=0` stops it for several players, but car lights go dark at night; a burst of "pipeline library … did not load it (`0x80070057`)" shows just before one loss |
+| "cargo is not recognized" at launch | 5 | Rust not installed; the play script calls cargo without checking (`scripts/play-d3d12.ps1`) |
+| Out of memory (`0x8007000E`), or `XMemVirtualAlloc` refused then `0x80000003` | 2 | one PC with 16 GB of RAM; one with 31 GB, so an address-range clash rather than RAM is likely |
+| Clearing the shader cache does not rebuild it; a restart recompiles everything | 2 | #3310 |
+| Frame generation or DLSS back to the game's own setting at each start | 2 | seen on the Series X profile; Series S keeps them |
+| 3D parts missing (a car door, a boat floor, a plane hull) | 1 | not looked at |
+| A bug report with no log | 1 | logging is off by default; the launcher's "Copy info for a bug report" (#3320) says so |
+
+`#chat` carried one technical question out of about a hundred messages; `#error-logs` carried the rest.
