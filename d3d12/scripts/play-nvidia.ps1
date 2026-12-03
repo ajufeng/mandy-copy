@@ -389,13 +389,18 @@ $settings = @{
 # not say which card the runtime takes, so the rules on the card's memory below are the runtime's
 # (LEONIDA_WINDOWS_BAR_CARD_MIN_MB); this one sizes what every card gets.
 $vram = 0
-try {
-    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction Stop |
-        ForEach-Object {
-            $q = (Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
-            if ($q -and [uint64]$q -gt $vram) { $vram = [uint64]$q }
-        }
-} catch { }
+# A size is an integer (REG_QWORD, REG_DWORD) or exactly eight little-endian bytes (REG_BINARY, as some drivers write
+# it), the launcher's card_memory too: anything else (a shorter or longer array, a string) is no size. Each adapter is
+# read in its own try and the class is listed without stopping at an error, so one unreadable or odd adapter skips
+# that adapter only, never the ones after it.
+foreach ($key in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue)) {
+    try {
+        $q = (Get-ItemProperty $key.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction Stop).'HardwareInformation.qwMemorySize'
+        if ($q -is [byte[]]) { $q = if ($q.Length -eq 8) { [BitConverter]::ToUInt64($q, 0) } else { $null } }
+        elseif ($q -isnot [int] -and $q -isnot [long] -and $q -isnot [uint32] -and $q -isnot [uint64]) { $q = $null }
+        if ($q -and [uint64]$q -gt $vram) { $vram = [uint64]$q }
+    } catch { }
+}
 # Under 6 GB of it (a 4 GB card) the limits above, measured on large cards, are more than the card has: 1536 MiB of
 # buffer copies and 3 GB of windows on a 3.2 GB budget put 5.5 GB on the card, which the system pages out
 # (GTX 1050 Ti, 2026-11-28). There the runtime sizes the copies to its budget (`shadow.rs` default_card_limits_mb:

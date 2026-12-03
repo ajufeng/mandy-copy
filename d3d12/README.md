@@ -491,8 +491,9 @@ stops it reading and leaves the switch to Caps Lock.
 
 Not bound, because it is not known yet which controller button does it in this game: V (camera), G (grenade), the
 number keys and the mouse wheel (weapons), aiming from a vehicle. A controller keeps working beside the keyboard at
-all times. `LEONIDA_KBM=classic` (with `-More @{LEONIDA_KBM='classic'}`) brings back the keys of before; the
-details, the mouse settings and the other switches are in [docs/gameinput.md](../docs/gameinput.md).
+all times. `LEONIDA_KBM=classic` (with `-More @{LEONIDA_KBM='classic'}`) brings back the keys of before, and
+`LEONIDA_KBM_BINDS` moves keys of your own (`-More @{LEONIDA_KBM_BINDS='both:R=none;both:G=Square'}` puts Square, the
+reload, on G); the details, the mouse settings and the other switches are in [docs/gameinput.md](../docs/gameinput.md).
 
 ### Picking a resolution
 
