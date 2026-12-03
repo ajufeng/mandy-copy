@@ -15,6 +15,11 @@
 # saved) when -WorldSeconds were spent in the world, when a STOP file appears in the run folder, or after
 # -MaxMinutes; it kills the game only if it has not ended 60 s later. Exit code: 0 PASS, 1 FAIL, 2 ERROR.
 # Options: -WorldSeconds (300), -MaxMinutes (45), -More 'LEONIDA_X=1;LEONIDA_Y=2', -PlayArgs '-SeriesS -NoFrameGen'.
+# Memory stop (from the runtime's memory lines, every 5 s, builds with diagnostics): the run is stopped the same
+# clean way, with the reason `memory`, when the game's private bytes pass -StopPrivateMB (the lower of 90 % of this
+# PC's commit limit and 1.25 x its memory), when the PC has less than -StopCommitLeftMB left to commit for 20 s
+# (the larger of 128 MB and 0.25 % of the limit), or when video memory stays over the system's budget for
+# -StopOverBudgetSeconds (60). 0 turns one off. A run that reaches -WorldSeconds at the same poll stops with `target`.
 param(
     [Parameter(Mandatory, Position = 0)][ValidateSet('run', 'start', 'stop')][string]$Verb,
     [string]$Game = '',
@@ -27,7 +32,10 @@ param(
     [int]$MaxMinutes = 45,
     [string]$More = '',
     [string]$PlayArgs = '',
-    [string]$Python = ''
+    [string]$Python = '',
+    [int]$StopPrivateMB = -1,
+    [int]$StopCommitLeftMB = -1,
+    [int]$StopOverBudgetSeconds = 60
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -96,7 +104,8 @@ if ($Verb -eq 'start') {
     $line = @(& $quote $pwsh; '-NoProfile'; '-ExecutionPolicy'; 'Bypass'; '-File'; & $quote $PSCommandPath; 'run'
         '-Game'; & $quote $Game; '-Data'; & $quote $Data; '-DataTemplate'; & $quote $DataTemplate; '-Name'; & $quote $Name
         '-RunRoot'; & $quote $RunRoot; '-RunDir'; & $quote $RunDir; '-WorldSeconds'; $WorldSeconds; '-MaxMinutes'; $MaxMinutes
-        '-More'; & $quote $More; '-PlayArgs'; & $quote $PlayArgs; '-Python'; & $quote $Python) -join ' '
+        '-More'; & $quote $More; '-PlayArgs'; & $quote $PlayArgs; '-Python'; & $quote $Python
+        '-StopPrivateMB'; $StopPrivateMB; '-StopCommitLeftMB'; $StopCommitLeftMB; '-StopOverBudgetSeconds'; $StopOverBudgetSeconds) -join ' '
     # Created by Windows, not as a child of this shell: an agent's or a console's end does not end the run.
     $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
     $made = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
@@ -138,8 +147,17 @@ Set-Location '$repo'
 $moreText
 }
 & '$play' -Game '$Game' -Data '$Data' -More `$settings $PlayArgs @args
+exit `$LASTEXITCODE
 "@
 
+# The memory stop's limits, from this PC's commit limit unless given (0 turns one off). On a PC with no page file a
+# normal run can leave a few hundred MB to commit: the floor is low and must hold for 20 s.
+$commitLimitMB = [math]::Floor((Get-CimInstance Win32_OperatingSystem).TotalVirtualMemorySize / 1KB)
+$physicalMB = [math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1MB)
+# With a large page file the commit limit is far above what the PC survives: two Windows crashes (0x10E) came at
+# about 100 GB private on a PC with 64 GB of memory and a 175 GB limit. So also no more than 1.25 x the memory.
+if ($StopPrivateMB -lt 0) { $StopPrivateMB = [int][math]::Min($commitLimitMB * 0.9, $physicalMB * 1.25) }
+if ($StopCommitLeftMB -lt 0) { $StopCommitLeftMB = [int][math]::Max(128, $commitLimitMB * 0.0025) }
 $gpu = Get-CimInstance Win32_VideoController | Sort-Object { [uint64]$_.AdapterRAM } -Descending | Select-Object -First 1
 [ordered]@{
     name             = $Name
@@ -155,6 +173,7 @@ $gpu = Get-CimInstance Win32_VideoController | Sort-Object { [uint64]$_.AdapterR
     world_seconds    = $WorldSeconds
     max_minutes      = $MaxMinutes
     f1_settings_file = $hadMenuFile
+    memory_stop      = [ordered]@{ private_max_mb = $StopPrivateMB; commit_left_min_mb = $StopCommitLeftMB; over_budget_s = $StopOverBudgetSeconds }
 } | ConvertTo-Json | Set-Content (Join-Path $RunDir 'run.json')
 
 & pwsh -NoProfile -ExecutionPolicy Bypass -File $launch -DryRun *> (Join-Path $RunDir 'settings.txt')
@@ -193,9 +212,20 @@ public static class GateWindow {
 '@
 }
 
+# Why this poll stops the run, or nothing. The target comes before the memory stop: a run that reached its world time
+# in the same poll as a memory limit is a measurement, and its memory peaks are in the summary all the same.
+function Get-StopReason($Poll, [bool]$StopFile, [double]$Minutes, [int]$TargetSeconds, [int]$LimitMinutes) {
+    if ($Poll.relaunched) { 'relaunched' }
+    elseif ($Poll.world_s -ge $TargetSeconds) { 'target' }
+    elseif ($Poll.memory_stop) { 'memory' }
+    elseif ($StopFile) { 'stop_file' }
+    elseif ($Minutes -ge $LimitMinutes) { 'timeout' }
+}
+
 $began = Get-Date
 $title = $null   # the game process ($Game, the same name in any case, is its folder)
 $stopReason = $null
+$memoryWhy = $null
 try {
 while ($true) {
     Start-Sleep -Seconds 5
@@ -208,17 +238,19 @@ while ($true) {
         }
     }
     if ($title -and $title.HasExited) { break }
-    if (-not $title -and $launcher.HasExited) { break }
+    if (-not $title -and $launcher.HasExited) {
+        Add-Event 'launcher_exited' @{ exit_code = $launcher.ExitCode }
+        break
+    }
     $state = & $Python -I $tool state $RunDir | ConvertFrom-Json
-    if ($state.relaunched) { $stopReason = 'relaunched' }
-    elseif (Test-Path (Join-Path $RunDir 'STOP')) { $stopReason = 'stop_file' }
-    elseif ($state.world_s -ge $WorldSeconds) { $stopReason = 'target' }
-    elseif (((Get-Date) - $began).TotalMinutes -ge $MaxMinutes) { $stopReason = 'timeout' }
+    $stopReason = Get-StopReason -Poll $state -StopFile (Test-Path (Join-Path $RunDir 'STOP')) `
+        -Minutes ((Get-Date) - $began).TotalMinutes -TargetSeconds $WorldSeconds -LimitMinutes $MaxMinutes
+    if ($stopReason -eq 'memory') { $memoryWhy = $state.memory_stop }
     if ($stopReason) { break }
 }
 
 if ($stopReason -and $title -and -not $title.HasExited) {
-    Add-Event 'stop_requested' @{ reason = $stopReason }
+    Add-Event 'stop_requested' @{ reason = $stopReason; why = $memoryWhy }
     if ([GateWindow]::Close($title.Id)) { Add-Event 'close_sent' }
     if (-not $title.WaitForExit(60000)) {
         Stop-Process -Id $title.Id -Force
@@ -226,7 +258,7 @@ if ($stopReason -and $title -and -not $title.HasExited) {
         $title.WaitForExit()
     }
 } elseif ($stopReason) {
-    Add-Event 'stop_requested' @{ reason = $stopReason }
+    Add-Event 'stop_requested' @{ reason = $stopReason; why = $memoryWhy }
 }
 if ($title) { Add-Event 'game_exited' @{ exit_code = $title.ExitCode } }
 if (-not $launcher.WaitForExit(30000)) { Stop-Process -Id $launcher.Id -Force }

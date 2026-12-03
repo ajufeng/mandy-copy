@@ -631,7 +631,7 @@ struct Lower<'a> {
     code_table: Option<(V, u32, u32)>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
-    counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    counters: BTreeMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// Mesh loops whose latches jump back unconditionally and that stop at the limit through
@@ -3052,7 +3052,7 @@ impl<'a> Lower<'a> {
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
-            counters: HashMap::new(),
+            counters: BTreeMap::new(),
             abort: None,
             exit_caps: HashMap::new(),
             pack,
@@ -15541,8 +15541,7 @@ impl<'a> Lower<'a> {
         let p = self.x.p;
         let idom = crate::ir::idoms(&p.blocks, order, &self.rpo);
         let reach = |l: &Self, q: usize| l.block[q].is_some();
-        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
-        headers.sort_unstable();
+        let headers: Vec<usize> = self.counters.keys().copied().collect();
         for h in headers {
             let back: Vec<usize> = p.blocks[h]
                 .preds

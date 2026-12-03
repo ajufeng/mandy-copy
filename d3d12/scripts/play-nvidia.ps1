@@ -35,9 +35,11 @@
 # -PresentScale    fit (the 16:9 picture centred, black bars beside it: the default with -Aspect) or stretch
 # -Quality         fewer stretched/jumping bodies, slower (relay stage 1, no card steps)
 # -RayTracing      the title's real ray tracing (the structure builder runs). Shaders build for minutes the
-#                  first time, and DLSS frame generation is left off with it (the two together do not work yet).
+#                  first time. Frame generation runs with it, except on the Series X profile with under 20 GB of
+#                  video memory (below).
 # -HardwareRT      a trial: the title's rays on the card's ray-tracing cores (DXR 1.1, LEONIDA_HW_RT=1), in place of
-#                  -RayTracing. The ray-tracing shaders are translated again the first time.
+#                  -RayTracing. The ray-tracing shaders are translated again the first time. Frame generation as with
+#                  -RayTracing.
 # -Resolution      the older path: the game renders at this height (2160, 1440, 1080, 720, 540 or 480) and the
 #                  title's own upscaler does the rest, without DLSS. The play-S-*.ps1 and play-X-*.ps1 scripts use it.
 # -Lowest          as -Resolution, but the title's own dynamic resolution picks the height as on the console, from
@@ -50,12 +52,10 @@
 # -Build           target\diag (the default, the build all measurements are of) or target\release
 # -DlssDir         the folder with nvngx_dlss.dll, if not nvidia-sdk\DLSS\lib\Windows_x86_64\rel
 # -StreamlineDir   the folder with sl.interposer.dll (frame generation), if not nvidia-sdk\Streamline\bin\x64
-# -NoPrecompile    start at once. By default every shader of the title is translated into the cache and the
-#                  pipelines earlier runs drew with are made before the title starts (minutes the first time
-#                  and after a change of the layer, seconds otherwise), so that the world does not come up
-#                  half drawn or stall while they are made.
-# -PrecompileAll   every pipeline the title has created in earlier runs, not only those drawn with (as foxhound's
-#                  launcher): fewer stalls in new places; an hour or more and gigabytes the first time.
+# -NoPrecompile    skip shader translation and pipeline warming before starting
+# -PrecompileUsed  translate all shaders and warm only the pipelines earlier runs drew with
+# -PrecompileAll   translate all shaders and warm every pipeline recorded in earlier runs (the default).
+#                  The first full warm-up can take an hour or more and use gigabytes of driver cache.
 # -Log             the layer's log goes to a file in %LOCALAPPDATA%\Leonida\logs instead of this window
 # -Capture         F9 in the game saves that frame and the pictures it drew, in %LOCALAPPDATA%\Leonida\captures
 # -WindowsBarMB    maximum MiB of title memory windows in CPU-mapped VRAM, which needs resizable BAR (by default
@@ -101,7 +101,8 @@ param(
     # own (scripts\play-d3d12.ps1's Series X default): they win over the F1 menu's saved values. Unset: this start's.
     [string[]]$Typed,
     # Set by the F1 menu's SAVE AND RESTART: the switches are the last start's again, so the menu's values win.
-    [switch]$MenuRestart
+    [switch]$MenuRestart,
+    [switch]$PrecompileUsed
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
@@ -173,6 +174,12 @@ $settings = @{
     LEONIDA_JOIN_COPIES = '1'; LEONIDA_INDIRECT_WINDOW = '1'; LEONIDA_RELAY_COPY = '1'
     # Copy-backs caught half-written are fetched again (torn.rs).
     LEONIDA_FETCH_CHECK = '1'
+    # Leonida: the lists of a prepared submission are sent by a thread of their own (host.rs, send_late, sender), so
+    # the submitting thread prepares the next one meanwhile. Walking after the lift, Series S, RTX 4070 Laptop,
+    # Core Ultra 7 155H (2026-12-02, main 229d352ee), in turns of 8 s, two runs of 37 and 38 pairs: the frame's
+    # median -0.79 +-1.81 and -1.96 +-1.27 ms (of 34 to 36), the submitting thread -1.27 +-1.29 and -2.47 +-0.89,
+    # the card idle -1.28 +-0.77 and -1.85 +-1.84. No panic, no device lost.
+    LEONIDA_SUBMIT_SENDER = '1'
     # Leonida: an indirect batch stays open past a program only if all it can store goes through views its bind
     # declares, and a record one was bound to since the batch's pass is clamped again behind it (INDIRECT_BATCH=4;
     # 1 ended a batch at every storing program; 2, ending only at waits and draws, clamped the culling passes'
@@ -185,6 +192,12 @@ $settings = @{
     # thread and the heap sync holding it (run d43, timeline d46). In turns of 4 s standing (runs d50, 147 phases):
     # the frame's median -0.47 +-0.18 ms, the submitting thread -0.58 +-0.11; the card 0.52 busier, as it is fed sooner.
     LEONIDA_PORT_GUARD = '1'
+    # Leonida: renderer port #7, the write watch's journal noted in parts with locks of their own (watch.rs,
+    # port_journal). Walking after the lift, Series S, RTX 4070 Laptop, Core Ultra 7 155H (2026-12-02, main 229d352ee),
+    # in turns of 8 s, two runs of 38 pairs each: the frame's median -1.43 +-1.96 and -1.38 +-1.29 ms (of 37 to 38),
+    # the submitting thread -1.29 +-1.65 and -0.79 +-1.03. (On 2026-11-27, a six-core PC standing in Series X, 22
+    # phases, it was 91.4 ms against 83.7: measured before ports 1 to 6 and many changes since.)
+    LEONIDA_PORT_JOURNAL = '1'
     # Leonida: the card is not kept awake between submissions (it was '1': a small compute loop that keeps the
     # card's clocks up while it stands idle between submissions, host\awake.rs). Switched in turns of 4 s (LEONIDA_AB)
     # from one save, Series X, RTX 4060 Ti, Ryzen 5 7600X (2026-11-28), the frame with the loop against without:
@@ -372,13 +385,18 @@ $settings = @{
 # The card's own memory, from its driver's key (HardwareInformation.qwMemorySize, 64-bit; Win32_VideoController's
 # AdapterRAM stops at 4 GB), the largest adapter's; 0 when unknown.
 $vram = 0
-try {
-    Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction Stop |
-        ForEach-Object {
-            $q = (Get-ItemProperty $_.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction SilentlyContinue).'HardwareInformation.qwMemorySize'
-            if ($q -and [uint64]$q -gt $vram) { $vram = [uint64]$q }
-        }
-} catch { }
+# A size is an integer (REG_QWORD, REG_DWORD) or exactly eight little-endian bytes (REG_BINARY, as some drivers write
+# it), the launcher's card_memory too: anything else (a shorter or longer array, a string) is no size. Each adapter is
+# read in its own try and the class is listed without stopping at an error, so one unreadable or odd adapter skips
+# that adapter only, never the ones after it.
+foreach ($key in @(Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}' -ErrorAction SilentlyContinue)) {
+    try {
+        $q = (Get-ItemProperty $key.PSPath -Name 'HardwareInformation.qwMemorySize' -ErrorAction Stop).'HardwareInformation.qwMemorySize'
+        if ($q -is [byte[]]) { $q = if ($q.Length -eq 8) { [BitConverter]::ToUInt64($q, 0) } else { $null } }
+        elseif ($q -isnot [int] -and $q -isnot [long] -and $q -isnot [uint32] -and $q -isnot [uint64]) { $q = $null }
+        if ($q -and [uint64]$q -gt $vram) { $vram = [uint64]$q }
+    } catch { }
+}
 # Under 6 GB of it (a 4 GB card) the limits above, measured on large cards, are more than the card has: 1536 MiB of
 # buffer copies and 3 GB of windows on a 3.2 GB budget put 5.5 GB on the card, which the system pages out
 # (GTX 1050 Ti, 2026-11-28). There the runtime sizes the copies to its budget (`shadow.rs` default_card_limits_mb:
@@ -405,7 +423,10 @@ if ($Resolution -or $Lowest) {
         $settings.LEONIDA_OUTPUT = '2560x1440'
         $outHeight = 1440
     }
-    if ([int]$height -gt $outHeight) { Write-Host "That console outputs ${outHeight}p: ${height}p is above it."; return }
+    if ([int]$height -gt $outHeight) {
+        Write-Host "That console outputs ${outHeight}p: ${height}p is above it."
+        exit 1
+    }
     $scale = ([int]$height / $outHeight).ToString('0.####', [Globalization.CultureInfo]::InvariantCulture)
     if ($Resolution) { $settings.LEONIDA_RENDER_SCALE = $scale } else { $settings.LEONIDA_RENDER_SCALE_MIN = $scale }
     $settings.LEONIDA_OWN_UPSCALER = '1'
@@ -425,7 +446,9 @@ if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
 # Streamline files are here and the title upscales by itself (-Resolution: its depth and motion vectors are the
 # G-buffer pass's, fg.rs). Series X at -Resolution 1080 on an RTX 4060 Ti (2026-11-28): 15 frames rendered, 29
 # shown. It generates only while the game's window has the focus. -NoFrameGen leaves it off (Smooth Motion then).
-if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -not $RayTracing -and $StreamlineDir) {
+# Never by itself with ray tracing (software or hardware): turning ray tracing on does not turn frame generation on;
+# with it, frame generation runs only when asked for (-FrameGen, the F1 menu, LEONIDA_FRAME_GEN), rules below.
+if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -not $RayTracing -and -not $HardwareRT -and $StreamlineDir) {
     $card = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) -join ';' } catch { '' }
     if ($card -match 'RTX\s*(40|50)\d\d') {
         $settings.LEONIDA_FRAME_GEN = '2'
@@ -439,7 +462,12 @@ if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -no
         # median with 28 and 4.8 to 10.6 with the others. Frame generation itself costs the card some 8 to 10 ms of
         # a rendered frame here (57 to 60 ms without it at like draws), so 30 shown is not there yet to hold.
         # -More @{LEONIDA_FG_LIMIT_FPS='0'}: no limit.
-        $settings.LEONIDA_FG_LIMIT_FPS = '28'
+        # Leonida: 'auto' since 2026-12-02 (fg.rs, Follow): the limit follows the rate this machine renders at
+        # (also the runtime's default when the variable is unset, so -FrameGen and the F1 menu follow it too).
+        # The fixed 28 held the rendered frames to 14 wherever the title made more: Series S on an RTX 4070
+        # Laptop renders about 25 a second, and the 28 cap showed 28 where some 50 could be shown.
+        # -More @{LEONIDA_FG_LIMIT_FPS='28'}: the fixed limit, as before.
+        $settings.LEONIDA_FG_LIMIT_FPS = 'auto'
     }
 }
 if ($Fullscreen) { $settings.LEONIDA_FULLSCREEN = '1' }
@@ -634,7 +662,9 @@ if (-not $DryRun -and $menu.Count -ne $menuRead) {
 }
 # Leonida: the runs write down the pipelines the title creates (pipeline/known.rs), for the precompile below.
 if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
-foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# -More wins over the menu, except on a SAVE AND RESTART: there it is the start before's -More again, and a value
+# the menu saved for the same setting was chosen after it.
+foreach ($k in $More.Keys) { if (-not ($MenuRestart -and $menu.Contains($k))) { $settings[$k] = $More[$k] } }
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
@@ -651,18 +681,44 @@ if ($console -eq 'series-s' -and $menu['LEONIDA_UPSCALE'] -eq 'dlss' -and $setti
     $settings.Remove('LEONIDA_OWN_UPSCALER')
     $settings.Remove('LEONIDA_RENDER_SCALE')
 }
-# DLSS frame generation and real ray tracing do not work together yet (0.1 frames a second): with ray tracing
-# on, frame generation is left off and Smooth Motion can do the extra frames.
-if (($settings.LEONIDA_BVH_BUILDER -eq '1' -or $settings.LEONIDA_HW_RT -eq '1') -and $settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FG_WITH_RT -ne '1') {
-    Write-Host 'Ray tracing is on: DLSS frame generation is left off (the two together do not work yet).'
-    $settings.Remove('LEONIDA_FRAME_GEN')
+# Leonida: frame generation (DLSS's and FSR 3's) runs with ray tracing, software (LEONIDA_BVH_BUILDER) or on the
+# card's ray-tracing cores (LEONIDA_HW_RT), except on the Series X profile with under 20 GB of video memory, where it
+# is left off. It was left off with ray tracing everywhere ("0.1 frames a second", a measure of the software walk
+# from before this renderer). RTX 4070 Laptop, 8 GB, main 45dc41f95 (2026-12-02), walking 240 s, one run each:
+# Series S, -HardwareRT -FrameGen 2: 21 frames rendered and 43 shown once warm, frames generated; Series S,
+# -RayTracing -FrameGen 2: 10-11 rendered and 21 shown; Series X, -HardwareRT -Dlss quality -FrameGen 2: 5 a second,
+# no generated frame and Streamline's eWarnOutOfVRAM (its 3840x2160 copies, the structures and DLSS fill 8 GB).
+# A player's 16 GB card on the Series X profile with -HardwareRT -Dlss quality -FrameGen 2: no out-of-memory warning,
+# frames generated part of the time. An RTX 3090 24 GB (#3182, MFG unlocker): frames generated from about 10 s into
+# the world on both profiles, the process at most 14.4 GB of the card's memory on Series X and 10.6 GB on Series S.
+# The same player's 7-minute run (RTX 5080 16 GB, Series X, -HardwareRT -Dlss quality -FrameGen 2, LEONIDA_FG_WITH_RT=1,
+# 2026-12-02): frames generated, then about 5 minutes in the process passed the card's budget (13.0 GB of 12.95, up
+# to 14.2 GB), Streamline reported eWarnOutOfVRAM and frames over 100 ms went from 8-15 to 46-53 a minute. The 3090's
+# Series X run with the unlocker reached 18.6 GB (#3182). Hence 20 GB, just above it: 16 GB cards keep frame
+# generation with ray tracing on Series S, and on Series X only with LEONIDA_FG_WITH_RT=1. Two cards, one run each.
+# This start, Series S -HardwareRT -FrameGen 2 with no -More on this script (8 GB card, 300 s walking): 22-24
+# rendered and 45-48 shown, frames generated, no device lost. LEONIDA_FG_WITH_RT tells the runtime's own guard
+# (fg.rs) to start it with ray tracing: -More @{LEONIDA_FG_WITH_RT='1'} keeps it on the Series X profile under
+# 20 GB too, '0' leaves it off.
+$rayTracing = $settings.LEONIDA_BVH_BUILDER -eq '1' -or $settings.LEONIDA_HW_RT -eq '1'
+$fgWanted = $settings.LEONIDA_FRAME_GEN -or $settings.LEONIDA_FSR_FRAMEGEN -eq '1'
+if ($rayTracing -and $fgWanted) {
+    if ($settings.LEONIDA_FG_WITH_RT -eq '0') {
+        Write-Host 'Ray tracing is on and LEONIDA_FG_WITH_RT=0: frame generation is left off.'
+        $settings.Remove('LEONIDA_FRAME_GEN'); $settings.Remove('LEONIDA_FSR_FRAMEGEN')
+    } elseif ($settings.LEONIDA_FG_WITH_RT -ne '1' -and $console -eq 'series-x' -and $vram -gt 0 -and $vram -lt 20GB) {
+        Write-Host "Ray tracing on the Series X profile with under 20 GB of video memory: frame generation is left off (it runs out of video memory there after a few minutes); -More @{LEONIDA_FG_WITH_RT='1'} turns it on anyway."
+        $settings.Remove('LEONIDA_FRAME_GEN'); $settings.Remove('LEONIDA_FSR_FRAMEGEN')
+    } else {
+        $settings.LEONIDA_FG_WITH_RT = '1'
+    }
 }
 if ($settings.LEONIDA_FRAME_GEN -and -not $StreamlineDir) {
     Write-Host 'Frame generation needs the Streamline files (Get-NVIDIA-DLSS.cmd): left off.'
     $settings.Remove('LEONIDA_FRAME_GEN')
 }
 # Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR 3 FRAME GEN), in place of DLSS's: never
-# both, and not with ray tracing (as DLSS's). Its DLLs are checked for here; the layer checks their signatures.
+# both; with ray tracing as DLSS's (above). Its DLLs are checked for here; the layer checks their signatures.
 if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
     if (-not $FidelityFxDir) { $FidelityFxDir = $env:LEONIDA_FIDELITYFX_DIR }
     if (-not $FidelityFxDir) { $FidelityFxDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
@@ -670,9 +726,6 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
     if ($fsrFiles | Where-Object { -not (Test-Path $_) }) {
         Write-Host "FSR 3 frame generation needs AMD's amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll"
         Write-Host "in $FidelityFxDir (the FidelityFX SDK's bin folder, from AMD's GitHub): left off."
-        $settings.Remove('LEONIDA_FSR_FRAMEGEN')
-    } elseif ($settings.LEONIDA_BVH_BUILDER -eq '1' -and $settings.LEONIDA_FG_WITH_RT -ne '1') {
-        Write-Host 'Ray tracing is on: FSR 3 frame generation is left off (as DLSS frame generation is).'
         $settings.Remove('LEONIDA_FSR_FRAMEGEN')
     } else {
         $settings.LEONIDA_FIDELITYFX_DIR = $FidelityFxDir
@@ -714,14 +767,23 @@ $settings.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
+$precompileUsedOnly = if ($PSBoundParameters.ContainsKey('PrecompileAll')) { -not $PrecompileAll } else { $PrecompileUsed }
 $again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
-foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'HardwareRT', 'FsrFrameGen', 'NoPrecompile', 'PrecompileAll', 'Log', 'Capture', 'Fullscreen') {
+foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'HardwareRT', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
+if ($precompileUsedOnly) { $again += '-PrecompileUsed' }
 foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
+# -More too (the launcher's frame limit and advanced options, LEONIDA_FG_WITH_RT ...): without it a SAVE AND RESTART
+# started the game without them. The menu runs these words with -Command, so the table goes as a PowerShell literal,
+# every quote doubled (PowerShell takes the typographic single quotes U+2018 to U+201B for ' too).
+if ($More.Count) {
+    $quote = { param($text) "'" + ([regex]::Replace("$text", '[''\u2018-\u201B]', '$0$0')) + "'" }
+    $again += '-More @{' + (@($More.Keys | Sort-Object | ForEach-Object { "$(& $quote $_)=$(& $quote $More[$_])" }) -join '; ') + '}'
+}
 # The menu's SAVE AND RESTART starts this script again with these switches, the ones this start was given (not the
 # settings they made), and -MenuRestart: the menu's values, saved after these switches were typed, win over them there
 # (see "What the F1 menu saved" above). Without it a typed -Resolution would undo the scale the menu had just saved.
@@ -747,7 +809,7 @@ if ($settings.LEONIDA_HW_RT -eq '1') { $extras += ', hardware ray tracing (trial
 Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."
 if ($DryRun) {
     $settings.GetEnumerator() | Sort-Object Name | ForEach-Object { Write-Output "$($_.Name)=$($_.Value)" }
-    return
+    exit 0
 }
 
 if ($smooth) {
@@ -861,8 +923,7 @@ if (-not $env:LEONIDA_CACHE_DIR -and -not ((Test-Path $toml) -and (Select-String
 # Leonida: shaders and pipelines are made before the title starts, not while it plays (as Hookshot's release
 # builds do). Every shader of the title's shader archive is translated into the cache with the settings of this
 # start: once per change of the translator or of a setting a translation depends on; a later start finds them all
-# there. Then the host pipelines earlier runs drew with are made in processes of their own, so that the driver's
-# cache on disk has them: after a change of the layer or of the driver, and for places first seen in the last run.
+# there. Then the recorded host pipelines are made in processes of their own to populate the driver's disk cache.
 if (-not $NoPrecompile) {
     $archive = Join-Path (Split-Path $Exe) 'shaders.rpf'
     $from = if (Test-Path $archive) { $archive } else { Split-Path $Exe }
@@ -875,7 +936,6 @@ if (-not $NoPrecompile) {
         Write-Host 'Precompiling shaders (minutes the first time, seconds after; -NoPrecompile skips it) ...'
         & $leonida shaders $from | Where-Object { $_ -match 'shaders in the cache|do not translate' } |
             ForEach-Object { Write-Host "  $_" }
-        Write-Host 'Precompiling the pipelines earlier runs drew with ...'
         # The driver keeps what these processes compile in its own files, of at most its "Shader Cache Size" each
         # (4 GB unless raised). A full one keeps nothing new: every start then compiles in the game again, at a
         # frame every few seconds and with draws missing (2026-11-27, twice in a day of translator changes).
@@ -896,16 +956,15 @@ if (-not $NoPrecompile) {
         }
         $pipelineDir = if ($cacheRoot) { Join-Path $cacheRoot 'pipelines' } else { $null }
         $dxNoted = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-files.txt' } else { $null }
-        # Leonida: -PrecompileAll makes every pipeline the title has created in any earlier run
-        # (known-pipelines.bin), as foxhound's launcher does, not only those drawn with: places and effects not yet
-        # drawn in then find theirs in the driver's cache instead of compiling while the game waits. Those never drawn
-        # with go into the driver's cache only, not the pipeline library (warm.rs). Some 88,000 against 4,000: an hour
-        # or more the first time, and more than the driver's default 4 GB cache (the warning below).
+        # Pipelines recorded in known-pipelines.bin that have yet to be drawn go into the driver's cache only.
         $warmArgs = @('warm')
-        if (-not $PrecompileAll) { $warmArgs += '--used' }
-        else {
-            Write-Host '  -PrecompileAll: every pipeline the title has created, into the driver''s cache. An hour or more the'
-            Write-Host '  first time; set NVIDIA''s Shader Cache Size to Unlimited, or what does not fit is compiled in the game.'
+        if ($precompileUsedOnly) {
+            $warmArgs += '--used'
+            Write-Host 'Precompiling the pipelines earlier runs drew with ...'
+        } else {
+            Write-Host 'Precompiling every pipeline recorded in earlier runs ...'
+            Write-Host '  The first full warm-up can take an hour or more. On NVIDIA, set Shader Cache Size to Unlimited.'
+            Write-Host '  Parallel compilers can use several GB of system RAM. Use -PrecompileUsed for a smaller warm-up.'
         }
         $gone = @()
         if ($dxNoted -and (Test-Path $dxNoted)) {
@@ -956,6 +1015,14 @@ if ($Capture) {
     Write-Host "F9 saves a frame to $env:LEONIDA_CAPTURE"
 }
 $runArgs = @('run', "`"$Exe`"", '--execute', '--console', $console)
+$start = @{
+    FilePath = $leonida
+    ArgumentList = $runArgs
+    NoNewWindow = $true
+    Wait = $true
+    PassThru = $true
+    ErrorAction = 'Stop'
+}
 Push-Location $root   # leonida.toml is looked for here
 try {
     if ($Log) {
@@ -963,8 +1030,11 @@ try {
         New-Item -ItemType Directory -Force $logs | Out-Null
         Get-ChildItem $logs -Filter 'play-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -Skip 4 | Remove-Item -ErrorAction SilentlyContinue
         Write-Host "log: $logs\play-$stamp.log"
-        Start-Process -FilePath $leonida -ArgumentList $runArgs -NoNewWindow -Wait -RedirectStandardError "$logs\play-$stamp.log"
-    } else {
-        Start-Process -FilePath $leonida -ArgumentList $runArgs -NoNewWindow -Wait
+        $start.RedirectStandardError = "$logs\play-$stamp.log"
     }
+    $process = Start-Process @start
+} catch {
+    Write-Error "Could not start the runtime. $($_.Exception.Message)" -ErrorAction Continue
+    exit 1
 } finally { Pop-Location }
+exit $process.ExitCode

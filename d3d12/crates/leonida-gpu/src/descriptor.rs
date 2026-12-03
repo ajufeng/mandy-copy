@@ -343,7 +343,11 @@ pub(crate) fn round_mark() -> u64 {
 /// shader-visible heap of descriptors.
 #[cfg(windows)]
 pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
-    let (from, to) = (at as u64, at as u64 + len as u64);
+    // A copy of no bytes touches no heap, wherever it starts.
+    if len == 0 {
+        return false;
+    }
+    let (from, to) = (at as u64, (at as u64).saturating_add(len as u64));
     SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().any(|&(start, end, _)| from < end && start < to)
 }
 
@@ -368,6 +372,11 @@ impl Drop for SyncedHeaps {
 #[cfg(windows)]
 static SAMPLERS_AGAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Serializes [`sync_heaps`] against tests that inspect a slot before
+/// the next sync without racing the background sync thread.
+#[cfg(test)]
+static TEST_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Mirrors records copied directly into placed shader-visible heaps. Calls
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
@@ -383,6 +392,8 @@ pub(crate) fn sync_heaps() {
     if !sync_on() {
         return;
     }
+    #[cfg(test)]
+    let _test_sync = TEST_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
@@ -2703,6 +2714,7 @@ mod tests {
             let source = elsewhere.as_mut_ptr() as u64;
             let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
             create_sampler(std::ptr::null(), &sampler, source);
+            let hold = TEST_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the heap slot and source both hold 16 descriptor bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -2712,6 +2724,7 @@ mod tests {
                 )
             };
             assert!(!host.made(5));
+            drop(hold);
             sync_heaps();
             assert!(host.made(5));
         }
@@ -3812,5 +3825,25 @@ mod tests {
         let shader_total = |k: &[[u64; 3]; 6]| k[KIND_SHADER][0] + k[KIND_SHADER][1];
         assert!(shader_total(&after_kind) < shader_total(&before_kind));
         assert_eq!(before_len, after.list.len(), "list.len() itself is unaffected by recycling");
+    }
+
+    /// A copy of no bytes that starts inside a placed shader-visible heap
+    /// touches none of it (renderer port #7 then asks no journal round for
+    /// it), and a length that runs past the top of memory does not
+    /// overflow. After ahmetbagci's fix in TaynanGT/Vice-Tay (0f102de).
+    #[cfg(windows)]
+    #[test]
+    fn in_shader_heap_takes_no_empty_range_and_does_not_overflow() {
+        let mut memory = vec![0u8; 64 * 32];
+        let address = memory.as_mut_ptr() as usize;
+        let desc = HeapDesc { kind: VIEWS_KIND, count: 64, flags: SHADER_VISIBLE, nodes: 1 };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, Placement { address: address as u64, size: 64 * 32 }, &mut h), S_OK);
+        assert!(in_shader_heap(address + 32, 32));
+        assert!(!in_shader_heap(address + 32, 0), "no bytes copied");
+        assert!(!in_shader_heap(address, 0), "no bytes copied, at its start");
+        assert!(in_shader_heap(address + 32, usize::MAX), "to the top of memory");
+        assert!(!in_shader_heap(usize::MAX, 1));
+        assert_eq!(release(h), 0);
     }
 }

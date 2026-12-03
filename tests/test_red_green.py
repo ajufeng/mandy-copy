@@ -2,11 +2,15 @@
 import io
 import json
 import os
+import py_compile
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -64,6 +68,18 @@ if __MODE__ == "always" or not os.path.exists(mark):
     sys.exit(101)
 runpy.run_path(os.path.join(here, "cargo_stub.py"), run_name="__main__")
 '''
+
+
+def hang_stub(repo, where):
+    """STUB_CARGO that sleeps when value() is 2 and spare() is 5 (Mutation.BASE's second hunk undone alone): before
+    its `Running` line, as a build that hangs, or after it, as a test that hangs."""
+    hang = "sys.stdout.flush()\nif fns.get('value') == '2' and fns.get('spare') == '5':\n    __import__('time').sleep(120)\n"
+    text = STUB_CARGO.replace('print("     Running', (hang if where == "build" else "") + 'print("     Running')
+    text = text.replace("failed = False\n", "failed = False\n" + (hang if where == "test" else ""))
+    path = os.path.join(repo.tmp.name, f"cargo_hang_{where}.py")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return path
 
 
 class Repo:
@@ -235,6 +251,372 @@ class Python(unittest.TestCase):
         self.assertIn("does not import", r["red"]["no_build"][0])
         self.assertEqual(code, 1)
 
+    # The same test, and once more in a process it starts, as the tests of a command-line tool do.
+    CHILD_TEST = TEST + (
+        "\n    def test_two_in_a_child(self):\n"
+        "        import subprocess\n"
+        "        tools = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools')\n"
+        "        code = 'import sys; sys.path.insert(0, sys.argv[1]); import bar; print(bar.two())'\n"
+        "        out = subprocess.run([sys.executable, '-I', '-c', code, tools], capture_output=True, text=True)\n"
+        "        self.assertEqual(out.stdout.strip(), '2')\n")
+
+    def test_stale_bytecode_in_the_work_tree_is_never_run(self):
+        repo = Repo(self)
+        repo.commit("base", {".gitignore": "__pycache__/\n", "tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": self.CHILD_TEST})
+        self.assertEqual(repo.run("--no-cargo")[1]["verdict"], "red then green")
+        # An ignored .pyc of the fixed bar.py left in the work tree (`git clean` keeps ignored files). An unchecked-hash
+        # .pyc is taken without looking at the source, like a timestamp one whose time and size still match.
+        tools = os.path.join(repo.dir, ".git", "red-green", "tree", "tools")
+        src = os.path.join(repo.tmp.name, "bar_fixed.py")
+        with open(src, "w", encoding="utf-8", newline="\n") as f:
+            f.write("def two():\n    return 2\n")
+        py_compile.compile(src, cfile=os.path.join(tools, "__pycache__", f"bar.{sys.implementation.cache_tag}.pyc"),
+                           doraise=True, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        # Read, it would make red pass in both processes and the undone fix not caught.
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual(r["rows"]["red_to_green"], ["tests/test_bar.py::test_bar.T.test_two",
+                                                     "tests/test_bar.py::test_bar.T.test_two_in_a_child"])
+        self.assertEqual([(m["file"], m["result"]) for m in r["mutations"]], [("tools/bar.py", "caught")])
+
+    def test_bytecode_it_cannot_remove_stops_the_run_with_the_tree_put_back(self):
+        repo = Repo(self)
+        repo.commit("base", {".gitignore": "__pycache__/\n", "tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": self.TEST})
+        self.assertEqual(repo.run("--no-cargo")[1]["verdict"], "red then green")
+        tree = os.path.join(repo.dir, ".git", "red-green", "tree")
+        cache = os.path.join(tree, "tools", "__pycache__")
+        os.makedirs(cache, exist_ok=True)
+        block_removal(self, cache)
+        code, r, err = repo.run("--no-cargo")
+        self.assertEqual((code, r), (2, None), err)
+        self.assertIn("cannot remove", err)
+        self.assertIn(os.path.join("tools", "__pycache__"), err)
+        # The red side had begun: the tree is back on the base all the same.
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=tree, capture_output=True, text=True).stdout
+        self.assertEqual(status, "")
+
+
+def link_dir(test, link, target):
+    """A directory junction on Windows (no privilege needed), a symbolic link elsewhere; removed at the end of `test`
+    before its temporary folder, so that the folder's cleanup does not go through it."""
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", link, target], check=True, capture_output=True)
+        test.addCleanup(os.rmdir, link)
+    else:
+        os.symlink(target, link, target_is_directory=True)
+        test.addCleanup(os.unlink, link)
+
+
+def deny_listing(test, folder):
+    """Takes away the right to list `folder` (a deny entry for Everyone on Windows, mode 0 elsewhere) until the end of
+    `test`."""
+    if os.name == "nt":
+        subprocess.run(["icacls", folder, "/deny", "*S-1-1-0:(RD)"], check=True, capture_output=True)
+        test.addCleanup(subprocess.run, ["icacls", folder, "/remove:d", "*S-1-1-0"], check=True, capture_output=True)
+    else:
+        if os.geteuid() == 0:
+            test.skipTest("root lists any folder")
+        os.chmod(folder, 0)
+        test.addCleanup(os.chmod, folder, 0o700)
+
+
+def block_removal(test, folder):
+    """Keeps `folder` from being removed until the end of `test`: a file in it held open on Windows, the folder
+    read-only elsewhere."""
+    path = os.path.join(folder, "held.pyc")
+    if os.name == "nt":
+        held = open(path, "wb")
+        test.addCleanup(held.close)
+    else:
+        if os.geteuid() == 0:
+            test.skipTest("root removes any file")
+        open(path, "wb").close()
+        os.chmod(folder, 0o500)
+        test.addCleanup(os.chmod, folder, 0o700)
+
+
+class DropBytecode(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="red-green-test-", ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.tree, self.outside = os.path.join(tmp.name, "tree"), os.path.join(tmp.name, "outside")
+        for folder in (os.path.join(self.tree, "tools", "__pycache__"), os.path.join(self.outside, "__pycache__")):
+            os.makedirs(folder)
+            with open(os.path.join(folder, "x.pyc"), "wb") as f:
+                f.write(b"x")
+
+    def check(self):
+        rg.drop_bytecode(Path(self.tree))
+        self.assertFalse(os.path.exists(os.path.join(self.tree, "tools", "__pycache__")))
+        self.assertTrue(os.path.isfile(os.path.join(self.outside, "__pycache__", "x.pyc")))
+
+    def test_a_link_out_of_the_tree_is_not_followed(self):
+        link_dir(self, os.path.join(self.tree, "tools", "link"), self.outside)
+        self.check()
+
+    def test_a_link_named_pycache_is_left_alone(self):
+        link_dir(self, os.path.join(self.tree, "__pycache__"), os.path.join(self.outside, "__pycache__"))
+        self.check()
+
+    def test_a_folder_it_cannot_list_is_skipped(self):
+        locked = os.path.join(self.tree, "locked")
+        os.makedirs(os.path.join(locked, "__pycache__"))
+        deny_listing(self, locked)
+        self.check()
+
+
+@unittest.skipUnless(os.name == "nt", "job objects are Windows'")
+class Job(unittest.TestCase):
+    def test_a_job_object_that_cannot_be_joined_is_said_once(self):
+        err = io.StringIO()
+        with mock.patch.object(rg._KERNEL32, "AssignProcessToJobObject", return_value=0), \
+                mock.patch.object(rg, "_JOB_WARNED", False, create=True), redirect_stderr(err):
+            runs = [rg.run_output([sys.executable, "-c", "print(1)"], Path(ROOT), timeout=60) for _ in range(2)]
+        self.assertEqual([(code, out.strip()) for code, out in runs], [(0, "1"), (0, "1")])
+        self.assertEqual(err.getvalue().count("no Windows job object"), 1, err.getvalue())
+
+
+class Mutation(unittest.TestCase):
+    # Two code changes far enough apart to be two hunks: the tested one and one no test looks at.
+    BASE = ("pub fn value() -> u32 {\n    1\n}\n\n" + "".join(f"// padding line {i}\n" for i in range(10))
+            + "\npub fn spare() -> u32 {\n    5\n}\n" + LIB[LIB.index("\n#[cfg(test)]"):])
+
+    def test_each_code_hunk_undone_alone_is_caught_or_not(self):
+        repo = Repo(self)
+        repo.commit("base", {"d3d12/crates/foo/Cargo.toml": '[package]\nname = "foo"\n',
+                             "d3d12/crates/foo/src/lib.rs": self.BASE})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": self.BASE.replace("    1\n", "    2\n").replace(
+            "    5\n", "    6\n").replace("fn value_is_one() {\n        assert_eq!(super::value(), 1);",
+                                          "fn value_is_two() {\n        assert_eq!(super::value(), 2);")})
+        code, r, _ = repo.run("--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught"), (17, "not caught")])
+        text = rg.report(r)
+        self.assertIn("mutations (2 hunks undone one at a time): 1 caught, 1 not caught", text)
+        self.assertIn("d3d12/crates/foo/src/lib.rs:17: not caught", text)
+        # The worktree is back on the base afterwards: the mutations left nothing behind.
+        tree = os.path.join(repo.dir, ".git", "red-green", "tree")
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=tree, capture_output=True, text=True).stdout
+        self.assertEqual(status, "")
+
+    def test_a_cargo_run_that_hangs_is_stopped_and_said_where(self):
+        repo = Repo(self)
+        repo.commit("base", {"d3d12/crates/foo/Cargo.toml": '[package]\nname = "foo"\n',
+                             "d3d12/crates/foo/src/lib.rs": self.BASE})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": self.BASE.replace("    1\n", "    2\n").replace(
+            "    5\n", "    6\n").replace("fn value_is_one() {\n        assert_eq!(super::value(), 1);",
+                                          "fn value_is_two() {\n        assert_eq!(super::value(), 2);")})
+        # A test binary that hangs is caught; a build that hangs (no `Running` line yet) is no answer.
+        for where, result in (("test", "caught by timeout"), ("build", "timed out building")):
+            _code, r, _ = repo.run("--mutate", "--mutate-timeout", "5", "--cargo", hang_stub(repo, where))
+            self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught"), (17, result)], where)
+
+    def test_a_test_stopped_running_outweighs_a_build_stopped(self):
+        # Undone alone, the second hunk makes cargo hang in its build and a Python test hang while running: the hunk
+        # is caught by timeout, since a test did hang.
+        watch = ("import os, time, unittest\n\n\nclass T(unittest.TestCase):\n    def test_lib(self):\n"
+                 "        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n"
+                 "        with open(os.path.join(root, 'd3d12', 'crates', 'foo', 'src', 'lib.rs'), encoding='utf-8') as f:\n"
+                 "            text = f.read()\n"
+                 "        if '    2\\n' in text and '    5\\n' in text:\n"
+                 "            time.sleep(120)\n")
+        repo = Repo(self)
+        repo.commit("base", {"d3d12/crates/foo/Cargo.toml": '[package]\nname = "foo"\n',
+                             "d3d12/crates/foo/src/lib.rs": self.BASE})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tests/test_watch.py": watch,
+                            "d3d12/crates/foo/src/lib.rs": self.BASE.replace("    1\n", "    2\n").replace(
+                                "    5\n", "    6\n").replace(
+                                "fn value_is_one() {\n        assert_eq!(super::value(), 1);",
+                                "fn value_is_two() {\n        assert_eq!(super::value(), 2);")})
+        _code, r, _ = repo.run("--mutate", "--mutate-timeout", "5", "--cargo", hang_stub(repo, "build"))
+        self.assertEqual(r["verdict"], "red then green", r)
+        self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught"), (17, "caught by timeout")])
+
+    def test_a_hunk_that_only_deletes_a_test_is_not_mutated(self):
+        # The pull request also deletes an obsolete test: a hunk of test code only, like the one that renames the
+        # other test. Neither is mutated; only the fix is.
+        spare_test = "\n    #[test]\n    fn spare_is_five() {\n        assert_eq!(super::spare(), 5);\n    }\n"
+        base = ("pub fn value() -> u32 {\n    1\n}\n\npub fn spare() -> u32 {\n    5\n}\n"
+                + LIB[LIB.index("\n#[cfg(test)]"):LIB.rindex("}")]
+                + "".join(f"    // padding line {i}\n" for i in range(10)) + spare_test + "}\n")
+        repo = Repo(self)
+        repo.commit("base", {"d3d12/crates/foo/Cargo.toml": '[package]\nname = "foo"\n',
+                             "d3d12/crates/foo/src/lib.rs": base})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": base.replace("    1\n", "    2\n").replace(spare_test, "")
+                            .replace("fn value_is_one() {\n        assert_eq!(super::value(), 1);",
+                                     "fn value_is_two() {\n        assert_eq!(super::value(), 2);")})
+        code, r, _ = repo.run("--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught")])
+
+    def test_a_python_fix_undone_is_caught(self):
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": Python.TEST})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual(r["verdict"], "red then green", r)
+        self.assertEqual([(m["file"], m["result"]) for m in r["mutations"]], [("tools/bar.py", "caught")])
+
+    # tools/bar.py with two hunks far apart, two() at line 2 (the fix) and settled() at line 15; a test of two().
+    BAR = ("def two():\n    return 1\n" + "".join(f"# padding line {i}\n" for i in range(10))
+           + "\ndef settled():\n    return False\n")
+
+    def bar_repo(self, body, base_files=None):
+        test = ("import os, subprocess, sys, unittest\n"
+                "tools = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools')\n"
+                "sys.path.insert(0, tools)\n"
+                "import bar\n\n\nclass T(unittest.TestCase):\n    def test_two(self):\n" + body
+                + "        self.assertEqual(bar.two(), 2)\n")
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": self.BAR, **(base_files or {})})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": self.BAR.replace("return 1", "return 2").replace("False", "True"),
+                            "tests/test_bar.py": test})
+        return repo
+
+    def test_a_mutated_run_that_hangs_is_caught_by_timeout(self):
+        # Undone alone, the second hunk makes the test start a process that sleeps. Red has neither hunk, so it does
+        # not hang there.
+        repo = self.bar_repo("        if bar.two() == 2 and not bar.settled():\n"
+                             "            subprocess.run([sys.executable, '-c', 'import time; time.sleep(120)'])\n")
+        start = time.monotonic()
+        _code, r, _ = repo.run("--no-cargo", "--mutate", "--mutate-timeout", "5")
+        self.assertEqual(r["verdict"], "red then green", r)
+        self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught"), (15, "caught by timeout")])
+        self.assertIn("mutations (2 hunks undone one at a time): 1 caught, 1 caught by timeout", rg.report(r))
+        # The run did not wait for the sleeping process.
+        self.assertLess(time.monotonic() - start, 60)
+
+    def test_a_process_left_behind_does_not_hold_a_mutated_run(self):
+        # Undone alone, the fix makes the test leave a process behind that outlives it with its output; the test still
+        # fails, so the hunk is caught, as soon as the test ends and not when the timeout runs out. The process left
+        # behind is stopped then: 5 s later, it would write a file beside the work tree. (Kept in T, so that no
+        # ResourceWarning cuts the test's line in the verbose output.)
+        repo = self.bar_repo(
+            "        if bar.two() != 2 and bar.settled():\n"
+            "            mark = os.path.join(os.path.dirname(os.path.dirname(tools)), 'left-behind')\n"
+            "            T.left = subprocess.Popen([sys.executable, '-c', 'import sys, time; time.sleep(5); "
+            "open(sys.argv[1], \"w\").close()', mark])\n")
+        start = time.monotonic()
+        _code, r, _ = repo.run("--no-cargo", "--mutate", "--mutate-timeout", "20")
+        self.assertEqual(r["verdict"], "red then green", r)
+        self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught"), (15, "not caught")])
+        self.assertLess(time.monotonic() - start, 20)
+        time.sleep(6)  # it started before the run ended
+        self.assertFalse(os.path.exists(os.path.join(repo.dir, ".git", "red-green", "left-behind")))
+
+    def test_a_test_that_dirties_the_tree_does_not_change_the_next_hunk(self):
+        # When it finds two() wrong, the test writes into a tracked file that it also checks. Each mutation starts from
+        # the green tree, so the second hunk (settled(), which no test looks at) is not caught for that.
+        repo = self.bar_repo("        flag = os.path.join(tools, 'flag.txt')\n"
+                             "        if bar.two() != 2:\n"
+                             "            with open(flag, 'w', encoding='utf-8', newline='\\n') as f:\n"
+                             "                f.write('dirty\\n')\n"
+                             "        with open(flag, encoding='utf-8') as f:\n"
+                             "            self.assertEqual(f.read(), 'clean\\n')\n", {"tools/flag.txt": "clean\n"})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught"), (15, "not caught")])
+        tree = os.path.join(repo.dir, ".git", "red-green", "tree")
+        status = subprocess.run(["git", "status", "--porcelain"], cwd=tree, capture_output=True, text=True).stdout
+        self.assertEqual(status, "")
+
+    def test_hunks_past_mutate_max_are_listed_as_not_tried(self):
+        base = "".join(f"def f{n}():\n    return 1\n" + "# padding\n" * 4 for n in range(1, 5))
+        test = Python.TEST.replace("bar.two(), 2", "bar.f1(), 2")
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": base})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": base.replace("return 1", "return 2"), "tests/test_bar.py": test})
+        code, r, _ = repo.run("--no-cargo", "--mutate", "--mutate-max", "2")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual([(m["line"], m["result"]) for m in r["mutations"]], [(2, "caught"), (8, "not caught")])
+        self.assertEqual(r["mutations_skipped"], [{"file": "tools/bar.py", "line": 14},
+                                                  {"file": "tools/bar.py", "line": 20}])
+        self.assertIn("not tried, past --mutate-max: tools/bar.py:14, tools/bar.py:20", rg.report(r))
+
+    def test_a_test_only_pull_request_has_nothing_to_undo(self):
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 2\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("test", {"tests/test_bar.py": Python.TEST})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        # The verdict and exit code are those of any test that passes on both.
+        self.assertEqual((code, r["verdict"]), (1, "no red"), r)
+        self.assertEqual(r["mutations"], [])
+        self.assertEqual(r["mutations_not_run"], "nothing to undo: the diff changes no Rust or Python code outside its "
+                                                 "tests")
+        self.assertIn("mutations: nothing to undo: the diff changes no Rust or Python code outside its tests",
+                      rg.report(r))
+
+    def test_code_only_in_added_files_has_nothing_to_undo_in_the_files_it_modifies(self):
+        repo = Repo(self)
+        repo.commit("base", {"README.md": "base\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("new tool", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": Python.TEST})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual((code, r["verdict"]), (1, "red does not build"), r)
+        self.assertEqual((r["mutations"], r["added_not_mutated"]), ([], ["tools/bar.py"]))
+        text = rg.report(r)
+        self.assertIn("mutations: nothing to undo in the files it modifies: its code changes are in files it adds", text)
+        self.assertIn("not mutated, added by the pull request: tools/bar.py", text)
+
+    def test_code_with_no_test_gone_red_is_not_mutated_and_said_so(self):
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 2\n\n\ndef three():\n    return 3\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("change", {"tools/bar.py": "def two():\n    return 2\n\n\ndef three():\n    return 4\n",
+                               "tests/test_bar.py": Python.TEST})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual((code, r["verdict"]), (1, "no red"), r)
+        self.assertEqual(r["mutations"], [])
+        self.assertIn("mutations: not run: no test went red then green", rg.report(r))
+
+    def test_files_the_pull_request_adds_are_listed_as_not_mutated(self):
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/helper.py": "def value():\n    return 2\n",
+                            "tools/bar.py": "from helper import value\n\n\ndef two():\n    return value()\n",
+                            "tests/test_bar.py": Python.TEST})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual([(m["file"], m["result"]) for m in r["mutations"]],
+                         [("tools/bar.py", "caught"), ("tools/bar.py", "caught")])
+        # helper.py holds the change and is never undone: the report says so rather than read as full coverage.
+        self.assertEqual(r["added_not_mutated"], ["tools/helper.py"])
+        self.assertIn("not mutated, added by the pull request: tools/helper.py", rg.report(r))
+
+    def test_mutate_options_are_checked(self):
+        for args, why in ((["--mutate", "--mutate-max", "0"], "--mutate-max"),
+                          (["--mutate", "--mutate-timeout", "0"], "--mutate-timeout"),
+                          (["--mutate", "--mutate-timeout", "nan"], "--mutate-timeout"),
+                          (["--mutate", "--mutate-timeout", "inf"], "--mutate-timeout"),
+                          (["--mutate-max", "3"], "--mutate"), (["--mutate-timeout", "60"], "--mutate")):
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+                rg.main(["pr", "--no-fetch", *args])
+            self.assertEqual(stop.exception.code, 2, args)
+            self.assertIn(why, err.getvalue().splitlines()[-1], args)
+
+    def test_no_mutation_without_the_option(self):
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": Python.TEST})
+        _code, r, _ = repo.run("--no-cargo")
+        self.assertIsNone(r["mutations"])
+        self.assertNotIn("mutations", rg.report(r))
+
 
 class CompilerCrash(unittest.TestCase):
     def fixed_repo(self):
@@ -306,6 +688,35 @@ class Hunks(unittest.TestCase):
         old = 'pub fn a() {}\n\n#[cfg(test)]\nmod tests {\n    const S: &str = r#"}"#;\n    // }\n    fn x() {}\n}\n\nfn c() {}\n'
         new = old.replace("    fn x() {}\n}", "    fn x() {}\n    fn y() { let _ = '}'; }\n}")
         self.assertEqual(self.diff(old, new).decode(), new)
+
+    def test_feature_gated_code_is_not_carried_into_red(self):
+        old = (
+            '#[cfg(all(windows, any(test, feature = "host")))]\n'
+            'fn normal_code() -> u32 { 1 }\n\n'
+            '#[cfg(all(windows, all(not(unix), test)))]\n'
+            'fn test_helper() -> u32 { 1 }\n'
+        )
+        new = old.replace("{ 1 }", "{ 2 }")
+        self.assertEqual(self.diff(old, new).decode(),
+                         old.replace("test_helper() -> u32 { 1 }", "test_helper() -> u32 { 2 }"))
+
+    def test_cfg_classification_respects_grouping_and_literals(self):
+        for expr in ('all(test, any(windows, not(test)))',
+                     'any(all(test, windows), all(test, unix),)',
+                     'all(feature = r#"a,(b,c)"#, test)'):
+            with self.subTest(expr=expr):
+                self.assertTrue(rg.is_test_cfg(expr))
+        for expr in ('any(test, windows)', 'any()',
+                     'all(feature = "a,test,b", windows)',
+                     'all(feature = r#"a",test,"b"#, windows)',
+                     'all(windows /* ,test, */)'):
+            with self.subTest(expr=expr):
+                self.assertFalse(rg.is_test_cfg(expr))
+
+    def test_cfg_block_comments_are_whitespace(self):
+        self.assertTrue(rg.is_test_cfg('all(test, windows /* platform note */)'))
+        self.assertTrue(rg.is_test_cfg('all(test /* " /* nested */ */ , windows)'))
+        self.assertFalse(rg.is_test_cfg('all(windows /* /* nested */ ,test, */)'))
 
     def test_all_with_test_counts_and_test_files_are_whole(self):
         self.assertTrue(rg.is_test_cfg("all(test, windows)"))
