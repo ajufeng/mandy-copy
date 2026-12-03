@@ -1879,8 +1879,11 @@ windows (with their 95th percentiles).
   | Browser open (3 runs, the phases with no switch on) | 72.7 to 76.8 ms | 126 to 150 ms | 40 to 48 % |
   | Browser closed (1 run) | 63.1 ms | 96 ms | 12 % |
 
-- **`LEONIDA_MIN_WORKING_SET_MB=6144`** (`residency::keep_working_set_minimum`), the browser closed. By turns of 15 s
-  in one run (`LEONIDA_AB` with a scratch switch around the same call, since the setting is read once; 49 phases):
+- **`LEONIDA_MIN_WORKING_SET_MB=6144`** (`residency::keep_working_set_minimum`), the browser closed. Measured with the
+  call's first form, which set the process's maximum to the PC's physical memory, not enforced, along with the
+  minimum; it now keeps the maximum and its enforcement as they are (a soft one below the minimum rises just above
+  it), and the numbers have not been taken again. By turns of 15 s in one run (`LEONIDA_AB` with a scratch switch
+  around the same call, since the setting is read once; 49 phases):
 
   | | Change | 90 % interval |
   |---|---|---|
@@ -1900,6 +1903,10 @@ windows (with their 95th percentiles).
   Pages read in on the PC (`Memory\Pages Input/sec`, 5 s samples, medians over minutes 2 to 6 of the walk, one run
   each): 105 MB/s without it, 94 with it flipped every 15 s, 81 with it throughout. Which programs' pages were taken out
   instead was not measured.
+  What Windows does with the limits, seen on this PC on a process started for it (`GetProcessWorkingSetSizeEx`,
+  `SetProcessWorkingSetSizeEx`): it starts with 204,800 and 1,413,120 bytes, neither enforced. A maximum equal to the
+  minimum is refused (`ERROR_INVALID_PARAMETER`), 7 pages above it is taken. A call that asks for an enforced
+  maximum above the one in force raises it without an error, so the runtime checks that itself.
 - **`LEONIDA_INPLACE=1` does not help here.** It opened 2 to 3 windows (12 to 16 MB) in place. The title's memory is
   views of its page pool (40,700, mostly single 64 KiB pages), and `OpenExistingHeapFromFileMapping` refuses the
   pool's reserved section. One run with it walked at 79.2 ms against 62.4 in one without (5 s windows): left off.
