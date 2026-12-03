@@ -1827,3 +1827,54 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+
+## An 8 GB card through a night of gate runs and switches (RTX 4060, 2026-12-03)
+
+RTX 4060 8 GB, driver 610.88, 32 GB of RAM, Windows 11, Series S profile, `-Resolution 1080`, frame generation 2x,
+`-PrecompileUsed`, the 8 GB settings of the pool runs (`LEONIDA_TEXTURE_BUDGET_MB=1024`, `LEONIDA_WINDOWS_BAR_MB=0`),
+the same walking route every run (keys, not checked on pictures). Mains `81efe4566` to `d9b618f10`. Switches were
+judged by turns of 4 s inside one 900 s run (`LEONIDA_AB`), on the median frame of each phase, by pairs of neighbouring
+blocks (the method of the six-core section above). Phases of fewer than 5 frames were left out as freezes: one run had
+three single frames of 3.6 to 10.1 s, which alone moved its mean pair difference to +55 ms (+-92).
+
+- **What there is points to the card, not the processor, as what sets the frame here (one run each).** Every switch on the
+  processor side measured here stayed within 0 +- 1 ms (below). Saying a frame is done before its landing
+  (`LEONIDA_TELL_EARLY`, an experiment, not a setting) changed the median by +0.69 ms (+-0.54, 115 pairs, one run), so on
+  this card the landing, 17 to 20 ms of the frame line's "copying back", is not on the critical path.
+- **Where the card's time goes** (`LEONIDA_GPU_TIMING=1` with `LEONIDA_D3D12_DRED=1`, one run of 330 s; the timing run
+  itself slows the game to 6.8 fps, so only the shares mean something): 57.1 ms a timed frame; indirect executions
+  32.9 ms in 4,175 commands (58 %, about 8 us each), direct dispatches 19.2 ms in 1,285 (34 %), mesh 1.9, draws 1.9,
+  clamps 0.8, copies 0.3. No single command reaches 1 ms (the heaviest kind 0.84 ms a frame): the time is spread over
+  thousands of commands, not in a few passes. A second tester's timing run on an RTX 4070 Laptop 8 GB with the same
+  profile (reported on 2026-12-03, not measured here) gives 43.2 ms, indirect 46 %, dispatch 35 %, mesh 12 %.
+- **What the timing does not see.** On that 4070 the compares and hashes of host copies in the card's memory, about 770
+  passes a frame, carry no timestamp, and about 39 ms a frame of waiting for the card are attributed to nothing
+  (reported by the same tester). Timing those passes is the next measurement; until then their cost is not known.
+- **Switches, on minus off, frame median:**
+
+| Switch | Turns | Result |
+|---|---|---|
+| `LEONIDA_TEXTURE_FAVOR_REUSED` | two runs of 900 s | -0.82 ms (+-0.67, 116 pairs), then +0.09 (+-0.44, 113 pairs); together -0.2 (+-0.37): none |
+| `LEONIDA_SEND_CHANGED` | one run of 900 s, with the row above and below | -0.13 ms (+-1.18): none |
+| `LEONIDA_STEP_GATHER` | the same run | +0.54 ms (+-1.27): none |
+| `LEONIDA_INDIRECT_BATCH_2` (2 against the launcher's 4) | one run of 900 s, 116 pairs | +0.81 ms (+-0.46): 4 stays |
+| `LEONIDA_COMPARE_ON_SENDER` | two runs of 900 s | -0.80 (+-0.46), then +0.00 (+-0.57); together -0.48 (+-0.36): not shown on this card |
+| `LEONIDA_TELL_EARLY` (experiment) | one run of 900 s, 115 pairs | +0.69 ms (+-0.54) |
+
+- **`LEONIDA_GROUP_PACK=4`** (two timing runs compared, one each, not by turns: it changes the translation; the scenes
+  were not identical, 3,250 against 3,524 draws a frame): direct dispatches 20.1 ms in 1,261 commands against 19.2 ms in
+  1,285 without, 15.9 against 14.9 us each, with packed programs bound (`k=4`); the precompile went to 975 s for the new
+  translation. No gain shown on this card.
+- **`LEONIDA_RT_RESOLVE=0` with `LEONIDA_ACTIVATE_RAYS=0`** (the launcher sets both to 1): one run of 330 s, 17.0 fps
+  over the last 240 s, where the gate runs of the same main and profile read 15.1 to 17.4: within their range, not shown
+  on one run. Players report that these two at 0 end their device losses after 6 to 18 minutes of play (one of them, on
+  an RTX 3080 10 GB, 11 runs out of 11 before and a 56-minute run after), at the cost of car lights at night; that is
+  their report, and no run of that length was made here.
+- **Gate runs.** 20 batches of one to nine pull requests, each merged locally onto the main of the hour, 330 s each in
+  the world: no device lost, no exception, 15.1 to 17.4 fps over the last 240 s, under 5 fps 0 to 3 % of the time. The
+  precompile before the world took 142 to 172 s, and 468 to 619 s in four batches where the pipeline cache was cold
+  (one of them, after a change to the translation, by its cause; the others not looked into).
+- **Ultrawide at 21:9 on an 8 GB card** (#2958's native output, Series X, a 2560x1080 monitor, one run of 330 s):
+  12.6 fps, the runtime's card memory 5.6 to 5.7 GB in the world, no device lost; the frames are presented at the
+  3440x1440 preset.
