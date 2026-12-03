@@ -15,6 +15,7 @@
 //     in order around the quad), the top-left and bottom-right quadrants, each one colour. These pixels are exact.
 // Pixels are read back and compared; the other two quadrants of frame 2 stay the clear colour. LEONIDA_VK_VALIDATION=1
 // runs it under the validation layer.
+#include "shader_fixture_path.h"
 #include "vk_test_device.h"
 #include "d3d12_test_shaders.h"
 #include "../shims/d3d12_com.h"
@@ -81,7 +82,7 @@ int main() {
         std::printf("SKIP: no geometryShader on this GPU\n");
         return 77;
     }
-    const std::filesystem::path root_dir = LEONIDA_TEST_M15_DIR;
+    const auto root_dir = vktest::shader_fixture_directory(LEONIDA_TEST_M15_DIR);
     const auto vs_program = read_file(root_dir / "fssm" / "vs_m15.fssm");
     const auto ps_program = read_file(root_dir / "fssm" / "ps_m15.fssm");
     EXPECT(vs_program.size() >= 4 && ps_program.size() == 0x110);

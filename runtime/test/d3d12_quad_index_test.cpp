@@ -22,6 +22,7 @@
 //   frame 6: a standalone 10-byte UPLOAD index buffer, first index 1. All four 16-bit indices are readable, with
 //     the last one at the end of the resource. The backing buffer must accommodate the full word load.
 // Every pixel is compared, bit for bit. LEONIDA_VK_VALIDATION=1 runs it under the validation layer.
+#include "shader_fixture_path.h"
 #include "vk_test_device.h"
 #include "d3d12_test_shaders.h"
 #include "../shims/d3d12_com.h"
@@ -84,7 +85,7 @@ int main() {
     const auto device_status = d.initialize();
     if (device_status == vktest::DeviceStatus::unavailable) return 77;  // no Vulkan GPU: ctest skips
     EXPECT(device_status == vktest::DeviceStatus::ready);
-    const std::filesystem::path root_dir = LEONIDA_TEST_QUAD_DIR;
+    const auto root_dir = vktest::shader_fixture_directory(LEONIDA_TEST_QUAD_DIR);
     const auto vs_program = read_file(root_dir / "fssm" / "vs_quad_inst.fssm");
     const auto ps_program = read_file(root_dir / "fssm" / "ps_quad_flat.fssm");
     EXPECT(vs_program.size() >= 4 && ps_program.size() >= 4);

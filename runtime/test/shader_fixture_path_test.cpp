@@ -38,6 +38,23 @@ int main() {
         const auto packaged_unicode = fs::path("generated") / unicode.filename();
         std::ofstream(packaged_unicode) << "packaged unicode";
         if (vktest::shader_fixture_path(compiled_utf8.c_str()) != packaged_unicode) result = 1;
+
+        const auto local_dir = root / "build" / "m15_shaders";
+        const auto local_dir_utf8 = local_dir.u8string();
+        const std::string compiled_dir(local_dir_utf8.begin(), local_dir_utf8.end());
+        const auto packaged_dir = fs::path("generated") / local_dir.filename();
+        fs::create_directories(packaged_dir / "spirv");
+        std::ofstream(packaged_dir / "spirv/index.json") << "{}";
+        if (vktest::shader_fixture_directory(compiled_dir.c_str()) != packaged_dir) result = 1;
+        std::ofstream(local_dir) << "wrong type";
+        if (vktest::shader_fixture_directory(compiled_dir.c_str()) != packaged_dir) result = 1;
+        fs::remove(local_dir);
+        fs::create_directory(local_dir);
+        if (vktest::shader_fixture_directory(compiled_dir.c_str()) != local_dir) result = 1;
+        fs::remove(local_dir);
+        fs::remove_all(packaged_dir);
+        std::ofstream(packaged_dir) << "wrong type";
+        if (vktest::shader_fixture_directory(compiled_dir.c_str()) != local_dir) result = 1;
     } catch (...) { result = 1; }
     fs::current_path(previous);
     fs::remove_all(root);

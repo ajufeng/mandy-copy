@@ -12,6 +12,7 @@
 // indices 0/1, BC7 indices 0/15), whose decode is exact on every GPU, so the BC1, BC7 and array cases are compared byte for byte with
 // the CPU (error 0). Each level and slice holds different texels, so a draw that read the wrong one fails.
 // Set LEONIDA_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation (0 errors required).
+#include "shader_fixture_path.h"
 #include "vk_test_device.h"
 #include "d3d12_test_shaders.h"
 #include "../shims/d3d12_com.h"
@@ -186,7 +187,7 @@ int main() {
     EXPECT(differing(arr, 0, 0, arr, 0, 1) > 0 && differing(arr, 0, 1, arr, 0, 2) > 0);
     EXPECT(bc7_block(0, 0, 0)[0] == 0x40);  // the encoder wrote all 128 bits (mode 6: bit 6 of byte 0)
 
-    const std::filesystem::path root_dir = LEONIDA_TEST_M2F_DIR;
+    const auto root_dir = vktest::shader_fixture_directory(LEONIDA_TEST_M2F_DIR);
     const auto vs_program = read_file(root_dir / "fssm" / "vs_m2.fssm");
     const auto ps_program = read_file(root_dir / "fssm" / "ps_m2.fssm");
     const auto array_program = read_file(root_dir / "fssm" / "ps_m2_array.fssm");

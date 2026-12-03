@@ -35,6 +35,7 @@
 // the runtime's internals (the shader library, the replay result, the proxy's ref count, validation) stay in the host
 // build. On success it prints one marker line, after every check.
 #ifndef LEONIDA_M15_GUEST
+#include "shader_fixture_path.h"
 #include "vk_test_device.h"
 #include "test_temp_dir.h"
 #include "d3d12_native_graphics_fixture.h"
@@ -134,7 +135,7 @@ int main(int argc, char** argv) {
     if (dual && !d.enabled.dualSrcBlend) return 77;  // a device without dual-source blending: ctest skips
 
     // The translator-style library the build wrote, and the FSSM programs its index entries are keyed by.
-    const std::filesystem::path root_dir = LEONIDA_TEST_M15_DIR;
+    const auto root_dir = vktest::shader_fixture_directory(LEONIDA_TEST_M15_DIR);
 #endif
     const auto vs_program = read_file(root_dir / "fssm" / "vs_m15.fssm");
 #ifndef LEONIDA_M15_GUEST

@@ -27,6 +27,7 @@
 // Set LEONIDA_VK_VALIDATION=1 to run under VK_LAYER_KHRONOS_validation (0 errors required).
 #include "../src/gfx10_tiling.h"
 #include "../src/title_va_alias.h"
+#include "shader_fixture_path.h"
 #include "vk_test_device.h"
 #include "d3d12_test_shaders.h"
 #include "../shims/d3d12_com.h"
@@ -124,7 +125,7 @@ int main(int argc, char** argv) {
         return 77;
     }
 
-    const std::filesystem::path root_dir = LEONIDA_TEST_M2_DIR;
+    const auto root_dir = vktest::shader_fixture_directory(LEONIDA_TEST_M2_DIR);
     const auto vs_program = read_file(root_dir / "fssm" / "vs_m2.fssm");
     const auto ps_program = read_file(root_dir / "fssm" / "ps_m2.fssm");
     EXPECT(vs_program.size() >= 4 && ps_program.size() >= 4);

@@ -203,9 +203,9 @@ jobs:
             }
           }
       # For the wine job: the test list, the checkout it was made in, and the built executables, DLLs and synthetic
-      # test shaders: the occlusion ones the tests are given as arguments, and generated/*.spv (compiled from
-      # runtime/test/glsl), which tests open through the absolute paths compiled into them. There is no game data
-      # on the runner.
+      # test shaders: the occlusion ones passed as arguments, generated/*.spv from runtime/test/glsl, and the
+      # generated/*_shaders trees built by runtime/test/shaders/build.py. Tests of compiled-in paths look under
+      # generated/ after extraction. There is no game data on the runner.
       - name: List tests for Wine
         shell: bash
         run: |
@@ -224,6 +224,7 @@ jobs:
             runtime/build/overlapping_occlusion.vert.spv
             runtime/build/overlapping_occlusion.frag.spv
             runtime/build/generated/*.spv
+            runtime/build/generated/*_shaders/**
             runtime/build/ctest.json
             runtime/build/windows-root.txt
           retention-days: 7

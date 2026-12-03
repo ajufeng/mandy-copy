@@ -29,6 +29,7 @@
 // every job of the compile worker held until the results are read: both pipelines are under the threshold, so the
 // dispatches build them where they are needed, as with asynchronous builds off. The same words must match, and no build
 // may have reached the worker. Without the threshold the held worker would leave both dispatches skipped.
+#include "shader_fixture_path.h"
 #include "vk_test_device.h"
 #include "d3d12_test_shaders.h"
 #include "../shims/d3d12_com.h"
@@ -122,7 +123,7 @@ int main(int argc, char** argv) {
         return 77;
     }
 
-    const std::filesystem::path root_dir = LEONIDA_TEST_M4_DIR;
+    const auto root_dir = vktest::shader_fixture_directory(LEONIDA_TEST_M4_DIR);
     leonida::ShaderLibrary library;
     EXPECT(library.load((root_dir / "spirv").string()));
     const auto program = [&](const char* name) { return read_file(root_dir / "fssm" / (std::string(name) + ".fssm")); };
