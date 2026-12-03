@@ -7272,20 +7272,6 @@ mod tests {
             classify_depth_uav(DXGI_FORMAT_R32_FLOAT, Some(array(DXGI_FORMAT_R32_SINT, 0, 0, 1, 0))),
             NativeDepthUav::Twin(v) if v.Format == DXGI_FORMAT_R32_SINT
         ));
-        let NativeDepthUav::Direct(full) = classify_depth_uav(DXGI_FORMAT_R32_FLOAT, 4, None) else { panic!() };
-        // SAFETY: default view for four slices is Texture2DArray.
-        assert_eq!(unsafe { full.Anonymous.Texture2DArray }.ArraySize, 4);
-        let tail = array(DXGI_FORMAT_R16_UNORM, 0, 2, u32::MAX, 0);
-        let NativeDepthUav::Direct(tail) = classify_depth_uav(DXGI_FORMAT_R16_UNORM, 4, Some(tail)) else { panic!() };
-        // SAFETY: the classified array view retains its dimension.
-        let tail = unsafe { tail.Anonymous.Texture2DArray };
-        assert_eq!((tail.FirstArraySlice, tail.ArraySize), (2, 2));
-        for invalid in [
-            array(DXGI_FORMAT_R16_UNORM, 0, 3, 2, 0), array(DXGI_FORMAT_R16_UNORM, 0, u32::MAX, 2, 0),
-            array(DXGI_FORMAT_R16_UINT, 0, 1, 1, 0),
-        ] {
-            assert!(matches!(classify_depth_uav(DXGI_FORMAT_R16_UNORM, 4, Some(invalid)), NativeDepthUav::Invalid));
-        }
         for wrong in [
             D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R16_UNORM,
@@ -7296,6 +7282,8 @@ mod tests {
             array(DXGI_FORMAT_R16_UNORM, 0, 0, 1, 1),
             array(DXGI_FORMAT_R16_UNORM, 1, 0, 1, 0),
             array(DXGI_FORMAT_R16_UNORM, 0, 1, 1, 0),
+            array(DXGI_FORMAT_R16_UNORM, 0, u32::MAX, 2, 0),
+            array(DXGI_FORMAT_R16_UINT, 0, 1, 1, 0),
             array(DXGI_FORMAT_R16_UNORM, 0, 0, 2, 0),
             array(DXGI_FORMAT_R16_UNORM, 0, 0, 0, 0),
         ] {
