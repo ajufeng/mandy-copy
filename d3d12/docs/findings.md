@@ -876,7 +876,8 @@ resolution from 1080 lines up (it sat at 1080 here), frame generation off for th
   a frame in that run. Taking work off the card alone stops there; the copies have to go first or together.
 - **The pixels of the title's graphics draws: about 14 ms of the card's 75** (2026-12-02, RTX 5060 Ti, i5-12400F, Series S
   with DLSS, no generated frames, standing, `LEONIDA_GPU_TIMING=1`). Every graphics draw of the title (direct,
-  indexed, mesh and indirect, 4,900 a frame by the counter `graphics_draws`; not the port's own passes) run with
+  indexed, mesh and indirect, 4,900 calls a frame by the counter `graphics_draws`, an indirect execution counted
+  once; not the port's own passes) run with
   empty scissors by turns of 4 s
   (`LEONIDA_AB=4,LEONIDA_EXP_NO_PIXELS`; `draws_without_pixels` equals `graphics_draws` in its phases), each phase
   against the next, 42 pairs: the card busy -14.4 +-1.7 ms a frame (75.0 -> 60.9), the frame's median -2.7 +-2.6 ms

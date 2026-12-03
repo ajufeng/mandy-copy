@@ -5353,10 +5353,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         {
             NO_PIXEL_TOTALS[0].fetch_add(1, Ordering::Relaxed);
-            if !self.scissors.is_empty() && crate::ab::pick("LEONIDA_EXP_NO_PIXELS") == Some(true) {
+            let title = self.scissors.len();
+            // (`title > 0` first only spares the switch's lookup; `no_pixel_scissors` checks it too.)
+            if let Some(empty) = no_pixel_scissors(title, title > 0 && crate::ab::pick("LEONIDA_EXP_NO_PIXELS") == Some(true)) {
                 NO_PIXEL_TOTALS[1].fetch_add(1, Ordering::Relaxed);
-                const EMPTY: [RECT; 16] = [RECT { left: 0, top: 0, right: 0, bottom: 0 }; 16];
-                crate::draw::scissors(list, &EMPTY[..self.scissors.len().min(EMPTY.len())]);
+                crate::draw::scissors(list, empty);
                 return true;
             }
         }
@@ -8125,13 +8126,43 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     unsafe { list.list.RSSetViewports(viewports) };
 }
 
-/// Diagnostics: the title's graphics draws on the host since the start (direct, mesh and indirect
-/// ones that are not dispatches; not the port's own passes), and of them those
+/// Diagnostics: the title's graphics draw calls on the host since the start (direct, mesh and
+/// indirect ones that are not dispatches; an execution of several records counts once; not the
+/// port's own passes), and of them those
 /// `LEONIDA_EXP_NO_PIXELS` ran with empty scissors ([`State::no_pixels`]), for the A/B counters line
 /// (`crate::ab`): whether the experiment reaches every draw of the title in its phases.
 #[cfg(feature = "diagnostics")]
 pub(crate) static NO_PIXEL_TOTALS: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// The scissors [`State::no_pixels`] sets before a draw while the title has `title` of its own and
+/// `LEONIDA_EXP_NO_PIXELS` is `on`: as many empty ones (at most the host's 16), or none at all when
+/// the title has set none (there is nothing to take back after the draw) or the switch is off.
+#[cfg(feature = "diagnostics")]
+fn no_pixel_scissors(title: usize, on: bool) -> Option<&'static [RECT]> {
+    const EMPTY: [RECT; 16] = [RECT { left: 0, top: 0, right: 0, bottom: 0 }; 16];
+    (on && title > 0).then(|| &EMPTY[..title.min(EMPTY.len())])
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod no_pixel_tests {
+    use super::*;
+
+    #[test]
+    fn no_pixels_empties_the_titles_scissors_only() {
+        let empty = RECT::default();
+        // On: as many empty scissors as the title set, capped at the host's 16.
+        assert_eq!(no_pixel_scissors(1, true), Some(&[empty][..]));
+        assert_eq!(no_pixel_scissors(3, true).map(<[RECT]>::len), Some(3));
+        assert_eq!(no_pixel_scissors(20, true).map(<[RECT]>::len), Some(16));
+        assert!(no_pixel_scissors(16, true).unwrap().iter().all(|r| *r == empty));
+        // None set by the title: nothing to set, and nothing to take back after the draw.
+        assert_eq!(no_pixel_scissors(0, true), None);
+        // Off: the title's scissors stay.
+        assert_eq!(no_pixel_scissors(0, false), None);
+        assert_eq!(no_pixel_scissors(4, false), None);
+    }
+}
 
 /// Their names in the A/B counters line.
 #[cfg(feature = "diagnostics")]

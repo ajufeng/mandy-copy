@@ -1542,6 +1542,25 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        // Diagnostics: `LEONIDA_EXP_NO_PIXELS` in `LEONIDA_AB` empties the scissors of the title's draws on
+        // purpose (`draw::State::no_pixels`); the debug layer's warning on each of them (a viewport with an
+        // empty scissor) would fill the log. Dropped for the whole run, in its off phases too.
+        #[cfg(feature = "diagnostics")]
+        if let Some(queue) = &messages
+            && crate::ab::bit("LEONIDA_EXP_NO_PIXELS").is_some()
+        {
+            let mut ids = [D3D12_MESSAGE_ID_DRAW_EMPTY_SCISSOR_RECTANGLE];
+            let filter = D3D12_INFO_QUEUE_FILTER {
+                DenyList: D3D12_INFO_QUEUE_FILTER_DESC {
+                    NumIDs: ids.len() as u32,
+                    pIDList: ids.as_mut_ptr(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            // (A filter that cannot be pushed leaves the warnings in the log, nothing worse.)
+            let _ = queue.PushStorageFilter(&filter);
+        }
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
