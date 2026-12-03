@@ -156,10 +156,15 @@ mod follow_rules {
     /// before (`Follow::best`), or while there is none yet: near it they stay at `PROBE_STEP`. Without this, in a
     /// steady scene each round of tries overshot by up to 40 % and the limit swung between about 15 and 28 rendered
     /// frames a second every ~20 s (RTX 4070 Laptop, 2026-12-02).
+    ///
+    /// A window that settles slower than `SLOWEST_US / FAR_FROM_BEST` (about 87 ms: a start screen, a load or a
+    /// stall) is left out of `best`, since the limit, which is never slower than `SLOWEST_US`, could never be far
+    /// from it: as the first `best`, a start screen at 92 ms kept the limit climbing back 5 % every
+    /// `PROBE_AFTER` windows for the rest of the start (RTX 3090, MoonEyes's run on #3278). Such a window is not
+    /// a faster try failing either, and it ends the wait of an earlier one.
     pub(super) const FAR_FROM_BEST: f64 = 1.15;
     /// `best` leaves out windows that settle this near the fastest bound (menus and loading screens render at
-    /// the 60 fps clamp) or at the slowest bound (a stall, which as the first `best` kept the limit there, climbing
-    /// back 5 % every `PROBE_AFTER` windows), and rises by `BEST_RISE` of the way to a slower settle each time, so
+    /// the 60 fps clamp) or near the slowest one (`FAR_FROM_BEST`), and rises by `BEST_RISE` of the way to a slower settle each time, so
     /// that one fast stretch does not keep the large tries on for the rest of the session (Kal0s-design's review
     /// of #3062).
     pub(super) const BEST_FLOOR: f64 = 1.2;
@@ -224,6 +229,8 @@ impl Follow {
         let settle = clamp(f64::from(median) * HEADROOM);
         // With no `best` yet nothing says how fast the machine renders: the tries grow.
         let far = self.best == 0 || f64::from(self.limit) > f64::from(self.best) * FAR_FROM_BEST;
+        // Too slow for the limit ever to be far from it (`FAR_FROM_BEST`).
+        let slow = f64::from(settle) * FAR_FROM_BEST > f64::from(SLOWEST_US);
         let mut new = self.limit;
         if self.limit == 0 {
             new = settle;
@@ -247,9 +254,9 @@ impl Follow {
                 (self.at_limit, self.probed) = (0, true);
             }
         } else {
-            // Slower than the limit: back to the rate they came at; a faster try that failed waits. A stall at the
-            // slowest bound is not a try failing, and it ends the wait of an earlier one: the limit is far from it.
-            if settle == SLOWEST_US {
+            // Slower than the limit: back to the rate they came at; a faster try that failed waits. A window near
+            // the slowest bound is not a try failing, and it ends the wait of an earlier one (`FAR_FROM_BEST`).
+            if slow {
                 self.hold = 0;
             } else if self.probed {
                 self.hold = BACKOFF;
@@ -257,7 +264,7 @@ impl Follow {
             new = settle;
             (self.at_limit, self.probed, self.climb) = (0, false, 0);
         }
-        if new == settle && f64::from(settle) > f64::from(FASTEST_US) * BEST_FLOOR && settle < SLOWEST_US {
+        if new == settle && f64::from(settle) > f64::from(FASTEST_US) * BEST_FLOOR && !slow {
             if self.best == 0 || settle < self.best {
                 self.best = settle;
             } else {
@@ -343,17 +350,17 @@ mod follow_tests {
 
     #[test]
     fn a_stall_before_any_best_does_not_leave_the_limit_crawling() {
-        // A cold start: a stall slower than the slowest bound comes first, or after up to 10 windows of menus at or
-        // near the 60 fps clamp (their faster tries: real, left out by the bounds, or failed and waiting); the
-        // machine then renders 38 ms apart.
-        for (menus, menu) in (0..=10).flat_map(|n| [(n, 17_000), (n, 18_000)]) {
-            let start = [vec![menu; menus], vec![150_000]].concat();
+        // A cold start: a slow window (a start screen just under the slowest bound, or a stall past it) comes
+        // first, or after up to 10 windows of menus at or near the 60 fps clamp (their faster tries: real, left
+        // out by the bounds, or failed and waiting); the machine then renders 38 ms apart.
+        let menus = (0..=10).flat_map(|n| [(n, 17_000), (n, 18_000)]);
+        for ((menus, menu), slow) in menus.flat_map(|m| [90_000, 94_339, 95_000, 150_000].map(|s| (m, s))) {
+            let start = [vec![menu; menus], vec![slow]].concat();
             let mut f = Follow::default();
             for &median in &start {
                 f.next(median);
             }
-            assert_eq!(f.limit, SLOWEST_US);
-            assert_eq!(f.best, 0, "a stall is not a rate the frames settled at");
+            assert_eq!(f.best, 0, "a window this slow is not a rate the frames settled at");
             let mut windows = 0;
             while f.limit > 45_000 && windows < 40 {
                 f.next(f.limit.max(38_000));
@@ -361,6 +368,25 @@ mod follow_tests {
             }
             assert!(windows <= 10, "{windows} windows to climb back after {start:?}");
         }
+    }
+
+    #[test]
+    fn a_slow_start_screen_and_its_loads_do_not_leave_the_limit_crawling() {
+        // MoonEyes's run on #3278 (RTX 3090): a start screen at about 92 ms for a minute and a half, two stalls
+        // while the world loads, then the world.
+        let mut f = Follow::default();
+        for _ in 0..45 {
+            f.next(f.limit.max(92_000));
+        }
+        f.next(700_000);
+        f.next(2_000_000);
+        assert_eq!(f.best, 0, "neither the start screen nor the loads are a rate the frames settled at");
+        let mut windows = 0;
+        while f.limit > 45_000 && windows < 40 {
+            f.next(f.limit.max(38_000));
+            windows += 1;
+        }
+        assert!(windows <= 10, "{windows} windows to climb back into the world");
     }
 
     #[test]
