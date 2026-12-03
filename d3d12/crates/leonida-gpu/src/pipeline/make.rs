@@ -28,11 +28,12 @@ mod completion;
 mod completion_tests;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Shader;
+use super::guard;
 use super::host::{GraphicsState, HostPipeline, TargetFormats};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -44,6 +45,15 @@ pub(crate) struct Pending {
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
     completion: completion::Completion,
+    /// Who is building it: 0 none, a guarded worker's slot plus one
+    /// ([`guard::claim`]), else `usize::MAX` for any other thread. The atomic
+    /// is the claim itself, so the guard can give a parked worker's back
+    /// without taking a lock.
+    claim: AtomicUsize,
+    /// Signalled when a build ends. Never held while `build` runs: the
+    /// builder takes it only afterwards, to wake the waiters, so the guard
+    /// can wake them from a build that crashed.
+    built: (Mutex<()>, Condvar),
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -191,6 +201,8 @@ impl Pending {
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
             completion: completion::Completion::default(),
+            claim: AtomicUsize::new(0),
+            built: (Mutex::new(()), Condvar::new()),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             waits: Mutex::new(Waited::new()),
@@ -218,27 +230,101 @@ impl Pending {
     /// worker fewer made the others. `LEONIDA_PIPELINE_PANIC_CATCH=0`: the
     /// panic goes on, as before.
     ///
+    /// A pipeline the driver's compiler crashed on in an earlier run is
+    /// listed in `warm-bad.txt` and is not built again ([`super::guard`]).
+    ///
+    /// One thread builds one pipeline: it claims it ([`Pending::claim`]) and
+    /// the others wait for the build to end ([`Pending::built`]). Not through
+    /// `OnceLock::get_or_init`: a worker the driver's compiler crashed under
+    /// would be asleep inside it for good, and everyone else asking would
+    /// wait for it forever ([`super::guard`]).
+    ///
     /// From aki-gta6/aki-runtime d9d1341 (Aki-Developer; their port of
     /// fxceless/victory-fork 46da5ee, pull request 1353), GPL-3.0.
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
         static CATCH: OnceLock<bool> = OnceLock::new();
         let catch = *CATCH.get_or_init(|| std::env::var_os("LEONIDA_PIPELINE_PANIC_CATCH").is_none_or(|v| v != "0"));
+        let me = guard::claim();
         let mut published = false;
-        self.made.get_or_init(|| {
-            published = true;
-            if !catch {
-                return build();
+        loop {
+            if self.made.get().is_some() {
+                break;
             }
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
-                Ok(pipeline) => pipeline,
-                Err(_) => {
-                    tracing::warn!(shaders = ?self.shaders, "a host pipeline's build panicked: it counts as refused");
+            if self.claim.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                // (Dropped when this block ends: the claim goes back and the
+                // waiters wake, also if the build unwinds.)
+                let _claim = Claim { p: self, me };
+                let made = if guard::bad_key(&self.key) {
+                    tracing::warn!(
+                        pipeline = %self.key,
+                        shaders = ?self.shaders,
+                        "not made: the driver's compiler crashed on it before"
+                    );
                     None
-                }
+                } else if !catch {
+                    build()
+                } else {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
+                        Ok(pipeline) => pipeline,
+                        Err(_) => {
+                            tracing::warn!(shaders = ?self.shaders, "a host pipeline's build panicked: it counts as refused");
+                            None
+                        }
+                    }
+                };
+                published = self.made.set(made).is_ok();
+                break;
             }
-        });
+            // Another thread is building it: wait until that build ends
+            // (made, or its claim given back), then look again.
+            let (lock, done) = &self.built;
+            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while self.made.get().is_none() && self.claim.load(Ordering::Acquire) != 0 {
+                // (A timeout only matters if the wake is missed: a claim
+                // given back by the guard is not waited for under a lock.)
+                held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
         if published {
             self.completion.notify();
+        }
+    }
+
+    /// Gives up the claim the worker at `slot` holds, if it still holds it:
+    /// the atomic, and the waiters' wake. Whether it did. The guard's watcher
+    /// releases a worker its handler parked with this: it does not wait for
+    /// any lock the parked thread could hold (the only lock is tried, and a
+    /// missed wake is covered by the waiters' timeout).
+    fn release_claim(&self, slot: usize) -> bool {
+        if self.claim.compare_exchange(slot + 1, 0, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return false;
+        }
+        if let Ok(_held) = self.built.0.try_lock() {
+            self.built.1.notify_all();
+        }
+        true
+    }
+
+    /// Wakes those waiting for this pipeline's build to end.
+    fn notify_built(&self) {
+        let (lock, done) = &self.built;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        done.notify_all();
+    }
+}
+
+/// A build of `p` this thread claimed: dropped when the build ends, giving
+/// the claim back and waking those waiting for it. It runs too if the build
+/// unwinds (`LEONIDA_PIPELINE_PANIC_CATCH=0`), so that a later caller can try.
+struct Claim<'a> {
+    p: &'a Pending,
+    me: usize,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.p.claim.compare_exchange(self.me, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.p.notify_built();
         }
     }
 }
@@ -1055,40 +1141,108 @@ fn workers() -> bool {
         let workers = configured_workers();
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        guard::start(worker_lost);
         for i in 0..workers + screens {
-            let screens_only = i >= workers;
-            let spawned = std::thread::Builder::new()
-                .name(format!("leonida-pipelines-{i}"))
-                .spawn(move || {
-                    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
-                    // Workers run at normal priority while a caller waits; otherwise general workers
-                    // run at lowest (`LEONIDA_PIPELINE_LOWEST=0`: below normal instead).
-                    let lowest = !screens_only && std::env::var_os("LEONIDA_PIPELINE_LOWEST").is_none_or(|v| v != "0");
-                    let base = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                    completion::set_current(base);
-                    loop {
-                        let p = next(screens_only);
-                        p.completion.build(base, || p.make());
-                        if p.was_slow.load(Ordering::Relaxed) {
-                            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                            queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
-                        }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
+            let slot = guard::next_slot();
+            if spawn_worker(slot, i >= workers) {
                 running = true;
             }
         }
         running
     })
+}
+
+/// Starts one worker: one for passes over the screen alone, or one of the
+/// others. The guard gives it a slot, and another worker takes its place if
+/// the driver's compiler crashes under it ([`worker_lost`]).
+fn spawn_worker(slot: usize, screens_only: bool) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name(format!("leonida-pipelines-{slot}"))
+        .spawn(move || {
+            use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST};
+            guard::attach(slot);
+            // Workers run at normal priority while a caller waits; otherwise general workers
+            // run at lowest (`LEONIDA_PIPELINE_LOWEST=0`: below normal instead).
+            let lowest = !screens_only && std::env::var_os("LEONIDA_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            let base = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+            completion::set_current(base);
+            loop {
+                let p = next(screens_only);
+                p.completion.build(base, || {
+                    // (If the compiler crashes in here this thread never
+                    // returns: `worker_lost` does what follows for it.)
+                    let _compile = guard::Compile::begin(slot, &p, screens_only);
+                    p.make();
+                });
+                if p.was_slow.load(Ordering::Relaxed) {
+                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.slow_now -= 1;
+                    AVAILABLE.notify_all();
+                }
+                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    drained();
+                } else {
+                    super::library::save(false);
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "no pipeline worker");
+        false
+    } else {
+        true
+    }
+}
+
+/// The worker at `slot` is gone with the pipeline it was making: the
+/// driver's compiler crashed on it. [`guard`] names the pipeline in
+/// `warm-bad.txt`, the claim it held is given back and its waiters hear it
+/// has none, the counts the worker held are given back, and another worker
+/// takes its place.
+///
+/// It takes no lock the parked worker could hold: the claim is the atomic
+/// ([`Pending::release_claim`]), the waiters' mutex is only taken after a
+/// build returns ([`Pending::built`]), per-pipeline frame waiters are woken
+/// through [`completion::Completion::notify`] (`build` drops its mutex before
+/// [`guard::Compile::begin`] and the handler excludes our own image), the
+/// pipeline library is not saved (a worker may crash inside a library call),
+/// and the queue lock below is not held while a pipeline is made ([`next`]
+/// lets it go first).
+fn worker_lost(slot: usize, p: Arc<Pending>, screens_only: bool) {
+    let (address, rip) = guard::fault(slot);
+    tracing::error!(
+        pipeline = %p.key,
+        shaders = ?p.shaders,
+        rip = %format!("{rip:#x}"),
+        address = %format!("{address:#x}"),
+        "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced"
+    );
+    if p.claim.load(Ordering::Acquire) == slot + 1 {
+        guard::note_bad(&p.key, &format!("ended the compiler in a run: {:?}", p.shaders));
+        // The claim stays with the parked worker until the pipeline is final:
+        // a waiter that claimed it in between would win the `set` below and
+        // its pipeline would be dropped.
+        if p.made.set(None).is_ok() {
+            p.completion.notify();
+        }
+        p.release_claim(slot);
+    } else {
+        tracing::warn!(
+            pipeline = %p.key,
+            "the compiler crashed under a worker that was not building this pipeline: it is not named bad"
+        );
+    }
+    if p.was_slow.swap(false, Ordering::Relaxed) {
+        let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        queue.slow_now = queue.slow_now.saturating_sub(1);
+        AVAILABLE.notify_all();
+    }
+    WAITING.fetch_sub(1, Ordering::Relaxed);
+    // (No save here: the library's locks may be the parked worker's, and the
+    // next pipeline made saves anyway.)
+    if !spawn_worker(slot, screens_only) {
+        tracing::warn!("no worker to take the place of the one the compiler crashed under");
+    }
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -1747,6 +1901,130 @@ mod tests {
         assert_eq!(gone(&bad), Gone::Refused);
         // (Complete: it is not built a second time.)
         bad.make_with(|| panic!("the refused pipeline should stay complete"));
+    }
+
+    /// A pipeline the driver's compiler crashed on before is not built
+    /// again: its key is in `warm-bad.txt` (the guard's list).
+    #[test]
+    fn a_pipeline_the_compiler_crashed_on_is_not_built_again() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "compiler-crash-test-pipeline".to_owned();
+        super::super::guard::bad_keys(|keys| {
+            keys.insert(p.key.clone());
+        });
+        let built = Cell::new(false);
+        p.make_with(|| {
+            built.set(true);
+            None
+        });
+        assert!(!built.get(), "a listed pipeline is not built");
+        assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// Two threads that ask for one pipeline build it once: one claims it,
+    /// the other waits for the claim to go back.
+    #[test]
+    fn a_pipeline_is_built_once_by_two_threads() {
+        let mut pending = Pending::new(Vec::new(), None);
+        pending.key = "built-once-test-pipeline".to_owned();
+        let p = Arc::new(pending);
+        let builds = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let (p, builds, barrier) = (p.clone(), builds.clone(), barrier.clone());
+                s.spawn(move || {
+                    barrier.wait();
+                    p.make_with(|| {
+                        builds.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(ms(150));
+                        None
+                    });
+                });
+            }
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "one build for two callers");
+        assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// A caller that finds the pipeline building waits until the build ends;
+    /// it does not build a second time.
+    #[test]
+    fn a_waiter_waits_for_the_build_to_end() {
+        let mut pending = Pending::new(Vec::new(), None);
+        pending.key = "waiter-test-pipeline".to_owned();
+        let p = Arc::new(pending);
+        let (started, build_started) = std::sync::mpsc::channel::<()>();
+        let (end, build_may_end) = std::sync::mpsc::channel::<()>();
+        let builder = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                p.make_with(|| {
+                    started.send(()).expect("the test waits for the build");
+                    build_may_end.recv().expect("the test ends the build");
+                    None
+                });
+            })
+        };
+        build_started.recv().expect("the build began");
+        let (done, waited) = std::sync::mpsc::channel::<()>();
+        let waiter = {
+            let p = p.clone();
+            std::thread::spawn(move || {
+                p.make_with(|| None);
+                done.send(()).expect("the test waits for the caller");
+            })
+        };
+        assert!(waited.recv_timeout(ms(150)).is_err(), "the caller waits for the build");
+        end.send(()).expect("the build ends");
+        waited.recv_timeout(Duration::from_secs(10)).expect("the caller goes on");
+        builder.join().expect("the build");
+        waiter.join().expect("the caller");
+        assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// The guard gives a parked worker's claim back without a lock, and a
+    /// later caller can then build the pipeline.
+    #[test]
+    fn a_released_claim_lets_a_later_caller_build() {
+        let mut pending = Pending::new(Vec::new(), None);
+        pending.key = "released-claim-test-pipeline".to_owned();
+        let p = Arc::new(pending);
+        assert!(
+            p.claim.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok(),
+            "the worker at slot 0 claims"
+        );
+        let builds = Arc::new(AtomicUsize::new(0));
+        let (done, waited) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let (caller, builds) = (p.clone(), builds.clone());
+            s.spawn(move || {
+                caller.make_with(|| {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    None
+                });
+                done.send(()).expect("the test waits for the caller");
+            });
+            assert!(waited.recv_timeout(ms(150)).is_err(), "the claim holds the caller back");
+            assert!(p.release_claim(0), "the parked worker's claim is given back");
+            waited.recv_timeout(Duration::from_secs(10)).expect("the caller builds it");
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    /// Only the claim of the worker the guard parked is given back, not one
+    /// another thread builds under.
+    #[test]
+    fn another_builders_claim_is_not_released() {
+        let p = Pending::new(Vec::new(), None);
+        assert!(p.claim.compare_exchange(0, usize::MAX, Ordering::AcqRel, Ordering::Acquire).is_ok());
+        assert!(!p.release_claim(0), "another thread's claim stays");
+        assert_eq!(p.claim.load(Ordering::Acquire), usize::MAX);
+        assert!(p.made.get().is_none());
+        p.claim.store(1, Ordering::Release);
+        assert!(!p.release_claim(1), "slot 1 cannot release slot 0's claim");
+        assert!(p.release_claim(0));
     }
 
     #[test]

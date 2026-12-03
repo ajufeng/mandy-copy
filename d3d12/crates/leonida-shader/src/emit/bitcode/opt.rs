@@ -1143,6 +1143,7 @@ impl Module {
                 let class = self.class(&effects, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
+                    && self.tags.get(&i) != Some(&super::Tag::SizeHandle)
                     && let Some(key) = self.key(i)
                 {
                     if let Some(&first) = known.get(&key) {
@@ -2167,6 +2168,25 @@ mod tests {
             other,
             join,
         }
+    }
+
+    #[test]
+    fn buffer_size_handles_are_kept_separate_when_reusing_values() {
+        let Kit { mut m, b, pure, writes, .. } = kit();
+        let (index, sampler) = (m.i32(4), m.i32(0));
+        let size = m.call(b, pure, vec![index, sampler]);
+        m.tag(size, super::super::Tag::SizeHandle);
+        let access = m.call(b, pure, vec![index, sampler]);
+        let duplicate = m.call(b, pure, vec![index, sampler]);
+        let unread_query = m.call(b, pure, vec![index, sampler]);
+        m.tag(unread_query, super::super::Tag::SizeHandle);
+        m.call(b, writes, vec![size, duplicate]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(REUSE | DEAD);
+
+        assert_eq!(stores(&m, b), [[size, access]]);
+        assert_eq!(body(&m, b), 3);
     }
 
     #[test]
@@ -3222,9 +3242,10 @@ mod tests {
         }
         assert_eq!(m.bounded(small, 12), Some(0.0));
 
-        // 5-level 4-way diamond DAG with distinct ops per edge (>4^5 = 1,024 paths;
-        // 10 levels would be >10^6 without a visit budget): capped cleanly to None.
-        for _ in 0..10 {
+        // 5-level 4-way diamond DAG with distinct ops per edge: 2,729 visits
+        // without the budget, more than the 64 it allows, so the budget (not
+        // the depth limit, which 10 levels would hit first) caps it to None.
+        for _ in 0..5 {
             let mut incoming = Vec::with_capacity(4);
             let j = m.new_block();
             for _ in 0..4 {

@@ -234,6 +234,56 @@ class DecodeTests(unittest.TestCase):
         ins = self.one(asm("0f 01 7c 24 10"))        # invlpg [rsp+0x10]
         self.assertEqual((ins.mnem, ins.size), ("invlpg", 5))
 
+    def test_shld_shrd_carry_modrm_and_imm8(self):
+        # 0F A4 /r ib and 0F AC /r ib (shld/shrd r/m, reg, imm8) read a ModRM byte and an
+        # immediate; 0F A5 /r and 0F AD /r (the CL forms) read a ModRM byte and nothing else.
+        # Decoded as unknown, the walk stopped at the opcode and lost the rest of the function.
+        ins = self.one(asm("48 0f a4 c2 05"))        # shld rdx,rax,5
+        self.assertEqual((ins.mnem, ins.size, ins.unknown), ("shld", 5, False))
+        self.assertEqual(ins.ops, (("r", 2, 8), ("r", 0, 8, False), ("i", 5, 1)))
+        ins = self.one(asm("0f a5 c2"))              # shld edx,eax,cl
+        self.assertEqual((ins.mnem, ins.size), ("shld", 3))
+        self.assertEqual(ins.ops, (("r", 2, 4), ("r", 0, 4, False), ("r", 1, 1)))
+        ins = self.one(asm("66 0f ac c2 04"))        # shrd dx,ax,4
+        self.assertEqual((ins.mnem, ins.size), ("shrd", 5))
+        self.assertEqual(ins.ops, (("r", 2, 2), ("r", 0, 2, False), ("i", 4, 1)))
+        ins = self.one(asm("48 0f ad c2"))           # shrd rdx,rax,cl
+        self.assertEqual((ins.mnem, ins.size), ("shrd", 4))
+        self.assertEqual(ins.ops, (("r", 2, 8), ("r", 0, 8, False), ("r", 1, 1)))
+
+        # memory forms keep their SIB, displacement and immediate
+        ins = self.one(asm("4c 0f a4 44 24 08 03"))  # shld [rsp+8],r8,3
+        self.assertEqual((ins.mnem, ins.size), ("shld", 7))
+        m = ins.ops[0][1]
+        self.assertEqual((m["base"], m["disp"], m["size"]), (4, 8, 8))
+        self.assertEqual(ins.ops[1:], (("r", 8, 8, False), ("i", 3, 1)))
+        ins = self.one(asm("48 0f ad 4c 8e 10"))     # shrd [rsi+rcx*4+0x10],rcx,cl
+        self.assertEqual((ins.mnem, ins.size), ("shrd", 6))
+        m = ins.ops[0][1]
+        self.assertEqual((m["base"], m["index"], m["scale"], m["disp"]), (6, 1, 2, 0x10))
+        ins = self.one(asm("0f ac 05 10 00 00 00 07"))     # shrd [rip+0x10],eax,7
+        self.assertEqual((ins.mnem, ins.size), ("shrd", 8))
+        self.assertTrue(ins.ops[0][1]["rip"])
+        self.assertEqual(ins.ops[0][1]["abs"], 0x1000 + 8 + 0x10)
+        self.assertEqual(ins.ops[2], ("i", 7, 1))
+        ins = self.one(asm("66 0f a5 0d 20 00 00 00"))     # shld [rip+0x20],cx,cl
+        self.assertEqual((ins.mnem, ins.size), ("shld", 8))
+        self.assertEqual(ins.ops[0][1]["abs"], 0x1000 + 8 + 0x20)
+        self.assertEqual(ins.ops[1:], (("r", 1, 2, False), ("r", 1, 1)))
+
+        # the next instruction starts after the immediate
+        got = [(i.mnem, i.size) for i in x.disasm(asm("48 0f a4 c2 05 48 0f ad c2 c3"), 0x1000)]
+        self.assertEqual(got, [("shld", 5), ("shrd", 4), ("ret", 1)])
+
+    def test_shld_shrd_are_reported_unhandled_by_the_translator(self):
+        # Decoding only: the translator has no emitter for them yet, so it reports them by name
+        # and leaves a brk instead of translating them as something else.
+        insns = list(x.disasm(asm("48 0f a4 c2 05 c3"), GUEST_VA))
+        tr = x.FunctionTranslator(insns)
+        tr.translate()
+        self.assertEqual([u.split("@")[0] for u in tr.stats["unhandled"]], ["shld"])
+        self.assertEqual(tr.stats["insns"], 1)
+
 
 class ShiftCarryAnalysisTests(unittest.TestCase):
     def test_imm_shift_zero_preserves_reaching_producer(self):

@@ -117,6 +117,63 @@ class ManifestWalkTest(unittest.TestCase):
         os.remove(probe)
         return folded
 
+    def test_create_distinguishes_a_separate_case_variant_hard_link(self):
+        if self._case_insensitive(self.pkg):
+            self.skipTest("volume folds case")
+        target = os.path.join(self.pkg, "Manifest.json")
+        alias = os.path.join(self.pkg, "manifest.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            manifest.create(self.pkg, target, jobs=1)
+        try:
+            os.link(target, alias)
+        except OSError:
+            self.skipTest("hard links are not available")
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(manifest.ManifestError, "overwrite the input"):
+            manifest.create(self.pkg, alias, jobs=1)
+
+    def test_create_and_verify_with_folded_manifest_basename(self):
+        if not self._case_insensitive(self.pkg):
+            self.skipTest("volume keeps case")
+        cases = [("Manifest.json", "manifest.JSON"), ("Résumé.json", "re\u0301sume\u0301.JSON"),
+                 ("Report.json", "Re\u200bport.json")]
+        for name, spelling in cases:
+            with self.subTest(spelling=spelling):
+                original = os.path.join(self.pkg, name)
+                alternate = os.path.join(self.pkg, spelling)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    manifest.create(self.pkg, original, jobs=1)
+                if not os.path.exists(alternate):
+                    os.unlink(original)
+                    self.skipTest("volume distinguishes these spellings")
+                self.assertTrue(os.path.samefile(original, alternate))
+                expected = manifest.load_manifest(original)
+                try:
+                    output = io.StringIO()
+                    with contextlib.redirect_stdout(output):
+                        self.assertEqual(manifest.verify(self.pkg, alternate, jobs=1), 0)
+                    self.assertEqual(output.getvalue(), "OK\n")
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(manifest.create(self.pkg, alternate, jobs=1), 0)
+                    self.assertEqual(manifest.load_manifest(alternate), expected)
+                finally:
+                    os.unlink(alternate)
+
+    def test_walk_keeps_a_manifest_hard_link_in_a_folded_directory(self):
+        if not (hasattr(os, "O_PATH") and os.path.isdir("/proc/self/fd") and self._case_insensitive(self.pkg)):
+            self.skipTest("needs Linux casefold and procfs")
+        original = os.path.join(self.pkg, "Manifest.json")
+        alternate = os.path.join(self.pkg, "manifest.JSON")
+        link = os.path.join(self.pkg, "copy.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            manifest.create(self.pkg, original, jobs=1)
+        os.link(original, link)
+        self.assertTrue(os.path.samefile(link, alternate))
+        files = dict(manifest.walk(self.pkg, exclude=alternate))
+        self.assertNotIn("Manifest.json", files)
+        self.assertIn("copy.json", files)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(manifest.ManifestError, "overwrite the input"):
+            manifest.create(self.pkg, alternate, jobs=1)
+
     def test_walk_excludes_another_case_of_the_manifest(self):
         # normcase(realpath()) keeps the typed case on macOS, so PKG/Manifest.json stayed in a scan of pkg.
         if not self._case_insensitive(self.pkg):
