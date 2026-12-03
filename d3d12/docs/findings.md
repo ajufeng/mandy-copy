@@ -1827,3 +1827,36 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+## Title job priority on the Boat route (2026-12-03)
+
+`LEONIDA_TITLE_PRIORITY_MAX=0` capped ordinary title thread priority requests at normal. The control used `2`
+(highest) in the same diagnostics build with the isolated ceiling patch on `b053a1813`. Both used
+`LEONIDA_TITLE_PRIORITIES=1`. Four matched pairs ran from the same save with fixed input in balanced ABBA order.
+The PC had a six-core, twelve-thread AMD CPU, 32 GiB RAM, Radeon RX 6800, driver 32.0.21030.2001 and Windows 11.
+Series S used the title's upscaler. The captures bound 1280×720 scene targets and the DXGI swap chain was
+1920×1080. Application frame generation was off.
+The implementation was inspired by [Darner's title-worker policy](https://github.com/tyr0nsur/Darner/blob/9ad92827c1456b7f555232a7cfc0eaf57f7515da/apps/darner/src/play.rs#L119-L128).
+
+| Window | Rendered FPS, highest / normal | Mean frame time, normal minus highest (95% paired interval) | Mean of run p99s, highest / normal | Worst frame, highest / normal |
+|---|---:|---:|---:|---:|
+| Stationary, four warm pairs | 26.95 / 28.55 | −2.16 ms (−5.18 to +0.87) | 52.91 / 53.55 ms | 87.56 / 269.09 ms |
+| Moving bridge approach, four original streaming pairs | 21.31 / 19.07 | +13.91 ms (−33.92 to +61.74) | 123.24 / 270.86 ms | 316.05 / 10,029.24 ms |
+
+Each stationary window used the first qualifying attempt in its original slot. Its enclosed native polls showed
+no pipeline creation or pending work. One normal-priority run reached the gate target and saved its cache, then
+the title's suspension timed out after the route. Its retry supplied the stationary warm observation. Its verified
+pre-shutdown frames remain in the original bridge comparison. Every bridge attempt, including the retries, still
+encountered pipeline creation. The 10.03 s frame occurred in a different normal-priority run, whose bridge p99 was
+850.74 ms. The logs do not establish how much of that stall was first-use compilation.
+
+Across the four original pairs, the GPU was idle while the submitting thread worked for 3.30 ms/frame less
+stationary and 3.68 ms/frame less on the bridge approach with the ceiling at normal. Total bridge GPU idle changed by
+−0.05 ms/frame. Both rendered frame-time intervals include zero, so the ceiling remains opt-in.
+
+Separate picture runs on unpatched main and both ceiling settings reached all four checkpoints. The driver and
+helm, boat materials, water reflections, wake, shoreline foliage, bridge and HUD were visible in each. The short
+idle and bridge bursts showed no ceiling-specific visual defect. Camera position and boat progress varied slightly.
+The application audio capture contained short silent intervals in all three runs. In the stationary window the
+longest was 60 ms on main, 20 ms at highest and 90 ms at normal. On the bridge the corresponding maxima were 40,
+50 and 50 ms. These single diagnostic traversals do not establish an audio effect.
