@@ -1852,5 +1852,9 @@ the world. The figures of the rule in its last form are from a local build of `m
 - Earlier forms of it (no room rule and freeing on the submitting thread), five `-HardwareRT` pairs: card 200 to 490 MB less, textures alive 11 to
   22 % more (the first two pairs: at the end of the run), speed within 2 %; stutters of 1 s and more 38 against 27 in all. That is not told apart
   from chance, but leaned the wrong way, so the freeing moved off the submitting thread.
+- The branch on `main` `d9b618f10` alone (without #3031 and #3035; the card is over its budget of 9.2 GB in both runs), one `-HardwareRT` pair, with it /
+  without: card 9,528 / 9,949 MB; textures alive 1,435 / 1,465 MB (second half); made again 3,094 / 2,772 MB and passes without room 634 / 619 (whole run);
+  frames a second 21.2 / 19.9 (5th percentile 11.2 / 10.8); stutters of 250 ms 30 / 40, of 1 s 2 / 8. The textures gain nothing there: the room goes to
+  what else is over the budget. One pair says little about speed and stutters.
 - A chunk made again counts for the churn guard (more than 1,000 made in 10 s and new ones go to the PC's memory): it tripped in none of the runs.
 - Not measured: other cards. Where the card has room the rule does nothing, so a 16 GB or larger card should see none of it.
