@@ -874,8 +874,9 @@ resolution from 1080 lines up (it sat at 1080 here), frame generation off for th
   timed work), each phase against the two around it (`G:\gta6port\tools\ab_pairs.py`, 38 pairs): -7.7 ms (median of
   the pairs' medians; in the world -5 to -12), the frame 48 to 57 ms. The submit thread then sets it: it works 53.6 ms
   a frame in that run. Taking work off the card alone stops there; the copies have to go first or together.
-- **The pixels of the title's graphics draws: about 14 ms of the card's 75** (2026-12-02, RTX 5060 Ti, i5-12400F, Series S
-  with DLSS, no generated frames, standing, `LEONIDA_GPU_TIMING=1`). Every graphics draw of the title (direct,
+- **The pixels of the title's graphics draws: about 14 ms of the card's 75** (2026-12-02, RTX 5060 Ti, i5-12400F, Series X
+  as the F1 menu had saved it: the title's own upscaler from a render scale of 0.6667, no DLSS; no generated
+  frames, standing, `LEONIDA_GPU_TIMING=1`). Every graphics draw of the title (direct,
   indexed, mesh and indirect, 4,900 calls a frame by the counter `graphics_draws`, an indirect execution counted
   once; not the port's own passes) run with
   empty scissors by turns of 4 s
