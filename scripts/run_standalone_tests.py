@@ -58,7 +58,7 @@ def run_tests(paths, jobs):
             if code:
                 failed.append(path)
 
-    # Match the Windows check job's file annotations, regardless of completion order.
+    # Match the Windows check-stdlib job's file annotations, regardless of completion order.
     for path in sorted(failed):
         print(f"::error file={path}::{path} failed")
     print(f"{len(paths)} files, {len(failed)} files failed", flush=True)

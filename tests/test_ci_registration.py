@@ -595,7 +595,7 @@ class RepositoryRegistrationTest(unittest.TestCase):
         # the file and run nothing.
         guardless = [f for f in self.files
                      if job_of(ROOT, f, self.rules) == "stdlib" and not has_main_guard(read(ROOT, f))]
-        self.assertEqual(guardless, [], "the check loop runs these with python -I, which executes no test:\n" +
+        self.assertEqual(guardless, [], "the check-stdlib loop runs these with python -I, which executes no test:\n" +
                          "\n".join(f"  {f}: no `if __name__ == \"__main__\":` block" for f in guardless))
 
     def test_the_semantic_job_installs_what_its_spirv_gated_tests_need(self):
@@ -607,12 +607,12 @@ class RepositoryRegistrationTest(unittest.TestCase):
                          "tests/semantic/test_image_coherent.py"):
             self.assertIn(expected, gated)
         problem = spirv_tools_problem(read(ROOT, WORKFLOW), gated)
-        self.assertIsNone(problem, "the `semantic-tests` job in ci.yml runs tests that skip without SPIRV-Tools, but " +
+        self.assertIsNone(problem, "the `semantic-shards` job in ci.yml runs tests that skip without SPIRV-Tools, but " +
                           str(problem) + ".\nInstall spirv-tools and set LEONIDA_REQUIRE_SPIRV_TOOLS "
                           "to '1' (see tests/semantic/test_spirv_tools_required.py).")
 
     def test_a_job_runs_the_spirv_using_stdlib_files_with_spirv_tools(self):
-        # The check job's Windows runner has no SPIRV-Tools, so these files skip their spirv-val checks there.
+        # The check-stdlib job's Windows runner has no SPIRV-Tools, so these files skip their spirv-val checks there.
         used = spirv_using_stdlib_files(ROOT, self.files, self.rules)
         self.assertIn("tests/test_split_big_switch.py", used)
         workflow = read(ROOT, WORKFLOW)
@@ -852,7 +852,7 @@ class ShardedJobsTest(unittest.TestCase):
 
 
 class StdlibLoopTest(unittest.TestCase):
-    """The check job's loop runs every file and then fails, so one failure cannot hide the files after it."""
+    """The check-stdlib job's loop runs every file and then fails, so one failure cannot hide the files after it."""
 
     def test_loop_runs_past_a_failure_and_names_every_failed_file(self):
         if not git_bash():
