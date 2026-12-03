@@ -1492,7 +1492,7 @@ pub(crate) fn log(frames: f64) {
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
-        // Asked of the page, not of `VirtualQuery`: its walk to the end of the run of pages took 21-28 ms for
+        // Asked of the page, not of `VirtualQuery`: its walk to the end of the run of pages took 24-28 ms for
         // one of these ten in the title's pools, every five seconds, and the submitting thread's write-watch
         // askings stood behind it for as long (a frame of 62 ms among frames of 44).
         let kind = match crate::texture::shared(src) {
