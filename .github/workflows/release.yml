@@ -1,16 +1,12 @@
-# Release v1: on a tag v*, builds the assets a player installs and attaches them to a DRAFT release. A maintainer
-# reads the draft and publishes it; this workflow never publishes. Nothing of the game and none of the third-party
-# SDK libraries the start scripts fetch on the player's machine (DLSS, Streamline, FidelityFX, Agility SDK) is built
-# or attached: packaging/windows/check_release_assets.py fails the run if one shows up.
+# Release v1: on a tag v*, builds Mandy Setup (the installer a player runs) and attaches it to a DRAFT release. A
+# maintainer reads the draft and publishes it; this workflow never publishes. Nothing of the game and none of the
+# third-party SDK libraries the start scripts fetch on the player's machine (DLSS, Streamline, FidelityFX, Agility
+# SDK) is built or attached: packaging/windows/check_release_assets.py fails the run if one shows up.
 #
-# Assets (the launcher's first run reads them; keep the names):
-#   leonida.exe           the D3D12 runtime, built like d3d12/scripts/build-nvidia.ps1 without DLSS:
-#                         `cargo build --locked --profile diag -p leonida --features diagnostics,mimalloc`.
-#                         A DLSS build links NVIDIA's loader library and is not for passing on (build-nvidia.ps1);
-#                         a player with Rust gets DLSS by building locally.
-#   leonida.exe.sha256    one line: lowercase hex SHA-256, two spaces, leonida.exe
-#   build-info.json       {"commit": "<40-hex>", "tag": "<tag>", "built_at": "<ISO-8601 UTC>", "features": "..."}
-#   Mandy-Setup-<tag>.exe the per-user installer of the frozen launcher (packaging/windows/mandy.iss)
+# The one asset: Mandy-Setup-<tag>.exe, the per-user installer of the frozen launcher (packaging/windows/mandy.iss).
+# No runtime is released: the launcher builds leonida.exe on the player's PC (d3d12/scripts/build-nvidia.ps1), with
+# DLSS on NVIDIA cards (NVIDIA's DLSS library may not be passed on), so the runtime always matches the code the PC
+# has. The installer puts Rust and the C++ Build Tools there for that.
 #
 # PyInstaller and Pillow are build tools used only here, pinned: the repository's Python tools stay standard
 # library only.
@@ -36,7 +32,7 @@ jobs:
   build:
     name: release (windows-latest)
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     permissions:
       contents: write
     env:
@@ -60,16 +56,6 @@ jobs:
       - name: Commit of the tag
         run: echo "COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
-      # leonida.exe, as d3d12.yml's "Build as shipped" step builds it, in the profile play-nvidia.ps1 runs (diag).
-      - name: Rust toolchain
-        working-directory: d3d12
-        run: |
-          rustup show active-toolchain || rustup toolchain install
-          rustc --version
-      - name: Build leonida.exe
-        working-directory: d3d12
-        run: cargo build --locked --profile diag -p leonida --features diagnostics,mimalloc
-
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -79,9 +65,11 @@ jobs:
         run: |
           mkdir -p build
           python -c "from PIL import Image; Image.open('assets/mandy.png').save('build/mandy.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
-      # --onedir: fewer antivirus false positives than --onefile. The launcher reads its translations and three
-      # helper modules beside itself (os.path.dirname(__file__)); in the frozen build that is _internal/. Paths are
-      # relative to the checkout: the spec file stays there (no --specpath), so PyInstaller resolves them from it.
+      # --onedir: fewer antivirus false positives than --onefile. The launcher reads its translations, three helper
+      # modules and Mandy's picture from the bundle (_internal/, its root). Paths are relative to the checkout: the
+      # spec file stays there (no --specpath), so PyInstaller resolves them from it. The repository's tools the
+      # installed app runs with its own Python (Mandy.exe --run-python: the mod manager, the button prompts' tool)
+      # import nothing of the standard library the launcher does not import itself, so no hidden import is needed.
       - name: Freeze the launcher
         run: |
           python -m PyInstaller --noconfirm --clean --onedir --windowed --name Mandy \
@@ -91,7 +79,7 @@ jobs:
             --add-data "tools/bug_report_info.py;." \
             --add-data "tools/leonida_mods.py;." \
             --add-data "tools/leonida_saves.py;." \
-            --add-data "assets/mandy.png;assets" \
+            --add-data "assets/mandy.png;." \
             tools/leonida_launcher.py
           test -f dist/Mandy/Mandy.exe
       - name: Installer
@@ -102,25 +90,16 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y; $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' }
           & $iscc "/DAppVersion=$env:TAG" "/DLauncherDir=$PWD\dist\Mandy" "/DIconFile=$PWD\build\mandy.ico" "/DOutputDir=$PWD\release" packaging\windows\mandy.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Collect the assets
-        run: |
-          mkdir -p release
-          cp d3d12/target/diag/leonida.exe release/leonida.exe
-          (cd release && sha256sum leonida.exe | tr 'A-F' 'a-f' | sed 's/ \*/  /' > leonida.exe.sha256)
-          python -I -c "import json, os, datetime; json.dump({'commit': os.environ['COMMIT'], 'tag': os.environ['TAG'], 'built_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), 'features': 'diagnostics,mimalloc'}, open('release/build-info.json', 'w', encoding='utf-8', newline='\n'), indent=2)"
-          ls -l release
-          test -f "release/Mandy-Setup-${TAG}.exe"
-      # Every asset and every file of the frozen launcher: no game data, no SDK library.
+          Get-ChildItem release
+          if (-not (Test-Path "release\Mandy-Setup-$env:TAG.exe")) { exit 1 }
+      # The installer and every file of the frozen launcher: no game data, no SDK library.
       - name: Check the assets
-        run: |
-          python -I scripts/check_no_game_data.py release/build-info.json release/leonida.exe.sha256
-          python -I packaging/windows/check_release_assets.py release dist/Mandy
+        run: python -I packaging/windows/check_release_assets.py release dist/Mandy
       - name: Draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$TAG" --draft --verify-tag \
             --title "Mandy $TAG" \
-            --notes "Draft built from ${COMMIT}. Read packaging/windows/README.md before publishing: the installer is unsigned (SmartScreen: More info, Run anyway); leonida.exe is built without DLSS." \
-            release/leonida.exe release/leonida.exe.sha256 release/build-info.json "release/Mandy-Setup-${TAG}.exe"
+            --notes "Draft built from ${COMMIT}. Read packaging/windows/README.md before publishing: the installer is unsigned (SmartScreen: More info, Run anyway); it installs Rust and the C++ Build Tools, and Mandy builds its runtime on the PC (DLSS on NVIDIA cards)." \
+            "release/Mandy-Setup-${TAG}.exe"

@@ -16,7 +16,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORKFLOW = os.path.join(REPO, ".github", "workflows", "release.yml")
 ISS = os.path.join(REPO, "packaging", "windows", "mandy.iss")
 CHECKER = os.path.join(REPO, "packaging", "windows", "check_release_assets.py")
-ASSETS = ("leonida.exe", "leonida.exe.sha256", "build-info.json", "Mandy-Setup-${TAG}.exe")
+ASSETS = ("Mandy-Setup-${TAG}.exe",)   # the one asset: no runtime is released, the launcher builds it on the PC
 SDK_LIBRARIES = ("nvngx", "nvsdk_ngx", "sl.interposer", "amd_fidelityfx", "ffx_", "d3d12core")
 
 
@@ -55,23 +55,23 @@ class Workflow(unittest.TestCase):
         self.assertIn("--draft", create.group(0))
         self.assertNotIn("--draft=false", self.text)
 
-    def test_attaches_the_four_assets(self):
+    def test_attaches_only_the_installer(self):
         upload = self.text[self.text.index("gh release create"):]
         for name in ASSETS:
             self.assertIn(f"release/{name}", upload, name)
+        for gone in ("leonida.exe", "leonida.exe.sha256", "build-info.json"):
+            self.assertNotIn(f"release/{gone}", self.text, gone)
 
     def test_checks_every_asset_before_the_release(self):
         check = self.text.index("check_release_assets.py release dist/Mandy")
-        self.assertIn("scripts/check_no_game_data.py", self.text)
         self.assertLess(check, self.text.index("gh release create"))
 
-    def test_no_sdk_library_is_built_or_attached(self):
+    def test_no_runtime_and_no_sdk_library_is_built_or_attached(self):
         lowered = self.text.lower()
         for name in SDK_LIBRARIES:
             self.assertNotIn(name, lowered, name)
-        build = re.search(r"cargo build[^\n]*-p leonida[^\n]*", self.text).group(0)
-        self.assertNotIn("dlss", build)
-        self.assertIn("--profile diag", build)
+        self.assertNotIn("cargo build", self.text)
+        self.assertNotIn("rustup", lowered)
 
     def test_write_permission_only_for_the_release_job(self):
         self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read$")
@@ -84,6 +84,8 @@ class Workflow(unittest.TestCase):
             self.assertIn(flag, freeze, flag)
         self.assertIn("assets/mandy.png", self.text)
         self.assertIn("build/mandy.ico", self.text)
+        # The picture lands at the bundle's root, where the launcher's icon_files looks first.
+        self.assertIn('--add-data "assets/mandy.png;."', self.text)
 
     def test_build_tools_are_pinned(self):
         self.assertRegex(self.text, r'PYINSTALLER_VERSION: "\d+\.\d+\.\d+"')
@@ -147,29 +149,30 @@ class Installer(unittest.TestCase):
             self.assertNotIn(name, code)
 
 
-class DlssBuildTools(unittest.TestCase):
-    """NVIDIA players get DLSS from a local build: the installer offers Rust and the C++ Build Tools."""
+class BuildTools(unittest.TestCase):
+    """Mandy builds its runtime on the player's PC (DLSS on NVIDIA cards): the installer puts Rust and the C++ Build
+    Tools there for every card, as a fixed step."""
 
     def setUp(self):
         self.text = read(ISS)
         self.code = self.text[self.text.index("[Code]"):]
 
-    def test_nvidia_is_found_through_wmi(self):
-        self.assertIn("WbemScripting.SWbemLocator", self.code)
-        self.assertIn("FROM Win32_VideoController", self.code)
-        self.assertIn("AdapterCompatibility", self.code)
-        self.assertIn("Pos('NVIDIA', Uppercase(Text))", self.code)
+    def test_a_fixed_step_for_every_card(self):
+        self.assertNotIn("dlsstools", self.text)
+        self.assertNotIn("WizardSelectTasks", self.text)
+        self.assertIn("if CurStep = ssPostInstall then\n    InstallBuildTools;", self.code)
+        ready = re.search(r"(?m)^ReadyLabel2a=(.*)$", self.text).group(1)
+        self.assertIn("Mandy builds its runtime on this PC: Rust and the C++ Build Tools (about 5 GB, admin prompt for "
+                      "the Build Tools)", ready)
 
-    def test_the_task_is_unticked_unless_an_nvidia_card_is_found(self):
-        task = re.search(r'(?m)^Name: "dlsstools";.*$', self.text).group(0)
-        self.assertIn("Flags: unchecked", task)
-        self.assertIn("about 5 GB", task)
-        self.assertIn("can't be redistributed", task)
-        self.assertIn("administrator rights", task)
-        wizard = self.code[self.code.index("procedure InitializeWizard"):]
-        wizard = wizard[:wizard.index("end;") + 4]
-        self.assertIn("if HasNvidiaGpu then", wizard)
-        self.assertIn("WizardSelectTasks('dlsstools')", wizard)
+    def test_the_cards_are_logged_and_a_wmi_failure_too(self):
+        log = self.code[self.code.index("procedure LogGraphicsCards"):self.code.index("procedure InitializeWizard")]
+        self.assertIn("WbemScripting.SWbemLocator", log)
+        self.assertIn("ConnectServer('.', 'root\\CIMV2')", log)
+        self.assertIn("FROM Win32_VideoController", log)
+        self.assertIn("Items.ItemIndex(I)", log)
+        self.assertIn("Log('NVIDIA GPU detected: ", log)
+        self.assertIn("Log('NVIDIA GPU detection failed: ' + GetExceptionMessage)", log)
 
     def test_winget_installs_rustup_and_the_vc_build_tools(self):
         self.assertIn("RustupId = 'Rustlang.Rustup';", self.code)
@@ -179,23 +182,27 @@ class DlssBuildTools(unittest.TestCase):
         self.assertIn("SW_SHOW", self.code[self.code.index("function WingetInstall"):])
 
     def test_each_tool_is_skipped_when_present(self):
-        self.assertIn(r"{%USERPROFILE}\.cargo\bin\cargo.exe", self.code)
-        self.assertIn(r"Microsoft Visual Studio\Installer\vswhere.exe", self.code)
+        cargo = self.code[self.code.index("function CargoPresent"):self.code.index("function VCToolsPresent")]
+        # Where build-nvidia.ps1 finds cargo (#3342): PATH, %CARGO_HOME%\bin, %USERPROFILE%\.cargo\bin.
+        self.assertIn("FileSearch('cargo.exe', GetEnv('PATH'))", cargo)
+        self.assertIn("GetEnv('CARGO_HOME')", cargo)
+        self.assertIn(r"'bin\cargo.exe'", cargo)
+        self.assertIn(r"{%USERPROFILE}\.cargo\bin\cargo.exe", cargo)
+        # vswhere counts a Preview's C++ tools, as the build preflight does (#3187).
+        self.assertIn("-prerelease -products * -requires", self.code)
         self.assertIn("Microsoft.VisualStudio.Component.VC.Tools.x86.x64", self.code)
-        install = self.code[self.code.index("procedure InstallDlssTools"):]
+        install = self.code[self.code.index("procedure InstallBuildTools"):]
         self.assertLess(install.index("if CargoPresent then"), install.index("WingetInstall('--id ' + RustupId"))
         self.assertLess(install.index("if VCToolsPresent then"), install.index("WingetInstall('--id ' + BuildToolsId"))
 
     def test_a_missing_or_failing_winget_does_not_fail_the_install(self):
-        install = self.code[self.code.index("procedure InstallDlssTools"):]
+        install = self.code[self.code.index("procedure InstallBuildTools"):]
         self.assertIn("if not WingetPresent then", install)
+        self.assertIn("These did not install:", install)
         self.assertIn("LaterNote", install)
         self.assertNotIn("Abort", install)
         self.assertNotIn("RaiseException", install)
-        self.assertIn("Mandy still runs without DLSS", self.code)
-
-    def test_runs_after_the_install_and_only_when_ticked(self):
-        self.assertRegex(self.code, r"CurStep = ssPostInstall\) and WizardIsTaskSelected\('dlsstools'\)")
+        self.assertIn("its launcher offers these build tools again", self.code)
 
     def test_mandy_itself_stays_per_user(self):
         self.assertRegex(self.text, r"(?m)^PrivilegesRequired=lowest$")

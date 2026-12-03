@@ -1,6 +1,7 @@
 ; Mandy Setup: installs the frozen launcher (PyInstaller --onedir build of tools/leonida_launcher.py) for the current
 ; user, with Start-menu and optional desktop shortcuts named "Mandy". No administrator rights, nothing of the game,
-; no leonida.exe and no repository: the launcher fetches the repository and the release's leonida.exe on first run.
+; no leonida.exe and no repository: the launcher fetches the repository on first run and builds leonida.exe on this PC
+; (with DLSS on NVIDIA cards), with the Rust and C++ Build Tools this installer puts there (InstallBuildTools below).
 ; Built by .github/workflows/release.yml:
 ;   iscc /DAppVersion=<tag> /DLauncherDir=<dist\Mandy> /DIconFile=<mandy.ico> /DOutputDir=<out> packaging\windows\mandy.iss
 
@@ -46,11 +47,9 @@ WizardStyle=modern
 ; Opt-in, ticked by default (no "unchecked" flag).
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
-; DLSS cannot be redistributed: leonida.exe in the release is built without it, and a DLSS build is made on the
-; player's PC (d3d12/scripts/build-nvidia.ps1), which needs Rust and the MSVC build tools. Ticked by default only when
-; an NVIDIA card is found (see InitializeWizard below). Mandy itself stays a per-user install: only the Build Tools
-; ask Windows for administrator rights (UAC), through winget.
-Name: "dlsstools"; Description: "Build tools for DLSS (NVIDIA, about 5 GB): DLSS can't be redistributed, so Mandy builds it on this PC. Installs Rust and the Visual Studio 2022 C++ Build Tools with winget; the Build Tools ask for administrator rights."; GroupDescription: "NVIDIA DLSS:"; Flags: unchecked
+[Messages]
+; Said on the "Ready to install" page: the build tools are a fixed step, for every card.
+ReadyLabel2a=Mandy builds its runtime on this PC: Rust and the C++ Build Tools (about 5 GB, admin prompt for the Build Tools) are installed after Mandy, with winget, unless they are already there.%n%nClick Install to continue.
 
 [Files]
 Source: "{#LauncherDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -76,17 +75,19 @@ const
   RustupId = 'Rustlang.Rustup';
   BuildToolsId = 'Microsoft.VisualStudio.2022.BuildTools';
   VCToolsComponent = 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64';
-  LaterNote = 'Mandy still runs without DLSS, and its launcher offers these build tools again.';
+  LaterNote = 'Mandy is installed: its launcher offers these build tools again, and builds its runtime once they are there.';
 
-// True when a display adapter's Name or AdapterCompatibility names NVIDIA (WMI Win32_VideoController). Any WMI
-// failure counts as "no NVIDIA card": the task is then simply not ticked.
-function HasNvidiaGpu: Boolean;
+// For the log only (DLSS on NVIDIA cards is built by the launcher): the display adapters WMI lists
+// (Win32_VideoController), and whether one is NVIDIA's. A WMI failure is logged with its text.
+procedure LogGraphicsCards;
 var
   Locator, Service, Items, Item: Variant;
   I: Integer;
-  Text: String;
+  Text, Seen: String;
+  Found: Boolean;
 begin
-  Result := False;
+  Found := False;
+  Seen := '';
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Service := Locator.ConnectServer('.', 'root\CIMV2');
@@ -98,28 +99,37 @@ begin
       if not VarIsNull(Item.Name) then
         Text := Text + ' ' + Item.Name;
       if not VarIsNull(Item.AdapterCompatibility) then
-        Text := Text + ' ' + Item.AdapterCompatibility;
+        Text := Text + ' / ' + Item.AdapterCompatibility;
+      Seen := Seen + ' [' + Trim(Text) + ']';
       if Pos('NVIDIA', Uppercase(Text)) > 0 then
-      begin
-        Result := True;
-        Exit;
-      end;
+        Found := True;
     end;
+    if Found then
+      Log('NVIDIA GPU detected: yes,' + Seen)
+    else
+      Log('NVIDIA GPU detected: no,' + Seen);
   except
-    Result := False;
+    Log('NVIDIA GPU detection failed: ' + GetExceptionMessage);
   end;
 end;
 
 procedure InitializeWizard;
 begin
-  // The DLSS build tools: ticked by default with an NVIDIA card, left unticked otherwise.
-  if HasNvidiaGpu then
-    WizardSelectTasks('dlsstools');
+  LogGraphicsCards;
 end;
 
+// cargo where d3d12/scripts/build-nvidia.ps1 finds it (#3342): on PATH, in %CARGO_HOME%\bin, or in rustup's default
+// %USERPROFILE%\.cargo\bin.
 function CargoPresent: Boolean;
+var
+  CargoHome: String;
 begin
-  Result := FileExists(ExpandConstant('{%USERPROFILE}\.cargo\bin\cargo.exe'));
+  Result := FileSearch('cargo.exe', GetEnv('PATH')) <> '';
+  CargoHome := GetEnv('CARGO_HOME');
+  if not Result and (CargoHome <> '') then
+    Result := FileExists(AddBackslash(CargoHome) + 'bin\cargo.exe');
+  if not Result then
+    Result := FileExists(ExpandConstant('{%USERPROFILE}\.cargo\bin\cargo.exe'));
 end;
 
 // vswhere (installed with any Visual Studio product) lists an instance that has the C++ build tools.
@@ -134,7 +144,8 @@ begin
   if not FileExists(VsWhere) then
     Exit;
   Output := ExpandConstant('{tmp}\vswhere.txt');
-  if Exec(ExpandConstant('{cmd}'), '/c ""' + VsWhere + '" -products * -requires ' + VCToolsComponent +
+  // -prerelease: a Preview's C++ tools count too, as in the build's own preflight (#3187).
+  if Exec(ExpandConstant('{cmd}'), '/c ""' + VsWhere + '" -prerelease -products * -requires ' + VCToolsComponent +
           ' -property installationPath > "' + Output + '""', '', SW_HIDE, ewWaitUntilTerminated, Code) then
     if LoadStringsFromFile(Output, Lines) then
       Result := (GetArrayLength(Lines) > 0) and (Trim(Lines[0]) <> '');
@@ -156,7 +167,9 @@ begin
                  '', SW_SHOW, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
-procedure InstallDlssTools;
+// Mandy builds its runtime on this PC (d3d12/scripts/build-nvidia.ps1): Rust and the C++ Build Tools, for every
+// card. Each is skipped when it is there; a missing or failing winget never fails the install.
+procedure InstallBuildTools;
 var
   Failed: String;
 begin
@@ -184,6 +197,7 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('dlsstools') then
-    InstallDlssTools;
+  // A fixed step, after Mandy's files, for every card and in a silent install too.
+  if CurStep = ssPostInstall then
+    InstallBuildTools;
 end;
