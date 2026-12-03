@@ -360,7 +360,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_LENT_HEAP` | see the code |  |  |  | `leonida-gpu/descriptor.rs` | `LEONIDA_LENT_HEAP=0`: none, such a dispatch is dropped, as before. |
 | `LEONIDA_LEVELS_MIN_KB` | see the code |  |  |  | `leonida-gpu/tiles.rs` | The bytes from which a texture is made this way: a megabyte, or `LEONIDA_LEVELS_MIN_KB`. |
 | `LEONIDA_LEVELS_ON_DEMAND` | see the code |  |  |  | `leonida-gpu/tiles.rs` | ...osted`); every other texture is made as before. Off unless `LEONIDA_LEVELS_ON_DEMAND=1`.... |
-| `LEONIDA_LIBRARY_HANDLE` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_HANDLE=0`: closed, as before. |
+| `LEONIDA_LIBRARY_HANDLE` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` +1 | `LEONIDA_LIBRARY_HANDLE=0`: closed, as before. |
 | `LEONIDA_LIBRARY_LOCK` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_LOCK=1`: one call at a time, as before. |
 | `LEONIDA_LIBRARY_MAP` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | `LEONIDA_LIBRARY_MAP=0`: read and written through buffers, as before. |
 | `LEONIDA_LIBRARY_PLAY_SAVE_MB` | see the code |  |  |  | `leonida-gpu/pipeline/library.rs` | The largest library ([`save`]) written while the title runs, in bytes (`LEONIDA_LIBRARY_PLAY_SAVE_MB`, 256 when unset; a large value writes it whatever its size, as before). |
@@ -484,6 +484,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_RETIRE_QUEUES` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | `LEONIDA_RETIRE_QUEUES=0`: every thread takes the first, as before. |
 | `LEONIDA_REUPLOAD_WHEN_FULL` | see the code |  |  |  | `leonida-gpu/draw.rs` | Whether a texture that has its host copy is still brought up to date while the card has no room for new ones (`LEONIDA_REUPLOAD_WHEN_FULL=0`: no). |
 | `LEONIDA_RIPE_BLOCKS` | see the code |  |  |  | `leonida-gpu/pool.rs` | How many blocks of textures are made ahead, so that one has been there for a while when its first piece is taken (`LEONIDA_RIPE_BLOCKS`, 12; 0: none, and new blocks are used at once, as before). |
+| `LEONIDA_ROLL_TRIM` | see the code |  |  | yes | `leonida-gpu/rolltrim.rs` | Memory nobody touches leaves the working set, a little at a time (`LEONIDA_ROLL_TRIM=&lt;seconds&gt;`: one turn through the process's memory in that time; off by default). |
 | `LEONIDA_ROOT_DEDUPE` | on, `0` turns it off | yes |  |  | `leonida-gpu/pipeline/host.rs` | `LEONIDA_ROOT_DEDUPE=0`: one object per pipeline, as before. |
 | `LEONIDA_ROOT_SRV_DIRECT` | see the code |  |  |  | `leonida-gpu/draw.rs` +1 | `LEONIDA_ROOT_SRV_DIRECT=1` goes back to root descriptors. |
 | `LEONIDA_ROOT_UAV_MB` | see the code |  |  |  | `leonida-gpu/draw.rs` | False if the draw must be dropped. shortcut: a root view has no size: the view, the refresh and the copy back cover all that is left of the title's buffer (`LEONIDA_ROOT_UAV_MB` sets a limit for all three). |
@@ -532,7 +533,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_SUBMIT_DEPTH` | see the code |  |  |  | `leonida-gpu/queue/behind.rs` | How many submissions may be in the line when a submit call returns (`LEONIDA_SUBMIT_DEPTH`; 64: about two frames of the title's). |
 | `LEONIDA_SUBMIT_FRAMES` | see the code | yes |  | yes | `leonida-gpu/queue/behind.rs` | How many presents may be in the line when a present call returns (`LEONIDA_SUBMIT_FRAMES`; 1: the frame before is sent, this one may not be; 0: both are). |
 | `LEONIDA_SUBMIT_SENDER` | off unless set and not `0` | yes | yes |  | `leonida-gpu/host.rs` +1 | Whether anything was ever published ([`publish`]); until then [`wait_sent`] has nothing to wait for and does not take [`SENDS`], so a run without `LEONIDA_SUBMIT_SENDER` never touches it. |
-| `LEONIDA_SWEEP` | see the code |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_SWEEP=0` keeps everything, as before. |
+| `LEONIDA_SWEEP` | see the code |  |  |  | `leonida-gpu/host.rs` +1 | `LEONIDA_SWEEP=0` keeps everything, as before. |
 | `LEONIDA_SWEEP_SPANS` | on, `0` turns it off | yes |  |  | `leonida-gpu/draw.rs` | ...n the part cover, and joins those for the spans of a pass (`LEONIDA_SWEEP_SPANS=0`: the spans are made from every slot's range at every pass, as before, and a written slot that is also of the pass's part is looked at twi... |
 | `LEONIDA_SWEEP_WRAP` | on, `0` turns it off | yes |  |  | `leonida-gpu/resource.rs` | ...s released) starts again at the first address when `wrap` (`LEONIDA_SWEEP_WRAP=0`: it stayed past the end, as before, and the sweep looked at nothing).... |
 | `LEONIDA_TABLED_TEXTURES` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | `LEONIDA_TABLED_TEXTURES=1` keeps them in it as before. |

@@ -1827,3 +1827,31 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+## Memory nobody touches leaves the working set (D3D12-ROLLING-TRIM, 2026-12-03)
+
+GeForce RTX 3080 10 GB (driver 610.88), Core i7-10700K, 32 GB of RAM, page file automatic, Windows 11 Pro. Series X, 2560x1440, game gate 300 s in
+the world, `main` `d9b618f10` alone (the card is over its budget with ray tracing in both). Memory: means of the second half of each run. Paging: from
+a minute in to the end (231 s). With `LEONIDA_ROLL_TRIM=120` / without; one line a pair.
+
+- **`LEONIDA_ROLL_TRIM=<seconds>`** (off by default): one turn through the process's committed memory in that time, in steps of 4 MB at most. A step
+  nobody touched since the turn before leaves the working set. A step of which half was there again at the next turn is in use, and left alone for
+  four turns. A step that less came back of goes again as a whole. Nothing is freed: the commit stays as it is.
+
+| | game's working set, MB | PC's free memory, MB | frames a second, median (p5) | stutters 250 ms / 1 s | paged out / in, MB |
+|---|---|---|---|---|---|
+| `-HardwareRT` | 12,100 / 27,708 | 6,838 / 799 | 19.48 (11.2) / 19.63 (10.4) | 24, 0 / 41, 5 | 101, 3,508 / 67, 6,192 |
+| `-HardwareRT` | 11,903 / 26,884 | 6,765 / 901 | 19.32 (11.0) / 19.82 (10.9) | 22, 1 / 35, 2 | 76, 3,433 / 971, 4,886 |
+| `-HardwareRT`, final form | 12,081 / 27,728 | 6,721 / 644 | 19.19 (10.9) / 20.17 (10.9) | 23, 0 / 31, 1 | 72, 3,806 / 0, 4,668 |
+| no ray tracing, final form | 11,360 / 26,275 | 7,286 / 935 | 24.23 (15.0) / 24.14 (14.2) | 2, 0 / 0, 0 | 63, 4,322 / 1,135, 5,772 |
+
+- Speed with `-HardwareRT`: 19.33 against 19.87 frames a second in the mean of the three pairs (-2.7 %, single pairs -0.8 to -4.9 %); without ray
+  tracing, one pair, no difference. Card memory and textures alive are the same in all pairs.
+- The calls take 1.4 to 5.9 s of a turn of 120 s, on a below-normal thread; of about 90,000 to 103,000 steps of a turn some 17,000 are let go from the third
+  turn on, about 14,000 left alone. No error in any run.
+- Steps with locked memory are left alone (a step of which a page looked at is locked: two steps in each run); a lock a call took away all the same is put
+  back. Both are tested with memory locked for the purpose: of a step with some locked pages, the locked ones stay.
+- The title's write-watched memory: a unit test writes, lets go and asks; what was written before and after is told, what was not is not.
+- Only the working set shrinks. It is not the memory locked for the card, and Windows counts the pages that left as standby or modified, not as used.
+- Not measured: other PCs, driving into new areas, sessions over five minutes (an earlier form ran 15 minutes without errors), memory used by other programs meanwhile. Not probed: memory the OS maps
+  for overlapped reads, AWE and large pages (none in the code).

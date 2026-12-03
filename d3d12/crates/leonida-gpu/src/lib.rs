@@ -113,6 +113,8 @@ mod dlss;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
+mod rolltrim;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
