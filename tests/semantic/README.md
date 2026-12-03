@@ -27,12 +27,14 @@ translator, not that every assertion depends on it.
 On CPython 3.12, 3.13.0 to 3.13.15 and 3.14.0 to 3.14.7 `support.py` loads the modules of `tools/` through
 `piecewise_parse.py`. There the tokenizer copies the rest of a source string at every f-string field (fixed in
 3.13.16, 3.14.8 and 3.15.0, gh-155525; CI runs 3.12, which keeps it), so a process that finds no valid `.pyc` of
-`tools/rdna2spirv.py` spends 7 s parsing it: after every edit of the translator (most files here set
-`sys.dont_write_bytecode`, so they do not leave a new one), for each mutant of `test_mutations.py`, and always where
-`PYTHONDONTWRITEBYTECODE` is set. `piecewise_parse.py` parses a source in pieces of 300 lines and joins them into the
-tree a whole-file parse gives: under 1 s for the translator, and the same code object.
+`tools/rdna2spirv.py` parses the whole file (about 37 s on CPython 3.14.0 on Windows 11, about 2 s on 3.12 on
+Linux): after every edit of the translator (most files here set `sys.dont_write_bytecode`, so they do not leave a new
+one), for each mutant of `test_mutations.py`, and always where `PYTHONDONTWRITEBYTECODE` is set. `piecewise_parse.py`
+parses a source in pieces of 300 lines and joins them into the tree a whole-file parse gives (for the translator about
+3 s on Windows 11 and under 1 s on Linux; the measurements are in its docstring), and the same code object.
 `tests/test_piecewise_parse.py` compares the trees for every Python file of the repository and the code objects for
-some. A file that imports `rdna2spirv` before `support`, or without it, still pays the 7 s. The tests under `tests/`
+some; `tests/test_piecewise_parse_translator.py` does both for the translator itself. A file that imports
+`rdna2spirv` before `support`, or without it, still pays for the whole-file parse. The tests under `tests/`
 that read the translator's syntax tree (`test_runtime_paths.py`, `test_isa_coverage.py`,
 `test_shader_stage_resume.py`, `test_cmake_translator_deps.py`, `test_resource_hygiene.py`) call
 `piecewise_parse.parse` where they would call `ast.parse`, for the same reason: no `.pyc` helps a parse.

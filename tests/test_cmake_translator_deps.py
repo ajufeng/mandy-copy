@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.append(str(ROOT / "tests" / "semantic"))
 import make_game  # noqa: E402
-import piecewise_parse  # noqa: E402  (ast.parse takes 7 s for tools/rdna2spirv.py on CPython 3.12)
+import piecewise_parse  # noqa: E402  (a whole-file ast.parse of tools/rdna2spirv.py is slow on CPython 3.12)
 
 TOOLS = ROOT / "tools"
 SHADERS = ROOT / "runtime" / "test" / "shaders"

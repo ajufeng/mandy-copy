@@ -8,7 +8,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.append(str(ROOT / "tests" / "semantic"))
-import piecewise_parse  # noqa: E402  (ast.parse takes 7 s for tools/rdna2spirv.py on CPython 3.12)
+import piecewise_parse  # noqa: E402  (a whole-file ast.parse of tools/rdna2spirv.py is slow on CPython 3.12)
 
 
 def _bare_open_calls(path: pathlib.Path) -> list[tuple[int, str]]:
