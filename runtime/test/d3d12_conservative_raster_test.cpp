@@ -1,6 +1,7 @@
 // Synthetic D3D12/Vulkan conservative coverage. Required/forbidden pixels come from geometric clipping,
 // not a driver snapshot: Tier 1 may over-cover by half a pixel, so uncertain pixels are not compared exactly.
 #include "test_temp_dir.h"
+#include "shader_fixture_path.h"
 #include "vk_test_device.h"
 #include "d3d12_copy_compare.h"
 #include "d3d12_test_shaders.h"
@@ -262,8 +263,9 @@ int main(int argc, char** argv) {
     const auto vs_bytes = d3d12test::shader_container(vs_program), ps_bytes = d3d12test::shader_container(ps_program);
     const auto directory = testfiles::temp_dir() / ("leonida_conservative_" + std::to_string(GetCurrentProcessId()));
     std::filesystem::create_directories(directory);
-    std::filesystem::copy_file(LEONIDA_CONSERVATIVE_VS, directory / "vs.spv", std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::copy_file(LEONIDA_CONSERVATIVE_PS, directory / "ps.spv", std::filesystem::copy_options::overwrite_existing);
+    if (!testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_CONSERVATIVE_VS), directory / "vs.spv") ||
+        !testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_CONSERVATIVE_PS), directory / "ps.spv"))
+        return 1;
     {
         std::ofstream index(directory / "index.json", std::ios::binary);
         index << "{\"vs\":{\"stage\":\"vs\",\"fssm_sha256\":\"" << leonida::sha256_hex(vs_program)
