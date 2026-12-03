@@ -164,9 +164,9 @@ mod follow_rules {
     /// a faster try failing either, and it ends the wait of an earlier one.
     pub(super) const FAR_FROM_BEST: f64 = 1.15;
     /// `best` leaves out windows that settle this near the fastest bound (menus and loading screens render at
-    /// the 60 fps clamp) or near the slowest one (`FAR_FROM_BEST`), and rises by `BEST_RISE` of the way to a slower settle each time, so
-    /// that one fast stretch does not keep the large tries on for the rest of the session (Kal0s-design's review
-    /// of #3062).
+    /// the 60 fps clamp) or near the slowest one (`FAR_FROM_BEST`), and rises by `BEST_RISE` of the way to a
+    /// slower settle each time, so that one fast stretch does not keep the large tries on for the rest of the
+    /// session (Kal0s-design's review of #3062).
     pub(super) const BEST_FLOOR: f64 = 1.2;
     pub(super) const BEST_RISE: f64 = 0.125;
     pub(super) const PROBE_AFTER: u32 = 3;
