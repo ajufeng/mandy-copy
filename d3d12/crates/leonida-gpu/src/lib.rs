@@ -69,6 +69,10 @@ mod fg;
 mod fsr;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod smooth;
+/// Hardware ray tracing (`LEONIDA_HW_RT=1`): DXR 1.1 structures for the
+/// title's `XboxBvhBuilder` calls (`leonida-hle`'s `xboxbvh` module).
+#[cfg(windows)]
+pub mod hwrt;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -127,6 +131,8 @@ mod tdr;
 #[cfg(windows)]
 mod texture;
 pub mod timeline;
+#[cfg(windows)]
+pub mod title_range;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]

@@ -13,6 +13,7 @@ The qemu tests skip cleanly when qemu-system-aarch64 is not installed.
 
     python -I tests/test_x64_recomp.py
 """
+import itertools
 import os
 import sys
 import unittest
@@ -168,7 +169,6 @@ class DecodeTests(unittest.TestCase):
         ins = self.one(asm("f3 0f 1e fa"))      # endbr64 (decoded, no crash)
         self.assertEqual(ins.size, 4)
 
-
     def test_vzeroupper_and_vzeroall_have_no_modrm(self):
         # VEX.128/256.0F.WIG 77 (vzeroupper / vzeroall) is the one map-1 VEX opcode with no
         # ModRM byte. Reading one behind the three-byte instruction swallowed the byte that
@@ -185,6 +185,91 @@ class DecodeTests(unittest.TestCase):
         # operand and the walk then ran into the bytes after the function (rva 0xa4ab00).
         insns = list(x.disasm(asm("c5 f8 77 c3"), 0x1000))
         self.assertEqual([(i.mnem, i.size) for i in insns], [("v77", 3), ("ret", 1)])
+
+    def test_truncated_vex_and_evex_are_decode_errors(self):
+        # decode_one promises never to read past `end`. A VEX or EVEX prefix as the last
+        # bytes of the buffer used to index one byte past it and raise IndexError, which a
+        # caller that only catches DecodeError (tools/recomp_census.py among them) does not
+        # survive.
+        for code in (asm("c4 68"), asm("c4 68 c3"), asm("c5 f8"), asm("62 f1 7c 48")):
+            with self.assertRaises(x.DecodeError, msg=code.hex()):
+                x.decode_one(code, 0, len(code), 0x1000)
+
+    def test_never_reads_past_end(self):
+        # The same promise over every sequence up to four bytes of an alphabet of prefixes,
+        # REX bytes, escape bytes and opcodes: each either decodes within the buffer or
+        # raises DecodeError.
+        alphabet = bytes([0x62, 0xC4, 0xC5, 0x0F, 0x66, 0x67, 0xF0, 0xF2, 0xF3, 0x2E, 0x36, 0x3E,
+                          0x26, 0x64, 0x65, 0x48, 0x40, 0x4F, 0x90, 0xC3, 0xE8, 0xEB, 0x8B, 0x83,
+                          0x00, 0xFF, 0x38, 0x3A])
+        for n in (1, 2, 3, 4):
+            for combo in itertools.product(alphabet, repeat=n):
+                code = bytes(combo)
+                try:
+                    ins = x.decode_one(code, 0, n, 0x1000)
+                except x.DecodeError:
+                    continue
+                except IndexError as e:
+                    self.fail(f"decode_one read past end on {code.hex()}: {e}")
+                self.assertLessEqual(ins.size, n, code.hex())
+
+    def test_in_out_immediate_port_consumes_imm8(self):
+        # E4 ib / E5 ib and E6 ib / E7 ib are the immediate-port forms of in/out. The port number
+        # is a byte, so the instruction is two bytes, not one.
+        ins = self.one(asm("e4 3d"))            # in $0x3d,al
+        self.assertEqual((ins.mnem, ins.size), ("in", 2))
+        self.assertEqual(ins.ops, (("r", 0, 1), ("i", 0x3D, 1)))
+        ins = self.one(asm("e5 73"))            # in $0x73,eax
+        self.assertEqual((ins.mnem, ins.size), ("in", 2))
+        ins = self.one(asm("e6 40"))            # out $0x40,al
+        self.assertEqual((ins.mnem, ins.size), ("out", 2))
+        ins = self.one(asm("e7 40"))            # out $0x40,eax
+        self.assertEqual((ins.mnem, ins.size), ("out", 2))
+        for code in ("ec", "ed", "ee", "ef"):   # the dx forms have no immediate
+            ins = self.one(asm(code))
+            self.assertEqual(ins.size, 1, code)
+            self.assertIn(ins.mnem, ("in", "out"), code)
+
+    def test_simd_opcodes_outside_the_ranges_carry_modrm(self):
+        # The generated 0F SIMD opcode ranges skip 7C/7D, D0, D7, E6, E7, F0 and F7, all of which
+        # are SSE opcodes with a ModRM byte. They decoded as the unknown op0f_XX of the two opcode
+        # bytes, so the walk stopped one byte early; the SSE forms all take the V W shape.
+        for code, size in (("f3 0f e6 c9", 4),      # cvtdq2pd xmm1,xmm1
+                           ("66 0f e6 c0", 4),      # cvttpd2dq xmm0,xmm0
+                           ("f2 0f e6 c0", 4),      # cvtpd2dq xmm0,xmm0
+                           ("66 48 0f d7 d0", 5),   # pmovmskb rdx,xmm0
+                           ("0f d7 c1", 3),         # pmovmskb eax,mm1
+                           ("66 0f d0 c1", 4),      # addsubpd xmm0,xmm1
+                           ("f2 0f d0 c1", 4),      # addsubps xmm0,xmm1
+                           ("66 0f e7 04 24", 5),   # movntdq [rsp],xmm0
+                           ("f2 0f f0 01", 4),      # lddqu xmm0,[rcx]
+                           ("66 0f f7 c1", 4),      # maskmovdqu xmm0,xmm1
+                           ("66 0f 7c c1", 4),      # haddpd xmm0,xmm1
+                           ("f2 0f 7d c1", 4)):     # hsubps xmm0,xmm1
+            ins = self.one(asm(code))
+            self.assertFalse(ins.unknown, code)
+            self.assertEqual(ins.size, size, code)
+            self.assertEqual(ins.kind, "simd", code)
+
+    def test_sse4a_0f78_two_imm8(self):
+        # SSE4a: with a mandatory prefix, 0F 78 reads two imm8 bytes. Reading one
+        # leaves the decoder in the middle of the second immediate.
+        ins = self.one(asm("f2 0f 78 c1 10 10"))       # insertq xmm0,xmm1,16,16
+        self.assertEqual(ins.mnem, "sse")
+        self.assertEqual(ins.size, 6)
+        self.assertEqual(ins.ops[-2:], (("i", 16, 1), ("i", 16, 1)))
+
+        ins = self.one(asm("66 0f 78 c1 02 04"))       # extrq xmm0,2,4
+        self.assertEqual(ins.size, 6)
+        self.assertEqual(ins.ops[-2:], (("i", 2, 1), ("i", 4, 1)))
+
+        ins = self.one(asm("f2 45 0f 78 dc 10 10"))    # REX.RB: insertq xmm11,xmm12,16,16
+        self.assertEqual(ins.size, 7)
+        self.assertEqual(ins.ops[-2:], (("i", 16, 1), ("i", 16, 1)))
+
+        # the register form 0F 79 takes no immediate and keeps its length
+        ins = self.one(asm("f2 0f 79 ca"))
+        self.assertEqual(ins.size, 4)
 
     def test_group7_0f01_carries_modrm(self):
         # 0F 01 /r is the system-instruction group. Every form has a ModRM byte, so
@@ -205,6 +290,56 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual((ins.mnem, ins.size), ("sgdt", 5))
         ins = self.one(asm("0f 01 7c 24 10"))        # invlpg [rsp+0x10]
         self.assertEqual((ins.mnem, ins.size), ("invlpg", 5))
+
+    def test_shld_shrd_carry_modrm_and_imm8(self):
+        # 0F A4 /r ib and 0F AC /r ib (shld/shrd r/m, reg, imm8) read a ModRM byte and an
+        # immediate; 0F A5 /r and 0F AD /r (the CL forms) read a ModRM byte and nothing else.
+        # Decoded as unknown, the walk stopped at the opcode and lost the rest of the function.
+        ins = self.one(asm("48 0f a4 c2 05"))        # shld rdx,rax,5
+        self.assertEqual((ins.mnem, ins.size, ins.unknown), ("shld", 5, False))
+        self.assertEqual(ins.ops, (("r", 2, 8), ("r", 0, 8, False), ("i", 5, 1)))
+        ins = self.one(asm("0f a5 c2"))              # shld edx,eax,cl
+        self.assertEqual((ins.mnem, ins.size), ("shld", 3))
+        self.assertEqual(ins.ops, (("r", 2, 4), ("r", 0, 4, False), ("r", 1, 1)))
+        ins = self.one(asm("66 0f ac c2 04"))        # shrd dx,ax,4
+        self.assertEqual((ins.mnem, ins.size), ("shrd", 5))
+        self.assertEqual(ins.ops, (("r", 2, 2), ("r", 0, 2, False), ("i", 4, 1)))
+        ins = self.one(asm("48 0f ad c2"))           # shrd rdx,rax,cl
+        self.assertEqual((ins.mnem, ins.size), ("shrd", 4))
+        self.assertEqual(ins.ops, (("r", 2, 8), ("r", 0, 8, False), ("r", 1, 1)))
+
+        # memory forms keep their SIB, displacement and immediate
+        ins = self.one(asm("4c 0f a4 44 24 08 03"))  # shld [rsp+8],r8,3
+        self.assertEqual((ins.mnem, ins.size), ("shld", 7))
+        m = ins.ops[0][1]
+        self.assertEqual((m["base"], m["disp"], m["size"]), (4, 8, 8))
+        self.assertEqual(ins.ops[1:], (("r", 8, 8, False), ("i", 3, 1)))
+        ins = self.one(asm("48 0f ad 4c 8e 10"))     # shrd [rsi+rcx*4+0x10],rcx,cl
+        self.assertEqual((ins.mnem, ins.size), ("shrd", 6))
+        m = ins.ops[0][1]
+        self.assertEqual((m["base"], m["index"], m["scale"], m["disp"]), (6, 1, 2, 0x10))
+        ins = self.one(asm("0f ac 05 10 00 00 00 07"))     # shrd [rip+0x10],eax,7
+        self.assertEqual((ins.mnem, ins.size), ("shrd", 8))
+        self.assertTrue(ins.ops[0][1]["rip"])
+        self.assertEqual(ins.ops[0][1]["abs"], 0x1000 + 8 + 0x10)
+        self.assertEqual(ins.ops[2], ("i", 7, 1))
+        ins = self.one(asm("66 0f a5 0d 20 00 00 00"))     # shld [rip+0x20],cx,cl
+        self.assertEqual((ins.mnem, ins.size), ("shld", 8))
+        self.assertEqual(ins.ops[0][1]["abs"], 0x1000 + 8 + 0x20)
+        self.assertEqual(ins.ops[1:], (("r", 1, 2, False), ("r", 1, 1)))
+
+        # the next instruction starts after the immediate
+        got = [(i.mnem, i.size) for i in x.disasm(asm("48 0f a4 c2 05 48 0f ad c2 c3"), 0x1000)]
+        self.assertEqual(got, [("shld", 5), ("shrd", 4), ("ret", 1)])
+
+    def test_shld_shrd_are_reported_unhandled_by_the_translator(self):
+        # Decoding only: the translator has no emitter for them yet, so it reports them by name
+        # and leaves a brk instead of translating them as something else.
+        insns = list(x.disasm(asm("48 0f a4 c2 05 c3"), GUEST_VA))
+        tr = x.FunctionTranslator(insns)
+        tr.translate()
+        self.assertEqual([u.split("@")[0] for u in tr.stats["unhandled"]], ["shld"])
+        self.assertEqual(tr.stats["insns"], 1)
 
 
 class ShiftCarryAnalysisTests(unittest.TestCase):
@@ -246,6 +381,8 @@ class ShiftCarryAnalysisTests(unittest.TestCase):
         tr.translate()
         cmp_ins = next(i for i in insns if i.mnem == "cmp")
         self.assertIn(cmp_ins.addr, tr.mat)
+
+
 
 def run(code):
     return x.run_result(code, GUEST_VA)

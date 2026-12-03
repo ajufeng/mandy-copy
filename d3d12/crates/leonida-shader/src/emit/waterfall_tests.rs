@@ -71,10 +71,12 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         mesh_stride: 0,
     })
     .expect("lower");
-    // One access with each lane's own heap index, no wave operation.
-    assert_eq!(lowered.nonuniform_handles, 1);
+    // One per-lane access, plus the optional conservative size-query handle.
+    // The counter includes queries that are removed later as unused.
+    assert_eq!(lowered.nonuniform_handles - lowered.size_query_handles, 1);
     assert!(!lowered.wave_ops);
     let shader = HostShader {
+        ray_queries: Default::default(),
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -381,6 +383,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             .map(|&w| super::StaticSampler::from_words(w))
             .collect();
         let shader = HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Cs,
             dxil: lowered.dxil,
             user_data: lowered.user_data,

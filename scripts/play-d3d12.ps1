@@ -34,9 +34,12 @@
 #                between this and 1440 lines. Same save, RTX 4060 Ti (2026-11-29): 57.0 and 59.6 ms a frame (median,
 #                two series) against 66.0 and 67.9 at -Resolution 1440; the frames sat at 1080 there.
 # -RayTracing    the title's real ray tracing (slower; shaders build for minutes the first time)
+# -HardwareRT   a trial: the title's rays on the card's ray-tracing cores (DXR 1.1), in place of -RayTracing
 # -Capture       F9 in the game saves that frame and the pictures it drew
-# -NoPrecompile  start at once: by default every shader is translated and the pipelines earlier runs drew with are
-#                made before the title starts (minutes the first time, seconds after)
+# -NoPrecompile  skip shader translation and pipeline warming before starting
+# -PrecompileUsed translate all shaders and warm only the pipelines earlier runs drew with
+# -PrecompileAll translate all shaders and warm every pipeline recorded in earlier runs (the default).
+#                The first full warm-up can take an hour or more and use gigabytes of driver cache.
 # -Log           the runtime's log goes to a file under %LOCALAPPDATA%\Leonida\logs
 # -DryRun        prints the settings this start would run with and stops: nothing is built or started
 # -PcGlyphs      a folder of your own pictures for the keyboard-and-mouse button prompts instead of the built-in key
@@ -68,11 +71,21 @@ param(
     [switch]$NoSmoothMotion,
     [switch]$NoDlss,
     [switch]$RayTracing,
+    [switch]$HardwareRT,
     [switch]$Capture,
     [switch]$NoPrecompile,
+    [switch]$PrecompileAll,
     [switch]$Log,
     [switch]$DryRun,
-    [string]$PcGlyphs = ''
+    [string]$PcGlyphs = '',
+    # Launcher.bat: the switches of this start whose value changed since its last PLAY, comma-separated (`none`).
+    # Only those count as typed for the F1 menu: the launcher passes every option at every start.
+    [string]$Chosen,
+    # Launcher.bat: the switches this card cannot run (an AMD or Intel card: NoDlss, NoFrameGen, SmoothMotion),
+    # comma-separated. play-nvidia.ps1 leaves the F1 menu's values for them out of this start only and keeps them in
+    # its file, for a later start on an NVIDIA card.
+    [string]$CardMask,
+    [switch]$PrecompileUsed
 )
 
 $ErrorActionPreference = "Stop"
@@ -105,16 +118,29 @@ if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }
 if ($Aspect) { $launch.Aspect = $Aspect }
 if ($PresentScale) { $launch.PresentScale = $PresentScale }
-foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'Capture', 'NoPrecompile', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
+foreach ($switch in 'Quality', 'NoDlss', 'NoFrameGen', 'MotionBlur', 'RayTracing', 'HardwareRT', 'Capture', 'NoPrecompile', 'PrecompileUsed', 'Log', 'DryRun', 'FsrFrameGen', 'Fullscreen') {
     if ($PSBoundParameters[$switch]) { $launch[$switch] = $true }
 }
+if ($PSBoundParameters.ContainsKey('PrecompileAll')) { $launch.PrecompileAll = $PrecompileAll }
 if ($Resolution) { $launch.Resolution = $Resolution }
 if ($Lowest) { $launch.Lowest = $Lowest }
 if ($Adapter) { $launch.Adapter = $Adapter }
 if ($PcGlyphs) { $launch.PcGlyphs = (Resolve-Path $PcGlyphs).Path }
 # The switches typed here, by play-nvidia.ps1's names: those win over the F1 menu's saved values, while the Series X
 # default and its -Lowest 1080 above, which nobody typed, leave the menu's choice standing.
-$launch.Typed = @($PSBoundParameters.Keys | ForEach-Object {
+# Launcher.bat names those it changed (-Chosen); a start by hand counts the switches typed.
+$typedHere = if ($PSBoundParameters.ContainsKey('Chosen')) {
+    @($Chosen -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'none' })
+} else { @($PSBoundParameters.Keys) }
+$launch.Typed = @($typedHere | ForEach-Object {
     switch ($_) { 'SeriesS' { 'SeriesX' } 'SmoothMotion' { 'NoSmoothMotion' } default { $_ } }
 })
+if ($CardMask) {
+    $launch.CardMask = @($CardMask -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ } | ForEach-Object {
+        switch ($_) { 'SmoothMotion' { 'NoSmoothMotion' } default { $_ } }
+    })
+}
+# A called script sets the global exit status. Start fresh for checks that return before launch.
+$global:LASTEXITCODE = 0
 & (Join-Path $runtime "scripts\play-nvidia.ps1") @launch
+exit $global:LASTEXITCODE

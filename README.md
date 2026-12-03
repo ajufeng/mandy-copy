@@ -116,7 +116,10 @@ Useful switches of `scripts\play-d3d12.ps1` (the launcher's Settings page has th
 | `-FrameGen 2`…`6` with `-Dlss quality\|balanced\|performance\|ultra` | DLSS makes the output and frame generation shows 2 to 6 times the frames |
 | `-SeriesS` | the lighter Series S profile (720p rendered, DLSS to 1080p) |
 | `-RayTracing` | the game's real ray tracing: slower, shaders build for minutes the first time, not with frame generation |
-| `-NoPrecompile` | start at once, without translating the shaders first |
+| `-HardwareRT` | a trial, in place of `-RayTracing`: the game's rays on the card's ray-tracing hardware (DXR 1.1). Not with frame generation ([details](d3d12/docs/fork-ray-tracing.md)) |
+| `-NoPrecompile` | skip shader translation and pipeline warming before starting |
+| `-PrecompileAll` | the default. Translate all shaders and warm every pipeline recorded in earlier runs. The first full warm-up can take an hour or more. On NVIDIA, set Shader Cache Size to Unlimited. |
+| `-PrecompileUsed` | translate all shaders and warm only pipelines used to draw in earlier runs |
 | `-Capture` | F9 in the game saves that frame |
 | `-Log` | the runtime's log goes to `%LOCALAPPDATA%\Leonida\logs` |
 | `-DryRun` | print the settings a start would use, and stop |
@@ -150,8 +153,9 @@ It has not been measured by the maintainer.
   were nearly black from 2026-11-27 because that stand-in had stopped running; it runs again since 2026-11-28
   ([details](d3d12/docs/fork-ray-tracing.md)).
 - **Water is darker** than on the console: the transmission-volumetrics programs are left out.
-- **Ray tracing and frame generation together do not work** (a white picture at about 0.1 frames a second); the
-  launcher leaves frame generation off with ray tracing.
+- **Ray tracing and frame generation together need video memory**: on the Series X profile with under 20 GB the
+  play script leaves frame generation off with ray tracing (an 8 GB card ran out of it at once, a 16 GB one after about
+  5 minutes); on Series S they run together, and `LEONIDA_FG_WITH_RT=1` forces it on Series X.
 - **A short stutter the first time a place is seen**, while its pipelines are made. The precompile at start makes
   only the pipelines earlier sessions drew with, so a first session, and the first drive into a new part of the
   map, stutter the most.

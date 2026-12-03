@@ -110,10 +110,53 @@ class DsPermuteProbeTests(unittest.TestCase):
             self.assertNotIn(b"\r\n", raw)
             self.assertEqual(json.loads(raw.decode("utf-8")), payload)
 
+    @staticmethod
+    def _held_open(winerror):
+        # PermissionError as Windows raises it while another handle holds the file without share-delete.
+        e = PermissionError(13, "Access is denied")
+        e.winerror = winerror
+        return e
+
+    def test_write_json_report_rides_out_a_short_windows_hold(self):
+        import replace_retry
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "out.json")
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write("{}")
+            real_replace = os.replace
+            calls = []
+
+            def held_once(src, dst):
+                calls.append(dst)
+                if len(calls) == 1:
+                    raise self._held_open(32)
+                return real_replace(src, dst)
+
+            with mock.patch.object(replace_retry.os, "replace", side_effect=held_once):
+                err = ds_permute_probe.write_json_report(out_path, {"ok": True})
+            self.assertIsNone(err)
+            self.assertEqual(len(calls), 2)
+            with open(out_path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"ok": True})
+            self.assertEqual(os.listdir(tmp), ["out.json"])
+
+    def test_write_json_report_names_a_report_held_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "out.json")
+            with open(out_path, "w", encoding="utf-8") as f:
+                f.write('{"old": true}')
+            with mock.patch.object(ds_permute_probe, "replace_retry", side_effect=self._held_open(5)):
+                err = ds_permute_probe.write_json_report(out_path, {"ok": True})
+            self.assertIn("cannot write --json", err)
+            self.assertIn("open in another program", err)
+            with open(out_path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"old": True})
+            self.assertEqual(os.listdir(tmp), ["out.json"])
+
     def test_write_json_report_and_main_catch_oserror_cleanly(self):
         with tempfile.TemporaryDirectory() as tmp:
             out_path = os.path.join(tmp, "out.json")
-            with mock.patch("builtins.open", side_effect=PermissionError("denied")):
+            with mock.patch.object(ds_permute_probe.tempfile, "NamedTemporaryFile", side_effect=PermissionError("denied")):
                 err = ds_permute_probe.write_json_report(out_path, {"ok": True})
             self.assertIsNotNone(err)
             self.assertIn("cannot write --json", err)
@@ -124,7 +167,7 @@ class DsPermuteProbeTests(unittest.TestCase):
             with mock.patch.dict(sys.modules, {"hw_oracle": pkg, "hw_oracle.asm": asm_mod,
                                                "hw_oracle.runner": runner_mod}), \
                  mock.patch.object(ds_permute_probe, "probe_wave", return_value=fake_probe), \
-                 mock.patch("builtins.open", side_effect=OSError("disk full")):
+                 mock.patch.object(ds_permute_probe.tempfile, "NamedTemporaryFile", side_effect=OSError("disk full")):
                 stdout, stderr = io.StringIO(), io.StringIO()
                 with mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", stderr):
                     rc = ds_permute_probe.main(["--waves", "32", "--json", out_path])
@@ -171,6 +214,20 @@ class DsPermuteProbeTests(unittest.TestCase):
                         rc = ds_permute_probe.main(["--waves", "32"])
                         self.assertEqual(rc, 0)
                 close_mock.assert_called_once()
+
+    def test_atomic_json_write_and_replace_failure_preserves_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "report.json")
+            self.assertIsNone(ds_permute_probe.write_json_report(out, {"ok": True}))
+            self.assertEqual(os.listdir(tmp), ["report.json"])
+            with open(out, "w", encoding="utf-8", newline="\n") as f:
+                f.write('{"keep": true}\n')
+            with mock.patch.object(ds_permute_probe.os, "replace", side_effect=OSError("replace denied")):
+                err = ds_permute_probe.write_json_report(out, {"ok": False})
+            self.assertIsNotNone(err)
+            self.assertEqual(os.listdir(tmp), ["report.json"])
+            with open(out, encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"keep": true}\n')
 
 
 if __name__ == "__main__":

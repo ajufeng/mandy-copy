@@ -15,6 +15,7 @@
 #include "../src/vulkan_indirect_clamp.h"
 #include "vulkan_loader.h"
 #include "../src/vulkan_device_filter.h"
+#include "shader_fixture_path.h"
 
 #include <algorithm>
 #include <cmath>
@@ -48,7 +49,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL on_validation(VkDebugUtilsMessageSeverityFlagBits
 }
 
 bool read_spv(const char* path, std::vector<std::uint32_t>& words) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    std::ifstream f(vktest::shader_fixture_path(path), std::ios::binary | std::ios::ate);
     if (!f) return false;
     const auto sz = f.tellg();
     if (sz <= 0 || (sz % 4) != 0) return false;

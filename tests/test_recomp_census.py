@@ -117,6 +117,45 @@ class CensusTests(unittest.TestCase):
         self.assertIn("x87", md)
 
 
+def build_pe_insertq() -> bytes:
+    """build_pe() with fn1 replaced by F2 0F 78 (insertq) + ret.
+
+    SSE4a F2 0F 78 /r reads two imm8 bytes. A decoder that reads one stops in the
+    middle of the second immediate where fn1's ret begins, so the rest of the
+    function decodes as garbage and its ret is never seen.
+    """
+    buf = bytearray(build_pe())
+    at = TEXT_RAW + (0x1000 - TEXT_RVA)
+    buf[at:at + 7] = bytes.fromhex("f20f78c11010c3")
+    struct.pack_into("<I", buf, TEXT_RAW + (0x2004 - TEXT_RVA), 0x1007)  # fn1 end
+    return bytes(buf)
+
+
+class InsertqCensusTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.path = os.path.join(cls.tmp, "insertq.exe")
+        with open(cls.path, "wb") as f:
+            f.write(build_pe_insertq())
+        cls.r = rc.census(cls.path)
+
+    def test_insertq_fn1_decodes_to_end(self):
+        with open(self.path, "rb") as f:
+            img = pe_inspect.PeImage(f.read())
+        st = rc.census_function(img, 0x1000, 0x1007, IMAGE_BASE)
+        self.assertEqual(dict(st["mnem"]), {"sse": 1, "ret": 1})
+
+    def test_insertq_census_has_no_resync_garbage(self):
+        r = self.r
+        mnems = {k for k, _ in r["top_mnemonics"]}
+        self.assertIn("sse", mnems)
+        self.assertNotIn("adc", mnems)  # the second immediate byte, mis-decoded
+        self.assertEqual(r["decode_errors"], 0)
+        # fn1's ret is only counted when both immediate bytes are consumed
+        self.assertEqual(r["indirect_control_flow"].get("ret"), 4)
+
+
 class EdgeTests(unittest.TestCase):
     def test_non_x64_rejected(self):
         buf = bytearray(build_pe())
@@ -129,6 +168,29 @@ class EdgeTests(unittest.TestCase):
                 rc.census(path)
         finally:
             os.unlink(path)
+
+    def test_truncated_vex_prefix_is_a_gap_not_a_crash(self):
+        # A .pdata function whose bytes end inside a three-byte VEX prefix: decode_one must report a
+        # decode gap rather than read past the function's buffer and abort the whole census. Any
+        # .pdata boundary can cut a prefix; the retail image reached the same read through the
+        # vzeroupper desync covered by test_vzeroupper_does_not_desync_a_function.
+        buf = bytearray(build_pe())
+
+        def at(rva):
+            return TEXT_RAW + (rva - TEXT_RVA)
+
+        buf[at(0x1040):at(0x1043)] = bytes.fromhex("c468c3")
+        struct.pack_into("<III", buf, at(0x2024), 0x1040, 0x1043, 0x210C)   # 4th .pdata entry
+        struct.pack_into("<II", buf, 0x58 + 112 + 3 * 8, 0x2000, 4 * 12)   # exception dir: 4
+        with tempfile.NamedTemporaryFile(suffix=".exe", delete=False) as f:
+            f.write(bytes(buf))
+            path = f.name
+        try:
+            r = rc.census(path)
+        finally:
+            os.unlink(path)
+        self.assertEqual(r["pdata_functions"], 4)
+        self.assertGreaterEqual(r["decode_errors"], 1)
 
     def test_vzeroupper_does_not_desync_a_function(self):
         # A .pdata function that is exactly "vzeroupper; ret". vzeroupper takes no ModRM byte,

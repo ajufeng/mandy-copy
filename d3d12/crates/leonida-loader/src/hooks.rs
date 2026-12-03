@@ -274,14 +274,21 @@ const FSR_SCALES: [(f32, usize); 8] = [
     (0.58, 0x61671d4),
 ];
 
+/// Environment variable that also points the FidelityFX upscaler's maximum-size
+/// vtable slot at its scaled-size function (`LEONIDA_FSR_MAX_SCALED=1`; off by default).
+/// With that slot patched, Series X through FidelityFX (DLSS or stretch) below render
+/// scale 1.0 stops drawing the world; leaving it off renders at the requested scale and
+/// keeps the world lit.
+pub(crate) const FSR_MAX_SCALED_ENV: &str = "LEONIDA_FSR_MAX_SCALED";
+
 /// The render-scale patches for `scale`, with the image at `base`:
 /// - the own upscaler's minimum scale (an immediate, 2/3 by default) set to
 ///   `scale` and its maximum made equal to the minimum (`vmaxss` → `vmovss`),
 ///   so the scale is fixed;
 /// - FSR's scale (a load of 2/3 on Series S, another of 1.0 on the other consoles) pointed at a constant
-///   equal to `scale`, when this build has one, and its maximum size made the scaled
-///   size (vtable slot 11 → slot 10's function).
-fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
+///   equal to `scale`, when this build has one, and optionally its maximum size made the scaled
+///   size (vtable slot 11 → slot 10's function) when `max_scaled` is set.
+fn render_scale_patches(base: usize, scale: f32, fsr: bool, max_scaled: bool) -> Vec<OwnedPatch> {
     let mut patches = vec![
         OwnedPatch {
             what: "render scale: own upscaler minimum",
@@ -314,12 +321,14 @@ fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
                     patches.push(OwnedPatch { what, rva: at, expect: load(at, stock), new: load(at, constant) });
                 }
             }
-            patches.push(OwnedPatch {
-                what: "render scale: FSR maximum = scaled size",
-                rva: 0x6300ba8,
-                expect: ((base + 0x28ef6f0) as u64).to_le_bytes().to_vec(),
-                new: ((base + 0x28ef680) as u64).to_le_bytes().to_vec(),
-            });
+            if max_scaled {
+                patches.push(OwnedPatch {
+                    what: "render scale: FSR maximum = scaled size",
+                    rva: 0x6300ba8,
+                    expect: ((base + 0x28ef6f0) as u64).to_le_bytes().to_vec(),
+                    new: ((base + 0x28ef680) as u64).to_le_bytes().to_vec(),
+                });
+            }
         }
         None => tracing::warn!(
             scale,
@@ -333,7 +342,7 @@ fn render_scale_patches(base: usize, scale: f32, fsr: bool) -> Vec<OwnedPatch> {
 /// (`100`, `125`, `200` or `250`; unset, `0` or `67`: the title's own 1/15 s).
 pub(crate) const MAX_STEP_ENV: &str = "LEONIDA_SIM_MAX_STEP_MS";
 
-/// The title's game timers step `clamp(real time, 1 / rate, 1/15 s)` a frame (+0x2226040, which the frame's own
+/// The stock game timers step `clamp(real time, 1 / rate, 1/15 s)` a frame (+0x2226040, which the frame's own
 /// timer at +0x22264d0 runs): a frame longer than 66.7 ms moves game time 66.7 ms, so below 15 frames a second,
 /// and at every hitch longer than that, the world runs slower than the wall clock and the sound. The ceiling is
 /// the constant at [`MAX_STEP_TITLE`], loaded in these two places (`vmovss xmm, [rip + disp32]`, the displacement
@@ -350,6 +359,59 @@ const MAX_STEP_TITLE: (f32, usize) = (1.0 / 15.0, 0x6159ec0);
 const MAX_STEPS: [(u32, f32, usize); 4] =
     [(100, 0.1, 0x6159dfc), (125, 0.125, 0x615a6b8), (200, 0.2, 0x6159f8c), (250, 0.25, 0x6159ca4)];
 
+/// `vmovss xmm, [rip + disp32]` reads from the end of the eight-byte instruction.
+fn step_load(at: usize, op: [u8; 4], target: usize) -> Vec<u8> {
+    let disp = (target as i64 - (at as i64 + 8)) as i32;
+    [&op[..], &disp.to_le_bytes()].concat()
+}
+
+/// The engine initializes its minimum step to 1/3000 s before the first tick. In the image file it is 1/30 s.
+const MIN_STEP: usize = 0x6847660;
+const NOMINAL_STEP: usize = 0x6849844;
+const NOMINAL_STEP_LOADS: [(usize, [u8; 4]); 2] = [(0x222605a, [0xC5, 0xFA, 0x10, 0x25]), (0x2226854, [0xC5, 0xFA, 0x10, 0x0D])];
+
+fn measured_frame_timing_patches() -> Vec<OwnedPatch> {
+    let initial_min = (1.0f32 / 30.0).to_le_bytes().to_vec();
+    let mut patches = vec![OwnedPatch {
+        what: "game step: the timer's minimum before initialization",
+        rva: MIN_STEP,
+        expect: initial_min.clone(),
+        new: initial_min,
+    }];
+    for (at, op) in NOMINAL_STEP_LOADS {
+        patches.push(OwnedPatch {
+            what: "game step: use the timer's minimum instead of the nominal step",
+            rva: at,
+            expect: step_load(at, op, NOMINAL_STEP),
+            new: step_load(at, op, MIN_STEP),
+        });
+    }
+    // The title's frame limiter compares the elapsed interval with its deadline. Fall through to the existing
+    // completion path even if the frame is early, keeping its timestamps and return value. The device's frame
+    // events still enforce the cap selected by the player, including changes made during play.
+    patches.push(OwnedPatch {
+        what: "frame pacing: leave the wait to the runtime's frame events",
+        rva: 0x12062c,
+        expect: vec![0x0F, 0x86, 0x85, 0x00, 0x00, 0x00],
+        new: vec![0x90; 6],
+    });
+    patches
+}
+
+/// Let the runtime pace rendering and make the game and camera clocks use measured steps. The existing
+/// maximum step still bounds hitches, and the separate script counter patch still guards its 60 FPS branch.
+/// The measured floor comes from the repository's earlier `runtime/src/frame_step.h` at 2694497e8.
+///
+/// # Safety
+/// As `disarm_watchdog`.
+pub(crate) unsafe fn measured_frame_timing(base: usize, hash: &blake3::Hash) -> usize {
+    if !is_build_1_0_2_1(hash) {
+        return 0;
+    }
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &measured_frame_timing_patches()) }
+}
+
 /// The ceiling `LEONIDA_SIM_MAX_STEP_MS` asks for: `Some(None)` for the title's own, `None` if not one of them.
 fn parse_max_step(text: &str) -> Option<Option<(u32, f32, usize)>> {
     match text.trim() {
@@ -365,10 +427,6 @@ fn parse_max_step(text: &str) -> Option<Option<(u32, f32, usize)>> {
 /// ceiling and the new one checked to hold their values (the same bytes put back), then the two loads pointed at
 /// the new one. Applied all or none ([`apply_all`]).
 fn max_step_patches(value: f32, constant: usize) -> Vec<OwnedPatch> {
-    let load = |at: usize, op: [u8; 4], target: usize| {
-        let disp = (target as i64 - (at as i64 + 8)) as i32;
-        [&op[..], &disp.to_le_bytes()].concat()
-    };
     let mut patches = vec![
         OwnedPatch {
             what: "game step: the title's longest step is 1/15 s",
@@ -387,8 +445,8 @@ fn max_step_patches(value: f32, constant: usize) -> Vec<OwnedPatch> {
         patches.push(OwnedPatch {
             what: "game step: a load of the longest step a frame",
             rva: at,
-            expect: load(at, op, MAX_STEP_TITLE.1),
-            new: load(at, op, constant),
+            expect: step_load(at, op, MAX_STEP_TITLE.1),
+            new: step_load(at, op, constant),
         });
     }
     patches
@@ -420,6 +478,15 @@ pub(crate) unsafe fn max_step(base: usize, hash: &blake3::Hash) -> usize {
     let applied = unsafe { apply_all(base, &max_step_patches(value, constant)) };
     tracing::info!(ms, applied, "the longest step the title's game time takes a frame ({MAX_STEP_ENV})");
     applied
+}
+
+/// Whether the "FSR maximum = scaled size" patch is opted in (`LEONIDA_FSR_MAX_SCALED=1`; off by default).
+fn parse_fsr_max_scaled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+fn fsr_max_scaled() -> bool {
+    parse_fsr_max_scaled(std::env::var_os(FSR_MAX_SCALED_ENV).as_deref())
 }
 
 /// The scale `LEONIDA_RENDER_SCALE` asks for, if valid.
@@ -513,7 +580,7 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
         match parse_scale(text) {
             Some(scale) => {
                 // With the own upscaler forced, FSR is left as it is.
-                for p in render_scale_patches(base, scale, !own) {
+                for p in render_scale_patches(base, scale, !own, fsr_max_scaled()) {
                     // SAFETY: forwarded from this function's contract.
                     applied += usize::from(unsafe { apply(base, &p.borrowed()) });
                 }
@@ -527,7 +594,7 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
             Some(min) => {
                 dynamic = true;
                 // The minimum alone (the first of the render-scale patches); the title's own choice stays above it.
-                if let Some(p) = render_scale_patches(base, min, false).into_iter().next() {
+                if let Some(p) = render_scale_patches(base, min, false, false).into_iter().next() {
                     // SAFETY: forwarded from this function's contract.
                     let done = unsafe { apply(base, &p.borrowed()) };
                     applied += usize::from(done);
@@ -565,11 +632,37 @@ unsafe fn apply_all(base: usize, patches: &[OwnedPatch]) -> usize {
         tracing::warn!(what = missing.what, "hooks skipped, all that go with it too: the bytes are not the expected ones");
         return 0;
     }
-    patches
-        .iter()
-        // SAFETY: forwarded from this function's contract.
-        .filter(|p| unsafe { apply(base, &p.borrowed()) })
-        .count()
+    let mut writable = Vec::with_capacity(patches.len());
+    for p in patches {
+        let at = (base + p.rva) as *mut u8;
+        let mut old = 0;
+        // SAFETY: the bytes were checked above and the image is mapped for the duration of the call.
+        if unsafe { VirtualProtect(at as _, p.new.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+            tracing::warn!(what = p.what, "hooks skipped: could not make every patch writable");
+            break;
+        }
+        writable.push((at, p.new.len(), old));
+    }
+    let ready = writable.len() == patches.len();
+    if ready {
+        for (p, &(at, len, _)) in patches.iter().zip(&writable) {
+            // SAFETY: each destination is validated and writable and the source is owned by the patch.
+            unsafe { std::ptr::copy_nonoverlapping(p.new.as_ptr(), at, len) };
+            tracing::info!(what = p.what, "hook applied");
+        }
+    }
+    // Several patches can share a page. Undo protection changes in reverse order.
+    for (at, len, old) in writable.into_iter().rev() {
+        let mut ignored = 0;
+        // SAFETY: these are the ranges just made writable.
+        unsafe {
+            VirtualProtect(at as _, len, old, &mut ignored);
+            if ready {
+                FlushInstructionCache(GetCurrentProcess(), at as _, len);
+            }
+        }
+    }
+    if ready { patches.len() } else { 0 }
 }
 
 /// Leonida: applies the game patches of `vipatch.rs` (after VI-Patch, `docs/vi_patch.md`) to the title's
@@ -709,15 +802,28 @@ mod tests {
     fn a_scale_one_of_the_fidelityfx_loads_reads_already_leaves_that_load() {
         let base = 0x7ff0_0000_0000;
         // 2/3 is Series S' own: only the other consoles' load changes.
-        let p = render_scale_patches(base, 0.6667, true);
-        assert_eq!(p.iter().map(|p| p.rva).collect::<Vec<_>>(), [0x28f1e7e, 0x28f1e87, FSR_LOAD_OTHER, 0x6300ba8]);
+        let p = render_scale_patches(base, 0.6667, true, false);
+        assert_eq!(p.iter().map(|p| p.rva).collect::<Vec<_>>(), [0x28f1e7e, 0x28f1e87, FSR_LOAD_OTHER]);
         assert_eq!(p[2].expect, [0xC5, 0xFA, 0x10, 0x05, 0x28, 0x78, 0x6D, 0x03]);
         assert_eq!(FSR_LOAD_OTHER + 8 + 0x36d7828, FSR_SCALE_OTHER.1);
         let disp = i32::from_le_bytes(p[2].new[4..].try_into().unwrap());
         assert_eq!((FSR_LOAD_OTHER + 8).wrapping_add_signed(disp as isize), FSR_SCALE_S.1);
         // 1.0 is the other consoles' own: only Series S' load changes.
-        let p = render_scale_patches(base, 1.0, true);
-        assert_eq!(p.iter().map(|p| p.rva).collect::<Vec<_>>(), [0x28f1e7e, 0x28f1e87, FSR_LOAD_S, 0x6300ba8]);
+        let p = render_scale_patches(base, 1.0, true, false);
+        assert_eq!(p.iter().map(|p| p.rva).collect::<Vec<_>>(), [0x28f1e7e, 0x28f1e87, FSR_LOAD_S]);
+    }
+
+    #[test]
+    fn the_fidelityfx_maximum_patch_is_left_out_by_default() {
+        use std::ffi::OsStr;
+        assert!(!parse_fsr_max_scaled(None));
+        assert!(!parse_fsr_max_scaled(Some(OsStr::new("0"))));
+        assert!(parse_fsr_max_scaled(Some(OsStr::new("1"))));
+        let base = 0x7ff0_0000_0000;
+        let off = render_scale_patches(base, 0.6667, true, parse_fsr_max_scaled(None));
+        assert!(!off.iter().any(|p| p.rva == 0x6300ba8));
+        let on = render_scale_patches(base, 0.6667, true, parse_fsr_max_scaled(Some(OsStr::new("1"))));
+        assert_eq!(on.iter().map(|p| p.rva).collect::<Vec<_>>(), [0x28f1e7e, 0x28f1e87, FSR_LOAD_OTHER, 0x6300ba8]);
     }
 
     /// With `LEONIDA_GAME_DIR` set to the folder of the Xbox package and the 1.0.2.1 executable in it: every
@@ -753,14 +859,20 @@ mod tests {
         // The other consoles' row: what the Series S pool is given.
         assert_eq!(at(SERIES_S_TARGET_POOL.rva + 0x50, 8), SERIES_S_TARGET_POOL.new, "the other consoles' pool");
         // The image's base does not matter to these: the vtable slot (a relocated pointer) is left out.
-        let scales = render_scale_patches(0, 0.5, true);
+        let scales = render_scale_patches(0, 0.5, true, true);
         for p in output_patches(2560, 1440).iter().chain(scales.iter().filter(|p| p.rva != 0x6300ba8)) {
             assert_eq!(at(p.rva, p.expect.len()), p.expect, "{}", p.what);
         }
         for (value, rva) in FSR_SCALES {
             assert_eq!(at(rva, 4), value.to_le_bytes(), "{value} at {rva:#x}");
         }
-        // The game step's places and its constants (`LEONIDA_SIM_MAX_STEP_MS`).
+        for p in measured_frame_timing_patches() {
+            assert_eq!(at(p.rva, p.expect.len()), p.expect, "{} at {:#x}", p.what, p.rva);
+        }
+        // The engine initializes the floor's destination before using it as a step.
+        assert_eq!(at(0x2226196, 4), (1.0f32 / 3000.0).to_le_bytes());
+
+        // The optional ceiling is still applied independently of the measured step.
         for (_, value, constant) in MAX_STEPS {
             for p in max_step_patches(value, constant) {
                 assert_eq!(at(p.rva, p.expect.len()), p.expect, "{} at {:#x}", p.what, p.rva);
@@ -930,6 +1042,31 @@ mod tests {
     }
 
     #[test]
+    fn measured_steps_and_the_title_wait_are_patched_together() {
+        let patches = measured_frame_timing_patches();
+        let mut image = vec![0u8; 0x6847664];
+        for p in &patches {
+            image[p.rva..p.rva + p.expect.len()].copy_from_slice(&p.expect);
+        }
+        let read_i32 = |bytes: &[u8], at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(0x2226062 + read_i32(&image, 0x222605e), 0x6849844);
+        assert_eq!(0x222685c + read_i32(&image, 0x2226858), 0x6849844);
+
+        let base = image.as_mut_ptr() as usize;
+        let last = image[0x12062c];
+        image[0x12062c] = 0;
+        // SAFETY: the synthetic image holds every patch range.
+        assert_eq!(unsafe { apply_all(base, &patches) }, 0);
+        assert_eq!(0x2226062 + read_i32(&image, 0x222605e), 0x6849844);
+        image[0x12062c] = last;
+        // SAFETY: as above.
+        assert_eq!(unsafe { apply_all(base, &patches) }, patches.len());
+        assert_eq!(0x2226062 + read_i32(&image, 0x222605e), 0x6847660);
+        assert_eq!(0x222685c + read_i32(&image, 0x2226858), 0x6847660);
+        assert_eq!(&image[0x12062c..0x120632], &[0x90; 6]);
+    }
+
+    #[test]
     fn scales_outside_the_floor_are_refused() {
         assert_eq!(parse_scale("0.5"), Some(0.5));
         assert_eq!(parse_scale(" 1 "), Some(1.0));
@@ -941,7 +1078,7 @@ mod tests {
     #[test]
     fn half_scale_patches_both_upscalers() {
         let base = 0x7ff0_0000_0000;
-        let p = render_scale_patches(base, 0.5, true);
+        let p = render_scale_patches(base, 0.5, true, true);
         assert_eq!(p.len(), 5);
         assert_eq!(p[0].new, 0.5f32.to_le_bytes());
         // The FSR loads now read 0.5 at 0x5fc6edc: disp from the next instruction. Series S' (2/3 before), then
@@ -1021,8 +1158,8 @@ mod tests {
 
     #[test]
     fn odd_scales_patch_only_the_own_upscaler() {
-        assert_eq!(render_scale_patches(0, 0.55, true).len(), 2);
-        assert_eq!(render_scale_patches(0, 0.5, false).len(), 2);
+        assert_eq!(render_scale_patches(0, 0.55, true, false).len(), 2);
+        assert_eq!(render_scale_patches(0, 0.5, false, false).len(), 2);
     }
 }
 

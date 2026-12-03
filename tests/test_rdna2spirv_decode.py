@@ -303,9 +303,11 @@ class TestInstructionDecoderBoundary(unittest.TestCase):
         with self.assertRaisesRegex(rdna2spirv.Unsupported, "DPP with SDWA"):
             self.gen.insn({"op": "v_mov_b32_sdwa_dpp", "args": [], "mods": []})
 
-        # Missing DPP control (none of dpp8, quad_perm, or row_* supplied)
+        # Missing DPP control (none of dpp8, quad_perm, or row_* supplied); both operands present, so the operand
+        # count check passes and the DPP control is what is refused
         with self.assertRaisesRegex(rdna2spirv.Unsupported, "DPP control"):
-            self.gen.insn({"op": "v_mov_b32_dpp", "args": [], "mods": []})
+            self.gen.insn({"op": "v_mov_b32_dpp", "args": [{"k": "vgpr", "r": 0}, {"k": "vgpr", "r": 1}],
+                           "mods": []})
 
         # Conflicting DPP controls (quad_perm and row_mirror simultaneously)
         with self.assertRaisesRegex(rdna2spirv.Unsupported, "DPP controls"):
@@ -339,8 +341,8 @@ class TestInstructionDecoderBoundary(unittest.TestCase):
                 "mods": ["quad_perm:[0,1,2,3]", "row_mask:invalid_hex"],
             })
 
-        # DPP operands boundary (fewer than 2 operands)
-        with self.assertRaisesRegex(rdna2spirv.Unsupported, "DPP operands"):
+        # DPP operands boundary (fewer than 2 operands): check_operand_count refuses it before the DPP lowering
+        with self.assertRaisesRegex(rdna2spirv.Unsupported, r"^v_mov_b32_dpp: expects 2 operands, got 1$"):
             self.gen.insn({
                 "op": "v_mov_b32_dpp",
                 "args": [{"k": "vgpr", "r": 0}],

@@ -40,8 +40,6 @@
 //! Which passes run is `emit::shader_opt()` (`LEONIDA_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::HashMap;
-
 use crate::fxhash::FxHashMap;
 
 use super::{
@@ -103,6 +101,8 @@ pub(crate) struct Usage {
     pub heap_samplers: bool,
     /// A 64-bit atomic.
     pub atomic64: bool,
+    /// DXR 1.1 inline ray tracing (`RayQuery`, `LEONIDA_HW_RT`).
+    pub raytracing_tier_1_1: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -1143,6 +1143,7 @@ impl Module {
                 let class = self.class(&effects, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
+                    && self.tags.get(&i) != Some(&super::Tag::SizeHandle)
                     && let Some(key) = self.key(i)
                 {
                     if let Some(&first) = known.get(&key) {
@@ -1433,8 +1434,9 @@ impl Module {
             }
             Some(cur) == terms[0].existing
         };
-        let mut plans: Vec<(usize, u32, Vec<Cond>)> = Vec::new();
+        let mut by_block: Vec<(usize, Vec<(u32, Vec<Cond>)>)> = Vec::new();
         for &b in &tree.order {
+            let mut block_plans: Vec<(u32, Vec<Cond>)> = Vec::new();
             for &i in &self.blocks[b].body {
                 let inst = &self.insts[i as usize];
                 let candidate = inst.ty == i1
@@ -1451,24 +1453,23 @@ impl Module {
                 if let Some(terms) = terms_of(self, i)
                     && !canonical(self, i, &terms)
                 {
-                    plans.push((b, i, terms));
+                    block_plans.push((i, terms));
                 }
             }
+            if !block_plans.is_empty() {
+                by_block.push((b, block_plans));
+            }
         }
-        if plans.is_empty() {
+        if by_block.is_empty() {
             return false;
         }
         let mut repl: Vec<Option<V>> = vec![None; n];
-        let mut by_block: HashMap<usize, Vec<(u32, Vec<Cond>)>> = HashMap::new();
-        for (b, i, terms) in plans {
-            by_block.entry(b).or_default().push((i, terms));
-        }
         for (b, plans) in by_block {
             let old = std::mem::take(&mut self.blocks[b].body);
             let mut body = Vec::with_capacity(old.len() + 2 * plans.len());
-            let mut plans: HashMap<u32, Vec<Cond>> = plans.into_iter().collect();
+            let mut plans = plans.into_iter().peekable();
             for i in old {
-                let Some(terms) = plans.remove(&i) else {
+                let Some((_, terms)) = plans.next_if(|&(id, _)| id == i) else {
                     body.push(i);
                     continue;
                 };
@@ -1655,6 +1656,8 @@ impl Module {
                     u.rovs |= annotation(V::Inst(i)).is_some_and(|(kind, _)| kind & 0x2000 != 0);
                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
                     u.atomic64 = true;
+                } else if name == "allocateRayQuery" || name.starts_with("rayQuery_") {
+                    u.raytracing_tier_1_1 = true;
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                     u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                         |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
@@ -2165,6 +2168,25 @@ mod tests {
             other,
             join,
         }
+    }
+
+    #[test]
+    fn buffer_size_handles_are_kept_separate_when_reusing_values() {
+        let Kit { mut m, b, pure, writes, .. } = kit();
+        let (index, sampler) = (m.i32(4), m.i32(0));
+        let size = m.call(b, pure, vec![index, sampler]);
+        m.tag(size, super::super::Tag::SizeHandle);
+        let access = m.call(b, pure, vec![index, sampler]);
+        let duplicate = m.call(b, pure, vec![index, sampler]);
+        let unread_query = m.call(b, pure, vec![index, sampler]);
+        m.tag(unread_query, super::super::Tag::SizeHandle);
+        m.call(b, writes, vec![size, duplicate]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(REUSE | DEAD);
+
+        assert_eq!(stores(&m, b), [[size, access]]);
+        assert_eq!(body(&m, b), 3);
     }
 
     #[test]
@@ -3220,9 +3242,10 @@ mod tests {
         }
         assert_eq!(m.bounded(small, 12), Some(0.0));
 
-        // 5-level 4-way diamond DAG with distinct ops per edge (>4^5 = 1,024 paths;
-        // 10 levels would be >10^6 without a visit budget): capped cleanly to None.
-        for _ in 0..10 {
+        // 5-level 4-way diamond DAG with distinct ops per edge: 2,729 visits
+        // without the budget, more than the 64 it allows, so the budget (not
+        // the depth limit, which 10 levels would hit first) caps it to None.
+        for _ in 0..5 {
             let mut incoming = Vec::with_capacity(4);
             let j = m.new_block();
             for _ in 0..4 {
@@ -3235,5 +3258,69 @@ mod tests {
             cur = p;
         }
         assert_eq!(m.bounded(cur, 12), None);
+    }
+
+    #[test]
+    fn chains_emits_deterministic_instruction_ids_across_blocks() {
+        let build = || {
+            let Kit {
+                mut m,
+                b: entry,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+            let no = m.bool(false);
+            let cond = |m: &mut Module, k: V| {
+                let v = m.call(entry, reads, vec![k, k]);
+                m.cmp(entry, pred::NE, v, zero)
+            };
+            let (c0, c1, c2) = (cond(&mut m, zero), cond(&mut m, one), cond(&mut m, two));
+            let blocks: Vec<usize> = (0..6).map(|_| m.new_block()).collect();
+            m.terminate(entry, Term::Br(blocks[0]));
+            for (idx, &bk) in blocks.iter().enumerate() {
+                // Reverse-ordered 3-term conjunction forces `chains()` to emit canonical `and`s in every block.
+                let inner = m.bin(bk, Bin::And, c2, c1);
+                let all = m.select(bk, inner, c0, no);
+                let val = m.select(bk, all, one, zero);
+                m.call(bk, writes, vec![val, two]);
+                let next = blocks.get(idx + 1).copied().map_or(Term::Ret, Term::Br);
+                m.terminate(bk, next);
+            }
+            (m, blocks)
+        };
+
+        let run_once = || {
+            let (mut m, blocks) = build();
+            let before = m.insts.len() as u32;
+            assert!(m.chains(), "expected chains() to rewrite non-canonical blocks");
+            let new_ids: Vec<Vec<u32>> = blocks
+                .iter()
+                .map(|&bk| {
+                    m.blocks[bk]
+                        .body
+                        .iter()
+                        .copied()
+                        .filter(|&id| id >= before)
+                        .collect()
+                })
+                .collect();
+            for win in new_ids.windows(2) {
+                let max_prev = win[0].iter().copied().max().expect("emitted ids in block");
+                let min_next = win[1].iter().copied().min().expect("emitted ids in next block");
+                assert!(
+                    max_prev < min_next,
+                    "new instruction IDs must advance monotonically in tree order: {new_ids:?}"
+                );
+            }
+            let bodies: Vec<Vec<u32>> = blocks.iter().map(|&bk| m.blocks[bk].body.clone()).collect();
+            (bodies, m.write())
+        };
+
+        let first = run_once();
+        for run_idx in 1..16 {
+            assert_eq!(run_once(), first, "run {run_idx} diverged from run 0");
+        }
     }
 }

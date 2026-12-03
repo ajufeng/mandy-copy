@@ -1345,8 +1345,8 @@ namespace MandyUpdateLauncher
             }
             if (dryRun || !_precompile.Checked)
                 args.Add("-NoPrecompile");
-            else if (_fullWarm.Checked)
-                args.Add("-FullWarm");
+            else
+                args.Add(_fullWarm.Checked ? "-PrecompileAll" : "-PrecompileUsed");
             if (dryRun)
                 args.Add("-DryRun");
             else if (_writeLog.Checked)

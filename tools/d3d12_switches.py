@@ -228,15 +228,15 @@ def page(found):
     real = {n: e for n, e in found.items() if e["read"]}
     tests = sorted(n for n, e in found.items() if e["tests"] and not e["read"])
     named = sorted(n for n, e in found.items() if not e["tests"] and not e["read"])
-    said = sum(1 for e in real.values() if e["said"])
     out = [
         "# The D3D12 runtime's `LEONIDA_*` variables", "",
         "Made by `python -I tools/d3d12_switches.py --out d3d12/docs/switches.md` from the sources of `d3d12/`; do not",
-        "edit it by hand. No CI job keeps it up to date: run the command again, or `--check`, when you need it current.",
+        "edit it by hand. CI fails when it is stale (`tests/test_d3d12_switches.py` runs `--check`): run the command again after adding or removing a switch.",
         "It says which names exist and what the code's own comments say of them. It is **not** a list of recommended",
         "settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,",
         "and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.", "",
-        f"{len(real)} names; {said} have a sentence of a comment below, the others no comment or only a bare list.", "",
+        "No total is given here, nor a count per section: a count changes with every addition, and a line that",
+        "every pull request changes is a merge conflict for all the others. One name, one line.", "",
         "- **Kind**: how the code reads it, where that can be told. \"see the code\" is a number, a path, a list or a",
         "  switch read some other way; its default is not given here.",
         "- **A/B**: `LEONIDA_AB` can turn it while the title runs (builds with `diagnostics`), where the code reads it by",
@@ -260,19 +260,20 @@ def page(found):
                        f"| {where(e['files'])} | {cell(e['said'])} |")
         out.append("")
     if tests:
-        out += ["## Only in tests", "", "Read by test code alone, or made up by it: " + ", ".join(f"`{n}`" for n in tests) + ".", ""]
+        out += ["## Only in tests", "", "Read by test code alone, or made up by it, one per line:", ""]
+        out += [f"- `{n}`" for n in tests] + [""]
     if named:
-        out += ["## Only in comments", "", "Named in a comment of `d3d12/` and read nowhere by that name: "
-                + ", ".join(f"`{n}`" for n in named) + ".", ""]
+        out += ["## Only in comments", "", "Named in a comment of `d3d12/` and read nowhere by that name, one per line:", ""]
+        out += [f"- `{n}`" for n in named] + [""]
     return "\n".join(out)
 
 
 def difference(found, text):
     """(names the sources have and the page lacks, names the page lists that no source has)."""
     listed = set(re.findall(r"^\| `(LEONIDA_[A-Z0-9_]+)` \|", text, re.M))
-    tests = re.search(r"^Read by test code alone.*$", text, re.M)
-    if tests:
-        listed |= set(NAME.findall(tests.group(0)))
+    m = re.search(r"^## Only in tests\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    if m:
+        listed |= set(re.findall(r"^- `(LEONIDA_[A-Z0-9_]+)`$", m.group(1), re.M))
     now = {n for n, e in found.items() if e["read"] or e["tests"]}
     return sorted(now - listed), sorted(listed - now)
 

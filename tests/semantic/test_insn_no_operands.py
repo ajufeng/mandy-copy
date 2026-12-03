@@ -3,11 +3,12 @@
 LLVM always prints an instruction's operands, so a bare line (`v_add_f32`) can only come from a
 hand-written or corrupted listing. The first operand read used to surface as IndexError, which the
 CLI reports as "translator error IndexError" and a broad `assertRaises(Exception)` negative control
-accepts as if it were a deliberate rejection. Gen.insn now raises Unsupported("<op>: no operands")
-instead, so index.json names the offending instruction. Operands that are merely the wrong kind or
-count still raise what they raised before, and genuinely operand-free instructions (s_endpgm, v_nop,
-v_clrexcp, ds_nop, s_barrier in compute) are unaffected: they never fail an operand read, so no
-IndexError is raised to convert.
+accepts as if it were a deliberate rejection. rdna2spirv.check_operand_counts now raises
+Unsupported("<op>: expects N operands, got 0") for a mnemonic of the ISA tables (test_insn_operand_count.py
+covers lines that are short but not empty), and Gen.insn Unsupported("<op>: no operands") for another
+mnemonic, so index.json names the offending instruction. Genuinely operand-free instructions (s_endpgm,
+v_nop, v_clrexcp, ds_nop, s_barrier in compute) are unaffected: their ISA table entries have no operands
+and they never fail an operand read.
 
     python -I tests/semantic/test_insn_no_operands.py
 
@@ -50,7 +51,7 @@ class NoOperandLines(unittest.TestCase):
         try:
             support.translate_lines("ps_no_operand", ["v_add_f32"] + END)
         except Unsupported as e:
-            self.assertEqual(str(e), "v_add_f32: no operands")
+            self.assertEqual(str(e), "v_add_f32: expects 3 operands, got 0")
         else:
             self.fail("v_add_f32 without operands must be rejected")
 
