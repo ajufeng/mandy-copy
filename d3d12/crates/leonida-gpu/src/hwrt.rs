@@ -1800,6 +1800,13 @@ impl<T> MeshletCache<T> {
                     (used_at < frame).then_some((used_at, key))
                 })
                 .collect();
+            // What the older entries would give back: when the entries this
+            // frame used leave too little room for the miss even after it, drop
+            // nothing and use the buffer once (review of #3297).
+            let reclaimable: u64 = oldest.iter().filter_map(|(_, key)| self.entries.get(key)).map(|e| e.bytes).sum();
+            if self.bytes - reclaimable > self.limit - bytes {
+                return vec![value];
+            }
             oldest.sort_unstable();
             for (_, key) in oldest {
                 if self.bytes <= target {
@@ -4862,6 +4869,22 @@ mod tests {
         assert_eq!(c.entries.len(), 2);
         // Larger than the whole bound: never kept.
         assert_eq!(c.insert((4, 1, 1, false), 4, 3 * MB, 6, c.generation), vec![4]);
+    }
+
+    #[test]
+    fn older_entries_stay_when_this_frame_leaves_too_little_room() {
+        // 8 MiB bound, 7 MiB used this frame, one older 1 MiB: a 2 MiB miss
+        // cannot fit even after dropping the older one, so it is kept.
+        let mut c = MeshletCache::new(8 * MB);
+        c.insert((0, 1, 1, false), 0, MB, 1, c.generation);
+        for i in 1..8u64 {
+            c.insert((i, 1, 1, false), i, MB, 5, c.generation);
+        }
+        assert_eq!(c.bytes, 8 * MB);
+        let retired = c.insert((100, 1, 1, false), 100, 2 * MB, 5, c.generation);
+        assert_eq!(retired, vec![100]);
+        assert!(c.get(&(0, 1, 1, false), 5).is_some(), "the older entry is kept");
+        assert_eq!(c.bytes, 8 * MB);
     }
 
     #[test]
