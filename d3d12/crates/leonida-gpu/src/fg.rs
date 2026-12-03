@@ -153,13 +153,15 @@ mod follow_rules {
     pub(super) const PROBE_STEP: f64 = 0.05;
     pub(super) const PROBE_MOST: f64 = 0.4;
     /// Larger tries only while the limit is this much slower than the fastest rate the frames settled at
-    /// before (`Follow::best`): near it they stay at `PROBE_STEP`. Without this, in a steady scene each round of
-    /// tries overshot by up to 40 % and the limit swung between about 15 and 28 rendered frames a second every
-    /// ~20 s (RTX 4070 Laptop, 2026-12-02).
+    /// before (`Follow::best`), or while there is none yet: near it they stay at `PROBE_STEP`. Without this, in a
+    /// steady scene each round of tries overshot by up to 40 % and the limit swung between about 15 and 28 rendered
+    /// frames a second every ~20 s (RTX 4070 Laptop, 2026-12-02).
     pub(super) const FAR_FROM_BEST: f64 = 1.15;
     /// `best` leaves out windows that settle this near the fastest bound (menus and loading screens render at
-    /// the 60 fps clamp), and rises by `BEST_RISE` of the way to a slower settle each time, so that one fast
-    /// stretch does not keep the large tries on for the rest of the session (Kal0s-design's review of #3062).
+    /// the 60 fps clamp) or at the slowest bound (a stall, which as the first `best` kept the limit there, climbing
+    /// back 5 % every `PROBE_AFTER` windows), and rises by `BEST_RISE` of the way to a slower settle each time, so
+    /// that one fast stretch does not keep the large tries on for the rest of the session (Kal0s-design's review
+    /// of #3062).
     pub(super) const BEST_FLOOR: f64 = 1.2;
     pub(super) const BEST_RISE: f64 = 0.125;
     pub(super) const PROBE_AFTER: u32 = 3;
@@ -220,7 +222,8 @@ impl Follow {
         use follow_rules::*;
         let clamp = |us: f64| (us.round() as u32).clamp(FASTEST_US, SLOWEST_US);
         let settle = clamp(f64::from(median) * HEADROOM);
-        let far = self.best != 0 && f64::from(self.limit) > f64::from(self.best) * FAR_FROM_BEST;
+        // With no `best` yet nothing says how fast the machine renders: the tries grow.
+        let far = self.best == 0 || f64::from(self.limit) > f64::from(self.best) * FAR_FROM_BEST;
         let mut new = self.limit;
         if self.limit == 0 {
             new = settle;
@@ -251,7 +254,7 @@ impl Follow {
             new = settle;
             (self.at_limit, self.probed, self.climb) = (0, false, 0);
         }
-        if new == settle && f64::from(settle) > f64::from(FASTEST_US) * BEST_FLOOR {
+        if new == settle && f64::from(settle) > f64::from(FASTEST_US) * BEST_FLOOR && settle < SLOWEST_US {
             if self.best == 0 || settle < self.best {
                 self.best = settle;
             } else {
@@ -329,6 +332,26 @@ mod follow_tests {
         f.next(38_000);
         assert_eq!(f.limit, 41_040);
         assert!(!f.probed);
+    }
+
+    #[test]
+    fn a_stall_before_any_best_does_not_leave_the_limit_crawling() {
+        // A cold start: the first window is a stall slower than the slowest bound, or the menus' then a load's;
+        // the machine then renders 38 ms apart.
+        for start in [&[150_000][..], &[17_000, 150_000][..]] {
+            let mut f = Follow::default();
+            for &median in start {
+                f.next(median);
+            }
+            assert_eq!(f.limit, SLOWEST_US);
+            assert_eq!(f.best, 0, "a stall is not a rate the frames settled at");
+            let mut windows = 0;
+            while f.limit > 45_000 && windows < 40 {
+                f.next(f.limit.max(38_000));
+                windows += 1;
+            }
+            assert!(windows <= 10, "{windows} windows to climb back after {start:?}");
+        }
     }
 
     #[test]
