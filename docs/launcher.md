@@ -34,11 +34,14 @@ repository and no runtime:
   `scripts/play-d3d12.ps1` and `d3d12/scripts/play-nvidia.ps1`), or a download into `%LOCALAPPDATA%\Mandy\repo`
   (git clone when Git is there, else the newest release's source zip, which updates itself like a zip copy). It says
   what it downloads and where before it does. The folder is kept as `repo_dir` in the settings file.
-- **The runtime.** On an NVIDIA card it is built here with DLSS, as from the repository (NVIDIA's DLSS library may
-  not be passed on, so no release carries a DLSS runtime). Without Rust or Visual Studio's C++ build tools the
-  launcher offers **Install build tools for DLSS (about 5 GB)** (winget: `Rustlang.Rustup` and
+- **The runtime.** On an NVIDIA card the launcher builds it here with DLSS before the game, once NVIDIA's files are
+  fetched (NVIDIA's DLSS library may not be passed on, so no release carries a DLSS runtime). Without Rust or Visual
+  Studio's C++ build tools it offers **Install build tools for DLSS (about 5 GB)** (winget: `Rustlang.Rustup` and
   `Microsoft.VisualStudio.2022.BuildTools` with the C++ workload) and starts the game on the prebuilt runtime,
-  without DLSS, meanwhile. On other cards PLAY uses the release's prebuilt `leonida.exe`: no Rust needed.
+  without DLSS, meanwhile. A DLSS build that fails says "DLSS build failed: playing with the prebuilt runtime (no
+  DLSS)" and plays on the prebuilt runtime; the failure is kept for that commit (`dlss_failed`), so the next start
+  does not build again: a new commit, DLSS turned on again in Settings, or Tools > Rebuild tries again. On other
+  cards PLAY uses the release's prebuilt `leonida.exe`: no Rust needed.
 - **The prebuilt runtime** is taken only from the published release whose `build-info.json` names the commit the
   repository is at, after its SHA-256 matched `leonida.exe.sha256`. It goes where `play-nvidia.ps1` takes it,
   `d3d12\target\diag\leonida.exe`, with `built-with.txt` (`diagnostics,mimalloc`) and `prebuilt.json` (commit,
@@ -46,8 +49,16 @@ repository and no runtime:
   here is never replaced; no release for the commit, a hash that differs or no network: the runtime is built here
   as before, and the output says so in one line.
 - **Update Mandy** updates the repository; a changed runtime is then fetched again (prebuilt) or rebuilt (cargo).
-- **Mods** needs a Python of the PC in the installed app (it has none of its own for the repository's tools): the
-  launcher offers to install it with winget.
+- **Python for the repository's tools.** The installed app carries a Python: `Mandy.exe --run-python [-I] <script.py>
+  [args...]` runs a tool with it (`runpy`, as `__main__`, with its `sys.argv`). The mod manager uses it, so no
+  Python is needed on the PC (a winget install is offered only if even that is missing). The start scripts get it
+  as `LEONIDA_PYTHON`, a JSON list (the path of `Mandy.exe`, then `--run-python`), which `play-nvidia.ps1` uses
+  first for the button prompts' tool (`prompt_glyph_movies.py`), before `python` or `py`.
+
+**For testers.** Players only ever get published releases (a draft stays invisible). To try a draft's runtime, or a
+build of your own, set `LEONIDA_PREBUILT_FROM` to a folder holding `leonida.exe`, `leonida.exe.sha256` and
+`build-info.json`: the launcher takes those instead of asking GitHub, with the same checks (the commit in
+`build-info.json` must be the repository's, the hash must match).
 
 From the repository (`Launcher.bat`, `python -I tools/leonida_launcher.py`) everything is as before, and PLAY takes
 the prebuilt runtime too when no runtime is built yet and a release matches the commit.

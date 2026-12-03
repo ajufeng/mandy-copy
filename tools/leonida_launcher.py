@@ -103,6 +103,8 @@ DEFAULTS: dict = {
     "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
     "prebuilt": "",          # the release's prebuilt leonida.exe: "" = ask once, "yes" or "no" (remembered answer)
     "dlss_tools": "",        # NVIDIA without Rust or the C++ build tools: "" = offer their install, "no" = not again
+    "dlss_failed": "",       # the commit whose DLSS build failed here: no rebuild for it (a new commit, or DLSS
+                             # turned on again, or Tools > Rebuild retries)
 }
 # The remembered answers to "Download Mandy's prebuilt runtime?".
 PREBUILT_CHOICES = ("", "yes", "no")
@@ -948,16 +950,59 @@ def launcher_command(*args: str, frozen: bool = FROZEN, executable: str | None =
     return [executable, "-I", os.path.abspath(__file__), *args]
 
 
-def python_command(frozen: bool = FROZEN, which=shutil.which) -> list[str] | None:
+def python_command(frozen: bool = FROZEN, which=shutil.which, executable: str | None = None,
+                   bundled: bool = True) -> list[str] | None:
     """A Python to run one of the repository's tools (the mod manager) with: this launcher's own from source; in the
-    installed app the PC's Python (python, else the py launcher), or None when there is none."""
+    installed app the Python it carries (Mandy.exe --run-python), else the PC's (python, else the py launcher), or
+    None when there is none."""
     if not frozen:
         return [sys.executable, "-I"]
+    if bundled:
+        return [executable or sys.executable, RUN_PYTHON, "-I"]
     found = which("python")
     if found:
         return [found, "-I"]
     found = which("py")
     return [found, "-3", "-I"] if found else None
+
+
+# The installed app's hidden mode that runs one of the repository's Python tools with the Python it carries.
+RUN_PYTHON = "--run-python"
+
+
+def tool_python_env(frozen: bool = FROZEN, executable: str | None = None) -> dict:
+    """LEONIDA_PYTHON for the start scripts: the program and first arguments (a JSON list) that run a Python tool
+    (play-nvidia.ps1's button prompts, prompt_glyph_movies.py). Only the installed app sets it; the scripts take
+    python or py otherwise."""
+    if not frozen:
+        return {}
+    return {"LEONIDA_PYTHON": json.dumps([executable or sys.executable, RUN_PYTHON])}
+
+
+def run_python(args: list[str]) -> int:
+    """`Mandy.exe --run-python [-I] [-3] <script.py> [args...]`: the script run as __main__ with this Python, its
+    sys.argv set as python would, the working folder left as it is. Returns its exit code."""
+    import runpy
+    while args and args[0] in ("-I", "-3", "-E", "-s"):
+        args = args[1:]
+    if not args:
+        print("--run-python needs a script.", file=sys.stderr)
+        return 2
+    saved = sys.argv
+    sys.argv = list(args)
+    try:
+        runpy.run_path(args[0], run_name="__main__")
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        if isinstance(code, int):
+            return code
+        print(code, file=sys.stderr)
+        return 1
+    finally:
+        sys.argv = saved
+    return 0
 
 
 def install_git(windows: bool = WINDOWS, run=None, find=find_git, winget=find_winget) -> str | None:
@@ -1197,8 +1242,33 @@ class PrebuiltError(Exception):
     """The prebuilt runtime could not be used; the message says why."""
 
 
+# For testers: a folder with leonida.exe, leonida.exe.sha256 and build-info.json (a draft release's assets, or a
+# build of one's own) used in place of GitHub's published releases, with the same commit and hash checks.
+PREBUILT_FROM = "LEONIDA_PREBUILT_FROM"
+
+
+def local_release(folder: str, commit: str) -> dict | None:
+    """The release in a tester's folder (PREBUILT_FROM) when its build-info.json names `commit`, as find_release's
+    dict with file paths for URLs; None when it names another. A folder without the three files raises OSError."""
+    for name in (PREBUILT_ASSET, PREBUILT_SHA_ASSET, BUILD_INFO_ASSET):
+        if not os.path.isfile(os.path.join(folder, name)):
+            raise OSError(f"{name} is not in {folder}")
+    with open(os.path.join(folder, BUILD_INFO_ASSET), encoding="utf-8") as f:
+        info = json.load(f)
+    if not isinstance(info, dict) or str(info.get("commit", "")).lower() != commit:
+        return None
+    exe = os.path.join(folder, PREBUILT_ASSET)
+    return {"tag": str(info.get("tag") or "local"), "exe_url": exe,
+            "sha_url": os.path.join(folder, PREBUILT_SHA_ASSET), "size": os.path.getsize(exe),
+            "features": str(info.get("features") or PREBUILT_FEATURES)}
+
+
 def http_get(url: str, timeout: float = 30) -> bytes:
-    """A GitHub page or file (the API's JSON, a release's small asset). No token: published releases only."""
+    """A GitHub page or file (the API's JSON, a release's small asset). No token: published releases only. A path
+    (a tester's folder, PREBUILT_FROM) is read from the disk."""
+    if not url.startswith(("https://", "http://")):
+        with open(url, "rb") as f:
+            return f.read()
     accept = "application/vnd.github+json" if "api.github.com" in url else "application/octet-stream"
     request = urllib.request.Request(url, headers={"User-Agent": "Mandy-Launcher", "Accept": accept})
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -1209,8 +1279,13 @@ def http_download(url: str, target: str, timeout: float = 60) -> str:
     """Downloads `url` into `target` and returns its SHA-256 (lowercase hex)."""
     import hashlib
     digest = hashlib.sha256()
-    request = urllib.request.Request(url, headers={"User-Agent": "Mandy-Launcher", "Accept": "application/octet-stream"})
-    with urllib.request.urlopen(request, timeout=timeout) as response, open(target, "wb") as out:
+    if not url.startswith(("https://", "http://")):   # a tester's folder (PREBUILT_FROM)
+        source = open(url, "rb")
+    else:
+        request = urllib.request.Request(url, headers={"User-Agent": "Mandy-Launcher",
+                                                       "Accept": "application/octet-stream"})
+        source = urllib.request.urlopen(request, timeout=timeout)
+    with source as response, open(target, "wb") as out:
         while True:
             block = response.read(1 << 20)
             if not block:
@@ -1349,16 +1424,29 @@ def card_maker(card: dict) -> str:
     return card.get("vendor") or ("nvidia" if card.get("nvidia") else "")
 
 
-def runtime_plan(vendor: str, tools: bool, local_dlss: bool) -> str:
-    """Where PLAY's runtime comes from. "local": built here (play-nvidia.ps1 builds it with DLSS once NVIDIA's files
-    are fetched) or the DLSS build already here; "offer_tools": an NVIDIA card without Rust or the C++ build tools,
-    whose install is offered and which plays on the prebuilt runtime, without DLSS, meanwhile; "prebuilt": any other
-    card, which has no DLSS to build: the release's runtime, no Rust needed."""
+def runtime_plan(vendor: str, tools: bool, local_dlss: bool, failed: bool = False) -> str:
+    """Where PLAY's runtime comes from. "local": the DLSS build already here; "build_dlss": an NVIDIA card with Rust
+    and the C++ build tools, whose runtime the launcher builds with DLSS (once NVIDIA's files are fetched);
+    "offer_tools": an NVIDIA card without them, whose install is offered and which plays on the prebuilt runtime,
+    without DLSS, meanwhile; "prebuilt": any other card (no DLSS to build: the release's runtime, no Rust needed), or
+    an NVIDIA card whose DLSS build failed for this commit (`failed`: no rebuild in a loop)."""
     if local_dlss:
         return "local"
     if vendor == "nvidia":
-        return "local" if tools else "offer_tools"
+        if not tools:
+            return "offer_tools"
+        return "prebuilt" if failed else "build_dlss"
     return "prebuilt"
+
+
+def dlss_failed(settings: dict, head: str | None) -> bool:
+    """Whether the DLSS build failed here for this commit (settings: dlss_failed)."""
+    return bool(head) and settings.get("dlss_failed") == head
+
+
+def dlss_build_ok(code: int, repo: str = REPO) -> bool:
+    """A DLSS build that worked: build-nvidia.ps1 ended with 0 and wrote a runtime built with dlss."""
+    return code == 0 and local_dlss_build(repo)
 
 
 def build_tools_command(winget: str) -> list[str]:
@@ -1379,9 +1467,14 @@ def parse_sha256(text: str, name: str = PREBUILT_ASSET) -> str | None:
     return None
 
 
-def find_release(commit: str, get=http_get, api: str = RELEASES_API, looked: int = RELEASES_LOOKED) -> dict | None:
+def find_release(commit: str, get=http_get, api: str = RELEASES_API, looked: int = RELEASES_LOOKED,
+                 env=None) -> dict | None:
     """The published release built from `commit` (its build-info.json says so), as {tag, exe_url, sha_url, size,
-    features}; None when no recent release is. Network and format errors are raised (the caller falls back)."""
+    features}; None when no recent release is. Network and format errors are raised (the caller falls back). With
+    LEONIDA_PREBUILT_FROM set, the tester's folder instead of GitHub (local_release)."""
+    folder = (os.environ if env is None else env).get(PREBUILT_FROM, "").strip()
+    if folder:
+        return local_release(folder, commit)
     releases = json.loads(get(api).decode("utf-8"))
     if not isinstance(releases, list):
         raise ValueError("the releases list did not read")
@@ -1520,7 +1613,7 @@ def remember_repo(folder: str, path: str | None = None) -> dict:
 
 ICON_PNG = "mandy.png"   # assets/mandy.png; the installed app has it (and mandy.ico) in its bundle
 ICON_ICO = "mandy.ico"
-APP_ID = "Mandy"         # the taskbar groups the window with the shortcuts' icon, not Python's
+APP_ID = "ProjectLeonida.Mandy"   # the shortcuts' AppUserModelID (packaging/windows/mandy.iss): one taskbar icon
 
 
 def icon_files(frozen: bool = FROZEN, bundle: str | None = None, repo: str | None = None,
@@ -1528,7 +1621,8 @@ def icon_files(frozen: bool = FROZEN, bundle: str | None = None, repo: str | Non
     """(png, ico) of Mandy's icon that exist: from source assets/mandy.png; in the installed app the bundle's copies,
     the .ico beside the exe too, else the repository's assets/."""
     if frozen:
-        places = [bundle or bundle_dir(True), os.path.dirname(os.path.abspath(executable or sys.executable)),
+        inside = bundle or bundle_dir(True)
+        places = [inside, os.path.join(inside, "assets"), os.path.dirname(os.path.abspath(executable or sys.executable)),
                   os.path.join(repo or REPO, "assets")]
     else:
         places = [os.path.join(repo or REPO, "assets")]
@@ -4027,23 +4121,35 @@ def run_gui() -> int:
             # -Chosen compares the player's own switches with the last PLAY's (both before the card's filter, as
             # last_switches keeps them): the card's output (for_card, -CardMask) is not a change of theirs.
             own = dict(self.settings, log=True) if diagnostic else dict(self.settings)
+            chosen = chosen_switches(switch_args(own), self.settings["last_switches"])
+
+            def command_for(no_dlss=False):
+                """The start's command; `no_dlss`: an NVIDIA card on the prebuilt runtime (no DLSS in it), whose
+                -NoDlss also keeps play-nvidia.ps1 from rebuilding it with DLSS (its $stale) in a loop."""
+                start = dict(settings, dlss=False) if no_dlss else settings
+                mask = card_mask(card) + (["NoDlss"] if no_dlss and "NoDlss" not in card_mask(card) else [])
+                return play_command(start, extra=extra, mask=mask, chosen=chosen)
             try:
-                command = play_command(settings, extra=extra, mask=card_mask(card),
-                                       chosen=chosen_switches(switch_args(own), self.settings["last_switches"]))
+                command_for()
             except ValueError as exc:
                 messagebox.showwarning(t("Play"), str(exc))
                 return
             snapshot = launch_snapshot(dict(self.settings))   # the player's switches at this start, recorded once it runs
             fetches = needed_files(card, settings=settings) if self.settings.get("fetch_needed", True) else []
 
-            def go():
+            def go(no_dlss=False, build_dlss=None):
+                start = lambda: self.start_game(command_for(no_dlss), card, diagnostic, snapshot, clear=False)
+                # A failed DLSS build: the prebuilt runtime, without fetching the files again.
+                fallback = lambda: self.prebuilt_flow(build_dlss, lambda: self.start_game(
+                    command_for(True), card, diagnostic, snapshot, clear=False))
+                then = (lambda: self.dlss_build_then(build_dlss, start, fallback)) if build_dlss else start
                 if fetches:
-                    # The files the card needs first, one after another in the Output panel, then the game, whatever
-                    # the fetches did: without the files the script starts without DLSS or FSR 3 (fetch_chain).
-                    self.fetch_chain(fetches, lambda: self.start_game(command, card, diagnostic, snapshot, clear=False))
+                    # The files the card needs first, one after another in the Output panel, then the DLSS build or
+                    # the game, whatever the fetches did: without the files the script starts without DLSS or FSR 3.
+                    self.fetch_chain(fetches, then)
                     return
-                self.start_game(command, card, diagnostic, snapshot)
-            # The release's prebuilt runtime of this version first, when there is none here yet (with_prebuilt).
+                then()
+            # Where the runtime comes from first (with_prebuilt): the DLSS build here, or the release's prebuilt one.
             self.with_prebuilt(go)
 
         def with_prebuilt(self, then):
@@ -4054,24 +4160,78 @@ def run_gui() -> int:
                 then()
                 return
             add_cargo_to_path()
-            plan = runtime_plan(card_maker(self.card_now()), build_tools_present(), local_dlss_build(REPO))
+            head = repo_head(REPO)
+            vendor = card_maker(self.card_now())
+            plan = runtime_plan(vendor, build_tools_present(), local_dlss_build(REPO), dlss_failed(self.settings, head))
             if plan == "local":
                 then()
                 return
+            if plan == "build_dlss":
+                then(build_dlss=head)
+                return
             if plan == "offer_tools" and self.settings.get("dlss_tools") != "no" and self.ask_build_tools():
                 return   # the install runs in the Output panel; PLAY again once it is done
-            head = repo_head(REPO)
+            note = None
+            if plan == "offer_tools":
+                note = t("DLSS needs Rust and the C++ build tools: until they are installed, this start uses the "
+                         "prebuilt runtime, without DLSS.")
+            elif vendor == "nvidia":   # its DLSS build failed for this commit
+                note = t("DLSS build failed: playing with the prebuilt runtime (no DLSS). Copy info for a bug report.")
+            nvidia = vendor == "nvidia"
+            self.prebuilt_flow(head, lambda: then(no_dlss=True) if nvidia else then(), note)
+
+        def dlss_build_then(self, head, start, fallback):
+            """The launcher builds the runtime with DLSS (build-nvidia.ps1) before the game when NVIDIA's files are
+            here; a failure is remembered for this commit (no rebuild in a loop) and the game starts on the prebuilt
+            runtime instead (`fallback`)."""
+            if not dlss_present(REPO):   # no NVIDIA files (not fetched): the script builds without DLSS as before
+                start()
+                return
+            try:
+                command = tool_command("build")
+            except ValueError:
+                start()
+                return
+            self.dlss_after = {"head": head, "start": start, "fallback": fallback}
+            self.run(command, "dlssbuild", t("the runtime build"), "Building the runtime", clear=False)
+            if self.process is None:   # it could not start
+                self.dlss_after = None
+                self.dlss_build_done(1, head, start, fallback)
+
+        def dlss_build_done(self, code, head, start, fallback):
+            if dlss_build_ok(code, REPO):
+                if self.settings.get("dlss_failed"):
+                    self.remember_answer("dlss_failed", "")
+                start()
+                return
+            self.remember_answer("dlss_failed", head or "")
+            self.append("\n" + t("DLSS build failed: playing with the prebuilt runtime (no DLSS). Copy info for a bug "
+                                 "report.") + "\n")
+            self.keep_log = True
+            fallback()
+
+        def clear_dlss_failure(self):
+            """DLSS turned on again in Settings, or Tools > Rebuild: the next PLAY tries the DLSS build again."""
+            if self.settings.get("dlss_failed"):
+                self.remember_answer("dlss_failed", "")
+
+        def prebuilt_flow(self, head, then, note=None):
+            """The release's prebuilt runtime of `head` when none is here (asked once, ask_prebuilt), then `then`,
+            whatever happened; `note` is said first."""
             if self.settings.get("prebuilt") == "no" or not prebuilt_needed(REPO, head):
+                if note:
+                    self.append(note + "\n")
+                    self.keep_log = True
                 then()
                 return
             self.prebuilt_busy, self.prebuilt_then = True, then
-            self.log.configure(state="normal")
-            self.log.delete("1.0", "end")
-            self.log.configure(state="disabled")
+            if not getattr(self, "keep_log", False):
+                self.log.configure(state="normal")
+                self.log.delete("1.0", "end")
+                self.log.configure(state="disabled")
             self.keep_log = True
-            if plan == "offer_tools":
-                self.append(t("DLSS needs Rust and the C++ build tools: until they are installed, this start uses the "
-                              "prebuilt runtime, without DLSS.") + "\n")
+            if note:
+                self.append(note + "\n")
             self.append(t("Looking for Mandy's prebuilt runtime of this version ...") + "\n")
 
             def work():
@@ -4318,6 +4478,7 @@ def run_gui() -> int:
             self.status_var.set(text)
             if self.kind == "update":
                 self.check_updates(fetch=False)
+            after = getattr(self, "dlss_after", None) if self.kind == "dlssbuild" else None
             if self.diagnostic:
                 self.append(t("Diagnostic run over: the logs folder is {folder}", folder=logs_dir()) + "\n")
                 self.open(logs_dir())
@@ -4328,6 +4489,9 @@ def run_gui() -> int:
             self.draw_button()
             self.refresh_hint()
             self.render_menu_settings()
+            if after is not None:
+                self.dlss_after = None
+                self.root.after(0, lambda: self.dlss_build_done(code, after["head"], after["start"], after["fallback"]))
             chain = getattr(self, "chain", None)
             if kind == "fetch" and chain is not None:
                 if code != 0:
@@ -4633,6 +4797,8 @@ def run_gui() -> int:
             self.refresh_memory()
             self.toggle(picture, "dlss", "DLSS", t("When off, the picture is stretched"),
                         t("NVIDIA's upscaler (its files come from Tools). Off: the picture is stretched instead."))
+            # DLSS turned on again: a DLSS build that failed for this commit is tried again at the next PLAY.
+            self.vars["dlss"].trace_add("write", lambda *_: self.vars["dlss"].get() and self.clear_dlss_failure())
             # Without an NVIDIA card (the one chosen in Graphics card, or none on this PC): DLSS and its mode greyed.
             self.nvidia_note = self.rule_note(picture)
             self.toggle(picture, "fetch_needed", t("Download the files my card needs"),
@@ -5059,7 +5225,7 @@ def run_gui() -> int:
 
         def open_mod_manager(self):
             python = python_command()
-            if python is None:
+            if python is None:   # from source there is always one; this is the last resort
                 # The installed app has no Python of its own for the repository's tools: winget installs one.
                 winget = find_winget() if WINDOWS else None
                 if winget is None:
@@ -5672,6 +5838,7 @@ def run_gui() -> int:
             self.run_tool("get_fidelityfx", t("the FidelityFX download"), "Fetching the FidelityFX files")
 
         def rebuild(self):
+            self.clear_dlss_failure()
             self.run_tool("build", t("the runtime build"), "Rebuilding the runtime")
 
         def clear_cache(self):
@@ -5877,6 +6044,7 @@ def run_gui() -> int:
 
     enable_dpi_awareness()
     set_app_id()
+    os.environ.update(tool_python_env())   # the start scripts' Python tools run on the installed app's Python
     settings = load_settings()
     STRINGS.clear()
     STRINGS.update(load_strings(pick_language(settings["language"], system_language())))
@@ -5905,6 +6073,8 @@ def run_gui() -> int:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == RUN_PYTHON:
+        return run_python(sys.argv[2:])
     if len(sys.argv) >= 2 and sys.argv[1] == "--update":
         rest = sys.argv[2:]
         paths = [a for a in rest if a not in ("--install-git", "--prebuilt")]

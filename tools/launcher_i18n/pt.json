@@ -447,5 +447,6 @@
   "Press {update} in the launcher, then update your graphics card's driver.": "Pressione {update} no launcher e depois atualize o driver da sua placa de vídeo.",
   "The first start is slow and stutters: tick {option} in {page} and let it finish once.": "A primeira inicialização é lenta e engasga: marque {option} em {page} e deixe terminar uma vez.",
   "Stutter or broken pictures after an update: {clear} in {page}, then start once to rebuild it.": "Engasgos ou imagens quebradas após uma atualização: {clear} em {page}, depois inicie uma vez para reconstruí-lo.",
-  "Still broken? {copy} and paste it in the help channel.": "Ainda com problema? {copy} e cole no canal de ajuda."
+  "Still broken? {copy} and paste it in the help channel.": "Ainda com problema? {copy} e cole no canal de ajuda.",
+  "DLSS build failed: playing with the prebuilt runtime (no DLSS). Copy info for a bug report.": "A compilação do DLSS falhou: o jogo roda com o runtime pré-compilado (sem DLSS). Copie as informações para um relatório de bug."
 }

@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -39,6 +40,64 @@ public class FakePython {
 
 
 class WinLaunchersTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
+    def test_button_prompts_take_the_installed_app_s_python_first(self) -> None:
+        """play-nvidia.ps1 runs prompt_glyph_movies.py with LEONIDA_PYTHON (a JSON list: the installed Mandy.exe and
+        --run-python) before python or py, kept through its clean-up of LEONIDA_* variables (LAUNCHER-EXE-PREBUILT)."""
+        command = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -OutputAssembly $env:TEST_RUNTIME -OutputType ConsoleApplication -TypeDefinition @'
+public class FakeRuntime { public static void Main(string[] args) { } }
+'@
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') { [pscustomobject]@{ BuildNumber = '26100' } }
+}
+function Start-Process {
+    param($FilePath, $ArgumentList, [switch]$NoNewWindow, [switch]$PassThru,
+          [Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    if ("$FilePath" -like '*fake mandy.exe') {
+        Write-Host ('tool python: ' + $FilePath + ' | ' + ($ArgumentList -join ' '))
+        $run = [pscustomobject]@{ Id = 0 }
+        $run | Add-Member ScriptMethod WaitForExit { param($ms) $true }
+        return $run
+    }
+    Write-Host 'title launch'
+    [pscustomobject]@{ ExitCode = 0 }
+}
+& $env:TEST_LAUNCHER -Game $env:TEST_GAME -Data $env:TEST_DATA -NoDlss -NoPrecompile
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            launcher = root / "scripts" / "play-d3d12.ps1"
+            nvidia = root / "d3d12" / "scripts" / NVIDIA_LAUNCHER.name
+            runtime = root / "d3d12" / "target" / "diag" / "leonida.exe"
+            game = root / "synthetic title"
+            app = root / "Programs" / "Mandy"
+            for folder in (launcher.parent, nvidia.parent, runtime.parent, game, root / "tools", app):
+                folder.mkdir(parents=True)
+            shutil.copyfile(ROOT / "scripts" / launcher.name, launcher)
+            shutil.copyfile(NVIDIA_LAUNCHER, nvidia)
+            (game / "game_scarlett_master.exe").touch()
+            (root / "tools" / "prompt_glyph_movies.py").write_text("", encoding="utf-8")
+            mandy = app / "fake mandy.exe"
+            mandy.touch()
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_RUNTIME=str(runtime), TEST_GAME=str(game), TEST_DATA=str(root / "data"),
+                       TEST_LAUNCHER=str(launcher), LOCALAPPDATA=str(root),
+                       LEONIDA_PYTHON=json.dumps([str(mandy), "--run-python"]))
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tools = [line for line in result.stdout.splitlines() if line.startswith("tool python: ")]
+        self.assertEqual(len(tools), 1, result.stdout + result.stderr)
+        tool = tools[0]
+        self.assertIn(f"tool python: {mandy} | --run-python -I ", tool)
+        self.assertIn("prompt_glyph_movies.py", tool)
+        self.assertIn("title launch", result.stdout)
+
     @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
     def test_d3d12_precompile_modes(self) -> None:
         command = r"""

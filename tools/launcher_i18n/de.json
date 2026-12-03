@@ -447,5 +447,6 @@
   "Press {update} in the launcher, then update your graphics card's driver.": "Drücke {update} im Launcher und aktualisiere dann den Treiber deiner Grafikkarte.",
   "The first start is slow and stutters: tick {option} in {page} and let it finish once.": "Der erste Start ist langsam und ruckelt: Aktiviere {option} unter {page} und lass es einmal fertig laufen.",
   "Stutter or broken pictures after an update: {clear} in {page}, then start once to rebuild it.": "Ruckler oder kaputte Bilder nach einem Update: {clear} unter {page}, dann einmal starten, damit er neu gebaut wird.",
-  "Still broken? {copy} and paste it in the help channel.": "Immer noch kaputt? {copy} und füge sie im Hilfe-Kanal ein."
+  "Still broken? {copy} and paste it in the help channel.": "Immer noch kaputt? {copy} und füge sie im Hilfe-Kanal ein.",
+  "DLSS build failed: playing with the prebuilt runtime (no DLSS). Copy info for a bug report.": "Der DLSS-Build ist fehlgeschlagen: Es wird mit der vorkompilierten Laufzeit gespielt (ohne DLSS). Kopiere die Infos für einen Fehlerbericht."
 }

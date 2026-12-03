@@ -974,7 +974,8 @@ class NeededFilesTests(unittest.TestCase):
         # play() computes -Chosen from the player's settings (dict(self.settings)), not from for_card's.
         source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
         body = source[source.index("        def play(self, diagnostic=False):"):source.index("        def start_game(")]
-        self.assertIn("chosen=chosen_switches(switch_args(own)", body)
+        self.assertIn("chosen = chosen_switches(switch_args(own)", body)
+        self.assertIn("chosen=chosen)", body)
 
     def test_fsr3_note(self):
         self.assertIsNone(launcher.fsr3_note("dlss", False, True))
@@ -2222,11 +2223,14 @@ class InstalledAppTests(unittest.TestCase):
         self.assertIn("--prebuilt", launcher.update_command("R", prebuilt=True))
         self.assertNotIn("--prebuilt", launcher.update_command("R"))
         self.assertEqual(launcher.python_command(False), [sys.executable, "-I"])
-        self.assertEqual(launcher.python_command(True, which=lambda n: "P/python.exe" if n == "python" else None),
-                         ["P/python.exe", "-I"])
-        self.assertEqual(launcher.python_command(True, which=lambda n: "P/py.exe" if n == "py" else None),
-                         ["P/py.exe", "-3", "-I"])
-        self.assertIsNone(launcher.python_command(True, which=lambda n: None))
+        # The installed app runs the repository's tools with the Python it carries: no Python needed on the PC.
+        self.assertEqual(launcher.python_command(True, executable=exe), [exe, "--run-python", "-I"])
+        # Without it (bundled=False), the PC's: python, else py, else none.
+        self.assertEqual(launcher.python_command(True, which=lambda n: "P/python.exe" if n == "python" else None,
+                                                 bundled=False), ["P/python.exe", "-I"])
+        self.assertEqual(launcher.python_command(True, which=lambda n: "P/py.exe" if n == "py" else None,
+                                                 bundled=False), ["P/py.exe", "-3", "-I"])
+        self.assertIsNone(launcher.python_command(True, which=lambda n: None, bundled=False))
 
     def test_main_parses_prebuilt_and_install_git_flags(self):
         seen = {}
@@ -2422,8 +2426,8 @@ class DlssPlanTests(unittest.TestCase):
     prebuilt runtime elsewhere, and on NVIDIA while Rust or the C++ build tools are missing."""
 
     def test_decision_table(self):
-        # NVIDIA with the tools: built here with DLSS (play-nvidia.ps1, as before).
-        self.assertEqual(launcher.runtime_plan("nvidia", tools=True, local_dlss=False), "local")
+        # NVIDIA with the tools: the launcher builds the runtime here with DLSS.
+        self.assertEqual(launcher.runtime_plan("nvidia", tools=True, local_dlss=False), "build_dlss")
         # NVIDIA without them: their install offered, the prebuilt runtime meanwhile.
         self.assertEqual(launcher.runtime_plan("nvidia", tools=False, local_dlss=False), "offer_tools")
         # Any other card: the prebuilt runtime, no Rust needed, whatever is installed.
@@ -2542,6 +2546,165 @@ class HelpPageTests(unittest.TestCase):
             self.assertIn(label, section)
         self.assertEqual(sum(1 for line in section.splitlines() if line[:3] in {f"{i}. " for i in range(1, 8)}), 7)
         self.assertIn("## Installed Mandy (Setup.exe) vs running from the repository", doc)
+
+
+class DlssBuildFailureTests(unittest.TestCase):
+    """A DLSS build that fails with the tools there: the prebuilt runtime for that commit, remembered so the next
+    start does not rebuild in a loop; a new commit (or DLSS turned on again, or Tools > Rebuild) tries again."""
+
+    HEAD, NEXT = "3" * 40, "4" * 40
+
+    def test_a_failed_build_falls_back_and_is_not_retried_for_the_same_commit(self):
+        with tempfile.TemporaryDirectory() as repo:
+            exe, built_with, _stamp = launcher.prebuilt_paths(repo)
+            os.makedirs(os.path.dirname(exe))
+            # Tools there, no DLSS build yet: the launcher builds it.
+            settings = launcher.normalise({})
+            self.assertEqual(launcher.runtime_plan("nvidia", True, launcher.local_dlss_build(repo),
+                                                   launcher.dlss_failed(settings, self.HEAD)), "build_dlss")
+            # The build fails (cargo's error, or no runtime with dlss written): the prebuilt runtime, remembered.
+            self.assertFalse(launcher.dlss_build_ok(101, repo))
+            Path(exe).write_bytes(b"MZ")
+            Path(built_with).write_text("diagnostics,mimalloc\n", encoding="ascii")
+            self.assertFalse(launcher.dlss_build_ok(0, repo))   # it ended with 0 but without DLSS
+            settings["dlss_failed"] = self.HEAD
+            settings = launcher.normalise(settings)   # kept by the settings file
+            self.assertEqual(settings["dlss_failed"], self.HEAD)
+            # The next start, same commit: no rebuild, the prebuilt runtime.
+            self.assertEqual(launcher.runtime_plan("nvidia", True, launcher.local_dlss_build(repo),
+                                                   launcher.dlss_failed(settings, self.HEAD)), "prebuilt")
+            # A new commit: tried again.
+            self.assertEqual(launcher.runtime_plan("nvidia", True, launcher.local_dlss_build(repo),
+                                                   launcher.dlss_failed(settings, self.NEXT)), "build_dlss")
+            # A build that worked: DLSS here, used from then on.
+            Path(built_with).write_text("diagnostics,dlss,mimalloc\n", encoding="ascii")
+            self.assertTrue(launcher.dlss_build_ok(0, repo))
+            self.assertEqual(launcher.runtime_plan("nvidia", True, True, True), "local")
+        self.assertFalse(launcher.dlss_failed({"dlss_failed": ""}, None))
+
+    def test_play_starts_nvidia_on_the_prebuilt_runtime_with_no_dlss(self):
+        """The prebuilt runtime on an NVIDIA card runs with -NoDlss (-CardMask NoDlss), which also keeps
+        play-nvidia.ps1 from rebuilding it with DLSS (its $stale) at every start."""
+        settings = launcher.normalise({"game_dir": "D:\\G", "dlss": True})
+        command = launcher.play_command(dict(settings, dlss=False), repo="R", windows=True, mask=["NoDlss"])
+        self.assertIn("-NoDlss", command)
+        self.assertEqual(command[command.index("-CardMask") + 1], "NoDlss")
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        play = source[source.index("        def play(self, diagnostic=False):"):source.index("        def ask_prebuilt(")]
+        self.assertIn('self.remember_answer("dlss_failed", head or "")', play)
+        self.assertIn("DLSS build failed: playing with the prebuilt runtime (no DLSS). Copy info for a bug ", play)
+        # DLSS turned on again and Tools > Rebuild clear the remembered failure.
+        self.assertIn("self.clear_dlss_failure()", source[source.index("        def rebuild(self):"):][:200])
+        self.assertIn('self.vars["dlss"].trace_add("write"', source)
+
+
+class RunPythonTests(unittest.TestCase):
+    """Mandy.exe --run-python: the installed app runs the repository's Python tools with the Python it carries."""
+
+    def test_runs_a_script_as_main_with_its_argv_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.json")
+            script = os.path.join(tmp, "tool.py")
+            Path(script).write_text(
+                "import json, os, sys\n"
+                f"json.dump({{'name': __name__, 'argv': sys.argv, 'cwd': os.getcwd()}}, open({out!r}, 'w'))\n"
+                "sys.exit(3 if '--fail' in sys.argv else 0)\n", encoding="utf-8")
+            argv = list(sys.argv)
+            cwd = os.getcwd()
+            self.assertEqual(launcher.run_python(["-I", script, "--game", "G"]), 0)
+            data = json.loads(Path(out).read_text(encoding="utf-8"))
+            self.assertEqual(data["name"], "__main__")
+            self.assertEqual(data["argv"], [script, "--game", "G"])
+            self.assertEqual(os.path.normcase(data["cwd"]), os.path.normcase(cwd))
+            self.assertEqual(sys.argv, argv)   # restored
+            self.assertEqual(launcher.run_python(["-I", "-3", script, "--fail"]), 3)
+            self.assertEqual(launcher.run_python([]), 2)
+
+    def test_main_dispatches_run_python(self):
+        with patch.object(launcher, "run_python", lambda args: 7 if args == ["-I", "x.py"] else 0), \
+                patch.object(sys, "argv", ["Mandy.exe", "--run-python", "-I", "x.py"]):
+            self.assertEqual(launcher.main(), 7)
+
+    def test_the_start_scripts_get_the_installed_app_s_python(self):
+        exe = os.path.join("C:", os.sep, "Mandy app", "Mandy.exe")
+        env = launcher.tool_python_env(True, executable=exe)
+        self.assertEqual(json.loads(env["LEONIDA_PYTHON"]), [exe, "--run-python"])
+        self.assertEqual(launcher.tool_python_env(False), {})
+        # The mods manager in the installed app: Mandy.exe --run-python, no Python of the PC needed.
+        self.assertEqual(launcher.python_command(True, executable=exe)[:2], [exe, "--run-python"])
+        script = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn("$env:LEONIDA_PYTHON", script)
+        self.assertIn("'LEONIDA_PYTHON'", script)   # kept through the clean-up of LEONIDA_* variables
+
+
+class PrebuiltFromFolderTests(unittest.TestCase):
+    """LEONIDA_PREBUILT_FROM: a tester's folder with a release's three files, used in place of GitHub's published
+    releases (drafts stay invisible to players), with the same commit and hash checks."""
+
+    HEAD = "5" * 40
+    EXE = b"MZ a draft's runtime"
+
+    def folder(self, tmp, commit=None, sha=None):
+        import hashlib
+        folder = os.path.join(tmp, "draft")
+        os.makedirs(folder)
+        Path(folder, "leonida.exe").write_bytes(self.EXE)
+        Path(folder, "leonida.exe.sha256").write_text(
+            f"{sha or hashlib.sha256(self.EXE).hexdigest()}  leonida.exe\n", encoding="ascii")
+        Path(folder, "build-info.json").write_text(json.dumps(
+            {"commit": commit or self.HEAD, "tag": "v1.0.0-rc1", "built_at": "now", "features": "diagnostics,mimalloc"}),
+            encoding="utf-8")
+        return folder
+
+    def test_the_folder_replaces_github_with_the_same_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.folder(tmp)
+            env = {"LEONIDA_PREBUILT_FROM": folder}
+            release = launcher.find_release(self.HEAD, get=lambda *a, **k: self.fail("GitHub asked"), env=env)
+            self.assertEqual(release["tag"], "v1.0.0-rc1")
+            repo = os.path.join(tmp, "repo")
+            launcher.install_prebuilt(repo, release, self.HEAD)   # http_get / http_download read the paths
+            self.assertEqual(Path(launcher.prebuilt_paths(repo)[0]).read_bytes(), self.EXE)
+            # Another commit: not taken.
+            self.assertIsNone(launcher.find_release("6" * 40, env=env))
+            with patch.dict(os.environ, env):
+                lines = []
+                self.assertFalse(launcher.use_prebuilt(os.path.join(tmp, "repo2"), log=lines.append, head="6" * 40))
+                self.assertIn("No release was built from this version", lines[-1])
+
+    def test_a_wrong_hash_or_missing_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.folder(tmp, sha="0" * 64)
+            with patch.dict(os.environ, {"LEONIDA_PREBUILT_FROM": folder}):
+                repo = os.path.join(tmp, "repo")
+                self.assertFalse(launcher.use_prebuilt(repo, log=lambda s: None, head=self.HEAD))
+                self.assertFalse(os.path.exists(launcher.prebuilt_paths(repo)[0]))
+            os.remove(os.path.join(folder, "build-info.json"))
+            with self.assertRaises(OSError):
+                launcher.find_release(self.HEAD, env={"LEONIDA_PREBUILT_FROM": folder})
+
+
+class ReleasePackagingMatchTests(unittest.TestCase):
+    """The launcher and the release's packaging (#3346) agree: the shortcuts' AppUserModelID, and where the frozen
+    app finds Mandy's picture."""
+
+    def test_the_app_id_is_the_shortcuts(self):
+        iss = ROOT / "packaging" / "windows" / "mandy.iss"
+        if not iss.exists():
+            self.skipTest("packaging/windows/mandy.iss is not on this branch (#3346)")
+        import re
+        ids = set(re.findall(r'AppUserModelID:\s*"([^"]+)"', iss.read_text(encoding="utf-8")))
+        self.assertEqual(ids, {launcher.APP_ID})
+
+    def test_the_png_in_the_bundle_s_assets_folder_is_found(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = os.path.join(tmp, "_internal")
+            os.makedirs(os.path.join(bundle, "assets"))
+            Path(bundle, "assets", "mandy.png").write_bytes(b"png")
+            png, _ico = launcher.icon_files(True, bundle=bundle, repo=os.path.join(tmp, "none"),
+                                            executable=os.path.join(tmp, "Mandy.exe"))
+            self.assertEqual(png, os.path.join(bundle, "assets", "mandy.png"))
+        self.assertEqual(launcher.APP_ID, "ProjectLeonida.Mandy")
 
 
 if __name__ == "__main__":

@@ -850,7 +850,7 @@ if ($smooth) {
 Get-ChildItem (Join-Path (Split-Path $leonida) '*.old-*') -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
 
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
+$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR', 'LEONIDA_PYTHON'
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 # Leonida: the keyboard-and-mouse and PlayStation button prompts. The title has only Xbox glyphs; the layer serves
@@ -863,9 +863,22 @@ $glyphTool = Join-Path (Split-Path $root) 'tools\prompt_glyph_movies.py'
 # python before py, and two minutes at most: where py is the Python install manager's alias, its first run waits for
 # an answer, and a start from a window nobody types in stood still there (10 minutes and 0 s of the processor's
 # time, 2026-11-30); python, the same manager's, ran the tool.
-$python = Get-Command python, py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+# The installed Mandy app passes its own Python first: LEONIDA_PYTHON, a JSON list (its Mandy.exe, --run-python).
+$python, $pythonFirst = $null, @()
+if ($env:LEONIDA_PYTHON) {
+    # Windows PowerShell's ConvertFrom-Json hands a JSON list on as one object: kept, then taken apart.
+    try { $parsed = $env:LEONIDA_PYTHON | ConvertFrom-Json; $toolCommand = @($parsed | ForEach-Object { [string]$_ }) }
+    catch { $toolCommand = @() }
+    if ($toolCommand.Count -ge 1 -and (Test-Path -LiteralPath $toolCommand[0] -PathType Leaf)) {
+        $python = [pscustomobject]@{ Source = $toolCommand[0]; Name = Split-Path -Leaf $toolCommand[0] }
+        $pythonFirst = @($toolCommand | Select-Object -Skip 1)
+    }
+}
+if (-not $python) {
+    $python = Get-Command python, py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+}
 if ((Test-Path $glyphTool) -and $python) {
-    $glyphArgs = @('-I', $glyphTool, '--game', (Split-Path $Exe))
+    $glyphArgs = $pythonFirst + @('-I', $glyphTool, '--game', (Split-Path $Exe))
     if ($python.Name -eq 'py.exe') { $glyphArgs = @('-3') + $glyphArgs }
     if ($PcGlyphs) { $glyphArgs += @('--pc-glyphs', $PcGlyphs) }
     $quoted = $glyphArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }

@@ -447,5 +447,6 @@
   "Press {update} in the launcher, then update your graphics card's driver.": "Pulsa {update} en el lanzador y luego actualiza el controlador de tu tarjeta gráfica.",
   "The first start is slow and stutters: tick {option} in {page} and let it finish once.": "El primer inicio es lento y da tirones: marca {option} en {page} y déjalo terminar una vez.",
   "Stutter or broken pictures after an update: {clear} in {page}, then start once to rebuild it.": "Tirones o imágenes rotas tras una actualización: {clear} en {page}, luego inicia una vez para reconstruirla.",
-  "Still broken? {copy} and paste it in the help channel.": "¿Sigue fallando? {copy} y pégala en el canal de ayuda."
+  "Still broken? {copy} and paste it in the help channel.": "¿Sigue fallando? {copy} y pégala en el canal de ayuda.",
+  "DLSS build failed: playing with the prebuilt runtime (no DLSS). Copy info for a bug report.": "La compilación de DLSS falló: se juega con el runtime precompilado (sin DLSS). Copia la información para un informe de error."
 }
