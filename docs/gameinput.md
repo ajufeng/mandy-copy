@@ -256,6 +256,39 @@ clicks, Z or the right mouse button LT, V or the left mouse button RT, Esc Menu,
 
 In an aircraft A and D are the left stick (roll), not GTA V's rudder: only "in a vehicle" is known, not which kind.
 
+### Your own binds: `LEONIDA_KBM_BINDS`
+
+`LEONIDA_KBM_BINDS` changes the two tables above without a rebuild (read once at start; `kbm.rs`). Entries are
+separated by `;`, each `scope:key=action`, any case, spaces allowed around the parts:
+
+- **scope**: `foot`, `vehicle` or `both`.
+- **key**: a letter or a digit, or `Space`, `Enter`, `Tab`, `Esc`, `Backspace`, `LShift`, `RShift`, `LCtrl`,
+  `RCtrl`, `Up`, `Down`, `Left`, `Right`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Numpad0` to
+  `Numpad9` (or `Num0` to `Num9`), `F1` to `F12`, `MouseLeft`, `MouseRight`.
+- **action**: `A`, `B`, `X`, `Y` (or `Cross`, `Circle`, `Square`, `Triangle`), `LB`, `RB`, `LS`, `RS` (the stick
+  clicks), `View`, `Menu`, `DpadUp`, `DpadDown`, `DpadLeft`, `DpadRight`, `LT`, `RT`, a full stick push `LeftX+`
+  (right), `LeftX-`, `LeftY+` (up), `LeftY-`, `RightX+`, `RightX-`, `RightY+`, `RightY-`; or `none`.
+
+An entry **replaces** every default bind of its key in its scope: `foot:Q=none` unbinds Q on foot and leaves it the
+radio menu in a vehicle. Several keys may give one action, and a key named in several entries of a scope gives each
+of their actions. The hand-over rule above holds for the keys as bound: a key that ends up another input in a vehicle
+than on foot waits to be pressed again after a change of table. Unset, the tables are exactly the defaults
+(unit-tested). An entry that does not read is skipped with one warning in the log naming it, and so is one that names
+a key of the runtime's own: F1 (settings menu), F3 (numbers panel), F4 (trainer menu), F8 (`LEONIDA_PED_DUMP`), F9
+(`LEONIDA_CAPTURE`), Left and Right Alt (Windows' shortcuts) and Caps Lock (the switch to the driving keys). Esc
+still gives the mouse back and the left mouse button still takes it, whatever they are bound to; mouse look is not a
+bind. `LEONIDA_KBM=classic` ignores the variable.
+
+Square (the pad's X: reload, melee) is R by default. Examples:
+
+| `LEONIDA_KBM_BINDS=` | effect |
+|---|---|
+| `both:R=none;both:G=Square` | Square on G instead of R, on foot and in a vehicle |
+| `foot:V=RB;foot:Q=none` | cover on V instead of Q on foot; Q stays the radio menu in a vehicle |
+| `vehicle:Up=RT;vehicle:Down=LT;foot:Numpad0=RT` | accelerate and brake on the arrows too in a vehicle (they stop being the d-pad there, not on foot); Num 0 shoots on foot as well as the left mouse button |
+
+With the launcher: `-More @{LEONIDA_KBM_BINDS='both:R=none;both:G=Square'}`.
+
 ### Which table counts
 
 `gameinput::set_player_context(OnFoot | InVehicle | Unknown)` tells the stand-in pad, lock-free from any thread; a
@@ -317,6 +350,7 @@ With none of the three the context stays unknown: the on-foot table, and Caps Lo
 | `LEONIDA_KBM=classic` | the single table of before; nothing reads the title |
 | `LEONIDA_KBM_DRIVE=on` / `off` / `auto` | forces the driving table on or off (a test; nothing reads the title and Caps Lock does nothing then); `auto` is the default |
 | `LEONIDA_KBM_SETTLE_MS=<ms>` | the pause after a change of table, 400 |
+| `LEONIDA_KBM_BINDS=<entries>` | your own binds, `scope:key=action;...` (above) |
 | `LEONIDA_PED_VEHICLE_AT`, `LEONIDA_PLAYER_VEHICLE_AT`, `LEONIDA_KBM_SPEED` | what says "in a vehicle", above |
 | `LEONIDA_PED_DUMP=<folder>` | for measuring: F8 in the game's window, or a file named `dump` in that folder (its text is the label), writes the first 4000h bytes of the player's ped to `ped-<date>-<time>-<label>.bin`, the first 1000h of the vehicle the global names to `vehicle-...bin`, and a line to `index.txt` (time, addresses, the ped's id, position, speed, what was read). The folder must be outside the repository; the files are the title's memory and are never committed. |
 
