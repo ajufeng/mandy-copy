@@ -1827,3 +1827,30 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+## Spare scratch in the card's memory on a 10 GB card (2026-12-03)
+
+GeForce RTX 3080 10 GB (driver 610.88, resizable BAR), Core i7-10700K, 32 GB of RAM, Windows 11 Pro. Series X, 2560x1440, game gate 300 s in
+the world. The figures of the rule in its last form are from a local build of `main` `8877be372` with #3031, #3035 and switches that were off
+(`7c8e2f2be`); means of the second half of each run, with it / with `LEONIDA_SPARE_IDLE=0`.
+
+- **The lists' spare scratch in the card's memory grew to its limit and stayed.** Five minutes in the world the pool held 587 MB, 543 MB of it
+  spare (the limit is a sixteenth of the card's budget), and about 124 MB at most were in use in any of the run's memory lines. A burst of lists (a
+  scene change) leaves as many chunks as it had, and the lists after it take the few given back last.
+- **`LEONIDA_SPARE_IDLE`** (on by default; `0`: as before): where the card is past 85 % of its budget, spare chunks in its memory that no list took for
+  ten seconds go, at most 32 of them and 32 MB a second, and 32 MB of the pool always stay. Where the card has room, or its use is not known, nothing
+  goes (`keep_freed`). At the end of a run 27 MB of 71 MB were spare with it, 543 of 587 MB without. Freed on the reaper thread.
+
+| | ray tracing (`-HardwareRT`), 2 pairs | no ray tracing, 1 pair |
+|---|---|---|
+| Card, MB | 8,499, 8,450 / 8,763, 8,745 | 8,189 / 8,228 |
+| Title's textures alive, MB | 1,730, 1,691 / 1,514, 1,468 | 2,970 / 2,728 |
+| Frames a second, median | 20.95, 21.34 / 21.50, 21.12 | 23.47 / 23.36 |
+| Frames a second, 5th percentile | 12.2, 12.2 / 12.0, 12.1 | 14.0 / 14.3 |
+| Stutters of 250 ms, of 1 s and more (all runs) | 57, 11 / 57, 11 | 5, 3 / 6, 1 |
+
+- Earlier forms of it (no room rule and freeing on the submitting thread), five `-HardwareRT` pairs: card 200 to 490 MB less, textures alive 11 to
+  22 % more (the first two pairs: at the end of the run), speed within 2 %; stutters of 1 s and more 38 against 27 in all. That is not told apart
+  from chance, but leaned the wrong way, so the freeing moved off the submitting thread.
+- A chunk made again counts for the churn guard (more than 1,000 made in 10 s and new ones go to the PC's memory): it tripped in none of the runs.
+- Not measured: other cards. Where the card has room the rule does nothing, so a 16 GB or larger card should see none of it.
