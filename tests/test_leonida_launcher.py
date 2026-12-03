@@ -682,6 +682,38 @@ class ClearShaderCacheTests(unittest.TestCase):
             self.assertIn("already empty", message)
             self.assertEqual(sorted(os.listdir(pipelines)), sorted(launcher.KEPT_RECORD))
 
+    def test_a_folder_that_cannot_be_read_deletes_nothing(self):
+        """Review of #3310: a listing that fails, of pipelines/ or of the cache itself, is reported and nothing is
+        deleted (it was taken for "delete pipelines/ whole", the record with it, or for an empty cache)."""
+        from unittest import mock
+        real = os.listdir
+        for level in ("pipelines", "cache-2"):
+            with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
+                self.make(tmp)
+                pipelines = os.path.join(tmp, "cache-2", "pipelines")
+                os.makedirs(pipelines)
+                for name in list(launcher.KEPT_RECORD) + ["host-pipelines.bin"]:
+                    with open(os.path.join(pipelines, name), "wb") as f:
+                        f.write(b"y")
+                before = sorted(os.path.relpath(os.path.join(r, n), tmp) for r, _, fs in os.walk(tmp) for n in fs)
+                target = os.path.normcase(os.path.join(tmp, *level.split("/")) if level == "cache-2" else pipelines)
+
+                def failing(path=".", _target=target):
+                    if os.path.normcase(os.fspath(path)) == _target:
+                        raise PermissionError(13, "Access is denied", os.fspath(path))
+                    return real(path)
+                settings = launcher.normalise({"data_dir": tmp})
+                cache = launcher.shader_cache_dir(settings, windows=True)
+                with mock.patch.object(launcher.os, "listdir", failing):
+                    with self.assertRaises(OSError):
+                        launcher.shader_cache_entries(cache)
+                    done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+                self.assertFalse(done, message)
+                self.assertIn("Access is denied", message)
+                self.assertNotIn("already empty", message)
+                after = sorted(os.path.relpath(os.path.join(r, n), tmp) for r, _, fs in os.walk(tmp) for n in fs)
+                self.assertEqual(after, before)
+
     def test_the_kept_names_are_the_runtimes(self):
         """KEPT_RECORD names the files leonida-gpu writes the record in and `leonida warm` reads it from."""
         gpu = Path(launcher.REPO) / "d3d12" / "crates" / "leonida-gpu" / "src" / "pipeline"

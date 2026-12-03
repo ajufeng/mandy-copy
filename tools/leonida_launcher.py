@@ -1867,19 +1867,14 @@ KEPT_RECORD = ("known-pipelines.bin", "known-shaders.bin", "early-pipelines.txt"
 
 def shader_cache_entries(path: str) -> list[str]:
     """What Clear shader cache deletes in the cache `path`: everything (translated shaders, the pipeline library, the
-    precompile's notes, the title's prepared images), the record of earlier runs' pipelines (KEPT_RECORD) excepted."""
+    precompile's notes, the title's prepared images), the record of earlier runs' pipelines (KEPT_RECORD) excepted.
+    A folder that cannot be read raises OSError: nothing is then deleted, since what it holds is not known (a failed
+    listing of pipelines/ taken for "delete it whole" lost the record, review of #3310)."""
     found = []
-    try:
-        names = sorted(os.listdir(path))
-    except OSError:
-        return found
-    for name in names:
+    for name in sorted(os.listdir(path)):
         full = os.path.join(path, name)
         if name == "pipelines" and os.path.isdir(full) and not os.path.islink(full):
-            try:
-                found += [os.path.join(full, n) for n in sorted(os.listdir(full)) if n not in KEPT_RECORD]
-            except OSError:
-                found.append(full)
+            found += [os.path.join(full, n) for n in sorted(os.listdir(full)) if n not in KEPT_RECORD]
         else:
             found.append(full)
     return found
@@ -1909,7 +1904,10 @@ def clear_shader_cache(settings: dict, running=None, windows: bool = WINDOWS) ->
     problem = cache_dir_problem(path, settings, windows=windows)
     if problem:
         return False, problem
-    entries = shader_cache_entries(path) if os.path.isdir(path) else []
+    try:
+        entries = shader_cache_entries(path) if os.path.isdir(path) else []
+    except OSError as exc:   # not read: nothing deleted
+        return False, t("The shader cache could not be deleted: {error}", error=exc)
     if not entries:
         return True, t("The shader cache is already empty.")
     try:
@@ -5021,7 +5019,12 @@ def run_gui() -> int:
             if problem:
                 messagebox.showwarning(t("Clear shader cache"), problem)
                 return
-            entries = shader_cache_entries(path) if os.path.isdir(path) else []
+            try:
+                entries = shader_cache_entries(path) if os.path.isdir(path) else []
+            except OSError as exc:   # not read: nothing asked, nothing deleted
+                messagebox.showwarning(t("Clear shader cache"),
+                                       t("The shader cache could not be deleted: {error}", error=exc))
+                return
             if not entries:
                 messagebox.showinfo(t("Clear shader cache"), t("The shader cache is already empty."))
                 return
