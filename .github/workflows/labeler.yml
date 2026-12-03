@@ -1,0 +1,34 @@
+name: Area labels
+
+# Adds the area labels of .github/labeler.yml (and `needs in-game run`, the render change that docs/game_gate.md asks
+# a run in the game for) to a pull request from the paths it changes. It only adds labels: a label a person set stays,
+# and one the paths no longer match stays too (sync-labels is off).
+#
+# pull_request_target runs this file from main with a token that can write to pull requests, which is what lets it
+# label a pull request from a fork. That is only safe because the job never checks out or runs pull request code:
+# there is no checkout step, the action reads .github/labeler.yml from main through the API and the list of changed
+# files from the API, and nothing here uses the pull request's branch, title or body. Keep it that way.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+concurrency:
+  # A newer push to the same pull request replaces the run in progress; each run labels from the full file list.
+  group: labeler-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  label:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
+        with:
+          repo-token: ${{ github.token }}
+          configuration-path: .github/labeler.yml
+          sync-labels: false

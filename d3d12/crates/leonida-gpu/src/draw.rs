@@ -3111,6 +3111,21 @@ impl State {
         self.views_untold = false;
         // (Clears the cache if the switch changed since the last call.)
         self.cache.sync();
+        // The depth target a draw only tests, for the views of it that the
+        // draw's shaders read (`readable`). Primed before the textures picked
+        // by index are brought up to date: that pass reads a picked view of
+        // this target through `readable` too, and the state it leaves has to
+        // keep `SHADER_RESOURCE` (`State::prepare_for`).
+        // The bake list runs that same pass (`early_textures` → `heap_textures`
+        // on `bake_list`), so it can now record the combined-state barrier for
+        // this target too: the same state, tracked per list, and the draw's own
+        // list gets its transition in `prepare_for`.
+        let tested = if !compute && self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            0
+        };
+        TESTED_DEPTH.set((tested, false));
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -3167,14 +3182,6 @@ impl State {
             self.host_roots = [0; 2];
             self.cache.heaps_changed();
         }
-        // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
-            self.depth
-        } else {
-            0
-        };
-        TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -3312,6 +3319,39 @@ impl State {
                             // heap the list holds.
                             Some(gpu) => self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu),
                             None => once!("a shader inspects table view kinds without a view heap set"),
+                        }
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    if srv
+                        && (leonida_shader::emit::SLOT_TLAS_BASE..=leonida_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // Ours (`LEONIDA_HW_RT=1`): the host structure of the
+                        // console structure whose address is in the buffer
+                        // descriptor the title's table holds there (an empty
+                        // structure until it is built: every ray misses).
+                        // (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0.)
+                        let console_va = t
+                            .host
+                            .ray_queries
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu == 0 {
+                            once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
+                            return false;
+                        }
+                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
+                        // structure on it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
+                            }
                         }
                         continue;
                     }
@@ -4902,6 +4942,11 @@ impl State {
             if p.stages.iter().any(|stage| stage.translated().stores) {
                 DISPATCH_SIZES[6].fetch_add(1, Ordering::Relaxed);
             }
+        }
+        if crate::hwrt::active()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };

@@ -1,4 +1,4 @@
-//! The mods' runtime: the Lua state, the mods loaded into it, and the
+//! The mods' runtime: the mods, each in a Lua state of its own, and the
 //! passes that call their handlers. It runs on one thread and knows the host
 //! only through [`Platform`], so the tests drive it without a title.
 
@@ -130,7 +130,8 @@ pub struct Config {
 }
 
 pub struct Runtime {
-    lua: Lua,
+    /// Each loaded mod's state, kept for its handlers and callbacks.
+    states: Vec<Lua>,
     guard: Guard,
     shared: Rc<RefCell<Shared>>,
     config: Config,
@@ -153,8 +154,8 @@ pub enum Status {
 }
 
 impl Runtime {
-    pub fn new(platform: Rc<dyn Platform>, config: Config) -> mlua::Result<Runtime> {
-        let (lua, guard) = sandbox::new_lua()?;
+    pub fn new(platform: Rc<dyn Platform>, config: Config) -> Runtime {
+        let guard = Guard::default();
         let shared = Rc::new(RefCell::new(Shared {
             platform: platform.clone(),
             mods: Vec::new(),
@@ -169,8 +170,8 @@ impl Runtime {
             started: Instant::now(),
             guard: guard.clone(),
         }));
-        Ok(Runtime {
-            lua,
+        Runtime {
+            states: Vec::new(),
             guard,
             shared,
             config,
@@ -180,7 +181,7 @@ impl Runtime {
             keys_down: [false; 256],
             menu_was_open: false,
             drew: false,
-        })
+        }
     }
 
     /// The mods and how each stands.
@@ -250,8 +251,9 @@ impl Runtime {
     }
 
     fn run_script(&mut self, idx: usize, folder: &Path, script: &str) -> Result<(), String> {
-        let rel = manifest::safe_relative(script)?;
-        let path = folder.join(rel);
+        // The script is a file of the mod's own folder: a link that leads out
+        // of it is refused, like the files the mod reads.
+        let path = manifest::inside(folder, script)?;
         let len = std::fs::metadata(&path)
             .map_err(|e| format!("cannot read {script}: {e}"))?
             .len();
@@ -262,10 +264,11 @@ impl Runtime {
             ));
         }
         let code = std::fs::read(&path).map_err(|e| format!("cannot read {script}: {e}"))?;
-        let env = api::build_env(&self.lua, &self.guard, &self.shared, idx, folder)
+        let lua =
+            sandbox::new_lua(&self.guard).map_err(|e| format!("cannot set the mod up: {e}"))?;
+        let env = api::build_env(&lua, &self.guard, &self.shared, idx, folder)
             .map_err(|e| format!("cannot set the mod up: {e}"))?;
-        let function = self
-            .lua
+        let function = lua
             .load(code)
             .set_name(format!(
                 "={}/{}",
@@ -279,7 +282,11 @@ impl Runtime {
             .into_function()
             .map_err(|e| e.to_string())?;
         self.guard.start(self.config.budget.load);
-        function.call::<()>(()).map_err(|e| e.to_string())
+        function.call::<()>(()).map_err(|e| e.to_string())?;
+        // Kept only for a mod that loaded: a failed one's state (and its
+        // memory) goes now, and the handles it left behind go with `disable`.
+        self.states.push(lua);
+        Ok(())
     }
 
     /// Calls `function` for mod `idx` with `args`, within the call budget; an

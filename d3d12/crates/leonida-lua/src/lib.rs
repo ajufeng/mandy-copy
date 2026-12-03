@@ -10,7 +10,7 @@
 //! load in [`tick`]. Otherwise [`start`] runs the thread once; the renderer
 //! calls [`tick`] at every present.
 //!
-//! - [`sandbox`]: the Lua state and what a mod can reach in it.
+//! - [`sandbox`]: a mod's Lua state and what the mod can reach in it.
 //! - [`api`]: the `leonida` table.
 //! - [`runtime`]: the mods, and the passes that call their handlers.
 //! - [`memory`], [`keys`], [`input`], [`settings`], [`manifest`]: what the API stands on.
@@ -93,13 +93,7 @@ pub fn start() {
 
 /// A fresh runtime with the mods of the mods folder loaded.
 fn fresh(platform: &Rc<dyn platform::Platform>) -> Option<runtime::Runtime> {
-    let mut rt = match runtime::Runtime::new(platform.clone(), runtime::Config::default()) {
-        Ok(rt) => rt,
-        Err(e) => {
-            tracing::warn!(error = %e, "the Lua state could not be made; no Lua mods");
-            return None;
-        }
-    };
+    let mut rt = runtime::Runtime::new(platform.clone(), runtime::Config::default());
     match manifest::mods_dir() {
         Some(dir) => {
             let report = rt.load_dir(&dir);

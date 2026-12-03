@@ -254,6 +254,12 @@ passing `spirv-val --target-env vulkan1.2`: `ps_ops` 76→33 instructions and 7,
 60→22 and 4,560→1,676, `ps_sdwa` 61→19 and 5,720→2,192, `ps_vcc_x2` 63→26 and 5,260→2,552, and
 `ps_fnan_med3` 76→26 and 8,060→4,264.
 
+### Native D3D12 translator contract
+
+| Piece | Contract |
+|---|---|
+| AMD buffer size queries | With `LEONIDA_SEPARATE_SIZE_HANDLES=1`, a buffer's `getDimensions` gets a separate heap handle to the same view. The reuse pass keeps the handle separate from loads and stores, while dead queries can still be removed. Descriptor binding, raw-twin bias and record-count arithmetic retain their existing rules. Confirmed by the synthetic `buffer_size_handles_are_kept_separate_when_reusing_values` regression and offline native D3D12 pipeline compilation on Radeon RX 9070 XT (driver 32.0.32029.2010). See [VIctory #2122](https://github.com/Marvisak/VIctory/pull/2122) for the related finding. |
+
 ### GPU tests (RTX 4060 Ti)
 
 `runtime\test\vk_harness.cpp` (CMake target `vk_harness`, built by `scripts\build_runtime.ps1` or
@@ -594,6 +600,7 @@ How the generated SPIR-V expects the runtime to work:
 | Unconditional CS & MS LDS OOB bounds (`LDS_BOUNDS`, `--no-lds-bounds`) | RDNA2 LDS does not wrap: an access past the shader's declared allocation returns `0` on reads and drops writes/atomics (ISA §3.6.1, §3.6.6; Mandy `21633b328`). Previously `Gen.lds_bound` was never set on mesh shaders and only set on compute shaders when a static `offset:` exceeded `RSRC2.LDS_SIZE`, leaving 485/485 LDS compute shaders (155 non-power-of-two) and 5/5 LDS mesh shaders (all 5 non-power-of-two: 3 × 10,368 B, 2 × 3,072 B; `PSV0.GroupSharedBytesUsed` matches FSSM `record+0x4c` in 9,282/9,282 MS) wrapping dynamic OOB accesses onto low LDS slots via `OpBitwiseAnd`. Now both CS (`RSRC2.LDS_SIZE * 128`) and MS (`(PSV0.shared + 3) // 4`) set `g.lds_dwords = g.lds_bound = min(g.lds_declared, 16384)` whenever `g.lds_declared > 0` (opt-out via `--no-lds-bounds`), routing every read, write, sub-dword op, wide op, and atomic per-dword through `Gen.lds_access()`. Confirmed against RDNA2 ISA, full-corpus CS/MS LDS census (485 CS + 5 MS, 0 mismatches), `spirv-val --target-env vulkan1.2`, and `tests/semantic/test_lds_unconditional_bounds.py` (`fixtures/cs_lds_dynamic_oob.asm`, `fixtures/ms_lds_dynamic_oob.asm`). |
 | PS `DB_SHADER_CONTROL` early depth (`EarlyFragmentTests`, `--no-early-depth`) | In an FSSM pixel-shader blob, payload+`0x30` (file offset `0x40`) holds the PS record offset (`0xB0` in 12,101/12,101 corpus PS); stage data begins at `E = 0x10 + rec + 0x54` and `DB_SHADER_CONTROL` is the `u32` at `E + 0x138` (`0x24C`). Bit 12 (`0x1000`, `DEPTH_BEFORE_SHADER`, HLSL `[earlydepthstencil]`) is set in 3,023/12,101 corpus PS (`0x1050`: 1,718, `0x1450`: 705, `0x1010`: 380, `0x1410`: 220; 925 write UAVs, 0 export depth/stencil; matches Mandy `f33940415`/`bf479a3cd`). `fssm_header.db_shader_control()` reads this word and `assemble()` emits `OpExecutionMode %main EarlyFragmentTests` (recorded as `"early_depth": true` in `shader_meta`) whenever bit 12 is set and the PS does not export depth or stencil (`DB_SHADER_CONTROL & 0x7 == 0`, no `exp mrtz` / `DepthReplacing`, and no OSG1 `SV_Depth*`/`SV_StencilRef`; opt-out via `--no-early-depth`). Runtime SPIR-V patchers handle `EarlyFragmentTests` cleanly: `sample_mask_fragment.h` strips `EarlyFragmentTests` when injecting sample masks, while `depth24_fragment.h` intentionally rejects shaders with `EarlyFragmentTests` so the device falls back to unpatched float depth and preserves early-Z semantics. Confirmed by full 12,101-PS corpus census, `spirv-val --target-env vulkan1.2`, and `tests/semantic/test_ps_early_depth.py` (`fixtures/ps_early_depth.asm`, `fixtures/ps_early_depth_mrtz.asm`). |
 | Defensive mesh epilogue & PS helper-lane quad swizzle | (1) In both `MeshEXT` and `--mesh-compute` epilogues, when `%mli < %msp` and `!%ms_has_prim`, an explicit `else` branch writes `CullPrimitiveEXT = true` (or `1` in `--mesh-compute`) and `(0, 0, 0)` to `%ms_prim_idx[%mli]` so unemitted primitive slots are never left uninitialized (checked in `tests/semantic/test_ms_prim_export.py`). (2) Quad-local `ds_swizzle_b32` in pixel shaders (`QUAD_PERM`, `SWAP` 1–3, `REVERSE` 2/4, `BROADCAST` 2/4, and quad-local `BITMASK_PERM` — covering 101,421/101,421 `ds_swizzle` ops across all 6,141 swizzling corpus PS) lowers through `Gen.ds_quad_swizzle()` using `OpGroupNonUniformQuadBroadcast` / `OpGroupNonUniformQuadSwap` (`OpCapability GroupNonUniformQuad`) instead of `OpGroupNonUniformBallot` + `OpGroupNonUniformShuffle`, so Vulkan 2×2 helper invocations participate on AMD RADV while inactive-in-EXEC lanes still read as `0` and keep their destination. Confirmed by full 12,101-PS corpus census, `spirv-val --target-env vulkan1.2`, and `tests/semantic/test_ps_quad_swizzle.py`. |
+| A listing the translator cannot read | An operand the parser did not understand (`tools/shader_ir.py` leaves it raw) and a modifier whose value is not a number (`op_sel:[...]`, `op_sel_hi:[...]`, `neg_lo:[...]`) are text the translator cannot read, so the listing is refused (`Unsupported`, naming the instruction and the operand, or the modifier) instead of failing on it: the shader is skipped and the run continues. Until this, an unreadable operand in an address or a data register ended the translation with a `KeyError` (a source or a destination was already refused, with a different message), and an unreadable modifier ended it with a `ValueError`. The bracketed modifiers were read with `int()` in fourteen places; they are read in one place now (`_modifier_bits`, which `modifier_bits` turns into the refusal, and which the two analyses that only look at a modifier — `_permlane_preserves_dst` and `_is_float_consumer_of` — read for a conservative answer). CPU-checked by `tests/semantic/test_translator_unreadable.py` (an unreadable operand in the destination, a source and an address position, an unreadable modifier value, and one operand of one instruction of every fixture in `tests/semantic/fixtures/disasm/` replaced by text the parser cannot read). Still not refused: an instruction with fewer operands than its op reads (an `IndexError` or a `ValueError`) and an operand that is not a register where the op reads one (a `KeyError`). |
 
 ### System values confirmed on the corpus (SHADER-4)
 
@@ -690,22 +697,6 @@ closing `s_endpgm`, then `s_code_end` padding. The data is not code, so the tool
 (`data_block_start`) and no longer reports those words as invalid. Over a 26,503-blob build, 1,473 blobs had such a
 block (N from 0 up to several hundred); with the block excluded all 1,473 decode with no invalid word, and none of
 the other 25,030 blobs matches the pattern.
-## PAL stage descriptors
-
-The FSSM header starts a table of 0x88-byte hardware-stage records at offset 0x100. A record's first qword is
-`0x000000C0_0002_AAHH`: `HH` (byte 0) is the PAL hardware stage and `AA` (byte 1) the API stage. Record k
-starts at `0x100 + 0x88*k`; the table ends at the first zero or non-tag qword. On the 26,503-blob corpus
-26,308 blobs carry one record and 195 (all GS) carry two, the second at 0x188 being the same shader's VS
-copy. API ids: 0 VS (2,236), 1 PS (12,101), 2 GS (195), 3 CS (2,689), 6 MS (9,282), each equal to the carve
-index's stage. Hardware ids: 2 ES (the first tag-0x0D payload of the 195 two-payload VS containers), 3 GS
-(195), 4 VS (2,431, the 195 GS copies included), 5 PS (12,101), 6 CS (2,689) and 7 (9,282, every mesh
-shader: the NGG/primitive path). Unused record fields are zero in 25,643 records; 1,055 records (860 blobs,
-the 195 GS pairs included) carry paired `0xDEADBEEFDEADBEEF` qwords, a lone 32-bit `0xDEADBEEF` never
-occurs, and those 860 are the blobs whose 0x120/0x12C/0x130 directory words are `0xDEADBEEF`. The hardware
-ids 0/1 and the API ids 4/5 are not in the corpus; the rest of a record is not decoded.
-`tools/pal_stages.py` prints the records of an FSSM or a container (every tag-0x0D payload);
-`tests/test_pal_stages.py` covers the layout with synthetic blobs.
-
 ## PAL stage descriptors
 
 The FSSM header starts a table of 0x88-byte hardware-stage records at offset 0x100. A record's first qword is

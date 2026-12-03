@@ -87,13 +87,7 @@ fn book() -> Option<&'static Mutex<Book>> {
             }
         }
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
-        let spawned = std::thread::Builder::new().name("leonida-known".into()).spawn(|| {
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                flush();
-            }
-        });
-        spawned.ok()?;
+        let _ = WRITER.set(writer::Writer::start(flush).ok()?);
         Some(Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }))
     })
     .as_ref()
@@ -142,6 +136,108 @@ fn put_shader(entry: &mut Vec<u8>, s: &Shader) -> (u8, [u8; 32]) {
         entry.extend(mask.position_row.unwrap_or(u32::MAX).to_le_bytes());
     }
     (stage, hash)
+}
+
+/// The thread that writes what was noted, every two seconds or when asked
+/// ([`flush_on_gpu_failure`]).
+static WRITER: OnceLock<writer::Writer> = OnceLock::new();
+
+/// A host GPU failure ends the process at once, and what was noted in the
+/// last two seconds (the pipelines the next run needs most: those made just
+/// before the device was lost) was not written yet. Asks the writer thread
+/// to write it and waits a quarter of a second at most: the failing thread
+/// may hold a lock the write needs, so it takes none itself. Best effort:
+/// it returns once the write was tried, and a write that fails drops what
+/// it was writing, as the periodic write does. After Yoshi-233's fix in
+/// TaynanGT/Vice-Tay (33439c8), suggested by sharan104.
+pub fn flush_on_gpu_failure() {
+    if let Some(writer) = WRITER.get() {
+        writer.request_flush(std::time::Duration::from_millis(250));
+    }
+}
+
+/// The run ends as the console ends a title (the process is terminated
+/// right after): as [`flush_on_gpu_failure`], the pipelines noted since the
+/// last write are written first, waiting two seconds at most.
+pub fn flush_on_exit() {
+    if let Some(writer) = WRITER.get() {
+        writer.request_flush(std::time::Duration::from_secs(2));
+    }
+}
+
+mod writer {
+    use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+    use std::time::Duration;
+
+    /// The book's writer thread: writes every two seconds, and at once when
+    /// asked, answering the request once the write is done.
+    pub(super) struct Writer {
+        requests: Sender<Sender<()>>,
+    }
+
+    impl Writer {
+        pub(super) fn start(flush: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+            let (requests, pending) = mpsc::channel::<Sender<()>>();
+            std::thread::Builder::new().name("leonida-known".into()).spawn(move || {
+                loop {
+                    let done = match pending.recv_timeout(Duration::from_secs(2)) {
+                        Ok(done) => Some(done),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
+                    flush();
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                }
+            })?;
+            Ok(Self { requests })
+        }
+
+        /// Asks for a write and waits for it up to `timeout`. The answer
+        /// means the write was tried, not that it succeeded.
+        pub(super) fn request_flush(&self, timeout: Duration) {
+            let (done, finished) = mpsc::channel();
+            if self.requests.send(done).is_ok() {
+                let _ = finished.recv_timeout(timeout);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_request_returns_after_the_writer_wrote() {
+            let (wrote, seen) = mpsc::channel();
+            let writer = Writer::start(move || {
+                let _ = wrote.send(());
+            })
+            .unwrap();
+            writer.request_flush(Duration::from_secs(1));
+            seen.try_recv().expect("written before the request returned");
+        }
+
+        #[test]
+        fn a_stalled_write_does_not_hold_the_failing_thread() {
+            let (started, entered) = mpsc::channel();
+            let (release, stalled) = mpsc::channel::<()>();
+            let writer = Writer::start(move || {
+                let _ = started.send(());
+                let _ = stalled.recv();
+            })
+            .unwrap();
+            let (returned, finished) = mpsc::channel();
+            std::thread::spawn(move || {
+                writer.request_flush(Duration::from_millis(25));
+                let _ = returned.send(());
+            });
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            finished.recv_timeout(Duration::from_secs(2)).expect("the request gave up waiting");
+            let _ = release.send(());
+        }
+    }
 }
 
 /// Writes what was noted.

@@ -62,6 +62,24 @@ class StandaloneRunnerTest(unittest.TestCase):
         self.assertIn(f"== {name}".encode(), result.stdout.splitlines())
         self.assertIn(f"::error file={name}::{name} failed".encode(), result.stdout.splitlines())
 
+    def test_only_newlines_separate_test_paths(self):
+        names = ["test_before\u2028after.py", "test_before\u0085after.py"]
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, name in enumerate(names):
+                (Path(tmp) / name).write_bytes(f"print('child {index} ran')\n".encode())
+            for separator in ("\n", "\r\n"):
+                with self.subTest(separator=separator):
+                    result = subprocess.run(
+                        [sys.executable, "-I", str(RUNNER), "-j", "2"],
+                        cwd=tmp, input=separator.join(names).encode("utf-8"),
+                        capture_output=True, timeout=30,
+                    )
+                    output = result.stdout.decode("utf-8").replace("\r\n", "\n")
+                    self.assertEqual(result.returncode, 0, output + result.stderr.decode("utf-8"))
+                    for index, name in enumerate(names):
+                        self.assertIn(f"== {name}\nchild {index} ran\n", output)
+                    self.assertIn("2 files, 0 files failed", output)
+
     def test_bounds_concurrency_without_timing_assumptions(self):
         lock = threading.Lock()
         rendezvous = threading.Barrier(2)
@@ -94,6 +112,23 @@ class StandaloneRunnerTest(unittest.TestCase):
                 with self.subTest(jobs=jobs):
                     result = self.run_cli(tmp, [], jobs)
                     self.assertEqual(result.returncode, 2)
+
+    def test_shards_cover_the_list_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [f"test_{i}.py" for i in range(7)]
+            for path in paths:
+                Path(tmp, path).write_text("print('ran')\n", encoding="utf-8")
+            ran = []
+            for shard in ("0/3", "1/3", "2/3"):
+                result = subprocess.run([sys.executable, "-I", str(RUNNER), "--shard", shard], cwd=tmp,
+                                        input="\n".join(paths) + "\n", text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                ran += [line[3:] for line in result.stdout.splitlines() if line.startswith("== ")]
+            self.assertCountEqual(ran, paths)
+            for bad in ("3/3", "-1/3", "0/0", "x", "1"):
+                result = subprocess.run([sys.executable, "-I", str(RUNNER), "--shard", bad], cwd=tmp, input="",
+                                        text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 2, bad)
 
     def test_launch_failure_does_not_hide_other_tests(self):
         with mock.patch.object(runner.subprocess, "run", side_effect=OSError("unavailable")):

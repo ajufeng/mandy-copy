@@ -66,7 +66,8 @@ function loadStudio() {
     vm.runInContext(script, context);
     vm.runInContext(`
         scene = { objects: new Set(), add(o) { this.objects.add(o); }, remove(o) { this.objects.delete(o); } };
-        camera = { position: new THREE.Vector3().set(0, 2, 5) };
+        camera = { position: new THREE.Vector3().set(0, 2, 5), near: 0.1, far: 1000, projections: 0,
+            updateProjectionMatrix() { this.projections++; } };
         controls = {
             target: new THREE.Vector3().set(0, 0, 0), update() {},
             saveState() { this.eye = camera.position.toArray(); this.center = this.target.toArray(); },
@@ -177,6 +178,25 @@ test('a completed model timer leaves the next model loading bar visible', () => 
     assert.equal(bar.style.transform, 'scaleX(0)');
 });
 
+test('the camera fit keeps a 2 cm prop and a 600 m terrain tile between the near and far planes', () => {
+    for (const [x, y, z] of [[0.02, 0.02, 0.02], [5, 1.5, 2], [600, 40, 600]]) {
+        const studio = loadStudio();
+        studio.context.boxSize = { x, y, z };
+        studio.run(`THREE.Box3 = class { setFromObject() { return this; } getCenter(v) { return v; }
+            getSize(v) { return Object.assign(v, boxSize); } };
+            loadModel('/models/a.glb', 'a.glb', '', 1);`);
+        studio.loads[0].onLoad({ scene: fakeModel() });
+        // The camera sits at maxDim * (1.5, 1.2, 1.8) from the centred model; every point of the model's box is
+        // within half its diagonal of the centre.
+        const maxDim = Math.max(x, y, z), distance = maxDim * Math.hypot(1.5, 1.2, 1.8);
+        const radius = Math.hypot(x, y, z) / 2;
+        const camera = studio.run('camera');
+        assert.ok(camera.near < distance - radius, `${maxDim} m: near ${camera.near} clips the model`);
+        assert.ok(camera.far > distance + radius, `${maxDim} m: far ${camera.far} clips the model`);
+        assert.ok(camera.projections > 0, 'the projection is rebuilt with the new planes');
+    }
+});
+
 test('switching models in clay mode disposes the old model\'s geometry, material and texture, not the clay', () => {
     const studio = loadStudio();
     const [modelA, modelB] = [fakeModel(), fakeModel()];
@@ -268,6 +288,46 @@ test('switching to EU relabels the stats panel, the buttons, the texture gallery
     studio.context.fetch = async () => { throw new Error('offline'); };
     await studio.run('loadTextures()');
     assert.equal(studio.elements.get('tex-count').innerText, 'Could not load the textures');
+});
+
+test('category chips and headers show the catNames of the chosen language and keep the server name as the filter', () => {
+    const studio = loadStudio();
+    studio.context.models = [
+        { name: 'car.glb', folder: 'veh', category: 'Транспорт (Vehicles)', size: 4, url: '/models/car.glb' },
+        { name: 'odd.glb', folder: 'x', category: 'Custom', size: 4, url: '/models/odd.glb' },
+    ];
+    studio.run(`allModels = models; renderCategoryChips({'Транспорт (Vehicles)': 1, Custom: 1}); renderAccordionList();`);
+    const chips = () => studio.elements.get('category-chips').children.slice(1).map(chip => chip.innerText);
+    const headers = () => studio.elements.get('model-list').children.map(group => visibleText(group.children[0].innerHTML).trim());
+    assert.deepEqual(chips(), ['Транспорт (1)', 'Custom (1)']);
+    assert.deepEqual(headers().map(text => text.split(/\s+/)[0]), ['Транспорт', 'Custom']);
+
+    studio.run(`setLanguage('eu')`);
+    assert.deepEqual(chips(), ['Vehicles (1)', 'Custom (1)']);
+    assert.deepEqual(headers().map(text => text.split(/\s+/)[0]), ['Vehicles', 'Custom']);
+    // The chip still filters by the server's name.
+    studio.run(`selectCategory('Транспорт (Vehicles)', document.getElementById('category-chips').children[1])`);
+    assert.equal(studio.run('activeCategory'), 'Транспорт (Vehicles)');
+    assert.deepEqual(headers().map(text => text.split(/\s+/)[0]), ['Vehicles']);
+});
+
+test('model search matches the category name shown in the chosen language, not only the server name', () => {
+    const studio = loadStudio();
+    studio.context.models = [
+        { name: 'tree.glb', folder: 'x', category: 'Растительность (Nature)', size: 4, url: '/models/tree.glb' },
+        { name: 'car.glb', folder: 'y', category: 'Транспорт (Vehicles)', size: 4, url: '/models/car.glb' },
+    ];
+    studio.run(`currentLang = 'eu'; allModels = models; renderAccordionList();`);
+    const search = query => {
+        studio.context.query = query;
+        studio.run(`document.getElementById('model-search').value = query; onModelSearch();`);
+        return studio.elements.get('model-list').children.map(group => visibleText(group.children[0].innerHTML).trim().split(/\s+/)[0]);
+    };
+    // "Vegetation" is only in the EU label "Vegetation & Nature", not in the server's name.
+    assert.deepEqual(search('Vegetation'), ['Vegetation']);
+    // The server's name still matches, in either language.
+    assert.deepEqual(search('Транспорт'), ['Vehicles']);
+    assert.deepEqual(search('Nature'), ['Vegetation']);
 });
 
 test('each model category pages independently, including a partial last page', () => {

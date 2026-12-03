@@ -17,8 +17,9 @@ dynamic resolution between 1080 and 1440 lines (`-Lowest 1080`, the default of `
 spot (median frame 57.0 and 59.6 ms in two series, against 66.0 and 67.9 held at 1440 with `-Resolution 1440`); the
 title's choice sits at its 1080 floor there. The card is busy about 92% of the frame and the submit thread about
 56 ms: both limit it. A steady 30 rendered frames a second is not reached yet. On RTX 40 and 50 cards, DLSS frame generation is on by default when NVIDIA's
-files are there (`Get-NVIDIA-DLSS.cmd`): it shows twice the frames, held to 28 a second by Reflex
-(`LEONIDA_FG_LIMIT_FPS`) with presents paced evenly (`LEONIDA_PRESENT_SMOOTH`); `-NoFrameGen` turns it off. The
+files are there (`Get-NVIDIA-DLSS.cmd`): it shows twice the frames, held by Reflex a little under the rate
+the machine renders at (the default, `LEONIDA_FG_LIMIT_FPS` unset or `auto`, however generation is turned on; a number fixes the
+frames shown a second, `0` removes the limit) with presents paced evenly (`LEONIDA_PRESENT_SMOOTH`); `-NoFrameGen` turns it off. The
 measurements and what is still wrong in the picture are in the [top-level README](../README.md#where-it-stands).
 
 ## Leonida's picture fixes
@@ -64,20 +65,30 @@ measurements and what is still wrong in the picture are in the [top-level README
 | No trainer menu | `LEONIDA_MENU` (on; 0 off): F4 (or RB + d-pad Left) opens an in-game menu beside the F1 settings and the F3 panel; arrows or numpad 8/2/4/6 move, Enter or 5 selects, Backspace or 0 goes back; `LEONIDA_MENU_OPEN=1` starts it open. DLSS sharpness, the frame-rate cap and the FPS panel (the renderer's own settings, shared with the F1 menu), screenshots, frame recording and the title's clock rate work; script features (god mode, vehicles, weather, ...) wait for the title's natives. Built and unit-tested, not yet tried in the running title (`docs/mod-menu.md`) | `crates/leonida-menu`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; the classic single-player trainer layout, no code or art from one |
 | No Lua mods | `LEONIDA_LUA` (on; 0 off, no thread): Lua 5.4 mods in `mods\<name>\` (`mod.json` with `"script": "main.lua"`, `LEONIDA_MODS` names the folder) run in a sandbox on a thread of their own, with the `leonida` API (version 1): frame, key and menu events, an overlay, the live settings (frame cap, DLSS sharpness, panel), pages in the F4 menu under Mods (and Reload Lua mods), keys held for the title, and checked reads, writes and pattern scans of the title's memory; a failing mod is switched off alone. `mods\example_lua` ships disabled. Not the title's own script functions (god mode, vehicles, weather: none can be called). Built and unit-tested, not yet tried in the running title (`docs/lua-modding.md`) | `crates/leonida-lua`, `crates/leonida-menu/src/{overlay,mods}.rs`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; Lua 5.4 through the `mlua` crate (MIT) |
 | No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, or FSR 3 FRAME GEN in the F1 menu from the next start, off and on again while it runs) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
+| Exits while loading or entering the world when Windows committed memory hits its limit (32 GB RAM without paging, or 48 GB RAM on Series X with Windows' ~5 GB automatic page file), or black cutscenes under 8 GB VRAM pressure | [docs/windows-memory.md](docs/windows-memory.md): checking Windows' committed-memory counter and Event Viewer event 2004 (`Resource-Exhaustion-Detector`), enabling paging (`Win32_PageFileUsage`) or setting a fixed 32 GB page file on 48 GB hosts so the `residency.rs` commit throttle stays in charge above the ~58.8 GB Series X commit, and a measured Series S starting profile for 8 GB GPUs (`LEONIDA_FPS_CAP`, `LEONIDA_PIPELINE_WORKERS`, `LEONIDA_CARD_ROOM_FOR_TARGETS_MB`, `LEONIDA_THIN`, `LEONIDA_JOIN_PARTS`) | [docs/windows-memory.md](docs/windows-memory.md), `crates/leonida-gpu/src/residency.rs` | mattiolocoding, trustno1-coder/VIctory-NVIDIA `f8eab8b0`, `19cc6f0c`, `7448ece3`, `1db4ceac`; Series X page-file measurements from [#3109](https://github.com/ProjectLeonida/mandy/issues/3109) (AquariusD0312) |
 
 
 ## Shaders and pipelines are made before the title starts
 
-`scripts/play-d3d12.ps1` (through `d3d12/scripts/play-nvidia.ps1`) precompiles before it starts the title, as
-Hookshot's release builds do; `-NoPrecompile` skips it.
+`scripts/play-d3d12.ps1` (through `d3d12/scripts/play-nvidia.ps1`) defaults to full precompilation before starting
+the title. `-PrecompileUsed` limits the warm-up to pipelines earlier runs drew with. `-NoPrecompile` skips both
+stages. The first full warm-up can take an hour or more. Parallel compiler processes can use several GB of system
+RAM. On NVIDIA, set Shader Cache Size to Unlimited.
 
 1. `leonida shaders <the title's shaders.rpf>` translates every shader into the cache with the settings of this
    start. That takes minutes the first time and after a change of the translator or of a setting a translation
    depends on (`crates/leonida-gpu/src/shader_cache.rs` lists them); later starts find every shader there.
-2. `leonida warm --used` makes the host pipelines earlier runs drew with, in processes of their own, so that the
-   driver's cache on disk has them (`crates/leonida-gpu/src/pipeline/known.rs`). Runs write the title's pipelines
-   down for it (`LEONIDA_PIPELINE_BOOK=1`, set by the launcher), so the first session in a place still makes that
+2. `leonida warm` makes every host pipeline recorded in earlier runs in separate processes. Pipelines that have yet
+   to be drawn go into the driver's disk cache only (`crates/leonida-gpu/src/pipeline/known.rs`). The launcher sets
+   `LEONIDA_PIPELINE_BOOK=1` to record the title's pipelines, so the first session in a place still makes that
    place's pipelines as it meets them; from the next start on they are made ahead.
+
+On a Radeon RX 9070 XT with driver 32.0.32029.2010, some compute pipelines fault in
+`amdxc64.dll` while the driver compiles DXIL. Starting Leonida with
+`LEONIDA_SEPARATE_SIZE_HANDLES=1` gives buffer size queries their own heap handles.
+The shader cache distinguishes this setting and rebuilds translations on the next run.
+A prior warm run can leave failed keys in `pipelines/warm-bad.txt` under the cache directory.
+With Leonida closed, move that file aside to retry those pipelines with the new setting.
 
 ---
 
@@ -128,6 +139,9 @@ Projects we ran, tested or studied along the way, whose lessons shaped the
 settings and fixes here (none of their code is in this repository unless listed
 above):
 
+- [edsuuu/VI-BR-PORT](https://github.com/edsuuu/VI-BR-PORT): its RTX 4060 Laptop (8 GB) session and switch A/B
+  documentation is ported with source and authorship noted at
+  [`docs/benchmarks-4060-laptop-8gb.md`](docs/benchmarks-4060-laptop-8gb.md).
 - ProjectLeonida/Leonida (no longer public): the first attempt, where the
   retail executable's boot was worked through.
 - Our own builds of Marvisak/VIctory and fxceless/victory-fork, where the
@@ -262,7 +276,7 @@ below.
 Known faults left: the common room by its sunlit windows still goes beige and
 hazy (sky light in the fog); smearing when the camera moves fast at half scale
 (the title's own temporal upscaler); two orange glows on some corridor walls.
-Render scale 1.0 on Series S has not been tested.
+Render scale 1.0 on Series S runs since the loader gives two of its budgets the other consoles' sizes (below).
 
 Also in, off by default:
 
@@ -341,12 +355,12 @@ still reaches.
 - **DLSS frame generation** (NVIDIA Streamline), 2x to 6x, from the menu. The
   amount changes while playing. Frames are only generated while the game's
   window has the focus.
-- **Frame rate cap**: the title asks for 30 frames a second on its own; the
-  loader's frame-rate patch, always on, makes that 60
-  ([docs/vi_patch.md](../docs/vi_patch.md)), and the menu's FRAME RATE CAP
-  changes it (30, 60, 120 or none).
+- **Frame rate cap** lets you choose the title's 60 FPS interval, 30, 60,
+  120 or `NONE` in F1. On 1.0.2.1 the runtime handles pacing and the game
+  and camera clocks use the measured frame duration.
+  [Frame timing details](../docs/vi_patch.md#uncapped-rendering-and-simulation-time)
 - **Game patches after VI-Patch** ([docs/vi_patch.md](../docs/vi_patch.md)):
-  60 frames a second always; no vignette by `LEONIDA_VIPATCH_NO_VIGNETTE=1`
+  60 FPS title-requested interval, and no vignette by `LEONIDA_VIPATCH_NO_VIGNETTE=1`
   or the menu.
 - **Real ray tracing**, off by default: `-RayTracing` or the menu. On this
   renderer the title's structure builder runs on NVIDIA (53 programs), and
@@ -484,14 +498,15 @@ stops it reading and leaves the switch to Caps Lock.
 
 Not bound, because it is not known yet which controller button does it in this game: V (camera), G (grenade), the
 number keys and the mouse wheel (weapons), aiming from a vehicle. A controller keeps working beside the keyboard at
-all times. `LEONIDA_KBM=classic` (with `-More @{LEONIDA_KBM='classic'}`) brings back the keys of before; the
-details, the mouse settings and the other switches are in [docs/gameinput.md](../docs/gameinput.md).
+all times. `LEONIDA_KBM=classic` (with `-More @{LEONIDA_KBM='classic'}`) brings back the keys of before, and
+`LEONIDA_KBM_BINDS` moves keys of your own (`-More @{LEONIDA_KBM_BINDS='both:R=none;both:G=Square'}` puts Square, the
+reload, on G); the details, the mouse settings and the other switches are in [docs/gameinput.md](../docs/gameinput.md).
 
 ### Picking a resolution
 
-There is one script per console and resolution in `scripts\`. Each one runs
-`play-nvidia.ps1` with `-Resolution` set, and takes the same `-Exe` path and
-other switches:
+There is one script per console and resolution in `scripts\`. Each runs
+`play-nvidia.ps1` and takes the same `-Exe` path. Fixed presets pass
+`-Resolution`. The dynamic preset passes `-Lowest`.
 
 ```powershell
 scripts\play-S-720p.ps1 -Exe <path of your copy's executable>
@@ -500,22 +515,24 @@ scripts\play-X-1080p.ps1 -Exe <path of your copy's executable> -Quality
 
 The resolution is the height the 3D world is drawn at. The title's own
 upscaler then stretches it to the console's output, and menus, the HUD and
-subtitles stay sharp either way. Series S outputs 1920x1080 and Series X
-3840x2160, so the same height is a different render scale on each:
+subtitles stay sharp either way. Series S outputs 1920x1080. The Series X
+presets up to 1440p output 2560x1440 by default, and the 2160p preset
+outputs 3840x2160. The render scale is the world height divided by that
+preset's output height.
 
 | Script | Console | World drawn at | Render scale | Tested on the RTX 5070 |
 |---|---|---|---|---|
-| `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | **crashes at start** (the title stops at a breakpoint; also reported on an RTX 2080) |
+| `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | not yet; it crashed at start until the loader gave Series S larger budgets (below), and runs since on an RTX 3060 (11-22 fps in the world) |
 | `play-S-720p.ps1` | Series S | 1280x720 | 0.667 | not yet |
 | `play-S-540p.ps1` | Series S | 960x540 | 0.5 | yes: the default, about 18-22 fps |
 | `play-S-480p.ps1` | Series S | 853x480 | 0.444 | not yet |
 | `play-X-2160p.ps1` | Series X | 3840x2160 | 1.0 | yes, about 6 fps |
-| `play-X-1440p.ps1` | Series X | 2560x1440 | 0.667 | not yet |
-| `play-X-1080-1440p.ps1` | Series X | 1920x1080 to 2560x1440, picked by the title's own dynamic resolution (`-Lowest 1080`) | 0.5 to 0.667 | not yet (on an RTX 4060 Ti about 13% shorter frames than 1440p: 57.0 and 59.6 ms against 66.0 and 67.9) |
-| `play-X-1080p.ps1` | Series X | 1920x1080 | 0.5 | yes: the `-SeriesX` default, about 7 fps |
-| `play-X-720p.ps1` | Series X | 1280x720 | 0.333 | not yet |
-| `play-X-540p.ps1` | Series X | 960x540 | 0.25 | not yet |
-| `play-X-480p.ps1` | Series X | 853x480 | 0.222 | not yet |
+| `play-X-1440p.ps1` | Series X | 2560x1440 | 1.0 | not yet |
+| `play-X-1080-1440p.ps1` | Series X | 1920x1080 to 2560x1440, picked by the title's own dynamic resolution (`-Lowest 1080`) | 0.75 to 1.0 | not yet (on an RTX 4060 Ti about 13% shorter frames than 1440p: 57.0 and 59.6 ms against 66.0 and 67.9) |
+| `play-X-1080p.ps1` | Series X | 1920x1080 | 0.75 | about 7 fps in the Series X baseline |
+| `play-X-720p.ps1` | Series X | 1280x720 | 0.5 | not yet |
+| `play-X-540p.ps1` | Series X | 960x540 | 0.375 | not yet |
+| `play-X-480p.ps1` | Series X | 853x480 | 0.3333 | not yet |
 
 What to expect:
 
@@ -531,9 +548,20 @@ What to expect:
 - **Lower is softer and smears more.** The title's temporal upscaler rebuilds
   detail from earlier frames. At low resolutions and low frame rates, fast
   camera moves (driving, turning quickly) leave visible trails.
-- **Series S at 1080p (render scale 1.0) does not work yet.** The title stops
-  at a breakpoint as soon as it starts, on a 12 GB card too, so it is not video
-  memory. Use 720p or lower on Series S.
+- **Series S above 720p (render scale above 2/3) needs larger budgets.** The
+  title sizes two of its memory budgets per console, for Series S' own 720p:
+  its render-target pool (1277 MiB, 2199 on the other consoles) and a heap of
+  64 KiB pages (297 MiB, 710 on the others). At 1080p the first allocation that
+  does not fit stops the title at its own breakpoint as soon as it starts, on a
+  12 GB card too: it is not video memory. Whenever Series S can render above
+  its own 2/3 by more than a thousandth, so that 2/3 itself (0.6667) keeps the
+  console's budgets (a held scale above it with `-Resolution`, or the title's own
+  dynamic resolution without a held scale, that is its own upscaler as `-Lowest`
+  uses it or a lowest scale from F1, since that one rises up to 1.0 on Series S
+  whatever the lowest), the loader gives both the other consoles'
+  sizes, both or neither
+  (`leonida-loader/src/hooks.rs`, `SERIES_S_LARGER`), and 1080p runs (RTX 3060,
+  2026-12-01: five minutes into the world, 1920x1080 rendered, 11-22 fps).
 - Series S cannot go above 1080p: its output is 1080p, and the script says so
   and stops if asked for more.
 - **16 GB PCs: turned on for you, best with resizable BAR enabled.**
@@ -549,6 +577,11 @@ What to expect:
   MiB to `play-nvidia.ps1` or any resolution wrapper to choose for yourself:
   `-WindowsBarMB 0` disables it, and `-More @{LEONIDA_WINDOWS_BAR_MB='...'}`
   takes precedence.
+
+If the menu works but loading a scene or entering the world closes the game, see
+the [Windows memory troubleshooting guide](docs/windows-memory.md). It covers
+committed-memory and page-file sizing on 32 GB and 48 GB RAM systems (including
+the ~58.8 GB Series X commit target) as well as 8 GB VRAM GPUs.
 
 ### More than one card, and other cards
 
@@ -613,6 +646,9 @@ commits taken from elsewhere name the commit and its author.
   marked constant buffer slots.
 - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
   cube gradients, sparse textures.
+- **mattiolocoding** (through **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**):
+  the Windows committed-memory and 8 GB GPU troubleshooting guide
+  ([docs/windows-memory.md](docs/windows-memory.md)).
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
   the ambient light idea, pipeline workers, and work by romainhedouin.
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.

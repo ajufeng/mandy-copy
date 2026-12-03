@@ -150,13 +150,26 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         .filter(|&n| {
             let key = keys[n].as_str();
             let (made, kept) = (made_now.contains(key), in_library.contains(key));
-            (made || kept) && (again || !(made && kept)) && !bad.contains(key) && (!used || early.contains(key))
+            into_library(made, kept, again, bad.contains(key), early.contains(key))
         })
         .collect();
-    todo.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    todo.sort_by_key(|&n| &keys[n]);
     todo.truncate(limit.unwrap_or(usize::MAX));
     store_in_library(&dir, &fingerprint, &mark, &keys, &todo);
     Ok(())
+}
+
+/// Leonida: whether a pipeline goes through the library step: made here or kept there, not both unless `again`
+/// (the driver's cache was emptied), not one that failed, and only one an earlier run drew with
+/// (`early-pipelines.txt`), also when every known one was made above (without `--used`, -PrecompileAll).
+/// Those never drawn with stay in the driver's cache alone: the driver checks an entry of its own cache
+/// against the pipeline asked for and compiles again where they differ, while a library entry is taken as it
+/// was stored. With some 85,000 never-drawn pipelines put in the library, the device was removed (no hang,
+/// no page fault, the library file whole) during a burst of their first loads in a new place, twice (RTX 3060,
+/// driver 621.40, 2026-12-01); with them kept out, a run of the same settings stayed up. The cause inside
+/// the driver is not known.
+fn into_library(made: bool, kept: bool, again: bool, bad: bool, early: bool) -> bool {
+    (made || kept) && (again || !(made && kept)) && !bad && early
 }
 
 /// Leonida: what `warm-done.txt` notes pipelines made by: the translation's fingerprint, with the
@@ -410,4 +423,25 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::into_library;
+
+    #[test]
+    fn only_pipelines_drawn_with_go_into_the_library() {
+        // Made here, drawn with in an earlier run: stored.
+        assert!(into_library(true, false, false, false, true));
+        // Made here by -PrecompileAll, never drawn with: the driver's cache only.
+        assert!(!into_library(true, false, false, false, false));
+        assert!(!into_library(true, false, true, false, false));
+        // Already in the library and made here: nothing to do unless the driver's cache was emptied.
+        assert!(!into_library(true, true, false, false, true));
+        assert!(into_library(true, true, true, false, true));
+        // One that failed before is left out.
+        assert!(!into_library(true, false, false, true, true));
+        // Neither made nor kept: nothing to store.
+        assert!(!into_library(false, false, true, false, true));
+    }
 }
