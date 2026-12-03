@@ -102,6 +102,10 @@ param(
     [string[]]$Typed,
     # Set by the F1 menu's SAVE AND RESTART: the switches are the last start's again, so the menu's values win.
     [switch]$MenuRestart,
+    # The switches (this script's names) the card cannot run, from the launcher on an AMD or Intel card: NoDlss,
+    # NoFrameGen, NoSmoothMotion. The F1 menu's values for their settings are left out of this start only, and stay in
+    # the menu file for a later start on an NVIDIA card; NoFrameGen also keeps the automatic DLSS frame generation off.
+    [string[]]$CardMask,
     [switch]$PrecompileUsed
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -448,8 +452,16 @@ if ($FsrFrameGen) { $settings.LEONIDA_FSR_FRAMEGEN = '1' }
 # shown. It generates only while the game's window has the focus. -NoFrameGen leaves it off (Smooth Motion then).
 # Never by itself with ray tracing (software or hardware): turning ray tracing on does not turn frame generation on;
 # with it, frame generation runs only when asked for (-FrameGen, the F1 menu, LEONIDA_FRAME_GEN), rules below.
-if (-not $FrameGen -and -not $NoFrameGen -and ($Resolution -or $Lowest) -and -not $RayTracing -and -not $HardwareRT -and $StreamlineDir) {
-    $card = try { (Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { $_.Name }) -join ';' } catch { '' }
+if (-not $FrameGen -and -not $NoFrameGen -and -not (@($CardMask) -contains 'NoFrameGen') -and ($Resolution -or $Lowest) -and -not $RayTracing -and -not $HardwareRT -and $StreamlineDir) {
+    # The card the title runs on: with -Adapter, the cards whose name holds it (any case, as the runtime picks it;
+    # every card when none does), so an AMD card chosen beside an RTX 40 gets no DLSS frame generation (review of
+    # #3272); without it, every card, as before.
+    $cardNames = @(try { Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object { "$($_.Name)" } } catch { })
+    if ($Adapter) {
+        $picked = @($cardNames | Where-Object { $_.IndexOf($Adapter, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        if ($picked.Count) { $cardNames = $picked }
+    }
+    $card = $cardNames -join ';'
     if ($card -match 'RTX\s*(40|50)\d\d') {
         $settings.LEONIDA_FRAME_GEN = '2'
         # Reflex holds the frames shown to 28 a second (14 rendered, 71.4 ms apart), so that the made frames fall
@@ -626,7 +638,11 @@ $fromLine.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 foreach ($k in $More.Keys) { $fromLine[$k] = "$($More[$k])" }
 $menu = Read-SettingsFile $menuFile
 $menuRead = $menu.Count
-$fromMenu = @(); $replaced = @()
+# -CardMask: the settings of the switches the card cannot run. The menu's values for them stay in its file and are
+# not used by this start.
+$masked = @{}
+foreach ($name in @($CardMask | Where-Object { $_ })) { foreach ($k in @($switchSettings[$name])) { if ($k) { $masked[$k] = $name } } }
+$fromMenu = @(); $replaced = @(); $heldBack = @()
 foreach ($k in @($menu.Keys)) {
     $v = $menu[$k]
     if ($chosenNow.ContainsKey($k)) {
@@ -635,6 +651,7 @@ foreach ($k in @($menu.Keys)) {
         $menu.Remove($k)
         continue
     }
+    if ($masked.ContainsKey($k)) { $heldBack += "$k=$(if ($v) { $v } else { '(unset)' })"; continue }
     $fromMenu += "$k=$(if ($v) { $v } else { '(unset)' })"
     if ($k -eq 'LEONIDA_MENU_SMOOTH_MOTION') { $smooth = $v -ne '0'; continue }
     if ($k -eq 'LEONIDA_MENU_CONSOLE') { if ($v) { $console = $v }; continue }
@@ -642,6 +659,7 @@ foreach ($k in @($menu.Keys)) {
 }
 if ($fromMenu) { Write-Host "F1 menu settings (leonida-settings.txt, for what the command line did not set): $($fromMenu -join ', ')" }
 if ($replaced) { Write-Host "Command line over the F1 menu's saved values: $($replaced -join ', ')" }
+if ($heldBack) { Write-Host "F1 menu settings this card cannot run, kept in the menu file but not used now: $($heldBack -join ', ')" }
 # The menu file keeps the rest as it was; a value the command line set leaves it. If the file cannot be written, this
 # start still runs with the command line's values and the file stays whole, so nothing saved is lost.
 if (-not $DryRun -and $menu.Count -ne $menuRead) {
@@ -777,6 +795,10 @@ foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentSca
     if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
+# -CardMask too: a card that cannot run the menu's DLSS, DLSS frame generation or Smooth Motion cannot run them after
+# a SAVE AND RESTART either (review of #3272). Its names are switch names, quoted all the same.
+$cardMaskNames = @($CardMask | Where-Object { $_ })
+if ($cardMaskNames.Count) { $again += '-CardMask ' + (@($cardMaskNames | ForEach-Object { "'$($_ -replace "'", "''")'" }) -join ',') }
 # -More too (the launcher's frame limit and advanced options, LEONIDA_FG_WITH_RT ...): without it a SAVE AND RESTART
 # started the game without them. The menu runs these words with -Command, so the table goes as a PowerShell literal,
 # every quote doubled (PowerShell takes the typographic single quotes U+2018 to U+201B for ' too).
