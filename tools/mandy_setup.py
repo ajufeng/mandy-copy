@@ -1,0 +1,791 @@
+"""Mandy Setup: the Windows installer of the Mandy launcher, in the launcher's own look.
+
+One window. It shows where Mandy goes, whether to add a desktop shortcut and what this PC still needs to build
+Mandy's runtime (Git, Rust, the C++ Build Tools), then installs:
+
+1. the frozen launcher (Mandy.exe and its _internal folder, shipped inside this exe as mandy-app.zip) into
+   %LOCALAPPDATA%\\Programs\\Mandy, for the current user only (no administrator rights);
+2. "Mandy" in the Start menu and, if ticked, on the desktop, with Mandy's icon and the launcher's AppUserModelID so
+   the taskbar groups its window with the shortcut;
+3. an entry in Windows' installed apps (HKCU, Uninstall\\Mandy) whose uninstall runs this exe with --uninstall;
+4. the missing dependencies, through winget: Git (updates), Rust and the Visual Studio 2022 C++ Build Tools (Mandy
+   builds its runtime on the PC). Only the Build Tools ask Windows for administrator rights. A dependency that does
+   not install does not fail the install: it is shown in red and the launcher offers it again.
+
+    Mandy-Setup.exe              install (the window)
+    Mandy-Setup.exe --uninstall  remove Mandy (the window asks first; the repository and settings stay unless ticked)
+    python -I tools/mandy_setup.py --preview   the window with a pretend install, changing nothing
+
+Nothing of the game is installed, read or removed. Standard library only. The release workflow
+(.github/workflows/release.yml) freezes this file with PyInstaller (--onefile) around the launcher's zip.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import mandy_deps as deps  # noqa: E402 (tools/mandy_deps.py, shared with the launcher)
+
+WINDOWS = sys.platform == "win32"
+FROZEN = bool(getattr(sys, "frozen", False))
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUNDLE = getattr(sys, "_MEIPASS", HERE) if FROZEN else HERE
+REPO = os.path.dirname(HERE)
+
+APP_NAME = "Mandy"
+APP_ID = "ProjectLeonida.Mandy"         # the launcher's APP_ID: the shortcut and the window must carry the same one
+PUBLISHER = "Mandy contributors"
+UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Mandy"
+SETUP_EXE = "Mandy-Setup.exe"           # the copy of this installer kept in the install folder, for the uninstall
+APP_ZIP = "mandy-app.zip"               # the frozen launcher's folder, zipped by the release workflow
+CREATE_NO_WINDOW = 0x08000000
+SHOW_NORMAL = 1                         # Mandy.exe is a window: its shortcut opens it normally
+
+# The launcher's palette (tools/leonida_launcher.py, "the window"); tests/test_mandy_setup.py checks they match.
+BG = "#14121f"
+PANEL = "#1b1829"
+PANEL2 = "#221f33"
+RAISED = "#2c2940"
+LINE = "#2a2738"
+TEXT = "#ecebf3"
+MUTED = "#a9a6bd"
+FAINT = "#7d7a93"
+VIOLET = "#8b5cf6"
+PINK = "#ec4899"
+OK = "#4cc38a"
+WARN = "#d9a441"
+DANGER = "#ec5a5f"
+FONT = "Segoe UI"
+FONT_BOLD = "Segoe UI Semibold"
+
+
+def blend(a: str, b: str, f: float) -> str:
+    """The colour a fraction `f` of the way from `a` to `b` (#rrggbb), as the launcher's blend."""
+    x = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    y = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(int(p + (q - p) * f) for p, q in zip(x, y))
+
+
+# ---------------------------------------------------------------- language
+
+I18N_DIR = os.path.join(BUNDLE, "mandy_setup_i18n")
+LANGUAGES = ("fr", "es", "pt", "de")
+WINDOWS_LANGUAGES = {0x09: "en", 0x0C: "fr", 0x0A: "es", 0x16: "pt", 0x07: "de"}
+STRINGS: dict = {}
+
+
+def t(text: str, **values) -> str:
+    """`text` in the window's language, English when it has no translation, with {names} filled in."""
+    text = STRINGS.get(text) or text
+    return text.format(**values) if values else text
+
+
+def system_language() -> str:
+    """Windows' display language as a two-letter code, else the locale variables; "en" when neither says."""
+    if WINDOWS:
+        try:
+            import ctypes
+            primary = ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF
+            if primary in WINDOWS_LANGUAGES:
+                return WINDOWS_LANGUAGES[primary]
+        except (OSError, AttributeError, ImportError):
+            pass
+    for name in ("LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"):
+        value = os.environ.get(name, "")
+        if value and value not in ("C", "POSIX"):
+            return value.split(":")[0][:2].lower()
+    return "en"
+
+
+def load_strings(language: str, folder: str = I18N_DIR) -> dict:
+    """mandy_setup_i18n/<language>.json: English text -> translation. {} for English or a file that does not read."""
+    if language not in LANGUAGES:
+        return {}
+    try:
+        with open(os.path.join(folder, language + ".json"), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str) and v}
+
+
+# ---------------------------------------------------------------- where things go
+
+def default_install_dir(environ=os.environ) -> str:
+    base = environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(base, "Programs", APP_NAME)
+
+
+def user_data_dir(environ=os.environ) -> str:
+    """The launcher's own folder: the repository it fetched (repo) and what it keeps. Kept by the uninstall unless
+    the user ticks the box."""
+    base = environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(base, APP_NAME)
+
+
+def shell_folder(csidl: int) -> str:
+    """A Windows shell folder (SHGetFolderPathW): the desktop and Start menu can be moved (OneDrive)."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf) != 0:
+        raise OSError("SHGetFolderPathW %#x failed" % csidl)
+    return buf.value
+
+
+CSIDL_PROGRAMS = 0x02
+
+
+def shortcut_paths(desktop: bool, programs_dir: str, desktop_dir: str) -> list[str]:
+    paths = [os.path.join(programs_dir, deps.SHORTCUT_NAME)]
+    if desktop:
+        paths.append(os.path.join(desktop_dir, deps.SHORTCUT_NAME))
+    return paths
+
+
+# ---------------------------------------------------------------- what the PC has (tools/mandy_deps.py, shared)
+
+class Dependency:
+    """One tool Mandy needs, as the window shows it: mandy_deps' name, why, about how much it downloads."""
+
+    def __init__(self, key: str, why: str, size_mb: int):
+        self.key, self.why, self.size_mb = key, why, size_mb
+        self.name = deps.LABELS[key]
+        self.winget_id = deps.WINGET_IDS[key]
+        self.admin = key in deps.NEEDS_ADMIN
+
+
+DEPENDENCIES = (
+    Dependency(deps.GIT, "Updates Mandy and fetches its folder", 70),
+    Dependency(deps.RUST, "Builds Mandy's runtime", 300),
+    Dependency(deps.BUILD_TOOLS, "Builds Mandy's runtime (Windows asks for administrator rights)", 5000),
+)
+
+
+def detect(probes=None) -> dict:
+    """key -> True when the tool is already there (mandy_deps' probes, the launcher's own)."""
+    probes = probes or {deps.GIT: deps.find_git, deps.RUST: deps.find_cargo, deps.BUILD_TOOLS: deps.msvc_present}
+    found = {}
+    for dep in DEPENDENCIES:
+        try:
+            found[dep.key] = bool(probes[dep.key]())
+        except Exception:  # noqa: BLE001 (a probe that breaks means "not found", the install offers it)
+            found[dep.key] = False
+    return found
+
+
+def missing(found: dict) -> list[Dependency]:
+    return [dep for dep in DEPENDENCIES if not found.get(dep.key)]
+
+
+def download_mb(found: dict) -> int:
+    return sum(dep.size_mb for dep in missing(found))
+
+
+def winget_command(winget: str, dep: Dependency) -> list[str]:
+    return deps.install_plan([dep.key], winget)[0]
+
+
+def plan(found: dict, desktop: bool) -> list[tuple[str, str]]:
+    """The install's steps, in order: (key, label in the window's language). Mandy first, then each missing tool."""
+    steps = [("copy", t("Copy Mandy")),
+             ("shortcuts", t("Desktop and Start menu shortcuts") if desktop else t("Start menu shortcut")),
+             ("register", t("Add Mandy to Windows' apps"))]
+    steps += [(dep.key, t("Install {name}", name=dep.name)) for dep in missing(found)]
+    return steps
+
+
+# ---------------------------------------------------------------- installing
+
+def extract_app(zip_path: str, target: str) -> int:
+    """The launcher's folder into `target`, replacing the previous one. Returns its size in bytes."""
+    os.makedirs(target, exist_ok=True)
+    for name in ("Mandy.exe", "_internal"):
+        old = os.path.join(target, name)
+        if os.path.isdir(old):
+            shutil.rmtree(old)
+        elif os.path.exists(old):
+            os.remove(old)
+    size = 0
+    root = os.path.realpath(target)
+    with zipfile.ZipFile(zip_path) as z:
+        for info in z.infolist():
+            dest = os.path.realpath(os.path.join(target, info.filename))
+            if not (dest == root or dest.startswith(root + os.sep)):
+                raise ValueError("unsafe path in the archive: " + info.filename)
+            size += info.file_size
+        z.extractall(target)
+    return size
+
+
+def write_icon(target: str, bundle: str = None) -> str:
+    """mandy.ico in the install folder: the bundled one, else made from mandy.png (mandy_deps.png_to_ico)."""
+    bundle = bundle or BUNDLE
+    dest = os.path.join(target, "mandy.ico")
+    shipped = os.path.join(bundle, "mandy.ico")
+    if os.path.exists(shipped):
+        shutil.copy2(shipped, dest)
+        return dest
+    for png in (os.path.join(bundle, "mandy.png"), os.path.join(REPO, "assets", "mandy.png")):
+        if os.path.exists(png):
+            with open(png, "rb") as f:
+                data = deps.png_to_ico(f.read())
+            with open(dest, "wb") as f:
+                f.write(data)
+            return dest
+    return ""
+
+
+def registry_values(install_dir: str, version: str, size_bytes: int) -> dict:
+    """The installed-apps entry (HKCU\\...\\Uninstall\\Mandy): name -> (value, is_dword)."""
+    setup = os.path.join(install_dir, SETUP_EXE)
+    return {
+        "DisplayName": (APP_NAME, False),
+        "DisplayIcon": (os.path.join(install_dir, "mandy.ico"), False),
+        "DisplayVersion": (version, False),
+        "Publisher": (PUBLISHER, False),
+        "InstallLocation": (install_dir, False),
+        "UninstallString": ('"%s" --uninstall' % setup, False),
+        "QuietUninstallString": ('"%s" --uninstall --quiet' % setup, False),
+        "NoModify": (1, True),
+        "NoRepair": (1, True),
+        "EstimatedSize": (max(1, size_bytes // 1024), True),
+    }
+
+
+def write_registry(values: dict) -> None:
+    import winreg
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        for name, (value, dword) in values.items():
+            winreg.SetValueEx(key, name, 0, winreg.REG_DWORD if dword else winreg.REG_SZ, value)
+
+
+def read_install_dir() -> str:
+    """The install folder an earlier install registered; "" when none."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
+            return str(winreg.QueryValueEx(key, "InstallLocation")[0])
+    except (OSError, ImportError):
+        return ""
+
+
+def delete_registry() -> None:
+    try:
+        import winreg
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY)
+    except (OSError, ImportError):
+        pass
+
+
+def shortcut_target(lnk: str) -> str:
+    """The program a .lnk starts ("" when it does not read)."""
+    script = "(New-Object -ComObject WScript.Shell).CreateShortcut($args[0]).TargetPath"
+    try:
+        done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script, lnk],
+                              capture_output=True, text=True, timeout=60, check=False, stdin=subprocess.DEVNULL,
+                              creationflags=CREATE_NO_WINDOW if WINDOWS else 0)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip()
+
+
+def same_path(a: str, b: str) -> bool:
+    return bool(a) and bool(b) and os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def place_shortcut(lnk: str, exe: str, icon: str, create=None, target_of=None) -> str:
+    """Mandy's shortcut at `lnk` (mandy_deps.create_shortcut: Mandy's icon and the launcher's AppUserModelID).
+    An existing .lnk is replaced only when it already starts our Mandy.exe; someone else's is left alone.
+    Returns "made", "replaced" or "kept"."""
+    create = create or deps.create_shortcut
+    target_of = target_of or shortcut_target
+    state = "made"
+    if os.path.lexists(lnk):
+        if not same_path(target_of(lnk), exe):
+            return "kept"
+        os.remove(lnk)
+        state = "replaced"
+    create(lnk, exe, "", os.path.dirname(exe), icon, APP_ID, SHOW_NORMAL)
+    return state
+
+
+def our_shortcuts(paths, exe: str, target_of=None) -> list[str]:
+    """The shortcuts among `paths` that start our Mandy.exe: the only ones the uninstall removes."""
+    target_of = target_of or shortcut_target
+    return [p for p in paths if os.path.lexists(p) and same_path(target_of(p), exe)]
+
+
+def run_streaming(args, on_line) -> int:
+    """`args` without a console window, each output line to `on_line`; the exit code."""
+    flags = CREATE_NO_WINDOW if WINDOWS else 0
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                            errors="replace", creationflags=flags)
+    for line in proc.stdout:
+        line = line.rstrip()
+        if line:
+            on_line(line)
+    return proc.wait()
+
+
+def install_dependencies(deps, winget: str, runner, report) -> dict:
+    """winget each tool in `deps`; key -> True when it installed. A failure is reported and the next tool goes on:
+    Mandy's install never fails on a dependency (the launcher offers the tools again)."""
+    done = {}
+    for dep in deps:
+        report("start", dep.key, "")
+        if not winget:
+            done[dep.key] = False
+            report("failed", dep.key, t("winget is not on this PC: install {name} later from the launcher.",
+                                        name=dep.name))
+            continue
+        try:
+            code = runner(winget_command(winget, dep), lambda line, k=dep.key: report("log", k, line))
+        except OSError as e:
+            code, error = -1, str(e)
+        else:
+            error = ""
+        ok = code == 0
+        done[dep.key] = ok
+        if ok:
+            report("done", dep.key, "")
+        else:
+            report("failed", dep.key, error or t("winget stopped with code {code}: the launcher offers {name} again.",
+                                                  code=code, name=dep.name))
+    return done
+
+
+# ---------------------------------------------------------------- removing
+
+def uninstall_targets(install_dir: str, shortcuts: list[str], delete_data: bool, environ=os.environ) -> list[str]:
+    """What the uninstall removes: the install folder and the shortcuts we made; the launcher's own folder (its
+    repository and settings) only when the user ticked it. Never the game's folder, never anything else."""
+    targets = [install_dir] + list(shortcuts)
+    if delete_data:
+        targets.append(user_data_dir(environ))
+    return targets
+
+
+def remove_paths(paths) -> list[str]:
+    """Remove each path; the ones that could not be removed."""
+    left = []
+    for path in paths:
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            elif os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            left.append(path)
+    return left
+
+
+# ---------------------------------------------------------------- the window
+
+def version() -> str:
+    try:
+        with open(os.path.join(BUNDLE, "setup_version.txt"), encoding="utf-8") as f:
+            return f.read().strip() or "dev"
+    except OSError:
+        return "dev"
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    STRINGS.update(load_strings(system_language()))
+    if "--uninstall" in argv:
+        return uninstall_main(quiet="--quiet" in argv)
+    missing_all = "--preview-missing" in argv   # the preview as on a PC that has none of the tools
+    window = SetupWindow(preview="--preview" in argv or missing_all, missing_all=missing_all)
+    if window.preview and "--preview-start" in argv:   # the pretend install shown at once (screenshots)
+        window.root.after(500, window.start)
+    return window.run()
+
+
+def uninstall_main(quiet: bool) -> int:
+    install_dir = read_install_dir() or default_install_dir()
+    # The running exe sits in the folder it removes: run from a copy in %TEMP% instead.
+    if FROZEN and os.path.dirname(os.path.realpath(sys.executable)).lower() == os.path.realpath(install_dir).lower():
+        temp = os.path.join(os.environ.get("TEMP") or os.path.expanduser("~"), "Mandy-Uninstall.exe")
+        shutil.copy2(sys.executable, temp)
+        subprocess.Popen([temp, "--uninstall"] + (["--quiet"] if quiet else []), close_fds=True)
+        return 0
+    delete_data = False
+    if not quiet:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk()
+        root.withdraw()
+        if not messagebox.askyesno(t("Uninstall Mandy"), t("Remove Mandy from this PC?")):
+            return 1
+        delete_data = messagebox.askyesno(
+            t("Uninstall Mandy"),
+            t("Also delete my Mandy folder (repo, settings)?\n{folder}\n\nYour game is never touched.",
+              folder=user_data_dir()))
+    candidates = []
+    if WINDOWS:
+        try:
+            candidates.append(os.path.join(shell_folder(CSIDL_PROGRAMS), deps.SHORTCUT_NAME))
+        except OSError:
+            pass
+        candidates.append(os.path.join(deps.desktop_dir(), deps.SHORTCUT_NAME))
+    # Only the shortcuts that start our Mandy.exe: one the user made to something else stays.
+    shortcuts = our_shortcuts(candidates, os.path.join(install_dir, "Mandy.exe"))
+    left = remove_paths(uninstall_targets(install_dir, shortcuts, delete_data))
+    delete_registry()
+    if not quiet:
+        from tkinter import messagebox
+        if left:
+            messagebox.showwarning(t("Uninstall Mandy"), t("Mandy is removed, but these could not be deleted:\n{paths}",
+                                                           paths="\n".join(left)))
+        else:
+            messagebox.showinfo(t("Uninstall Mandy"), t("Mandy is removed."))
+    return 0
+
+
+class SetupWindow:
+    """The one-page installer. Built only when shown: the pure functions above are what the tests read."""
+
+    def __init__(self, preview: bool = False, missing_all: bool = False):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk, self.preview = tk, ttk, preview
+        if WINDOWS:
+            try:
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except (OSError, AttributeError):
+                pass
+        self.root = tk.Tk()
+        self.root.title(t("Mandy Setup"))
+        self.root.configure(bg=BG)
+        self.root.resizable(False, False)
+        self.scale = self.root.winfo_fpixels("1i") / 96.0
+        ico = os.path.join(BUNDLE, "mandy.ico")
+        png = os.path.join(BUNDLE, "mandy.png") if os.path.exists(os.path.join(BUNDLE, "mandy.png")) \
+            else os.path.join(REPO, "assets", "mandy.png")
+        try:
+            if os.path.exists(ico):
+                self.root.iconbitmap(ico)
+            self.logo = tk.PhotoImage(file=png)
+            factor = max(1, self.logo.width() // self.px(56))
+            self.logo = self.logo.subsample(factor, factor)
+            self.root.iconphoto(True, self.logo)
+        except (tk.TclError, OSError):
+            self.logo = None
+        self.events: queue.Queue = queue.Queue()
+        self.install_dir = tk.StringVar(value=read_install_dir() or default_install_dir())
+        self.desktop = tk.BooleanVar(value=True)
+        self.found = {dep.key: False for dep in DEPENDENCIES} if missing_all else detect()
+        self.winget = deps.find_winget() or ("winget" if preview else "")
+        self.build()
+
+    def px(self, n: float) -> int:
+        return int(round(n * getattr(self, "scale", 1.0)))
+
+    # -- widgets in the launcher's look
+
+    def label(self, parent, text, fg=TEXT, size=10, bold=False, bg=None, **kw):
+        return self.tk.Label(parent, text=text, fg=fg, bg=bg or parent["bg"], anchor="w", justify="left",
+                             font=(FONT_BOLD if bold else FONT, size), **kw)
+
+    def secondary(self, parent, text, command):
+        b = self.tk.Label(parent, text=text, bg=RAISED, fg=TEXT, font=(FONT, 9), padx=self.px(12), pady=self.px(5),
+                          cursor="hand2")
+        b.bind("<Button-1>", lambda _e: command())
+        b.bind("<Enter>", lambda _e: b.configure(bg=blend(RAISED, "#ffffff", 0.08)))
+        b.bind("<Leave>", lambda _e: b.configure(bg=RAISED))
+        return b
+
+    def pill(self, parent, text, command, width=240):
+        """The launcher's PLAY pill: one-pixel vertical lines from violet to pink, cut to round ends."""
+        tk = self.tk
+        w, h = self.px(width), self.px(52)
+        canvas = tk.Canvas(parent, width=w, height=h + self.px(4), bg=parent["bg"], highlightthickness=0,
+                           cursor="hand2")
+        lines, r = [], h / 2
+        for i in range(w):
+            cx = i + 0.5
+            if cx < r:
+                dy = r - (r * r - (r - cx) ** 2) ** 0.5
+            elif cx > w - r:
+                dy = r - (r * r - (cx - (w - r)) ** 2) ** 0.5
+            else:
+                dy = 0
+            lines.append(canvas.create_line(i, self.px(2) + dy, i, self.px(2) + h - dy))
+        canvas.create_text(w / 2, self.px(2) + h / 2, text=text, fill="#ffffff", font=(FONT_BOLD, 13))
+        state = {"hover": False, "enabled": True}
+
+        def paint():
+            left, right = (VIOLET, PINK) if state["enabled"] else (RAISED, RAISED)
+            if state["hover"] and state["enabled"]:
+                left, right = blend(left, "#ffffff", 0.15), blend(right, "#ffffff", 0.15)
+            last = max(1, len(lines) - 1)
+            for i, item in enumerate(lines):
+                canvas.itemconfigure(item, fill=blend(left, right, i / last))
+
+        def hover(inside):
+            state["hover"] = inside
+            paint()
+
+        canvas.bind("<Enter>", lambda _e: hover(True))
+        canvas.bind("<Leave>", lambda _e: hover(False))
+        canvas.bind("<Button-1>", lambda _e: state["enabled"] and command())
+        canvas.set_enabled = lambda on: (state.update(enabled=on), paint(),
+                                         canvas.configure(cursor="hand2" if on else ""))
+        paint()
+        return canvas
+
+    def dot(self, parent, colour):
+        c = self.tk.Canvas(parent, width=self.px(10), height=self.px(10), bg=parent["bg"], highlightthickness=0)
+        c.item = c.create_oval(1, 1, self.px(9), self.px(9), fill=colour, outline="")
+        return c
+
+    # -- the page
+
+    def build(self):
+        tk, px = self.tk, self.px
+        self.root.geometry("%dx%d" % (px(620), px(640)))
+        head = tk.Frame(self.root, bg=BG, padx=px(28), pady=px(22))
+        head.pack(fill="x")
+        if self.logo is not None:
+            tk.Label(head, image=self.logo, bg=BG).pack(side="left", padx=(0, px(14)))
+        titles = tk.Frame(head, bg=BG)
+        titles.pack(side="left", fill="x")
+        self.label(titles, t("Install Mandy"), size=18, bold=True).pack(anchor="w")
+        self.label(titles, t("The launcher for your own copy. Unofficial."), fg=MUTED, size=9).pack(anchor="w")
+
+        self.body = tk.Frame(self.root, bg=BG, padx=px(28))
+        self.body.pack(fill="both", expand=True)
+        self.show_choices()
+
+    def panel(self, parent, title):
+        tk, px = self.tk, self.px
+        outer = tk.Frame(parent, bg=LINE, padx=1, pady=1)
+        outer.pack(fill="x", pady=(0, px(14)))
+        inner = tk.Frame(outer, bg=PANEL, padx=px(16), pady=px(12))
+        inner.pack(fill="x")
+        self.label(inner, title, size=10, bold=True).pack(anchor="w", pady=(0, px(8)))
+        return inner
+
+    def clear_body(self):
+        for child in self.body.winfo_children():
+            child.destroy()
+
+    def show_choices(self):
+        tk, px = self.tk, self.px
+        self.clear_body()
+        where = self.panel(self.body, t("Install folder"))
+        row = tk.Frame(where, bg=PANEL)
+        row.pack(fill="x")
+        self.label(row, "", fg=MUTED, size=9, textvariable=self.install_dir).pack(side="left", fill="x", expand=True)
+        self.secondary(row, t("Change"), self.choose_folder).pack(side="right")
+        box = tk.Checkbutton(where, text=t("Desktop shortcut"), variable=self.desktop, bg=PANEL, fg=TEXT,
+                             selectcolor=PANEL2, activebackground=PANEL, activeforeground=TEXT, font=(FONT, 10),
+                             anchor="w", highlightthickness=0, bd=0)
+        box.pack(anchor="w", pady=(px(10), 0))
+
+        deps = self.panel(self.body, t("What this PC needs"))
+        self.label(deps, t("Mandy builds its runtime on your PC: it needs these tools once."), fg=MUTED, size=9
+                   ).pack(anchor="w", pady=(0, px(8)))
+        for dep in DEPENDENCIES:
+            have = self.found.get(dep.key)
+            line = tk.Frame(deps, bg=PANEL)
+            line.pack(fill="x", pady=px(3))
+            self.dot(line, OK if have else VIOLET).pack(side="left", padx=(0, px(10)), anchor="n", pady=px(5))
+            status = t("Installed") if have else t("Will be installed (about {size})", size=self.size_text(
+                dep.size_mb))
+            self.label(line, status, fg=OK if have else MUTED, size=9).pack(side="right", anchor="n")
+            names = tk.Frame(line, bg=PANEL)
+            names.pack(side="left", fill="x", expand=True)
+            self.label(names, dep.name, size=10).pack(anchor="w")
+            self.label(names, t(dep.why), fg=FAINT, size=8).pack(anchor="w")
+        total = download_mb(self.found)
+        note = t("Nothing to download: this PC has everything.") if not total else \
+            t("About {size} to download. Only the Build Tools ask Windows for administrator rights.",
+              size=self.size_text(total))
+        if total and not self.winget:
+            note = t("winget is not on this PC: Mandy installs, and the launcher offers the tools later.")
+        self.label(deps, note, fg=WARN if (total and not self.winget) else MUTED, size=9,
+                   wraplength=px(520)).pack(anchor="w", pady=(px(8), 0))
+
+        bottom = tk.Frame(self.body, bg=BG)
+        bottom.pack(fill="x", pady=(px(6), 0))
+        self.pill(bottom, "\u25b6  " + t("Install"), self.start).pack()
+        self.label(bottom, t("Not code-signed: if Windows warns, choose More info, then Run anyway."), fg=FAINT,
+                   size=8).pack(pady=(px(8), 0))
+
+    @staticmethod
+    def size_text(mb: int) -> str:
+        return t("{n} GB", n="%.0f" % (mb / 1000)) if mb >= 1000 else t("{n} MB", n=mb)
+
+    def choose_folder(self):
+        from tkinter import filedialog
+        folder = filedialog.askdirectory(initialdir=os.path.dirname(self.install_dir.get()),
+                                         title=t("Install folder"))
+        if folder:
+            folder = os.path.normpath(folder)
+            if os.path.basename(folder).lower() != APP_NAME.lower():
+                folder = os.path.join(folder, APP_NAME)
+            self.install_dir.set(folder)
+
+    # -- installing
+
+    def start(self):
+        tk, px = self.tk, self.px
+        self.steps = plan(self.found, self.desktop.get())
+        self.clear_body()
+        box = self.panel(self.body, t("Installing"))
+        self.rows = {}
+        for key, text in self.steps:
+            line = tk.Frame(box, bg=PANEL)
+            line.pack(fill="x", pady=px(3))
+            d = self.dot(line, FAINT)
+            d.pack(side="left", padx=(0, px(10)))
+            self.label(line, text, size=10).pack(side="left")
+            state = self.label(line, t("Waiting"), fg=FAINT, size=9)
+            state.pack(side="right")
+            self.rows[key] = (d, state)
+        style = self.ttk.Style(self.root)
+        style.theme_use("clam")
+        style.configure("Mandy.Horizontal.TProgressbar", troughcolor=PANEL2, background=VIOLET, bordercolor=PANEL2,
+                        lightcolor=VIOLET, darkcolor=PINK)
+        self.bar = self.ttk.Progressbar(box, style="Mandy.Horizontal.TProgressbar", maximum=len(self.steps))
+        self.bar.pack(fill="x", pady=(px(12), 0))
+        self.detail = self.label(box, "", fg=MUTED, size=9, wraplength=px(520))
+        self.detail.pack(anchor="w", pady=(px(8), 0))
+        self.log_shown = tk.BooleanVar(value=False)
+        self.log_toggle = self.label(self.body, "\u25b8 " + t("Show details"), fg=MUTED, size=9, cursor="hand2")
+        self.log_toggle.pack(anchor="w")
+        self.log_toggle.bind("<Button-1>", lambda _e: self.toggle_log())
+        self.log = tk.Text(self.body, height=8, bg="#110f1a", fg=MUTED, relief="flat", font=("Consolas", 8),
+                           highlightthickness=1, highlightbackground=LINE, wrap="none")
+        self.failed = []
+        threading.Thread(target=self.work, daemon=True).start()
+        self.root.after(50, self.pump)
+
+    def toggle_log(self):
+        if self.log_shown.get():
+            self.log.pack_forget()
+            self.log_toggle.configure(text="\u25b8 " + t("Show details"))
+        else:
+            self.log.pack(fill="both", expand=True, pady=(self.px(4), 0))
+            self.log_toggle.configure(text="\u25be " + t("Hide details"))
+        self.log_shown.set(not self.log_shown.get())
+
+    def post(self, kind, key="", text=""):
+        self.events.put((kind, key, text))
+
+    def work(self):
+        """The install, off the window's thread; it talks to the window through `events`."""
+        import time
+        target = self.install_dir.get()
+        if self.preview:
+            for key, _text in self.steps:
+                self.post("start", key)
+                for i in range(3):
+                    time.sleep(0.4)
+                    self.post("log", key, "preview: %s step %d" % (key, i + 1))
+                self.post("done", key)
+            self.post("finished")
+            return
+        try:
+            self.post("start", "copy")
+            size = extract_app(os.path.join(BUNDLE, APP_ZIP), target)
+            write_icon(target)
+            if FROZEN:
+                shutil.copy2(sys.executable, os.path.join(target, SETUP_EXE))
+            self.post("done", "copy")
+            self.post("start", "shortcuts")
+            exe, icon = os.path.join(target, "Mandy.exe"), os.path.join(target, "mandy.ico")
+            links = shortcut_paths(self.desktop.get(), shell_folder(CSIDL_PROGRAMS), deps.desktop_dir())
+            kept = [link for link in links if place_shortcut(link, exe, icon) == "kept"]
+            self.post("done", "shortcuts", t("a shortcut named Mandy that starts something else was left as it is")
+                      if kept else "")
+            self.post("start", "register")
+            write_registry(registry_values(target, version(), size))
+            self.post("done", "register")
+        except (OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as e:
+            self.post("fatal", "", t("Mandy could not be installed: {error}. Close Mandy if it is open, then try "
+                                     "again.", error=e))
+            return
+        install_dependencies(missing(self.found), self.winget, run_streaming, self.post)
+        self.post("finished")
+
+    def pump(self):
+        try:
+            while True:
+                kind, key, text = self.events.get_nowait()
+                self.handle(kind, key, text)
+                if kind in ("finished", "fatal"):
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(50, self.pump)
+
+    def handle(self, kind, key, text):
+        row = self.rows.get(key)
+        if kind == "start" and row:
+            row[0].itemconfigure(row[0].item, fill=VIOLET)
+            row[1].configure(text=t("Working"), fg=TEXT)
+        elif kind == "log":
+            self.log.insert("end", text + "\n")
+            self.log.see("end")
+        elif kind == "done" and row:
+            row[0].itemconfigure(row[0].item, fill=OK)
+            row[1].configure(text=t("Done") + (" (" + text + ")" if text else ""), fg=OK)
+            self.advance()
+        elif kind == "failed" and row:
+            row[0].itemconfigure(row[0].item, fill=DANGER)
+            row[1].configure(text=t("Not installed"), fg=DANGER)
+            self.failed.append(text)
+            self.detail.configure(text=text, fg=DANGER)
+            self.advance()
+        elif kind == "fatal":
+            self.detail.configure(text=text, fg=DANGER)
+            self.secondary(self.body, t("Close"), self.root.destroy).pack(pady=(self.px(12), 0))
+        elif kind == "finished":
+            self.finish()
+
+    def advance(self):
+        """One step more on the bar (ttk's step() wraps back to 0 at the maximum)."""
+        self.bar["value"] = min(float(self.bar["maximum"]), float(self.bar["value"]) + 1)
+
+    def finish(self):
+        px = self.px
+        if self.failed:
+            self.detail.configure(text=t("Mandy is installed. Some tools did not install: the launcher offers them "
+                                         "again when you press Play."), fg=WARN)
+        else:
+            self.detail.configure(text=t("Mandy is installed."), fg=OK)
+        end = self.tk.Frame(self.body, bg=BG)
+        end.pack(fill="x", pady=(px(12), 0))
+        self.pill(end, "\u25b6  " + t("Launch Mandy"), self.launch).pack(side="left")
+        self.secondary(end, t("Close"), self.root.destroy).pack(side="left", padx=(px(16), 0))
+
+    def launch(self):
+        exe = os.path.join(self.install_dir.get(), "Mandy.exe")
+        if not self.preview and os.path.exists(exe):
+            try:
+                deps.refresh_path()   # Mandy starts with the PATH the tools just installed added
+            except OSError:
+                pass
+            subprocess.Popen([exe], cwd=os.path.dirname(exe), close_fds=True)
+        self.root.destroy()
+
+    def run(self) -> int:
+        self.root.mainloop()
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

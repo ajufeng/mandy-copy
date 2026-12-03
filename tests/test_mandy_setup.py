@@ -1,0 +1,289 @@
+"""Mandy Setup (tools/mandy_setup.py): what it finds, what it plans, what it installs and removes.
+
+    python -I tests/test_mandy_setup.py
+
+Standard library only, no network, no install: the probes get stand-in `which`, `exists` and `run`, winget is a
+stand-in runner, and files go to a temporary folder. The window itself is not opened.
+"""
+import ast
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+import zipfile
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "tools"))
+
+import mandy_deps as deps  # noqa: E402
+import mandy_setup as setup  # noqa: E402
+
+LAUNCHER = os.path.join(REPO, "tools", "leonida_launcher.py")
+I18N = os.path.join(REPO, "tools", "mandy_setup_i18n")
+
+
+def never(*_a, **_k):
+    return None
+
+
+def no_file(_path):
+    return False
+
+
+class Probes(unittest.TestCase):
+    """The probes are tools/mandy_deps.py's, shared with the launcher; the Setup only maps them."""
+
+    def test_the_setup_uses_the_shared_probes(self):
+        self.assertIs(setup.deps, deps)
+        self.assertEqual([d.key for d in setup.DEPENDENCIES], list(deps.ORDER))
+        for dep in setup.DEPENDENCIES:
+            self.assertEqual(dep.name, deps.LABELS[dep.key])
+            self.assertEqual(dep.winget_id, deps.WINGET_IDS[dep.key])
+            self.assertEqual(dep.admin, dep.key in deps.NEEDS_ADMIN)
+
+    def test_a_probe_that_breaks_means_not_found(self):
+        def boom():
+            raise RuntimeError("x")
+        found = setup.detect({deps.GIT: lambda: "C:/git.exe", deps.RUST: boom, deps.BUILD_TOOLS: lambda: False})
+        self.assertEqual(found, {deps.GIT: True, deps.RUST: False, deps.BUILD_TOOLS: False})
+
+
+class Plan(unittest.TestCase):
+    def test_mandy_first_then_each_missing_tool(self):
+        steps = [k for k, _ in setup.plan({deps.GIT: True, deps.RUST: False, deps.BUILD_TOOLS: False}, desktop=True)]
+        self.assertEqual(steps, ["copy", "shortcuts", "register", deps.RUST, deps.BUILD_TOOLS])
+
+    def test_nothing_to_install_when_all_found(self):
+        found = {d.key: True for d in setup.DEPENDENCIES}
+        self.assertEqual([k for k, _ in setup.plan(found, desktop=False)], ["copy", "shortcuts", "register"])
+        self.assertEqual(setup.download_mb(found), 0)
+
+    def test_git_is_a_dependency(self):
+        keys = {d.key: d for d in setup.DEPENDENCIES}
+        self.assertEqual(keys[deps.GIT].winget_id, "Git.Git")
+        self.assertEqual(keys[deps.RUST].winget_id, "Rustlang.Rustup")
+        self.assertEqual(keys[deps.BUILD_TOOLS].winget_id, "Microsoft.VisualStudio.2022.BuildTools")
+
+    def test_winget_command_for_the_build_tools(self):
+        dep = next(d for d in setup.DEPENDENCIES if d.key == deps.BUILD_TOOLS)
+        cmd = setup.winget_command("winget", dep)
+        self.assertEqual(cmd[:5], ["winget", "install", "--id", "Microsoft.VisualStudio.2022.BuildTools", "-e"])
+        self.assertIn("--accept-package-agreements", cmd)
+        self.assertIn("--accept-source-agreements", cmd)
+        override = cmd[cmd.index("--override") + 1]
+        self.assertIn("Microsoft.VisualStudio.Workload.VCTools", override)
+        self.assertIn("--passive", override)
+        self.assertIn("--wait", override)
+
+    def test_shortcuts(self):
+        self.assertEqual(setup.shortcut_paths(False, "P", "D"), [os.path.join("P", "Mandy.lnk")])
+        self.assertEqual(setup.shortcut_paths(True, "P", "D"),
+                         [os.path.join("P", "Mandy.lnk"), os.path.join("D", "Mandy.lnk")])
+
+    def test_the_icon_is_made_from_the_png_when_none_is_shipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = os.path.join(tmp, "bundle")
+            os.makedirs(bundle)
+            target = os.path.join(tmp, "Mandy")
+            os.makedirs(target)
+            ico = setup.write_icon(target, bundle)
+            with open(ico, "rb") as f:
+                self.assertEqual(f.read(4), b"\x00\x00\x01\x00")
+
+
+class Dependencies(unittest.TestCase):
+    def run_install(self, codes, winget="winget"):
+        events = []
+        calls = []
+
+        def runner(args, on_line):
+            calls.append(args)
+            on_line("line from " + args[3])
+            code = codes[len(calls) - 1]
+            if isinstance(code, Exception):
+                raise code
+            return code
+        done = setup.install_dependencies(list(setup.DEPENDENCIES), winget, runner,
+                                          lambda kind, key, text: events.append((kind, key)))
+        return done, events, calls
+
+    def test_all_install(self):
+        done, events, calls = self.run_install([0, 0, 0])
+        self.assertEqual(done, {deps.GIT: True, deps.RUST: True, deps.BUILD_TOOLS: True})
+        self.assertEqual(len(calls), 3)
+
+    def test_a_failure_does_not_stop_the_next_one(self):
+        done, events, calls = self.run_install([0, 1, OSError("gone")])
+        self.assertEqual(done, {deps.GIT: True, deps.RUST: False, deps.BUILD_TOOLS: False})
+        self.assertEqual(len(calls), 3)
+        self.assertIn(("failed", deps.RUST), events)
+        self.assertIn(("failed", deps.BUILD_TOOLS), events)
+        self.assertIn(("log", deps.GIT), events)
+
+    def test_no_winget_fails_each_tool_without_running_anything(self):
+        done, events, calls = self.run_install([], winget="")
+        self.assertEqual(calls, [])
+        self.assertEqual(set(done.values()), {False})
+
+
+class Files(unittest.TestCase):
+    def test_extract_replaces_the_previous_launcher(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = os.path.join(tmp, "app.zip")
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("Mandy.exe", b"MZ")
+                z.writestr("_internal/base.dll", b"x" * 10)
+            target = os.path.join(tmp, "Mandy")
+            os.makedirs(os.path.join(target, "_internal"))
+            with open(os.path.join(target, "_internal", "old.dll"), "w") as f:
+                f.write("old")
+            size = setup.extract_app(archive, target)
+            self.assertEqual(size, 12)
+            self.assertTrue(os.path.exists(os.path.join(target, "_internal", "base.dll")))
+            self.assertFalse(os.path.exists(os.path.join(target, "_internal", "old.dll")))
+
+    def test_extract_refuses_a_path_outside_the_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = os.path.join(tmp, "bad.zip")
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("../evil.txt", b"x")
+            with self.assertRaises(ValueError):
+                setup.extract_app(archive, os.path.join(tmp, "Mandy"))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "evil.txt")))
+
+    def test_registry_values(self):
+        v = setup.registry_values(r"C:\Users\u\AppData\Local\Programs\Mandy", "v1.0.0", 4096)
+        self.assertEqual(v["DisplayName"], ("Mandy", False))
+        self.assertEqual(v["Publisher"], ("Mandy contributors", False))
+        self.assertEqual(v["DisplayVersion"], ("v1.0.0", False))
+        self.assertEqual(v["InstallLocation"], (r"C:\Users\u\AppData\Local\Programs\Mandy", False))
+        self.assertTrue(v["DisplayIcon"][0].endswith("mandy.ico"))
+        self.assertEqual(v["UninstallString"][0], '"%s" --uninstall' % os.path.join(
+            r"C:\Users\u\AppData\Local\Programs\Mandy", "Mandy-Setup.exe"))
+        self.assertEqual(v["EstimatedSize"], (4, True))
+        self.assertEqual(setup.UNINSTALL_KEY, r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Mandy")
+
+    def test_uninstall_keeps_the_repository_unless_ticked(self):
+        env = {"LOCALAPPDATA": r"C:\L"}
+        kept = setup.uninstall_targets(r"C:\L\Programs\Mandy", [r"C:\S\Mandy.lnk"], False, env)
+        self.assertEqual(kept, [r"C:\L\Programs\Mandy", r"C:\S\Mandy.lnk"])
+        gone = setup.uninstall_targets(r"C:\L\Programs\Mandy", [r"C:\S\Mandy.lnk"], True, env)
+        self.assertEqual(gone[-1], os.path.join(r"C:\L", "Mandy"))
+
+    def test_remove_paths_removes_only_what_it_is_given(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            keep = os.path.join(tmp, "game")
+            os.makedirs(keep)
+            app = os.path.join(tmp, "app")
+            os.makedirs(os.path.join(app, "x"))
+            link = os.path.join(tmp, "Mandy.lnk")
+            open(link, "w").close()
+            left = setup.remove_paths([app, link, os.path.join(tmp, "absent")])
+            self.assertEqual(left, [])
+            self.assertFalse(os.path.exists(app))
+            self.assertFalse(os.path.exists(link))
+            self.assertTrue(os.path.exists(keep))
+
+    def test_default_folders(self):
+        env = {"LOCALAPPDATA": r"C:\L"}
+        self.assertEqual(setup.default_install_dir(env), os.path.join(r"C:\L", "Programs", "Mandy"))
+        self.assertEqual(setup.user_data_dir(env), os.path.join(r"C:\L", "Mandy"))
+
+
+class Shortcuts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.exe = os.path.join(self.tmp.name, "Programs", "Mandy", "Mandy.exe")
+        self.lnk = os.path.join(self.tmp.name, "Mandy.lnk")
+        self.made = []
+
+    def create(self, lnk, target, arguments, workdir, icon, app_id, show):
+        self.made.append((lnk, target, icon, app_id, show))
+        open(lnk, "w").close()
+
+    def test_a_new_shortcut_carries_the_app_id_and_opens_normally(self):
+        state = setup.place_shortcut(self.lnk, self.exe, "i.ico", create=self.create, target_of=lambda p: "")
+        self.assertEqual(state, "made")
+        self.assertEqual(self.made, [(self.lnk, self.exe, "i.ico", "ProjectLeonida.Mandy", 1)])
+
+    def test_ours_is_replaced(self):
+        open(self.lnk, "w").close()
+        state = setup.place_shortcut(self.lnk, self.exe, "i.ico", create=self.create,
+                                     target_of=lambda p: self.exe.upper())
+        self.assertEqual(state, "replaced")
+        self.assertEqual(len(self.made), 1)
+
+    def test_someone_elses_is_kept(self):
+        open(self.lnk, "w").close()
+        state = setup.place_shortcut(self.lnk, self.exe, "i.ico", create=self.create,
+                                     target_of=lambda p: r"C:\Other\Mandy.exe")
+        self.assertEqual(state, "kept")
+        self.assertEqual(self.made, [])
+        self.assertTrue(os.path.exists(self.lnk))
+
+    def test_the_uninstall_takes_only_ours(self):
+        other = os.path.join(self.tmp.name, "Other.lnk")
+        for p in (self.lnk, other):
+            open(p, "w").close()
+        targets = {self.lnk: self.exe, other: r"C:\Other\Mandy.exe"}
+        found = setup.our_shortcuts([self.lnk, other, os.path.join(self.tmp.name, "absent.lnk")], self.exe,
+                                    target_of=targets.get)
+        self.assertEqual(found, [self.lnk])
+
+    def test_shortcut_name_is_the_shared_one(self):
+        self.assertEqual(setup.shortcut_paths(False, "P", "D"), [os.path.join("P", deps.SHORTCUT_NAME)])
+
+
+class Look(unittest.TestCase):
+    def test_palette_matches_the_launcher(self):
+        with open(LAUNCHER, encoding="utf-8") as f:
+            text = f.read()
+        for name in ("BG", "PANEL", "PANEL2", "RAISED", "LINE", "TEXT", "MUTED", "FAINT", "VIOLET", "PINK", "OK",
+                     "WARN", "DANGER"):
+            m = re.search(r'^%s = "(#[0-9a-fA-F]{6})"' % name, text, re.M)
+            self.assertIsNotNone(m, name)
+            self.assertEqual(getattr(setup, name).lower(), m.group(1).lower(), name)
+
+    def test_app_id_is_the_launchers(self):
+        with open(LAUNCHER, encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r'^APP_ID = "([^"]+)"', text, re.M)
+        if m is None:
+            self.skipTest("the launcher on this branch has no APP_ID yet (#3348)")
+        self.assertEqual(setup.APP_ID, m.group(1))
+
+    def test_blend(self):
+        self.assertEqual(setup.blend("#000000", "#ffffff", 0.5), "#7f7f7f")
+
+
+class Translations(unittest.TestCase):
+    def texts(self):
+        with open(os.path.join(REPO, "tools", "mandy_setup.py"), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        found = [n.args[0].value for n in ast.walk(tree)
+                 if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "t" and n.args
+                 and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str)]
+        return set(found) | {d.why for d in setup.DEPENDENCIES}
+
+    def test_every_text_in_every_language(self):
+        texts = self.texts()
+        self.assertGreater(len(texts), 30)
+        for code in setup.LANGUAGES:
+            with open(os.path.join(I18N, code + ".json"), encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(sorted(texts - set(data)), [], code)
+            for key, value in data.items():
+                self.assertEqual(set(re.findall(r"\{(\w+)\}", key)), set(re.findall(r"\{(\w+)\}", value)),
+                                 (code, key))
+
+    def test_load_strings(self):
+        self.assertEqual(setup.load_strings("en", I18N), {})
+        self.assertEqual(setup.load_strings("fr", I18N)["Install"], "Installer")
+        self.assertEqual(setup.load_strings("fr", "/nowhere"), {})
+
+
+if __name__ == "__main__":
+    unittest.main()

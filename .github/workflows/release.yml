@@ -3,13 +3,14 @@
 # third-party SDK libraries the start scripts fetch on the player's machine (DLSS, Streamline, FidelityFX, Agility
 # SDK) is built or attached: packaging/windows/check_release_assets.py fails the run if one shows up.
 #
-# The one asset: Mandy-Setup-<tag>.exe, the per-user installer of the frozen launcher (packaging/windows/mandy.iss).
-# No runtime is released: the launcher builds leonida.exe on the player's PC (d3d12/scripts/build-nvidia.ps1), with
-# DLSS on NVIDIA cards (NVIDIA's DLSS library may not be passed on), so the runtime always matches the code the PC
-# has. The installer puts Rust and the C++ Build Tools there for that.
+# The one asset: Mandy-Setup-<tag>.exe, our own installer (tools/mandy_setup.py, in the launcher's look) frozen with
+# PyInstaller around the frozen launcher. It installs the launcher for the current user, its shortcuts and its
+# uninstall entry, then the tools Mandy needs on the PC through winget: Git, Rust and the C++ Build Tools. No runtime
+# is released: the launcher builds leonida.exe on the player's PC (d3d12/scripts/build-nvidia.ps1), with DLSS on
+# NVIDIA cards (NVIDIA's DLSS library may not be passed on), so the runtime always matches the code the PC has.
 #
-# PyInstaller and Pillow are build tools used only here, pinned: the repository's Python tools stay standard
-# library only.
+# PyInstaller is a build tool used only here, pinned: the repository's Python tools stay standard library only
+# (the icon comes from tools/mandy_deps.py's png_to_ico).
 name: Release
 
 on:
@@ -38,7 +39,6 @@ jobs:
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       PYINSTALLER_VERSION: "6.22.3"
-      PILLOW_VERSION: "13.0.0"
     defaults:
       run:
         shell: bash
@@ -59,12 +59,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Build tools (PyInstaller, Pillow)
-        run: python -m pip install "pyinstaller==${PYINSTALLER_VERSION}" "pillow==${PILLOW_VERSION}"
+      - name: Build tool (PyInstaller)
+        run: python -m pip install "pyinstaller==${PYINSTALLER_VERSION}"
+      # Mandy's icon from its picture, standard library only (tools/mandy_deps.py, shared with the launcher).
       - name: Icon
         run: |
           mkdir -p build
-          python -c "from PIL import Image; Image.open('assets/mandy.png').save('build/mandy.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+          python -I -c "import sys; sys.path.insert(0, 'tools'); import mandy_deps as d; open('build/mandy.ico', 'wb').write(d.png_to_ico(open('assets/mandy.png', 'rb').read()))"
       # --onedir: fewer antivirus false positives than --onefile. The launcher reads its translations, three helper
       # modules and Mandy's picture from the bundle (_internal/, its root). Paths are relative to the checkout: the
       # spec file stays there (no --specpath), so PyInstaller resolves them from it. The repository's tools the
@@ -79,19 +80,30 @@ jobs:
             --add-data "tools/bug_report_info.py;." \
             --add-data "tools/leonida_mods.py;." \
             --add-data "tools/leonida_saves.py;." \
+            --add-data "tools/mandy_deps.py;." \
             --add-data "assets/mandy.png;." \
             tools/leonida_launcher.py
           test -f dist/Mandy/Mandy.exe
+      # The installer: tools/mandy_setup.py frozen into one exe (--onefile: one file to download), carrying the
+      # launcher's folder as mandy-app.zip, Mandy's icon, its translations and the tag it was built from.
       - name: Installer
-        shell: pwsh
         run: |
-          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
-          if (-not $iscc) { $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' }
-          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y; $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' }
-          & $iscc "/DAppVersion=$env:TAG" "/DLauncherDir=$PWD\dist\Mandy" "/DIconFile=$PWD\build\mandy.ico" "/DOutputDir=$PWD\release" packaging\windows\mandy.iss
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem release
-          if (-not (Test-Path "release\Mandy-Setup-$env:TAG.exe")) { exit 1 }
+          cp build/mandy.ico dist/Mandy/mandy.ico
+          python -I -c "import shutil; shutil.make_archive('build/mandy-app', 'zip', 'dist/Mandy')"
+          printf '%s' "$TAG" > build/setup_version.txt
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name Mandy-Setup \
+            --icon build/mandy.ico \
+            --distpath build/setup --workpath build/pyinstaller-setup \
+            --add-data "build/mandy-app.zip;." \
+            --add-data "build/mandy.ico;." \
+            --add-data "assets/mandy.png;." \
+            --add-data "build/setup_version.txt;." \
+            --add-data "tools/mandy_setup_i18n;mandy_setup_i18n" \
+            --add-data "tools/mandy_deps.py;." \
+            tools/mandy_setup.py
+          mkdir -p release
+          cp build/setup/Mandy-Setup.exe "release/Mandy-Setup-${TAG}.exe"
+          ls -l release
       # The installer and every file of the frozen launcher: no game data, no SDK library.
       - name: Check the assets
         run: python -I packaging/windows/check_release_assets.py release dist/Mandy
@@ -101,5 +113,5 @@ jobs:
         run: |
           gh release create "$TAG" --draft --verify-tag \
             --title "Mandy $TAG" \
-            --notes "Draft built from ${COMMIT}. Read packaging/windows/README.md before publishing: the installer is unsigned (SmartScreen: More info, Run anyway); it installs Rust and the C++ Build Tools, and Mandy builds its runtime on the PC (DLSS on NVIDIA cards)." \
+            --notes "Draft built from ${COMMIT}. Read packaging/windows/README.md before publishing: the installer is unsigned (SmartScreen: More info, Run anyway); it installs Git, Rust and the C++ Build Tools when missing, and Mandy builds its runtime on the PC (DLSS on NVIDIA cards)." \
             "release/Mandy-Setup-${TAG}.exe"

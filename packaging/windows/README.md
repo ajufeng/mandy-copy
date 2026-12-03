@@ -7,7 +7,7 @@ existing tag. It always creates a **draft** release: a maintainer reads it and p
 
 | Asset | What it is |
 |---|---|
-| `Mandy-Setup-<tag>.exe` | The installer: the launcher's window as `Mandy.exe`, frozen with PyInstaller (`--onedir`), for the current user |
+| `Mandy-Setup-<tag>.exe` | The installer, `tools/mandy_setup.py` frozen with PyInstaller (`--onefile`). It carries the launcher's window as `Mandy.exe` (frozen `--onedir`, zipped inside) and installs it for the current user |
 
 That is all. No runtime is released: the launcher builds `leonida.exe` on the player's PC
 (`d3d12/scripts/build-nvidia.ps1`), with DLSS on NVIDIA cards, so the runtime always matches the code the PC has.
@@ -24,38 +24,56 @@ That is all. No runtime is released: the launcher builds `leonida.exe` on the pl
 `packaging/windows/check_release_assets.py` runs on the installer and on every file of the frozen launcher before
 the draft is created. It fails on a game-data format and on any of the SDK libraries above.
 
-## Installing
+## The installer
 
-- The installer needs no administrator rights for Mandy itself. It installs into `%LOCALAPPDATA%\Programs\Mandy`,
-  adds "Mandy" to the Start menu and, if ticked, to the desktop, and registers a normal uninstall.
-- **The installer is not code-signed.** Windows SmartScreen shows "Windows protected your PC" the first time: click
-  **More info**, then **Run anyway**. Take the installer only from this repository's releases page, and compare its
-  SHA-256 with the one GitHub shows for the asset.
+Mandy Setup is our own installer, in the launcher's look (its colours, fonts and gradient button), translated like
+the launcher (English, French, Spanish, Portuguese, German, from the Windows display language). One window:
 
-## The build tools (every card)
+- **Install folder**: `%LOCALAPPDATA%\Programs\Mandy` by default, with a Change button. Mandy itself installs for
+  the current user, with no administrator rights.
+- **Desktop shortcut**: ticked by default. "Mandy" always goes to the Start menu. Both shortcuts carry Mandy's icon
+  and the launcher's AppUserModelID (`ProjectLeonida.Mandy`), so the taskbar groups the window with the shortcut.
+- **What this PC needs**, found live, each with its state (installed, or about how much it will download):
 
-Mandy builds its runtime on this PC, which needs Rust and the MSVC C++ build tools. The installer says so on its
-"Ready to install" page ("Mandy builds its runtime on this PC: Rust and the C++ Build Tools (about 5 GB, admin
-prompt for the Build Tools)") and installs them after Mandy, as a fixed step for every graphics card, silent
-installs included:
+  | Tool | Why | Found when | Installed with |
+  |---|---|---|---|
+  | Git | Updates Mandy and fetches its folder | `git` on `PATH`, or `Git\cmd\git.exe` under Program Files or `%LOCALAPPDATA%\Programs` | `winget install --id Git.Git -e` |
+  | Rust | Builds Mandy's runtime | cargo where `build-nvidia.ps1` finds it: `PATH`, `%CARGO_HOME%\bin`, `%USERPROFILE%\.cargo\bin` | `winget install --id Rustlang.Rustup -e` |
+  | C++ Build Tools | Builds Mandy's runtime | `vswhere` (prereleases too, as the build's own check) finds `Microsoft.VisualStudio.Component.VC.Tools.x86.x64` | `winget install --id Microsoft.VisualStudio.2022.BuildTools -e`, with the VCTools workload passed through `--override` |
 
-- Rust: `winget install --id Rustlang.Rustup -e`. Skipped when cargo is found where `build-nvidia.ps1` finds it:
-  on `PATH`, in `%CARGO_HOME%\bin`, or in `%USERPROFILE%\.cargo\bin`.
-- The Visual Studio 2022 Build Tools with the C++ workload: `winget install --id
-  Microsoft.VisualStudio.2022.BuildTools -e` with the Visual Studio installer's own options passed through
-  (`--override`: passive, wait, the VCTools workload with its recommended components). Skipped when `vswhere`
-  (with prereleases, as the build's own check) finds an instance with
-  `Microsoft.VisualStudio.Component.VC.Tools.x86.x64`. The Visual Studio installer shows its progress without
-  asking anything.
-- Each runs in a visible window. Mandy itself stays a per-user install: only the Build Tools ask Windows for
-  administrator rights (UAC), for that package alone.
-- If `winget` is missing or an install fails, Mandy's install still succeeds. A message says what did not install
-  and that the launcher offers the build tools again.
-- The setup log names the graphics cards Windows reports (`Win32_VideoController`) and whether one is NVIDIA's, for
-  bug reports; it changes nothing in what is installed.
+  Each winget runs with the package and source agreements accepted and without a console window; its output goes
+  to the window's "Show details" log. Only the Build Tools ask Windows for administrator rights (UAC), for that
+  package alone.
+- **Install**: copies Mandy, makes the shortcuts, registers Mandy in Windows' installed apps
+  (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Mandy`), then installs the missing tools. A tool that
+  does not install (no winget, a failed download) is shown in red and does not fail the install: the launcher offers
+  the build tools again when Play needs them.
+- **Launch Mandy** at the end.
+
+### Uninstalling
+
+From Windows' installed apps, or `Mandy-Setup.exe --uninstall` (a copy of the installer is kept in the install
+folder for this). It removes the install folder, the shortcuts and the installed-apps entry. The launcher's own
+folder (`%LOCALAPPDATA%\Mandy`: the repository it fetched, its settings) is kept unless the box asking to delete it
+is ticked. The game's folder is never touched. Git, Rust and the Build Tools stay: other programs may use them.
+
+### Not code-signed
+
+**The installer is not code-signed.** Windows SmartScreen shows "Windows protected your PC" the first time: click
+**More info**, then **Run anyway**. Take the installer only from this repository's releases page, and compare its
+SHA-256 with the one GitHub shows for the asset.
+
+### Trying the window
+
+`python -I tools/mandy_setup.py --preview` opens the window and plays a pretend install that changes nothing;
+`--preview-missing` shows it as on a PC that has none of the tools, `--preview-start` starts the pretend install at
+once.
 
 ## Build tools
 
-PyInstaller and Pillow (for the icon) are installed in the workflow at pinned versions and used only there. The
-repository's Python tools stay standard library only. Inno Setup comes from the runner, or from Chocolatey when the
-runner does not have it.
+PyInstaller is installed in the workflow at a pinned version and used only there. The icon is made from
+`assets/mandy.png` by `tools/mandy_deps.py` (`png_to_ico`, standard library). The repository's Python tools stay
+standard library only.
+
+`tools/mandy_deps.py` (what Mandy needs on the PC, how to find it and install it, the shortcut and the icon) is
+shared with the launcher: the Setup and the launcher look in the same places and install the same packages.
