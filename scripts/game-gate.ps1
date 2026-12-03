@@ -139,18 +139,24 @@ $settings = [ordered]@{
     LEONIDA_LOG      = 'info,leonida_gpu::frame=debug'
 }
 foreach ($s in ($More -split ';' | Where-Object { $_ -match '=' })) { $k, $v = $s -split '=', 2; $settings[$k.Trim()] = $v.Trim() }
-$moreText = ($settings.GetEnumerator() | ForEach-Object { "    {0} = '{1}'" -f $_.Key, ($_.Value -replace "'", "''") }) -join "`n"
+# A value in single quotes for launch.ps1. PowerShell also takes the typographic quotes (U+2018, U+2019, U+201A,
+# U+201B) for one, so each is doubled, and the folders are quoted the same way (C:\Bob's\ ended the string early).
+function ConvertTo-Quoted([string]$text) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($text) + "'" }
+$moreText = ($settings.GetEnumerator() | ForEach-Object { "    {0} = {1}" -f $_.Key, (ConvertTo-Quoted $_.Value) }) -join "`n"
 $launch = Join-Path $RunDir 'launch.ps1'
-Set-Content $launch @"
+$launchText = @"
 # Written by scripts\game-gate.ps1: how this run started the game.
 `$env:NO_COLOR = '1'
-Set-Location '$repo'
+Set-Location $(ConvertTo-Quoted $repo)
 `$settings = @{
 $moreText
 }
-& '$play' -Game '$Game' -Data '$Data' -More `$settings $PlayArgs @args
+& $(ConvertTo-Quoted $play) -Game $(ConvertTo-Quoted $Game) -Data $(ConvertTo-Quoted $Data) -More `$settings $PlayArgs @args
 exit `$LASTEXITCODE
 "@
+# UTF-8 with its mark: pwsh runs launch.ps1, and Windows PowerShell's Set-Content would write the code page, which has
+# no room for some of the folders' and values' letters (U+201B became ?), and pwsh reads a file with no mark as UTF-8.
+[IO.File]::WriteAllText($launch, $launchText, (New-Object Text.UTF8Encoding $true))
 
 # The memory stop's limits, from this PC's commit limit unless given (0 turns one off). On a PC with no page file a
 # normal run can leave a few hundred MB to commit: the floor is low and must hold for 20 s.

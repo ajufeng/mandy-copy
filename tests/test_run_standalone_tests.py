@@ -113,6 +113,23 @@ class StandaloneRunnerTest(unittest.TestCase):
                     result = self.run_cli(tmp, [], jobs)
                     self.assertEqual(result.returncode, 2)
 
+    def test_shards_cover_the_list_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [f"test_{i}.py" for i in range(7)]
+            for path in paths:
+                Path(tmp, path).write_text("print('ran')\n", encoding="utf-8")
+            ran = []
+            for shard in ("0/3", "1/3", "2/3"):
+                result = subprocess.run([sys.executable, "-I", str(RUNNER), "--shard", shard], cwd=tmp,
+                                        input="\n".join(paths) + "\n", text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                ran += [line[3:] for line in result.stdout.splitlines() if line.startswith("== ")]
+            self.assertCountEqual(ran, paths)
+            for bad in ("3/3", "-1/3", "0/0", "x", "1"):
+                result = subprocess.run([sys.executable, "-I", str(RUNNER), "--shard", bad], cwd=tmp, input="",
+                                        text=True, capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, 2, bad)
+
     def test_launch_failure_does_not_hide_other_tests(self):
         with mock.patch.object(runner.subprocess, "run", side_effect=OSError("unavailable")):
             with contextlib.redirect_stdout(io.StringIO()) as out:
