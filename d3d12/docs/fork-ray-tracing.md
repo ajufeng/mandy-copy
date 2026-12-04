@@ -153,7 +153,7 @@ after it was given them as an unordered access view.
 |---|---|
 | `LEONIDA_BVH_BUILDER=1` | the builder's stages run |
 | `LEONIDA_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
-| `LEONIDA_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
+| `LEONIDA_BVH_SIZES_WAIT=0` | the old way: no check of the asked slots (on, with `LEONIDA_BVH_BUILDER=1` only: the slot is read again when its submission landed, and flights are settled before later submissions until it changed or two frames after the first ask) |
 | `LEONIDA_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `LEONIDA_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `LEONIDA_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
@@ -172,7 +172,7 @@ dispatches, faults and what came.
   whether it is there, takes memory of that size and has the structure copied
   into it. Our submissions land up to two frames late; the title read what the
   slot held before, another structure's size, and the copy wrote over the
-  neighbours. Waiting for a submission that asks (`LEONIDA_BVH_SIZES_WAIT=1`)
+  neighbours. Waiting for a submission that asks (the first `LEONIDA_BVH_SIZES_WAIT=1`)
   did not mend it and costs some 20 ms a frame (light-15): the title asks in
   every frame, and what it read was as old as before. Open.
 - What a structure that was written over says of its size sent the builder's

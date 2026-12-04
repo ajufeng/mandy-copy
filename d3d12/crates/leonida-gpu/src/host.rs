@@ -7977,7 +7977,7 @@ impl Host {
             return;
         };
         let told = !sent.writes.is_empty();
-        let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let asked = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -8010,8 +8010,11 @@ impl Host {
         RELAY_MOVED.notify_one();
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
-        } else if sizes {
+            crate::memory::sizes_landed(&asked);
+        } else if !asked.is_empty() || crate::memory::sizes_open() {
             self.settle(&mut submitted, WHY_READ);
+            // What this submission asked is read again now that it landed.
+            crate::memory::sizes_landed(&asked);
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());
