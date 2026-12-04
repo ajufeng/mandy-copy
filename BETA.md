@@ -16,6 +16,7 @@ its commit), plus the build below.
 - Built on 2026-12-04 from `main` at `528614662`.
 - Only pull requests that compiled, passed their tests and were accepted by a separate reviewer are in it.
 - Updated on 2026-12-04: #3415 and #3416 added on top (no rebuild).
+- Updated on 2026-12-04: `main` at `4d9e4d05d` merged in (the launcher's main/beta menu and Auto preset; no rebuild).
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
