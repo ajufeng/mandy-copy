@@ -1511,34 +1511,110 @@ pub(crate) struct PageBatch {
     ranges: *const PageRange,
 }
 
-/// Bytes per mapped page.
+/// Bytes per mapped page, of a pool registered for 64 KiB pages.
 const PAGE: u64 = 64 << 10;
+/// Bytes per mapped page when the call has the flag for 2 MiB pages (the pool was registered for them).
+const LARGE_PAGE: u64 = 2 << 20;
+/// The page-mapping flags: the call does not depend on work in flight, and its pages are 2 MiB.
+#[cfg(test)]
+const MAPPING_NO_DEPENDENCY: u32 = 1;
+const MAPPING_LARGE_PAGES: u32 = 2;
+
+/// Bytes per page of a mapping call by its flags.
+const fn page_bytes(flags: u32) -> u64 {
+    if flags & MAPPING_LARGE_PAGES != 0 { LARGE_PAGE } else { PAGE }
+}
+
+/// Walks the ranges of the batches as the calls map them: `map(destination, source, bytes)` once per
+/// run (source 0: unmapped), in the order asked. Returns whether every range was valid and mapped.
+fn map_ranges(
+    batches: &[PageBatch],
+    pool: u64,
+    pool_pages: u32,
+    page: u64,
+    map: &mut dyn FnMut(u64, u64, u64) -> bool,
+) -> bool {
+    let mut ok = true;
+    for b in batches {
+        if b.ranges.is_null() {
+            continue;
+        }
+        // SAFETY: each batch holds `count` ranges.
+        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+        let mut at = b.destination;
+        for r in ranges {
+            let len = u64::from(r.count) * page;
+            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+            let source = pool + u64::from(r.start) * page;
+            ok &= match r.kind {
+                0 if inside(r.count) => map(at, source, len),
+                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * page, source, page)),
+                2 => map(at, 0, len),
+                3 => true,
+                _ => false,
+            };
+            at += len;
+        }
+    }
+    ok
+}
 
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
 /// one constant page or of unmapped pages). Done at once: every earlier
-/// submission has run.
+/// submission has run. The pages are 64 KiB, or 2 MiB with the flag for them.
 extern "system" fn copy_page_mappings(
     this: This,
     count: u32,
     batches: *const PageBatch,
     pool: u64,
     pool_pages: u32,
-    _flags: u32,
+    flags: u32,
 ) -> HRESULT {
-    let Some(map) = crate::resource::page_mapper() else {
-        return E_INVALIDARG;
-    };
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
     }
-    let _called = crate::timeline::span("the title's CopyPageMappings");
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    map_batches(this, batches.unwrap_or(&[]), pool, pool_pages, flags)
+}
+
+/// Slot 29: maps pages to one destination (destination, range count, ranges, pool, pool pages, flags): the
+/// batch call above for one destination.
+extern "system" fn copy_page_mappings_one(
+    this: This,
+    destination: u64,
+    count: u32,
+    ranges: *const PageRange,
+    pool: u64,
+    pool_pages: u32,
+    flags: u32,
+) -> HRESULT {
+    if ranges.is_null() && count > 0 {
+        return E_INVALIDARG;
+    }
+    let batch = PageBatch { destination, count, ranges };
+    map_batches(this, std::slice::from_ref(&batch), pool, pool_pages, flags)
+}
+
+/// Slot 30: unmaps pages (destination, pages, flags): the pages from the destination on are unmapped (one range
+/// of the unmapped kind).
+extern "system" fn unmap_pages(this: This, destination: u64, pages: u32, flags: u32) -> HRESULT {
+    let range = PageRange { kind: 2, start: 0, count: pages };
+    let batch = PageBatch { destination, count: 1, ranges: &range };
+    map_batches(this, std::slice::from_ref(&batch), 0, 0, flags)
+}
+
+fn map_batches(this: This, batches: &[PageBatch], pool: u64, pool_pages: u32, flags: u32) -> HRESULT {
+    let Some(map) = crate::resource::page_mapper() else {
+        return E_INVALIDARG;
+    };
+    let _called = crate::timeline::span("the title's CopyPageMappings");
+    let page = page_bytes(flags);
     let mut ok = true;
     let many = crate::resource::many_page_mapper();
     let later = crate::resource::later_page_mapper().filter(|_| alias_behind());
@@ -1550,27 +1626,7 @@ extern "system" fn copy_page_mappings(
         }
         _ => map(to, from, len),
     };
-    for b in batches.into_iter().flatten() {
-        if b.ranges.is_null() {
-            continue;
-        }
-        // SAFETY: each batch holds `count` ranges.
-        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let mut at = b.destination;
-        for r in ranges {
-            let len = u64::from(r.count) * PAGE;
-            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-            let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
-                3 => true,
-                _ => false,
-            };
-            at += len;
-        }
-    }
+    ok &= map_ranges(batches, pool, pool_pages, page, &mut map);
     if let Some(later) = later {
         // What the ranges are to show is looked up here, in the title's call (it maps other
         // pages into the pool next); the mapping itself is another thread's.
@@ -1617,7 +1673,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1629,6 +1685,8 @@ const METHODS: [(usize, *const ()); 15] = [
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
     (26, desc as *const ()),                 // 0xd0
+    (27, copy_page_mappings_one as *const ()), // 0xd8 page mapping, one destination
+    (28, unmap_pages as *const ()),           // 0xe0 page unmapping
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
     (33, execute_x as *const ()),            // 0x108
@@ -1646,19 +1704,33 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// Slots of a queue's table: the console's has 38 (0 to 37), so a call to the last two lands on a
+/// method of ours and not past the table.
+const QUEUE_SLOTS: usize = 38;
+
+/// Slot 37: queue wait with sync options (fence, value, options), which a queue
+/// that runs what it is given in order has no use for: it is the queue's wait.
+extern "system" fn wait_x(this: This, fence: This, value: u64, _options: *const ()) -> HRESULT {
+    wait(this, fence, value)
+}
+
+const fn queue_table(newer: bool) -> [*const (); QUEUE_SLOTS] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, QUEUE_SLOTS>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
+    if newer {
+        // 36 (live debug) stays the logged failure of the missing methods.
+        f[37] = wait_x as *const ();
+    }
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1730,6 +1802,80 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+    }
+
+    /// The last two slots of a newer queue (36, 37) are in the table: a call to either lands on a
+    /// method, 37 being the wait, 36 the logged failure. Red before: the table had 36 slots.
+    #[test]
+    fn newer_queues_have_the_slots_36_and_37() {
+        let table = queue_table(true);
+        assert_eq!(table.len(), 38);
+        assert_eq!(FUNCTIONS.0.len(), 38);
+        assert_eq!(NEWER_FUNCTIONS.0.len(), 38);
+        assert_eq!(table[37], wait_x as *const ());
+        let (live_debug, wait_options): (
+            extern "system" fn(This) -> HRESULT,
+            extern "system" fn(This, This, u64, *const ()) -> HRESULT,
+        ) =
+            // SAFETY: the slots hold methods of these shapes.
+            unsafe {
+                (
+                    std::mem::transmute::<*const (), extern "system" fn(This) -> HRESULT>(table[36]),
+                    std::mem::transmute::<*const (), extern "system" fn(This, This, u64, *const ()) -> HRESULT>(table[37]),
+                )
+            };
+        let null = std::ptr::null();
+        assert_eq!(live_debug(null), object::E_NOTIMPL);
+        // The wait of a null fence is refused as the queue's wait refuses it.
+        assert_eq!(wait_options(null, null, 1, std::ptr::null()), E_INVALIDARG);
+    }
+
+    /// The runs a call maps, as (destination, source, bytes), for ranges of a pool at 0x1000_0000.
+    fn mapped(page: u64) -> Vec<(u64, u64, u64)> {
+        let ranges = [
+            PageRange { kind: 0, start: 2, count: 3 },
+            PageRange { kind: 1, start: 7, count: 2 },
+            PageRange { kind: 2, start: 0, count: 1 },
+        ];
+        let batch = PageBatch { destination: 0x4000_0000, count: 3, ranges: ranges.as_ptr() };
+        let mut runs = Vec::new();
+        assert!(map_ranges(std::slice::from_ref(&batch), 0x1000_0000, 16, page, &mut |to, from, len| {
+            runs.push((to, from, len));
+            true
+        }));
+        runs
+    }
+
+    /// The flag for 2 MiB pages sizes the pages: 64 KiB without it. Red before: 64 KiB always.
+    #[test]
+    fn page_mappings_take_the_page_size_of_their_flags() {
+        assert_eq!(page_bytes(0), 64 << 10);
+        assert_eq!(page_bytes(MAPPING_NO_DEPENDENCY), 64 << 10);
+        assert_eq!(page_bytes(MAPPING_LARGE_PAGES), 2 << 20);
+        assert_eq!(page_bytes(MAPPING_LARGE_PAGES | MAPPING_NO_DEPENDENCY), 2 << 20);
+        let small = mapped(PAGE);
+        assert_eq!(small[0], (0x4000_0000, 0x1000_0000 + 2 * 0x1_0000, 3 * 0x1_0000));
+        assert_eq!(small[1], (0x4003_0000, 0x1000_0000 + 7 * 0x1_0000, 0x1_0000));
+        assert_eq!(small[3], (0x4005_0000, 0, 0x1_0000));
+        let large = mapped(page_bytes(MAPPING_LARGE_PAGES));
+        assert_eq!(large[0], (0x4000_0000, 0x1000_0000 + 2 * 0x20_0000, 3 * 0x20_0000));
+        assert_eq!(large[1], (0x4060_0000, 0x1000_0000 + 7 * 0x20_0000, 0x20_0000));
+        assert_eq!(large[3], (0x40a0_0000, 0, 0x20_0000));
+    }
+
+    /// The two methods of the mapping that were missing are in the table, in each layout, at the slots
+    /// before the batch's (newer layout 29, 30 and 31).
+    #[test]
+    fn the_single_destination_mapping_and_the_unmapping_have_their_slots() {
+        let (old, new) = (queue_table(false), queue_table(true));
+        assert_eq!(new[29], copy_page_mappings_one as *const ());
+        assert_eq!(new[30], unmap_pages as *const ());
+        assert_eq!(new[31], copy_page_mappings as *const ());
+        assert_eq!(old[27], new[29]);
+        assert_eq!(old[28], new[30]);
+        // Without arguments they fail as the batch does, and do not read past them.
+        let null = std::ptr::null();
+        assert_eq!(copy_page_mappings_one(null, 0x1000, 1, std::ptr::null(), 0, 0, 0), E_INVALIDARG);
     }
 
     #[test]
