@@ -307,6 +307,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_HEAP_SYNC_ASIDE` | see the code |  |  |  | `leonida-gpu/descriptor.rs` | Whether a submission's [`sync_heaps`] is done by a thread of its own beside the rest of the preparing (`LEONIDA_HEAP_SYNC_ASIDE=0`: in front of it, as before). |
 | `LEONIDA_HEAP_SYNC_EARLY` | see the code |  |  |  | `leonida-gpu/descriptor.rs` | How long that thread waits for a submission before it makes a round of its own (`LEONIDA_HEAP_SYNC_EARLY=&lt;ms&gt;`, 4 if not given; `0`: none). |
 | `LEONIDA_HEAP_TEXTURES` | see the code |  |  |  | `leonida-gpu/draw.rs` | `LEONIDA_HEAP_TEXTURES=0` turns it off. |
+| `LEONIDA_HEAP_TWIN` | see the code |  |  | yes | `leonida-gpu/heap_twin.rs` +4 | The title's graphics heap as plain private memory, with a write-only twin in the card's memory (`LEONIDA_HEAP_TWIN=1`; experimental, off by default). |
 | `LEONIDA_HELD_GREY` | off unless set and not `0` | yes |  |  | `leonida-gpu/descriptor/host.rs` +1 | `LEONIDA_HELD_GREY=1`; off by default (unset or `0`: null, as before). |
 | `LEONIDA_HELD_LEVELS` | see the code |  |  |  | `leonida-gpu/resource.rs` | Whether a texture the title places in memory is read, kept and uploaded from the first level its views show on (`LEONIDA_HELD_LEVELS=0`: whole, as before). |
 | `LEONIDA_HELD_RESCHEDULE` | on, `0` turns it off | yes |  |  | `leonida-gpu/descriptor/host.rs` | ...ken by [`TextureQueue::room`] before its own look was due (`LEONIDA_HELD_RESCHEDULE=0`: left in, as before).... |

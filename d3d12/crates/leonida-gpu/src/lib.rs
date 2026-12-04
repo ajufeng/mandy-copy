@@ -82,6 +82,8 @@ mod port_journal;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod heap_twin;
+#[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;
@@ -164,6 +166,21 @@ pub use shadow::{
     title_memory_gpu_read_only, title_memory_is_gpu_read_only, title_memory_is_write_combined,
     title_memory_write_combined,
 };
+/// With `LEONIDA_HEAP_TWIN=1`: whether the reservation of `size` bytes with allocation type `kind` is the
+/// title's graphics heap of the known build, which `xmem` then makes private memory (`heap_twin`; after
+/// Darner's heap twin, GPL-3.0-or-later). False without the switch.
+#[cfg(windows)]
+pub fn heap_twin_wanted(kind: u32, size: usize) -> bool {
+    heap_twin::wanted(kind, size)
+}
+
+/// The title's graphics heap is private memory the kernel watches at `[at, at + len)` (`xmem`,
+/// [`heap_twin_wanted`]): its part after the first bytes gets a twin in the card's memory.
+#[cfg(windows)]
+pub fn title_heap_private(at: usize, len: usize) {
+    heap_twin::heap_private(at, len);
+}
+
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, remap_boost, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

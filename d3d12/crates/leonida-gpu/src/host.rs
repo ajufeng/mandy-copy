@@ -5970,6 +5970,7 @@ fn late_line(frames: f64) {
     crate::residency::line();
     crate::port_journal::line(frames);
     crate::port::log(frames);
+    crate::heap_twin::log(frames);
     crate::port_cbv::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -7744,6 +7745,9 @@ impl Host {
         drop(h.heaps);
         crate::port_journal::heaps_waited(waited.elapsed().as_nanos() as u64, h.heaps_on);
         crate::descriptor::make_waiting();
+        // What the CPU wrote in the twinned graphics heap, up before the lists run (`crate::heap_twin`,
+        // `LEONIDA_HEAP_TWIN`; nothing without).
+        crate::heap_twin::sync();
         // The compare left to this thread ([`compare_on_sender`]): after the lists, as on the
         // submitting thread (before the timing lists are put around them).
         if let Some(pending) = h.compare.take() {
@@ -8578,6 +8582,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // What the CPU wrote in the twinned graphics heap, up before the lists run (`crate::heap_twin`,
+        // `LEONIDA_HEAP_TWIN`; nothing without).
+        crate::heap_twin::sync();
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
@@ -10615,6 +10622,8 @@ impl HostList {
                     }
                     crate::port::copied(dst, src, len);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    // Into the graphics heap's twin too, if it holds the bytes (`crate::heap_twin`).
+                    crate::heap_twin::wrote_through(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -10693,9 +10702,11 @@ impl HostList {
                     let _step = crate::timeline::span("a step of ours");
                     work();
                     // It wrote title memory, where is not known here: the
-                    // submission's one asking ends, later refreshes ask anew.
+                    // submission's one asking ends, later refreshes ask anew,
+                    // and the next sync of the heap's twin is not left out.
                     if matches!(step, Step::Run(_)) {
                         crate::watch::ask_once_end();
+                        crate::heap_twin::ours();
                     }
                     #[cfg(feature = "diagnostics")]
                     {

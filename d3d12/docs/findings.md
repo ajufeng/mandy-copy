@@ -1827,3 +1827,27 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+## The graphics heap's twin in the card's memory (2026-12-04, not measured here)
+
+`LEONIDA_HEAP_TWIN=1` (off by default; `leonida-gpu/src/heap_twin.rs`, `leonida-hle` `xmem`) ports Darner's heap
+twin (GPL-3.0-or-later, `crates/darner-gpu/src/heap_twin.rs`). Renderer port 1 (`LEONIDA_PORT_CONSTANTS`, above:
+290 ms a frame) opened the title's 32-bit graphics heap in place for the card, so the CPU's 31,000 fills a frame
+read memory opened for the card. The twin splits the two sides: with the switch and the 1.0.2.1 heap (allocation
+type 0x42000, 0xb90_0000 bytes), `xmem` makes the heap plain private memory below 4 GiB, committed at once and
+write-watched (its splits and page mappings do nothing); the part after its first 0xb0_0000 bytes (the 174 MB buffer
+at 0x34e10000) gets a twin of the same size in a GPU upload heap (the resizable BAR). Title buffers and windows
+there are placed in the twin (`port::place_for`, the in-place `Shadow`: nothing refreshed or fetched back for
+them). Before each host submission the 4 KiB parts the CPU wrote since the last sync are copied up (the write
+journal of `watch`, by 2 MiB chunks the card reads, never mixing two askings in one copy), and a thread of ours does
+the same each time the title submits. What the CPU wrote is never read back from the card.
+
+Darner's figures, not ours: a frame of 71 ms became 59 ms on an RTX 5080 (Series X, 1440p), and its whole set
+(twin, 256-byte constant buffers, write sites) 14.1 to 16.3 fps on an RTX 5070. Not ported: the 256-byte constant
+buffers (a patch of the title's code), the write sites, the per-list stamps (a sync is left out only when a complete
+one began after the title's latest submission: more syncs, never fewer) and the parallel sync. A wrong assumption
+shows as a wrong picture, not a crash: the title rewriting bytes a list in the air still reads (our submissions run
+behind the title's), a CPU-written 4 KiB part holding bytes shaders wrote and later read (skinning: faces pulled to
+a point), a CPU step of ours reading what shaders wrote there. Needs a resizable BAR; without one the heap stays
+private memory and is copied as any other. To measure: in-game A/B, A without the variable and B with it, in the
+order A B B A, 600 s each, same save, BAR on, and the recordings looked at for those faults.

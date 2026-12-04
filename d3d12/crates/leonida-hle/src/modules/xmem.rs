@@ -170,6 +170,64 @@ fn in_title_range(
     }
 }
 
+/// `LEONIDA_HEAP_TWIN=1` with the known build's heap (`leonida_gpu::heap_twin_wanted`): the title's
+/// graphics heap (one 32-bit reservation of 64 KiB pages, split later into five parts, each given physical
+/// pages) is plain private memory below 4 GiB, committed at once and watched by the kernel for writes. The
+/// title's splits and page mappings in it do nothing, and the physical pages it gives for it stay unused
+/// (`leonida-gpu`'s `heap_twin` names the risks). After Darner's private heap (GPL-3.0-or-later). Without
+/// the switch nothing here runs.
+///
+/// The heap's range, `[start, end)` (end 0: none).
+static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Whether `[at, at + len)` lies in the private heap ([`PRIVATE_HEAP`]).
+fn in_private_heap(at: usize, len: usize) -> bool {
+    let end = PRIVATE_HEAP[1].load(Ordering::Relaxed);
+    end != 0 && at >= PRIVATE_HEAP[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+}
+
+/// [`PRIVATE_HEAP`] made: `size` bytes below 4 GiB (`None`: refused, the heap is reserved as always).
+fn private_heap(size: usize) -> Option<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new allocation; the parameter points at `requirements`, which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    } as usize;
+    if at == 0 {
+        tracing::warn!(
+            size,
+            error = %std::io::Error::last_os_error(),
+            "the title's graphics heap as private memory refused: reserved as always (LEONIDA_HEAP_TWIN)"
+        );
+        return None;
+    }
+    PRIVATE_HEAP[0].store(at, Ordering::Relaxed);
+    PRIVATE_HEAP[1].store(at + size, Ordering::Relaxed);
+    leonida_gpu::title_memory_allocated(at, size);
+    leonida_gpu::title_heap_private(at, size);
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = size >> 20,
+        "the title's graphics heap is private memory the kernel watches for writes (LEONIDA_HEAP_TWIN)"
+    );
+    Some(at)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -177,6 +235,28 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    // The title's graphics heap as private memory ([`private_heap`]; only with `LEONIDA_HEAP_TWIN=1` and
+    // the known build's heap).
+    if base.is_null()
+        && flags & ADDRESS_32BIT != 0
+        && leonida_gpu::heap_twin_wanted(kind, size)
+        && let Some(at) = private_heap(size)
+    {
+        note_protection(protect, kind, flags, at, size);
+        return at as *mut c_void;
+    }
+    // One of its parts asked for at its place: the private memory is there already, whatever the kind
+    // (what the title asks of the part is said as for a placeholder's part, nothing is made).
+    if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        note_protection(protect, kind, flags, base as usize, size);
+        if protect & 0x400 != 0 {
+            leonida_gpu::title_memory_write_combined(base as usize, size);
+        }
+        if gpu_read_only(protect) {
+            leonida_gpu::title_memory_gpu_read_only(base as usize, size);
+        }
+        return base;
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -1462,6 +1542,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    // In the private graphics heap ([`private_heap`]): its memory stays, the
+    // physical pages the title gives for it stay unused.
+    if in_private_heap(base, n * PAGE) {
+        return address;
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -1526,6 +1611,13 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 ) -> BOOL {
     if addresses.is_null() {
         return 0;
+    }
+    // All in the private graphics heap ([`private_heap`]): nothing to map.
+    // SAFETY: the title passes `n` addresses.
+    if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0
+        && (0..n).all(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE))
+    {
+        return 1;
     }
     lift_thread();
     if side_by_side() > 1 && n > 1 {
@@ -2523,6 +2615,13 @@ fn virtual_free_in(
     kind: u32,
 ) -> BOOL {
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
+    // Split or joined in the private graphics heap ([`private_heap`]): private
+    // memory, nothing to split.
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0
+        && in_private_heap(address as usize, size)
+    {
+        return 1;
+    }
     // Splitting and joining placeholders changes nothing they show.
     let freeing = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0;
     if freeing {
