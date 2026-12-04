@@ -4,10 +4,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use leonida_menu::model::Value as MenuValue;
@@ -499,99 +497,28 @@ fn read_file(root: &Path, name: &str) -> std::result::Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|e| format!("{name}: {e}"))
 }
 
-/// Whether a mod may not write the file at `rel`, a path relative to its
-/// folder: its manifest, or a file a system would run.
-fn not_writable(rel: &str) -> bool {
-    let lower = rel.to_ascii_lowercase();
+fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), String> {
+    if data.len() > MAX_WRITE {
+        return Err(format!("a write is at most {MAX_WRITE} bytes"));
+    }
+    let lower = name.to_ascii_lowercase();
     let extension = lower.rsplit_once('.').map_or("", |(_, e)| e);
-    lower == "mod.json"
+    if lower == "mod.json"
         || [
             "exe", "dll", "bat", "cmd", "com", "ps1", "vbs", "msi", "scr", "lnk", "sys", "reg",
             "hta", "jar",
         ]
         .contains(&extension)
-}
-
-fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), String> {
-    if data.len() > MAX_WRITE {
-        return Err(format!("a write is at most {MAX_WRITE} bytes"));
-    }
-    if not_writable(name) {
+    {
         return Err(format!("`{name}` cannot be written by a mod"));
     }
     let path = manifest::inside(root, name)?;
-    // A name can lead to a file of another name: on a volume with 8.3 short
-    // names, `MOD~1.JSO` is `mod.json`. A file that is there is also checked
-    // by the name it has.
-    if path.exists() {
-        let real = std::fs::canonicalize(&path).map_err(|e| format!("{name}: {e}"))?;
-        let canon_root =
-            std::fs::canonicalize(root).map_err(|e| format!("the mod's folder: {e}"))?;
-        let rel = real
-            .strip_prefix(&canon_root)
-            .map_err(|_| format!("`{name}` leads out of the mod's folder"))?;
-        let rel: Vec<_> = rel.iter().map(|part| part.to_string_lossy()).collect();
-        if not_writable(&rel.join("/")) {
-            return Err(format!("`{name}` cannot be written by a mod"));
-        }
-    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{name}: {e}"))?;
     }
     // Again, now that the folders exist.
     let path = manifest::inside(root, name)?;
-    write_replacing(&path, data).map_err(|e| format!("{name}: {e}"))
-}
-
-/// Write `data` to a fresh temporary file beside `path` and rename it over
-/// `path`. Replacing the directory entry breaks any pre-existing hard link so
-/// a write cannot mutate a file outside the mod's folder, and avoids leaving a
-/// half-written file on error. On Windows, replacing an existing file fails
-/// cleanly (leaving the previous contents intact and removing the temporary
-/// file) if another handle holds `path` open without `FILE_SHARE_DELETE`.
-fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "target has no parent folder",
-        )
-    })?;
-    let pid = std::process::id();
-    let mut created = None;
-    for _ in 0..64 {
-        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".leonida-write-{pid}-{seq}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                created = Some((candidate, file));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let (tmp, mut file) = created.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "could not create temporary file",
-        )
-    })?;
-    let written = file.write_all(data);
-    drop(file);
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    std::fs::write(&path, data).map_err(|e| format!("{name}: {e}"))
 }
 
 /// Digits after the point `step` has, up to three: the menu's number display.

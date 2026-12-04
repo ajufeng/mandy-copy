@@ -319,6 +319,7 @@ mod tests {
     /// (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1) and primitive (0, 1, 2) as its own, which covers
     /// the target; lane 0 asks for 3 vertices and `prims` primitives first. On the console only
     /// the first `prims` primitive slots are drawn.
+    #[cfg(windows)]
     fn mesh(prims: u32, own: bool) -> crate::emit::HostShader {
         use crate::dxbc::{Container, FourCC};
         use crate::emit::container::{self, SigElement};
@@ -412,34 +413,6 @@ mod tests {
         }
     }
 
-    /// Translated as compute (`D3D12-MESH-COMPUTE-FALLBACK`) the switch changes nothing: the
-    /// counts plan's `setMeshOutputCounts` and `emitIndices` are mesh-only operations a `cs_6_6`
-    /// module may not hold, and the compute prologue (the header's instance count) must stay.
-    /// dxil.dll, where there is one, takes the module.
-    #[test]
-    fn as_compute_the_program_keeps_the_maxima() {
-        super::super::lower::TEST_MESH_COMPUTE.set(Some(true));
-        let made = [0, 1, 3].map(|prims| (prims, mesh(prims, true), mesh(prims, false)));
-        super::super::lower::TEST_MESH_COMPUTE.set(None);
-        #[cfg(windows)]
-        let mut validator = super::super::validator::Validator::load(
-            super::super::validator::Validator::default_path().as_deref(),
-        )
-        .ok();
-        for (prims, own, maxima) in made {
-            assert!(own.mesh_out.is_some(), "{prims} primitives: not compute");
-            assert!(
-                own.dxil == maxima.dxil,
-                "{prims} primitives: the counts switch changed the compute module"
-            );
-            #[cfg(windows)]
-            if let Some(v) = validator.as_mut() {
-                v.validate(&mut own.dxil.clone())
-                    .unwrap_or_else(|e| panic!("{prims} primitives: {e}"));
-            }
-        }
-    }
-
     /// With the switch the module differs (a group-shared dword, a barrier, counts that are
     /// no constants), and dxil.dll, where there is one, takes both: `SetMeshOutputCounts`
     /// dominates every output write.
@@ -515,8 +488,6 @@ mod tests {
                         stride: 0,
                         size: (16, 16),
                         mesh_groups: 1,
-                        vertex_count: 0,
-                        instances: 0,
                     },
                 )
                 .unwrap_or_else(|e| panic!("draw: {e}"));

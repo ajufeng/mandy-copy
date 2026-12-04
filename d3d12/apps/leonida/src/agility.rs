@@ -23,9 +23,6 @@
 //! e69e39c, f3534e6 and 0f0ada1 there), where it was measured on Windows 10
 //! 22H2 and on Windows 11 22H2 and 25H2.
 
-#[cfg(windows)]
-use crate::out::say_err;
-
 /// The Agility SDK version Windows reads, set by [`match_d3d12_core`]
 /// before Direct3D 12 is first used (an atomic: the same bytes as a `u32`,
 /// in memory that can be written). 614 until then.
@@ -182,7 +179,7 @@ pub(crate) fn match_d3d12_core() {
     let Ok(bytes) = std::fs::read(&core) else {
         D3D12SDKVersion.store(os_runtime(), Relaxed);
         if windows_build().is_some_and(|build| build < 22000) {
-            say_err!(
+            eprintln!(
                 "Windows 10: Direct3D 12 here stops at shader model 6.5, and the translated shaders need 6.6. \
                  Without {} the game's pipelines are refused: d3d12\\Get-D3D12.cmd fetches Microsoft's runtime once.",
                 core.display()
@@ -193,7 +190,7 @@ pub(crate) fn match_d3d12_core() {
     match agility_version(&bytes) {
         Some(v) => {
             if v != TESTED {
-                say_err!(
+                eprintln!(
                     "{} is the D3D12 Agility SDK 1.{v}: asking Windows for that version.",
                     core.display()
                 );
@@ -202,7 +199,7 @@ pub(crate) fn match_d3d12_core() {
         }
         None => {
             D3D12SDKVersion.store(os_runtime(), Relaxed);
-            say_err!(
+            eprintln!(
                 "{} is not a D3D12 Agility SDK runtime Windows can use: Windows' own is used.",
                 core.display()
             );

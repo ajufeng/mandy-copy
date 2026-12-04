@@ -634,8 +634,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let processors = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let (workers, why) = worker_count(std::env::var("LEONIDA_DSTORAGE_THREADS").ok().as_deref(), processors);
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -644,7 +643,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, processors, why, "dstorage: workers (LEONIDA_DSTORAGE_THREADS)");
+        tracing::info!(workers = started, "dstorage: workers");
     });
     Some(scheduler)
 }
@@ -775,36 +774,6 @@ pub(crate) mod stream_log {
             ago(Some(started)),
             result.err().unwrap_or(0)
         ));
-    }
-}
-
-/// How many workers unpack (`LEONIDA_DSTORAGE_THREADS`), and why. Read once,
-/// when the first queue is made: the pool is not resized afterwards, so an
-/// A/B of this takes two runs, not `LEONIDA_AB` slices.
-///
-/// Unset, 0 or unreadable: one per processor, as before. `quarter`: a
-/// quarter of the processors, 2 at least and 8 at most. A number: that many,
-/// at most 4 times the processors.
-///
-/// Ported from Darner `crates/darner-hle/src/modules/dstorage.rs`
-/// (`shared_workers`, Upstream-Commit: 02c8969). What Darner measured,
-/// driving in traffic: 16 workers at priority -1 (below normal) against 4
-/// workers at normal priority, 26-31 % of the frames over 60 ms against
-/// 20-21 %. Darner blames a worker that loses its processor while it holds a
-/// lock shared with the threads a frame waits for, and the low priority
-/// makes that worse; its two variables were never measured apart. Mandy's
-/// workers already run at normal priority, so the gain of fewer workers
-/// alone is a hypothesis here, not measured: that is what the two runs are
-/// for. Darner lowers the priority only when the process does not share the
-/// frame's cores; Mandy has no such split, so no priority is set.
-fn worker_count(setting: Option<&str>, processors: usize) -> (usize, &'static str) {
-    match setting.map(str::trim) {
-        Some("quarter") => ((processors / 4).clamp(2, 8), "quarter of the processors"),
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) if n > 0 => (n.min(processors.saturating_mul(4)), "the number asked for (4 times the processors at most)"),
-            _ => (processors, "one per processor (setting not understood)"),
-        },
-        None => (processors, "one per processor"),
     }
 }
 
@@ -1847,33 +1816,6 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
-    }
-}
-
-#[cfg(test)]
-mod worker_count_tests {
-    use super::worker_count;
-
-    #[test]
-    fn unset_is_one_per_processor() {
-        for p in [1, 2, 4, 8, 16, 32] {
-            assert_eq!(worker_count(None, p).0, p);
-        }
-    }
-
-    #[test]
-    fn quarter_is_two_to_eight() {
-        let got: Vec<usize> = [1, 2, 4, 8, 16, 32, 64].iter().map(|&p| worker_count(Some("quarter"), p).0).collect();
-        assert_eq!(got, [2, 2, 2, 2, 4, 8, 8]);
-    }
-
-    #[test]
-    fn a_number_is_taken_and_junk_falls_back() {
-        assert_eq!(worker_count(Some(" 6 "), 32).0, 6);
-        assert_eq!(worker_count(Some("1000"), 8).0, 32);
-        assert_eq!(worker_count(Some("0"), 16).0, 16);
-        assert_eq!(worker_count(Some("many"), 16).0, 16);
-        assert_eq!(worker_count(Some(""), 8).0, 8);
     }
 }
 

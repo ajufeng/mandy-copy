@@ -327,30 +327,6 @@ pub fn save_library() {
     super::library::save(true);
 }
 
-/// What [`save_library_report`] found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LibrarySave {
-    /// Nothing was written: no pipeline was added since the last save.
-    Nothing,
-    /// The library was written: its size in bytes.
-    Written(u64),
-    /// A write failed (the warning is in the log).
-    Failed,
-}
-
-/// Leonida: as [`save_library`], and tells how it ended and how many pipelines this process made or
-/// loaded. Used by the warm's periodic save, which logs both.
-pub fn save_library_report() -> (LibrarySave, u64) {
-    use std::sync::atomic::Ordering::Relaxed;
-    super::library::save(true);
-    let how = match super::library::SAVE_OUTCOME.load(Relaxed) {
-        1 => LibrarySave::Written(super::library::SAVED.load(Relaxed)),
-        2 => LibrarySave::Failed,
-        _ => LibrarySave::Nothing,
-    };
-    (how, super::library::MADE.load(Relaxed) + super::library::LOADED.load(Relaxed))
-}
-
 /// Leonida: as [`make`], on `threads` threads (as the game's pipeline workers), with the pipeline
 /// library in use ([`use_library`]), as the game makes pipelines: each is loaded from the library by
 /// the name the game looks it up by, or made (from the driver's cache, which [`make`]'s processes

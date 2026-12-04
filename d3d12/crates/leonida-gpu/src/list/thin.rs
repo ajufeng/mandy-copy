@@ -557,13 +557,8 @@ plain! {
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64, mask: u32, engine: u32);
-    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64, engine: u32);
-    WRITE32_TOP write32_top = super::write32_top, (address: u64, value: u32, flags: u32);
-    WRITE64_TOP write64_top = super::write64_top, (address: u64, value: u64, flags: u32);
-    WRITE32_SHADER write32_shader = super::write32_shader, (address: u64, value: u32, stage: u32);
-    WRITE32_2X write32_2x = super::write32_2x, (address: u64, value: u32, sync: u32, control: u32, flags: u32);
-    WRITE64_2X write64_2x = super::write64_2x, (address: u64, value: u64, sync: u32, control: u32, flags: u32);
+    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
+    WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
     SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
 }
@@ -961,11 +956,6 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     }
     if newer {
         // (`OMSetSampleMaskX`: in order with the draws it is for.)
-        f[90] = write32_top as *const ();
-        f[91] = write64_top as *const ();
-        f[92] = write32_shader as *const ();
-        f[137] = write32_2x as *const ();
-        f[138] = write64_2x as *const ();
         f[142] = sample_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();

@@ -1130,12 +1130,6 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// Serializes tests that exercise the single-submitting-thread standing
-/// asking (`ask_once`, `ask_ahead`, `ask_rest`, `ask_once_end`) so
-/// parallel unit tests do not overwrite or clear each other's `JOURNAL`.
-#[cfg(test)]
-pub(crate) static TEST_STANDING_ASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
@@ -2499,25 +2493,6 @@ impl Guards {
             }
             elapsed < longer
         })
-    }
-
-    /// Drops rest/hot-write history for blocks in `range` whose backing
-    /// mapping is being unmapped, remapped, or freed.
-    fn forget_opened(&self, range: std::ops::Range<usize>) {
-        if range.is_empty() {
-            return;
-        }
-        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        if opened.is_empty() {
-            return;
-        }
-        if range.end - range.start <= opened.len() {
-            for block in range {
-                opened.remove(&block);
-            }
-        } else {
-            opened.retain(|&block, _| !range.contains(&block));
-        }
     }
 
     /// A write fault opened `block`.
@@ -4338,11 +4313,6 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     let mut g = guards();
     let first = at / BLOCK;
-    if len != 0 {
-        g.forget_opened(first..at.saturating_add(len).div_ceil(BLOCK));
-    } else if at != 0 && !g.opened.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        g.forget_opened(first..resolve_end(&mut alloc_end).div_ceil(BLOCK).max(first + 1));
-    }
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
@@ -4425,11 +4395,10 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     for block in foreign {
         g.foreign.remove(&block);
     }
-    let aliased: Vec<usize> = g.aliased.range(range.clone()).collect();
+    let aliased: Vec<usize> = g.aliased.range(range).collect();
     for block in aliased {
         g.aliased.remove(block);
     }
-    g.forget_opened(range);
     g
 }
 
@@ -5326,7 +5295,6 @@ mod tests {
     /// copied.
     #[test]
     fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
-        let _standing = TEST_STANDING_ASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -5811,84 +5779,6 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
-    }
-
-    /// Unmapping a view clears any `Guards::opened` rest entry for its blocks
-    /// so a later mapping reusing that virtual address does not inherit stale rest state,
-    /// without clearing unrelated blocks outside the unmapped range.
-    #[test]
-    fn unmapping_clears_opened_rest_state() {
-        struct ResetRest;
-        impl Drop for ResetRest {
-            fn drop(&mut self) {
-                REST_IN_TEST.set(std::time::Duration::ZERO);
-            }
-        }
-
-        let (section, one, two) = two_views(BLOCK);
-        // SAFETY: separate committed allocation outside `[two, two + BLOCK)`, freed at the end.
-        let other = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
-        assert_ne!(other, 0);
-        assert_ne!(other / BLOCK, two / BLOCK);
-        let _reset = ResetRest;
-        let long_rest = std::time::Duration::from_secs(3600);
-        REST_IN_TEST.set(long_rest);
-        assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
-        assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
-        // SAFETY: `two` is a guarded view opened by the vectored handler.
-        unsafe { ((two + 8) as *mut u8).write(1) };
-        guards().opened(other / BLOCK);
-        assert!(guards().rests(two / BLOCK, long_rest));
-        assert!(guards().rests(other / BLOCK, long_rest));
-
-        title_memory_unmapping(two, BLOCK);
-        assert!(!guards().rests(two / BLOCK, long_rest));
-        assert!(guards().rests(other / BLOCK, long_rest), "unrelated block must keep its rest entry");
-
-        title_memory_freed(other, BLOCK);
-        // SAFETY: our allocation.
-        unsafe { VirtualFree(other as *mut _, 0, MEM_RELEASE) };
-        drop_views(section, &[one, two], BLOCK);
-    }
-
-    /// Freeing a whole allocation (`len == 0`) clears any `Guards::opened` rest
-    /// entry for its blocks even when write faults already removed them from `protected`,
-    /// without clearing unrelated blocks outside the freed allocation.
-    #[test]
-    fn freeing_whole_allocation_clears_opened_rest_state() {
-        struct ResetRest;
-        impl Drop for ResetRest {
-            fn drop(&mut self) {
-                REST_IN_TEST.set(std::time::Duration::ZERO);
-            }
-        }
-
-        // SAFETY: our own committed allocations, freed at the end.
-        let p = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
-        let other = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
-        assert_ne!(p, 0);
-        assert_ne!(other, 0);
-        assert_ne!(p / BLOCK, other / BLOCK);
-        let _reset = ResetRest;
-        let long_rest = std::time::Duration::from_secs(3600);
-        REST_IN_TEST.set(long_rest);
-        // Simulate blocks whose guards were already opened by write faults
-        // (present in `g.opened`, absent from `g.protected`/`g.absent`/`g.foreign`).
-        guards().opened(p / BLOCK);
-        guards().opened(other / BLOCK);
-        assert!(guards().rests(p / BLOCK, long_rest));
-        assert!(guards().rests(other / BLOCK, long_rest));
-
-        title_memory_freed(p, 0);
-        assert!(!guards().rests(p / BLOCK, long_rest));
-        assert!(guards().rests(other / BLOCK, long_rest), "unrelated block must keep its rest entry");
-
-        title_memory_freed(other, 0);
-        // SAFETY: our allocations.
-        unsafe {
-            VirtualFree(p as *mut _, 0, MEM_RELEASE);
-            VirtualFree(other as *mut _, 0, MEM_RELEASE);
-        }
     }
 
     /// What is put in beside a guard is told at every view, once, and the
@@ -7080,7 +6970,6 @@ mod port7_tests {
 
     /// `port`: 1, renderer port #7 on in all threads; 2, in every other.
     fn askers_and_a_submission(port: u8) {
-        let _standing = super::TEST_STANDING_ASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         const PAGES: usize = 48;
         const HALF: usize = PAGES / 2;

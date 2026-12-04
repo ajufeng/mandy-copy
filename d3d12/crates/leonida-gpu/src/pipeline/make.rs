@@ -1118,44 +1118,6 @@ fn next(screens_only: bool) -> Arc<Pending> {
     }
 }
 
-/// Stack of each pipeline worker: room for the driver's shader compiler,
-/// which runs on it. On Windows this is reserved address space, committed
-/// only as used; Wine commits the whole of it (see [`pipeline_stack`]).
-const PIPELINE_STACK: usize = 64 << 20;
-
-/// The stack a pipeline worker asks for, if not the default. None under Wine:
-/// it maps a thread's whole stack as committed memory. With 64 MB stacks the
-/// idle pool (10 to 18 workers) took 0.6 to 1.1 GiB of Linux commit, with 0.6
-/// to 5 MiB of it resident.
-fn pipeline_stack(wine: bool) -> Option<usize> {
-    (!wine).then_some(PIPELINE_STACK)
-}
-
-/// Whether we run under Wine (its ntdll exports `wine_get_version`).
-fn on_wine() -> bool {
-    static WINE: OnceLock<bool> = OnceLock::new();
-    *WINE.get_or_init(|| {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        // SAFETY: plain lookups in ntdll, always loaded.
-        unsafe {
-            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
-        }
-    })
-}
-
-/// The thread builder of the pipeline worker at `slot`.
-fn worker_builder(slot: usize) -> std::thread::Builder {
-    let builder = std::thread::Builder::new().name(format!("leonida-pipelines-{slot}"));
-    // The driver compiles pipelines on this thread, recursively: NVIDIA's
-    // compiler (nvgpucomp64) overflowed the default 2 MB on a world compute
-    // program and refused it as out of memory.
-    match pipeline_stack(on_wine()) {
-        Some(bytes) => builder.stack_size(bytes),
-        None => builder,
-    }
-}
-
 /// How many workers make pipelines: `asked` (`LEONIDA_PIPELINE_WORKERS`, 1 to
 /// 64), else two thirds of the logical processors, 2 to 16. They run below the
 /// title's own threads, and a cold cache queues hundreds at once.
@@ -1200,7 +1162,8 @@ fn workers() -> bool {
 /// others. The guard gives it a slot, and another worker takes its place if
 /// the driver's compiler crashes under it ([`worker_lost`]).
 fn spawn_worker(slot: usize, screens_only: bool) -> bool {
-    let spawned = worker_builder(slot)
+    let spawned = std::thread::Builder::new()
+        .name(format!("leonida-pipelines-{slot}"))
         .spawn(move || {
             guard::attach(slot);
             // Below the title's own threads (loading, recording),
@@ -1312,36 +1275,6 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-
-    /// The driver's compiler runs on the worker and recursed past the default
-    /// 2 MB on NVIDIA: a worker must reserve the whole of `PIPELINE_STACK`.
-    #[test]
-    fn pipeline_workers_reserve_a_64_mb_stack() {
-        use windows::Win32::System::Threading::GetCurrentThreadStackLimits;
-        let reserved = worker_builder(0)
-            .spawn(|| {
-                let (mut low, mut high) = (0usize, 0usize);
-                // SAFETY: both pointers are to locals that live through the call.
-                unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
-                high - low
-            })
-            .expect("a worker thread")
-            .join()
-            .expect("the stack limits");
-        if on_wine() {
-            assert!(reserved < PIPELINE_STACK, "stack of {reserved} bytes under Wine");
-            return;
-        }
-        assert!(reserved >= PIPELINE_STACK, "stack of {reserved} bytes");
-        assert_eq!(PIPELINE_STACK, 64 << 20);
-    }
-
-    /// Wine commits a whole stack, so a worker there keeps the default one.
-    #[test]
-    fn wine_workers_keep_the_default_stack() {
-        assert_eq!(pipeline_stack(true), None);
-        assert_eq!(pipeline_stack(false), Some(PIPELINE_STACK));
-    }
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)

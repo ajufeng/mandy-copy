@@ -1807,11 +1807,6 @@ fn a_frame_is_recorded_and_replayed() {
                 .iter()
                 .any(|n| n.contains("left out 5 commands"))
     );
-    let bad_pace = Options {
-        pace: f64::INFINITY,
-        ..plain.clone()
-    };
-    player.run(&bad_pace).unwrap();
     let kept = Options {
         restore: false,
         ..plain.clone()

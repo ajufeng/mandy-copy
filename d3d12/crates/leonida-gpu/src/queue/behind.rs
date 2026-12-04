@@ -655,11 +655,6 @@ impl Work for Job {
             _ => "the line: a wait that is met",
         });
         if forced {
-            if let Job::Value(wait) = &self
-                && !wait.met()
-            {
-                crate::list::wait_passed(wait);
-            }
             STATS[FORCED].fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Forced, 1);

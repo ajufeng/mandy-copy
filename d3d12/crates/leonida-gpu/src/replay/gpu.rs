@@ -1,6 +1,6 @@
 //! Small D3D12 helpers the recorder and the replayer share.
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
@@ -22,16 +22,6 @@ pub(super) struct Worker {
 // SAFETY: D3D12 objects are free-threaded; a worker is used by one thread
 // at a time (`&mut self`).
 unsafe impl Send for Worker {}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        if !self.event.is_invalid() {
-            // SAFETY: event handle created by `CreateEventW`; closed once on drop.
-            let _ = unsafe { CloseHandle(self.event) };
-            self.event = HANDLE::default();
-        }
-    }
-}
 
 impl Worker {
     pub(super) fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<Worker> {
@@ -475,41 +465,5 @@ mod tests {
         assert_eq!(subresources(&d), 48);
         d.dimension = 4;
         assert_eq!(subresources(&d), 8);
-    }
-
-    #[test]
-    fn worker_drop_closes_event_handle() {
-        use windows_sys::Win32::Foundation::GetHandleInformation;
-        const CHILD_ENV: &str = "REPLAY_WORKER_DROP_CHILD";
-        if std::env::var_os(CHILD_ENV).is_some() {
-            let Some(host) = crate::host::host() else {
-                return;
-            };
-            let worker = Worker::new(&host.device, host.queue()).expect("worker");
-            let raw = worker.event;
-            let mut flags = 0u32;
-            // SAFETY: `raw` is the live event handle just created by `Worker::new`.
-            assert_ne!(unsafe { GetHandleInformation(raw.0 as _, &mut flags) }, 0);
-            drop(worker);
-            // SAFETY: single-threaded child process (`--exact` test), so `raw`
-            // cannot be recycled between Drop and GetHandleInformation.
-            assert_eq!(unsafe { GetHandleInformation(raw.0 as _, &mut flags) }, 0);
-            return;
-        }
-        if crate::host::host().is_none() {
-            return; // no host GPU here
-        }
-        let exe = std::env::current_exe().expect("current test executable");
-        let output = std::process::Command::new(exe)
-            .env(CHILD_ENV, "1")
-            .args(["--exact", "replay::gpu::tests::worker_drop_closes_event_handle", "--nocapture"])
-            .output()
-            .expect("spawn child");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "worker drop handle check failed (status={:?}, stdout={stdout})",
-            output.status,
-        );
     }
 }

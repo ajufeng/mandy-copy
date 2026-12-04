@@ -24,9 +24,6 @@ blake3.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-# The host checks' device and shaders (`emit::host`) for the mesh fallback's test.
-leonida-shader = { workspace = true, features = ["host"] }
-tracing-subscriber.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

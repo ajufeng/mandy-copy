@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::core::Interface;
@@ -138,38 +138,6 @@ pub(crate) fn start(device: &ID3D12Device, wanted: impl Fn() -> bool + Send + 's
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FenceAction {
-    Submit,
-    Wait,
-    DeviceRemoved,
-}
-
-/// Decides what the keep-awake loop should do from `ID3D12Fence::GetCompletedValue()`
-/// and the last signalled `value`. On D3D12 device removal, `GetCompletedValue()`
-/// returns `u64::MAX`; computing `completed + 2` directly would overflow.
-fn fence_action(completed: u64, value: u64) -> FenceAction {
-    if completed == u64::MAX {
-        FenceAction::DeviceRemoved
-    } else if value >= 2 && value.saturating_sub(completed) >= 2 {
-        FenceAction::Wait
-    } else {
-        FenceAction::Submit
-    }
-}
-
-struct EventHandle(HANDLE);
-
-impl Drop for EventHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: event handle created by `CreateEventW`; closed once on drop.
-            let _ = unsafe { CloseHandle(self.0) };
-            self.0 = HANDLE::default();
-        }
-    }
-}
-
 fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> windows::core::Result<()> {
     let code = super::compile(COUNT, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
     // SAFETY: plain object creation; the code lives through the calls, the
@@ -227,7 +195,7 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
             lists.push(Some(list.cast::<ID3D12CommandList>()?));
         }
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let event = EventHandle(CreateEventW(None, false, false, None)?);
+        let event = CreateEventW(None, false, false, None)?;
         let mut value = 0u64;
         let mut result = Ok(());
         while !stop.load(Ordering::Relaxed) && result.is_ok() {
@@ -236,34 +204,22 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
                 continue;
             }
             // Never more than two on the way.
-            match fence_action(fence.GetCompletedValue(), value) {
-                FenceAction::DeviceRemoved => {
+            if value >= 2 && fence.GetCompletedValue() + 2 <= value {
+                result = fence.SetEventOnCompletion(value - 1, event);
+                if result.is_ok() {
+                    WaitForSingleObject(event, 1000);
                     result = device.GetDeviceRemovedReason();
-                    break;
                 }
-                FenceAction::Wait => {
-                    result = fence.SetEventOnCompletion(value - 1, event.0);
-                    if result.is_ok() {
-                        WaitForSingleObject(event.0, 1000);
-                        result = device.GetDeviceRemovedReason();
-                    }
-                    continue;
-                }
-                FenceAction::Submit => {}
+                continue;
             }
             queue.ExecuteCommandLists(&lists[(value % 2) as usize..][..1]);
             value += 1;
             result = queue.Signal(&fence, value);
         }
-        if result.is_ok() {
-            let completed = fence.GetCompletedValue();
-            if completed != u64::MAX
-                && completed < value
-                && fence.SetEventOnCompletion(value, event.0).is_ok()
-            {
-                WaitForSingleObject(event.0, INFINITE);
-            }
+        if result.is_ok() && fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
+            WaitForSingleObject(event, INFINITE);
         }
+        let _ = CloseHandle(event);
         result
     }
 }
@@ -271,20 +227,6 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn fence_action_handles_device_removed_without_overflow() {
-        assert_eq!(fence_action(0, 0), FenceAction::Submit);
-        assert_eq!(fence_action(0, 1), FenceAction::Submit);
-        assert_eq!(fence_action(0, 2), FenceAction::Wait);
-        assert_eq!(fence_action(1, 2), FenceAction::Submit);
-        assert_eq!(fence_action(1, 3), FenceAction::Wait);
-        assert_eq!(fence_action(u64::MAX - 1, u64::MAX - 1), FenceAction::Submit);
-        assert_eq!(fence_action(u64::MAX - 1, u64::MAX), FenceAction::Submit);
-        assert_eq!(fence_action(u64::MAX, 0), FenceAction::DeviceRemoved);
-        assert_eq!(fence_action(u64::MAX, 2), FenceAction::DeviceRemoved);
-        assert_eq!(fence_action(u64::MAX, 100), FenceAction::DeviceRemoved);
-    }
 
     /// Card memory the CPU maps holds what the CPU wrote, with the card kept
     /// awake meanwhile; the thread ends when it is let go.

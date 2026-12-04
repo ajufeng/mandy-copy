@@ -64,7 +64,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::out::say_err;
 use crate::player::{self, Group, Known, Layout, Mat, mem};
 
 #[repr(C)]
@@ -140,7 +139,7 @@ struct Config {
     /// Stable held-key samples after which a candidate that never moved is dropped.
     prune_after: u32,
     /// Seconds after the title started at which the write probe begins (default: after sampling).
-    probe_at: Option<Duration>,
+    probe_at: Option<f64>,
     /// The most seconds the write probe may take.
     probe_seconds: u64,
     started: Instant,
@@ -163,7 +162,12 @@ pub fn start(base: usize, info: &leonida_pe::ImageInfo) {
         return;
     };
     // Defaults for one run: the scan starts at 90 s and sampling lasts 240 s.
-    let (delay, seconds) = crate::player::parse_find_schedule(&spec);
+    let numbers: Vec<f64> = spec.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    let (delay, seconds) = match numbers[..] {
+        [] => (90.0, 240.0),
+        [delay] => (delay, 240.0),
+        [delay, seconds, ..] => (delay, seconds),
+    };
     let num = |name: &str, default: usize| {
         std::env::var(name)
             .ok()
@@ -213,14 +217,13 @@ pub fn start(base: usize, info: &leonida_pe::ImageInfo) {
         )
         .max(1),
         prune_after: num("LEONIDA_PLAYER_PRUNE_STABLE", 6) as u32,
-        probe_at: std::env::var("LEONIDA_PLAYER_PROBE").ok().and_then(|v| crate::player::parse_probe_at(&v)),
+        probe_at: std::env::var("LEONIDA_PLAYER_PROBE").ok().and_then(|v| v.trim().parse().ok()),
         probe_seconds: num("LEONIDA_PLAYER_PROBE_SECONDS", 900) as u64,
         started: Instant::now(),
     };
     player::find_started();
-    say_err!(
-        "Leonida: find player at {} s for {seconds} s (keys file {:?}); output {}",
-        delay.as_secs_f64(),
+    eprintln!(
+        "Leonida: find player at {delay} s for {seconds} s (keys file {:?}); output {}",
         std::env::var("LEONIDA_KEYS_FILE").ok(),
         player::out_dir().display()
     );
@@ -235,10 +238,10 @@ pub fn start(base: usize, info: &leonida_pe::ImageInfo) {
                 }
             }
             let _done = Done;
-            std::thread::sleep(delay);
+            std::thread::sleep(Duration::from_secs_f64(delay.max(0.0)));
             match run(&config) {
-                Ok(headline) => say_err!("Leonida: find player done: {headline}"),
-                Err(e) => say_err!("Leonida: find player failed: {e}"),
+                Ok(headline) => eprintln!("Leonida: find player done: {headline}"),
+                Err(e) => eprintln!("Leonida: find player failed: {e}"),
             }
             player::find_finished();
         })
@@ -925,7 +928,7 @@ fn run(config: &Config) -> Result<String, String> {
         slots.len(),
         slots.iter().filter(|s| s.layout == Layout::R4 && (s.w - 1.0).abs() < 1.0e-4).count(),
     );
-    say_err!("Leonida: find player: {}", summary.trim_end());
+    eprintln!("Leonida: find player: {}", summary.trim_end());
     slots.shrink_to_fit();
 
     // Sampling.
@@ -941,7 +944,7 @@ fn run(config: &Config) -> Result<String, String> {
     let mut read_buf = vec![0u8; 1 << 17];
     let mut next = t0;
     let mut held_stable = 0u32;
-    say_err!(
+    eprintln!(
         "Leonida: find player: sampling starts now ({} candidates, {} s, every {} ms, keys file {:?}); unix ms at t=0: {wall0}",
         slots.len(),
         config.seconds,
@@ -1006,7 +1009,7 @@ fn run(config: &Config) -> Result<String, String> {
             alive_at_build = alive.len();
         }
         if index % 20 == 0 {
-            say_err!(
+            eprintln!(
                 "Leonida: find player: sample {index} t={t:.1}s keys={} alive {alive_now} tracked {tracks}",
                 keys_text(keys)
             );
@@ -1206,7 +1209,7 @@ fn run(config: &Config) -> Result<String, String> {
             groups = found.group;
         }
         Ok(None) => {}
-        Err(e) => say_err!("Leonida: find player: probe failed: {e}"),
+        Err(e) => eprintln!("Leonida: find player: probe failed: {e}"),
     }
     let _ = writeln!(summary, "write probe: {}", if probed { "found what drives the derived position (probe.txt)" } else { "found nothing (probe.txt)" });
     let mut known = Known {
@@ -1606,17 +1609,13 @@ fn probe(
     dir: &Path,
 ) -> Result<Option<Probed>, String> {
     if let Some(at) = config.probe_at {
-        let wait = at.saturating_sub(config.started.elapsed());
-        if !wait.is_zero() {
-            say_err!(
-                "Leonida: find player: probe waits {:.0} s (LEONIDA_PLAYER_PROBE={})",
-                wait.as_secs_f64(),
-                at.as_secs_f64()
-            );
-            std::thread::sleep(wait);
+        let wait = at - config.started.elapsed().as_secs_f64();
+        if wait > 0.0 {
+            eprintln!("Leonida: find player: probe waits {wait:.0} s (LEONIDA_PLAYER_PROBE={at})");
+            std::thread::sleep(Duration::from_secs_f64(wait));
         }
     }
-    say_err!("Leonida: find player: probe: waiting for the player to stand still (hold no keys)");
+    eprintln!("Leonida: find player: probe: waiting for the player to stand still (hold no keys)");
     let mut p = wait_still(config, derived);
     let mut hits = Vec::new();
     for attempt in 0..3 {
@@ -1624,7 +1623,7 @@ fn probe(
         hits = scan_near(regions, workers, p, 0.5);
         let now = pos_of(derived.0, derived.1).unwrap_or(p);
         let drift = (0..3).map(|i| (now[i] - p[i]).abs()).fold(0.0, f32::max);
-        say_err!(
+        eprintln!(
             "Leonida: find player: probe scan {attempt}: {} triples near ({:.2}, {:.2}, {:.2}) in {:.1} s; the player moved {drift:.2} m meanwhile",
             hits.len(),
             p[0],
@@ -1653,7 +1652,7 @@ fn probe(
             if *frame == 0 { "world".to_string() } else { format!("relative to {frame} m cells") }
         );
     }
-    say_err!("Leonida: find player: probe candidates: {kinds}");
+    eprintln!("Leonida: find player: probe candidates: {kinds}");
     // Same triple at the same moment: one group.
     let key = |h: &Near| h.value.map(f32::to_bits);
     let mut sizes = std::collections::HashMap::new();
@@ -1720,7 +1719,7 @@ fn probe(
             }
         }
         if n % 10 == 0 {
-            say_err!("Leonida: find player: probe batch {n}/{batches} ({:.0} s), {} upstream so far", started.elapsed().as_secs_f32(), cx.upstream.len());
+            eprintln!("Leonida: find player: probe batch {n}/{batches} ({:.0} s), {} upstream so far", started.elapsed().as_secs_f32(), cx.upstream.len());
             let _ = write(dir, "probe.txt", &cx.log);
         }
     }
@@ -1760,7 +1759,7 @@ fn probe(
         for &k in &f.moved {
             add_hit(k, &mut group);
         }
-        say_err!(
+        eprintln!(
             "Leonida: find player: probe: {} triple(s) drive the derived position ({:#x}...); {} transform(s)/vector(s) change together",
             f.members.len(),
             hits[f.members[0]].addr,
@@ -1779,10 +1778,10 @@ fn probe(
             }
         }
         add(derived.0, derived.1, &mut group);
-        say_err!("Leonida: find player: probe: nothing drove the derived position; {} upstream triples move others (probe.txt); group of {}", cx.upstream.len(), group.len());
+        eprintln!("Leonida: find player: probe: nothing drove the derived position; {} upstream triples move others (probe.txt); group of {}", cx.upstream.len(), group.len());
         return Ok(Some(Probed { group, drives: false }));
     }
-    say_err!("Leonida: find player: probe: none of {} triples drove the derived position or any other (probe.txt)", hits.len());
+    eprintln!("Leonida: find player: probe: none of {} triples drove the derived position or any other (probe.txt)", hits.len());
     Ok(None)
 }
 

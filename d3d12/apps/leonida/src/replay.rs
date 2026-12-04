@@ -6,8 +6,6 @@ use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use leonida_hle::replay::play::{self, Options};
 
-use crate::out::say;
-
 #[derive(Clone, Copy, ValueEnum)]
 enum Timing {
     /// Each list.
@@ -238,17 +236,17 @@ fn pair(text: &str, by: char) -> Option<(u32, u32)> {
 pub(crate) fn run(r: Replay) -> Result<()> {
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
-            say!("{line}");
+            println!("{line}");
         }
         return Ok(());
     }
     if let Some(text) = &r.listing {
         let lists = range(text).with_context(|| format!("--listing {text}"))?;
-        return play::listing(&r.folder, lists, &mut |line| say!("{line}"));
+        return play::listing(&r.folder, lists, &mut |line| println!("{line}"));
     }
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;
-        return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| say!("{line}"));
+        return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
     }
     if let Some(into) = &r.retranslate {
         return retranslate(&r.folder, into, r.view_limit, r.raw_views);
@@ -306,7 +304,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             .and_then(|(l, c)| Some((l.parse().ok()?, c.parse().ok()?)))
             .with_context(|| format!("--slots {text}: not <list>:<command>"))?;
         let player = play::Player::load(&r.folder, &options)?;
-        return player.slots(list, command, &mut |line| say!("{line}"));
+        return player.slots(list, command, &mut |line| println!("{line}"));
     }
     if let Some(folder) = &r.images {
         let mut which = Vec::new();
@@ -323,7 +321,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             raw: r.raw,
         };
         let mut player = play::Player::load(&r.folder, &options)?;
-        return player.images(&options, &images, &mut |line| say!("{line}"));
+        return player.images(&options, &images, &mut |line| println!("{line}"));
     }
     if !r.pixel.is_empty() {
         let mut player = play::Player::load(&r.folder, &options)?;
@@ -364,15 +362,15 @@ pub(crate) fn run(r: Replay) -> Result<()> {
                 .split
                 .push(pair(text, ':').with_context(|| format!("--split {text}"))?);
         }
-        return player.pixel(&options, &pixels, &mut |line| say!("{line}"));
+        return player.pixel(&options, &pixels, &mut |line| println!("{line}"));
     }
     if r.check_written {
         let mut player = play::Player::load(&r.folder, &options)?;
-        return player.check_written(&mut |line| say!("{line}"));
+        return player.check_written(&mut |line| println!("{line}"));
     }
     if r.upcopies {
         let mut player = play::Player::load(&r.folder, &options)?;
-        return player.upcopies(&options, &mut |line| say!("{line}"));
+        return player.upcopies(&options, &mut |line| println!("{line}"));
     }
     let mut watched = Vec::new();
     for text in &r.watch {
@@ -410,10 +408,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         };
         let mut player = play::Player::load(&r.folder, &options)?;
         if !watched.is_empty() {
-            return player.watch(&search, &watched, &mut |line| say!("{line}"));
+            return player.watch(&search, &watched, &mut |line| println!("{line}"));
         }
         if let Some(text) = &r.draws {
-            return player.diverge_draws(&search, text, &mut |line| say!("{line}"));
+            return player.diverge_draws(&search, text, &mut |line| println!("{line}"));
         }
         if r.diverge_picture.is_some() {
             let commands = match &r.commands {
@@ -421,16 +419,16 @@ pub(crate) fn run(r: Replay) -> Result<()> {
                 None => None,
             };
             return player
-                .diverge_picture(&search, commands, r.step, &mut |line| say!("{line}"));
+                .diverge_picture(&search, commands, r.step, &mut |line| println!("{line}"));
         }
-        return player.diverge(&search, &mut |line| say!("{line}"));
+        return player.diverge(&search, &mut |line| println!("{line}"));
     }
     let reports = play::replay(&r.folder, &options)?;
     for (what, report) in &reports {
-        say!("{}", report.text(what));
+        println!("{}", report.text(what));
     }
     if let [(_, before), (_, after)] = &reports[..] {
-        say!("{:+.2} ms", after.median_ms() - before.median_ms());
+        println!("{:+.2} ms", after.median_ms() - before.median_ms());
     }
     Ok(())
 }
@@ -448,7 +446,7 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         .filter(|h| !kept.join(format!("{h}.cdxil")).exists())
         .collect();
     if !missing.is_empty() {
-        say!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
+        println!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
         for root in crate::default_paths(Vec::new())? {
             for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
                 let size = entry.metadata().map_or(0, |m| m.len());
@@ -466,7 +464,7 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             }
         }
     }
-    say!("{} containers not found", missing.len());
+    println!("{} containers not found", missing.len());
     leonida_shader::emit::set_host_max_wave(64);
     leonida_shader::emit::set_host_rdna(true);
     leonida_shader::emit::set_view_heap_limit(view_limit);
@@ -485,13 +483,13 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
                                 done.fetch_add(1, Ordering::Relaxed);
                             }
                         }
-                        Err(e) => say!("{stage} {hash}: {e}"),
+                        Err(e) => println!("{stage} {hash}: {e}"),
                     }
                 }
             });
         }
     });
-    say!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
+    println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
     Ok(())
 }
 

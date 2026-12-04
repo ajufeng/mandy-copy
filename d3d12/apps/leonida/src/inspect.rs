@@ -5,54 +5,52 @@ use anyhow::{Context, Result};
 use leonida_pe::implib::ImportLibrary;
 use leonida_pe::{ImageInfo, layout};
 
-use crate::out::say;
-
 pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
     let data = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let info = ImageInfo::parse(&data).with_context(|| format!("parsing {}", file.display()))?;
 
-    say!("file           {}", file.display());
-    say!("file size      {} bytes", data.len());
-    say!("blake3         {}", blake3::hash(&data).to_hex());
+    println!("file           {}", file.display());
+    println!("file size      {} bytes", data.len());
+    println!("blake3         {}", blake3::hash(&data).to_hex());
     if let Some(cv) = &info.codeview {
-        say!("pdb            {}  (key {})", cv.pdb_path, cv.symbol_key());
+        println!("pdb            {}  (key {})", cv.pdb_path, cv.symbol_key());
     }
-    say!(
+    println!(
         "kind           {}",
         if info.is_dll() { "dll" } else { "exe" }
     );
-    say!(
+    println!(
         "subsystem      {} ({})",
         info.subsystem,
         info.subsystem_name()
     );
-    say!(
+    println!(
         "image base     {:#x}  size {:#x}",
         info.image_base, info.size_of_image
     );
-    say!("entry rva      {:#x}", info.entry_rva);
-    say!(
+    println!("entry rva      {:#x}", info.entry_rva);
+    println!(
         "stack          reserve {:#x} commit {:#x}",
         info.stack_reserve, info.stack_commit
     );
-    say!(
+    println!(
         "dll flags      {:#06x}{}",
         info.dll_characteristics,
         dll_flags(info.dll_characteristics)
     );
-    say!(
+    println!(
         "relocations    {}   exception table {}   load config {}",
         yes(info.has_relocations),
         yes(info.has_exception_table),
         yes(info.has_load_config)
     );
     if let Some(tls) = &info.tls {
-        say!("tls            {} callback(s)", tls.callback_rvas.len());
+        println!("tls            {} callback(s)", tls.callback_rvas.len());
     }
 
-    say!("\nsections");
+    println!("\nsections");
     for s in &info.sections {
-        say!(
+        println!(
             "  {:<8} rva {:#010x} vsize {:#010x} raw {:#010x} flags {:#010x}",
             s.name.trim_end_matches('\0'),
             s.rva,
@@ -62,39 +60,39 @@ pub fn run(file: &Path, list_imports: bool, list_exports: bool) -> Result<()> {
         );
     }
 
-    say!(
+    println!(
         "\nimports        {} functions from {} DLLs",
         info.import_count(),
         info.imports.len()
     );
     for m in &info.imports {
-        say!("  {:<48} {:>5}", m.dll, m.entries.len());
+        println!("  {:<48} {:>5}", m.dll, m.entries.len());
         if list_imports {
             for e in &m.entries {
-                say!("      {}", e.symbol);
+                println!("      {}", e.symbol);
             }
         }
     }
     if !info.delay_imports.is_empty() {
-        say!("\ndelay-load imports");
+        println!("\ndelay-load imports");
         for m in &info.delay_imports {
-            say!("  {:<48} {:>5}", m.dll, m.entries.len());
+            println!("  {:<48} {:>5}", m.dll, m.entries.len());
             if list_imports {
                 for e in &m.entries {
-                    say!("      {}", e.symbol);
+                    println!("      {}", e.symbol);
                 }
             }
         }
     }
 
-    say!("\nexports        {}", info.exports.len());
+    println!("\nexports        {}", info.exports.len());
     if list_exports {
         for e in &info.exports {
             let name = e.name.as_deref().unwrap_or("(by ordinal)");
             match (&e.rva, &e.forward) {
-                (_, Some(fwd)) => say!("  {:>5}  {name} -> {fwd}", e.ordinal),
-                (Some(rva), _) => say!("  {:>5}  {name}  {rva:#x}", e.ordinal),
-                _ => say!("  {:>5}  {name}", e.ordinal),
+                (_, Some(fwd)) => println!("  {:>5}  {name} -> {fwd}", e.ordinal),
+                (Some(rva), _) => println!("  {:>5}  {name}  {rva:#x}", e.ordinal),
+                _ => println!("  {:>5}  {name}", e.ordinal),
             }
         }
     }
@@ -112,17 +110,17 @@ pub fn lib_exports(lib: &Path, list: bool) -> Result<()> {
             .or_default()
             .push(i.export.to_string());
     }
-    say!(
+    println!(
         "{} exports from {} DLLs ({} other members)",
         parsed.imports.len(),
         by_dll.len(),
         parsed.other_members
     );
     for (dll, names) in &by_dll {
-        say!("{dll:<60} {:>5}", names.len());
+        println!("{dll:<60} {:>5}", names.len());
         if list {
             for n in names {
-                say!("    {n}");
+                println!("    {n}");
             }
         }
     }

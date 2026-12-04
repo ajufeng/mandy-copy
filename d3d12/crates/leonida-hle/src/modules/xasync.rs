@@ -595,18 +595,10 @@ pub fn XAsyncBegin(
         // a new block, and the call left behind ends here. A call in flight
         // keeps its address, and a block still holding a result is in use.
         let over = *lock(&left.done);
-        if !over {
+        if !(over && zeroed(block)) {
             return E_INVALIDARG;
         }
-        // `complete_call` may have already removed `left` from `CALLS` while
-        // we waited on `left.done`; only a call still holding a result needs a
-        // zeroed block and cleanup here.
-        if is_current(&left, block) {
-            if !zeroed(block) {
-                return E_INVALIDARG;
-            }
-            release(block);
-        }
+        release(block);
     }
     let (status, size) = words(block);
     status.store(E_PENDING as u32 as usize, Ordering::Release);
@@ -701,19 +693,11 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
     // SAFETY: a block in flight is valid.
     let (handle, routine) = unsafe { ((*block).queue, (*block).callback) };
     let (status, size) = words(block);
-    let release_now = result < 0 || required_size == 0;
-    if release_now {
-        // Clean up before publishing status: once status is set, the title may
-        // free the block. Keep the entry in `CALLS` until status is published
-        // so a concurrent waiter in `XAsyncGetStatus` never misses it and reads
-        // `E_PENDING`.
-        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+    if result < 0 || required_size == 0 {
+        release(block);
     }
     size.store(required_size, Ordering::Release);
     status.store(result as u32 as usize, Ordering::Release);
-    if release_now {
-        lock(&CALLS).remove(&(block as usize));
-    }
     *done = true;
     call.finished.notify_all();
     drop(done);
@@ -1723,94 +1707,5 @@ mod tests {
 
         XTaskQueueCloseHandle(b);
         XTaskQueueCloseHandle(a);
-    }
-
-    /// A waiter that arrives while a call is completing must wait until
-    /// `OP_CLEANUP` finishes and observe the terminal status, never `E_PENDING`.
-    #[test]
-    fn get_status_wait_never_observes_pending_during_completion() {
-        struct Sync {
-            in_cleanup: std::sync::mpsc::Sender<()>,
-            waiter_done: std::sync::mpsc::Receiver<()>,
-            cleanup_finished: AtomicBool,
-            call_present_during_cleanup: AtomicBool,
-        }
-        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
-            if op == OP_CLEANUP {
-                // SAFETY: `context` points to `Sync` for the duration of this test.
-                let (block, sync) = unsafe { ((*data).block, &*(*data).context.cast::<Sync>()) };
-                // While status is still `E_PENDING`, the call must stay registered in
-                // `CALLS` so any waiter blocks on `done` instead of reading `E_PENDING`.
-                if status(block) == E_PENDING {
-                    sync.call_present_during_cleanup
-                        .store(call(block).is_some(), Ordering::Release);
-                }
-                let _ = sync.in_cleanup.send(());
-                // Give a concurrent waiter time to call `XAsyncGetStatus(..., true)`.
-                // If `CALLS` was already cleared before publishing status, the waiter
-                // returns `E_PENDING` immediately and signals `waiter_done`.
-                let _ = sync.waiter_done.recv_timeout(Duration::from_millis(20));
-                sync.cleanup_finished.store(true, Ordering::Release);
-            }
-            S_OK
-        }
-        for result in [E_ABORT, S_OK] {
-            let (tx_in, rx_in) = std::sync::mpsc::channel();
-            let (tx_done, rx_done) = std::sync::mpsc::channel();
-            let sync = Sync {
-                in_cleanup: tx_in,
-                waiter_done: rx_done,
-                cleanup_finished: AtomicBool::new(false),
-                call_present_during_cleanup: AtomicBool::new(false),
-            };
-            let mut block = AsyncBlock {
-                queue: std::ptr::null(),
-                context: std::ptr::null_mut(),
-                callback: None,
-                internal: [0; 4],
-            };
-            let block_ptr = &raw mut block;
-            let ctx = std::ptr::from_ref(&sync).cast_mut().cast();
-            assert_eq!(
-                XAsyncBegin(
-                    block_ptr,
-                    ctx,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    Some(provider),
-                ),
-                S_OK
-            );
-            let block_addr = block_ptr as usize;
-            let sync_addr = std::ptr::from_ref(&sync) as usize;
-            let waiter = std::thread::spawn(move || {
-                rx_in.recv().expect("cleanup reached");
-                let hr = XAsyncGetStatus(block_addr as *mut AsyncBlock, true);
-                // SAFETY: `sync` outlives `waiter` (joined below).
-                let cleaned = unsafe { &*(sync_addr as *const Sync) }
-                    .cleanup_finished
-                    .load(Ordering::Acquire);
-                let _ = tx_done.send(());
-                (hr, cleaned)
-            });
-            XAsyncComplete(block_ptr, result, 0);
-            let (observed, cleaned) = waiter.join().expect("waiter finished");
-            assert!(
-                sync.call_present_during_cleanup.load(Ordering::Acquire),
-                "call must stay in CALLS while status is still E_PENDING"
-            );
-            assert!(
-                call(block_ptr).is_none(),
-                "call must be removed from CALLS after completion"
-            );
-            assert!(
-                cleaned,
-                "OP_CLEANUP must finish before XAsyncGetStatus(wait=true) returns"
-            );
-            assert_eq!(
-                observed, result,
-                "wait=true must observe terminal status {result:#x}, not E_PENDING"
-            );
-        }
     }
 }

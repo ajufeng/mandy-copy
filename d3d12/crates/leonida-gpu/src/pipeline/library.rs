@@ -658,10 +658,6 @@ fn in_play_most() -> u64 {
     })
 }
 
-/// How the last [`save`] ended, for whoever asks right after: 0 nothing was written (nothing was
-/// added, or the library is left to the end of the run), 1 the library was written, 2 a write failed.
-pub(crate) static SAVE_OUTCOME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
@@ -673,10 +669,8 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
-    SAVE_OUTCOME.store(0, Ordering::Relaxed);
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
-        SAVE_OUTCOME.store(2, Ordering::Relaxed);
         return;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
@@ -717,7 +711,6 @@ pub(crate) fn save(now: bool) {
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
-                SAVE_OUTCOME.store(2, Ordering::Relaxed);
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
@@ -747,7 +740,6 @@ pub(crate) fn save(now: bool) {
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
-    SAVE_OUTCOME.store(if written.is_err() { 2 } else { u8::from(bytes > 0) }, Ordering::Relaxed);
     match written {
         Ok(()) => tracing::info!(
             bytes,

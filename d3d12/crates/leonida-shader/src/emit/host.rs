@@ -628,7 +628,6 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
-        mesh_out: None,
     }
 }
 
@@ -669,9 +668,6 @@ pub enum Root {
         srv: bool,
         data: Vec<u32>,
     },
-    /// A root UAV over a raw buffer of this many dwords, zeroed
-    /// ([`Host::dispatch`] only; its contents come after the heap's UAVs).
-    Uav(u32),
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -688,10 +684,6 @@ pub struct Draw<'a> {
     pub size: (u32, u32),
     /// Mesh thread groups to dispatch instead of drawing (0: draw).
     pub mesh_groups: u32,
-    /// Vertices drawn (0: three, one triangle).
-    pub vertex_count: u32,
-    /// Instances drawn (0: one).
-    pub instances: u32,
 }
 
 #[cfg(test)]
@@ -913,33 +905,7 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { srv: true, data } => {
-                        let bytes = (data.len() * 4).next_multiple_of(256) as u64;
-                        let b = make(
-                            D3D12_HEAP_TYPE_UPLOAD,
-                            &D3D12_RESOURCE_DESC {
-                                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                                Width: bytes,
-                                Height: 1,
-                                DepthOrArraySize: 1,
-                                MipLevels: 1,
-                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                                ..Default::default()
-                            },
-                            D3D12_RESOURCE_STATE_GENERIC_READ,
-                            None,
-                        )?;
-                        let mut p = std::ptr::null_mut();
-                        b.Map(0, None, Some(&mut p)).map_err(err)?;
-                        std::ptr::copy_nonoverlapping(data.as_ptr(), p.cast::<u32>(), data.len());
-                        b.Unmap(0, None);
-                        list.SetGraphicsRootShaderResourceView(*param, b.GetGPUVirtualAddress());
-                        keep.push(b);
-                    }
-                    Root::View { .. } | Root::Uav(_) => {
-                        return Err("a root CBV or UAV in a draw".into());
-                    }
+                    Root::View { .. } => return Err("root views in a draw".into()),
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -969,8 +935,7 @@ impl Host {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
             } else {
-                let count = if d.vertex_count == 0 { 3 } else { d.vertex_count };
-                list.DrawInstanced(count, d.instances.max(1), 0, 0);
+                list.DrawInstanced(3, 1, 0, 0);
             }
             list.ResourceBarrier(&[transition(
                 &target,
@@ -1554,21 +1519,6 @@ impl Host {
                             list.SetComputeRootConstantBufferView(*param, va);
                         }
                         keep.push(b);
-                    }
-                    Root::Uav(n) => {
-                        let bytes = u64::from(*n) * 4;
-                        let b = make(
-                            D3D12_HEAP_TYPE_DEFAULT,
-                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-                            D3D12_RESOURCE_STATE_COMMON,
-                        )?;
-                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
-                        let rb = make(
-                            D3D12_HEAP_TYPE_READBACK,
-                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                        )?;
-                        uavs.push((b, None, *n, rb));
                     }
                 }
             }

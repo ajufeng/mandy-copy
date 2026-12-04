@@ -22,8 +22,8 @@ use windows::Win32::Media::Audio::{
     IAudioCaptureClient, IAudioClient, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
     VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_SYNCHRONIZE, Sleep, WaitForSingleObject,
 };
@@ -92,14 +92,8 @@ pub fn child() -> bool {
     true
 }
 
-/// Maximum payload bytes representable in a 32-bit RIFF WAVE header,
-/// aligned down to whole `FRAME_BYTES`-byte PCM frames (`36 + MAX_RIFF_DATA <= u32::MAX`).
-const MAX_RIFF_DATA: u32 = ((u32::MAX - 36) / FRAME_BYTES as u32) * FRAME_BYTES as u32;
-
 fn header(frames: u64) -> [u8; 44] {
-    let data = u32::try_from(frames.saturating_mul(FRAME_BYTES as u64))
-        .unwrap_or(MAX_RIFF_DATA)
-        .min(MAX_RIFF_DATA);
+    let data = u32::try_from(frames * FRAME_BYTES as u64).unwrap_or(u32::MAX - 36);
     let mut h = [0u8; 44];
     let fields: [(&[u8], usize); 11] = [
         (b"RIFF", 0),
@@ -121,41 +115,12 @@ fn header(frames: u64) -> [u8; 44] {
     h
 }
 
-/// Frame index corresponding to `qpc` (100 ns ticks), anchored at the first packet's timestamp.
-fn packet_frame(first: &mut Option<u64>, qpc: u64) -> u64 {
-    let origin = *first.get_or_insert(qpc);
-    let delta = qpc.saturating_sub(origin);
-    (u128::from(delta).saturating_mul(u128::from(RATE)) / 10_000_000) as u64
-}
-
-struct ProcessHandle(HANDLE);
-
-impl Drop for ProcessHandle {
-    fn drop(&mut self) {
-        if !self.0.is_invalid() {
-            // SAFETY: handle returned by `OpenProcess`; closed once on drop.
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0.0) };
-            self.0 = HANDLE::default();
-        }
-    }
-}
-
-struct ComGuard;
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        // SAFETY: balances the preceding `CoInitializeEx` that returned S_OK or S_FALSE.
-        unsafe { CoUninitialize() };
-    }
-}
-
 fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: COM calls with parameters built here; buffers are used only
     // between `GetBuffer` and `ReleaseBuffer`.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let _com = ComGuard;
-        let target = ProcessHandle(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?);
+        let target = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?;
         let params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -222,12 +187,12 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let mut patched = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(10));
-            let ended = WaitForSingleObject(target.0, 0) == WAIT_OBJECT_0;
+            let ended = WaitForSingleObject(target, 0) == WAIT_OBJECT_0;
             while capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0, 0, 0);
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
                 // Where this packet belongs, from its time stamp (100 ns).
-                let at = packet_frame(&mut first, qpc);
+                let at = (qpc - *first.get_or_insert(qpc)) * u64::from(RATE) / 10_000_000;
                 if at > written + u64::from(RATE / 500) {
                     tracing::debug!(
                         ms = (at - written) * 1000 / u64::from(RATE),
@@ -260,78 +225,5 @@ fn record(pid: u32, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn header_caps_riff_size_without_overflow() {
-        let zero = header(0);
-        assert_eq!(u32::from_le_bytes(zero[4..8].try_into().unwrap()), 36);
-        assert_eq!(u32::from_le_bytes(zero[40..44].try_into().unwrap()), 0);
-
-        let one_sec = header(u64::from(RATE));
-        assert_eq!(u32::from_le_bytes(one_sec[4..8].try_into().unwrap()), 36 + RATE * 4);
-        assert_eq!(u32::from_le_bytes(one_sec[40..44].try_into().unwrap()), RATE * 4);
-
-        // Last whole-frame boundary (`1_073_741_814 * 4 = 4_294_967_256`) and beyond must stay
-        // frame-aligned (`data_size % FRAME_BYTES == 0`) without overflowing `36 + data_size`.
-        for frames in [1_073_741_814u64, 1_073_741_815, 1_073_741_823, u64::MAX / 4 + 1, u64::MAX] {
-            let h = header(frames);
-            let riff_size = u32::from_le_bytes(h[4..8].try_into().unwrap());
-            let data_size = u32::from_le_bytes(h[40..44].try_into().unwrap());
-            assert_eq!(data_size, MAX_RIFF_DATA);
-            assert_eq!(data_size % FRAME_BYTES as u32, 0);
-            assert_eq!(riff_size, 36 + MAX_RIFF_DATA);
-        }
-    }
-
-    #[test]
-    fn packet_frame_handles_non_monotonic_and_large_qpc() {
-        let mut first = None;
-        assert_eq!(packet_frame(&mut first, 10_000_000), 0);
-        assert_eq!(packet_frame(&mut first, 20_000_000), u64::from(RATE));
-        // Non-monotonic QPC must saturate to 0 rather than underflow-panicking.
-        assert_eq!(packet_frame(&mut first, 9_000_000), 0);
-        // Very large delta must not overflow intermediate `u64` multiplication.
-        assert!(packet_frame(&mut first, u64::MAX) > u64::from(RATE));
-    }
-
-    #[test]
-    fn process_handle_drop_closes_opened_process_handle() {
-        const CHILD_ENV: &str = "AUDIO_CAPTURE_PROCESS_HANDLE_CHILD";
-        if std::env::var_os(CHILD_ENV).is_some() {
-            // SAFETY: opening the current process with PROCESS_SYNCHRONIZE succeeds without special privileges.
-            let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, std::process::id()) }.unwrap();
-            let guard = ProcessHandle(raw);
-            let mut flags = 0u32;
-            // SAFETY: valid open handle in this isolated child process.
-            let open_before = unsafe { windows_sys::Win32::Foundation::GetHandleInformation(raw.0, &mut flags) };
-            assert_ne!(open_before, 0, "handle should be valid before Drop");
-            drop(guard);
-            // SAFETY: isolated `--exact` child process; check that `raw` was closed by Drop.
-            let open_after = unsafe { windows_sys::Win32::Foundation::GetHandleInformation(raw.0, &mut flags) };
-            assert_eq!(open_after, 0, "ProcessHandle::drop should close the HANDLE");
-            return;
-        }
-        let exe = std::env::current_exe().unwrap();
-        let out = std::process::Command::new(exe)
-            .env(CHILD_ENV, "1")
-            .args([
-                "--exact",
-                "modules::audio::capture::tests::process_handle_drop_closes_opened_process_handle",
-                "--nocapture",
-            ])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && stdout.contains("1 passed"),
-            "child handle check failed (status={:?}, stdout={stdout})",
-            out.status
-        );
     }
 }

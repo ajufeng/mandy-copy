@@ -20,13 +20,6 @@
 //! `LEONIDA_TITLE_RANGE=0`: nothing is held, as before (the arenas' end before the directory's
 //! empty page and their heap fallback, [`crate::upload`], stay: they are right either way).
 //!
-//! The same is done for the 32-bit window, [2 GiB, 4 GiB) ([`keep_low_window`],
-//! `LEONIDA_XMEM_LOW_WINDOW=0`: nothing is held there): per console behaviour a request for 32-bit
-//! memory gets an address in it and nothing else of the process lies there, while here the images,
-//! heaps and drivers of the process take it first (a 185 MB request of the title was refused with
-//! a 27.8 MiB free run left). It is held at the start like the range above, with whatever of it is
-//! still free, and `xmem` serves the 32-bit requests of the title from it.
-//!
 //! Plain reservations, not placeholders: a placeholder could be split and replaced in place, with
 //! no moment where the place is free, but write-watched memory made in one (the arenas, most of
 //! the title's) cannot be turned back into a placeholder when it is freed (the host refuses it,
@@ -46,8 +39,6 @@ use windows_sys::Win32::System::Memory::{
 pub const LOW: usize = 1 << 32;
 /// The range's end: the directory's last page, the empty one, is left out.
 pub const HIGH: usize = (1 << 37) - GRANULE;
-/// The window the console keeps for 32-bit requests: [2 GiB, 4 GiB) (`LEONIDA_XMEM_LOW_WINDOW`).
-pub const LOW_WINDOW: (usize, usize) = (2 << 30, LOW);
 /// What reservations start on (and a directory page).
 const GRANULE: usize = 64 << 10;
 /// The largest piece held; pieces end on its multiples.
@@ -309,63 +300,15 @@ fn fit(
 }
 
 static KEPT: Mutex<Option<Range>> = Mutex::new(None);
-static LOW_KEPT: Mutex<Option<Range>> = Mutex::new(None);
 
 /// The range [`keep`] holds, if it does.
 pub fn kept() -> &'static Mutex<Option<Range>> {
     &KEPT
 }
 
-/// The 32-bit window [`keep_low_window`] holds, if it does.
-pub fn low_kept() -> &'static Mutex<Option<Range>> {
-    &LOW_KEPT
-}
-
-/// The held range an address belongs to: the 32-bit window below 4 GiB, the title's range above.
-pub fn kept_at(address: usize) -> &'static Mutex<Option<Range>> {
-    if address < LOW { &LOW_KEPT } else { &KEPT }
-}
-
-/// Holds what the run needs of the address space, before a library that reserves address space
-/// has loaded: the title's range and the 32-bit window.
+/// Holds the range for the run (`LEONIDA_TITLE_RANGE=0`: not), before a library that
+/// reserves address space has loaded.
 pub fn keep() {
-    keep_range();
-    keep_low_window();
-}
-
-/// Holds the free places of the 32-bit window [2 GiB, 4 GiB) for the run
-/// (`LEONIDA_XMEM_LOW_WINDOW=0`: not). What it does not get is left to others and said in one
-/// line; the 32-bit requests are then served with what was held, and past it by the host as before.
-fn keep_low_window() {
-    if !wanted(std::env::var_os("LEONIDA_XMEM_LOW_WINDOW").as_deref()) {
-        tracing::info!(
-            "32-bit window not held (LEONIDA_XMEM_LOW_WINDOW=0): 32-bit requests are made anywhere \
-             below 4 GiB"
-        );
-        return;
-    }
-    let (lo, hi) = LOW_WINDOW;
-    let range = Range::reserve(lo, hi);
-    let (held, of) = (range.held(), hi - lo);
-    if held < of {
-        tracing::warn!(
-            held_mb = held >> 20,
-            of_mb = of >> 20,
-            "32-bit window: only part of [2 GiB, 4 GiB) was free to hold (something loaded with the \
-             process lies in it); 32-bit requests are served from what was held, then from the host"
-        );
-    } else {
-        tracing::info!(
-            held_mb = held >> 20,
-            "32-bit window held: [2 GiB, 4 GiB) reserved with no access for the title's 32-bit \
-             requests (LEONIDA_XMEM_LOW_WINDOW)"
-        );
-    }
-    *LOW_KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(range);
-}
-
-/// Holds the range for the run (`LEONIDA_TITLE_RANGE=0`: not).
-fn keep_range() {
     if !wanted(std::env::var_os("LEONIDA_TITLE_RANGE").as_deref()) {
         tracing::info!(
             "title range not held (LEONIDA_TITLE_RANGE=0): other libraries can take the addresses \
@@ -391,7 +334,7 @@ fn keep_range() {
     *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(range);
 }
 
-/// A switch (`LEONIDA_TITLE_RANGE`, `LEONIDA_XMEM_LOW_WINDOW`): on unless `0`.
+/// `LEONIDA_TITLE_RANGE`: on unless `0`.
 fn wanted(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_none_or(|v| v != "0")
 }
@@ -672,42 +615,6 @@ pub(crate) mod tests {
         let error = unsafe { GetLastError() };
         assert_eq!(error, 1455, "the request's own error was lost");
         release(squatter);
-    }
-
-    #[test]
-    fn the_32_bit_window_is_the_console_s_2_to_4_gib() {
-        assert_eq!(LOW_WINDOW, (2 << 30, 4 << 30));
-        // It ends where the title's range starts, and its pieces end on multiples of `STEP`.
-        assert_eq!(LOW_WINDOW.1, LOW);
-        assert_eq!(LOW_WINDOW.0 % STEP, 0);
-    }
-
-    #[test]
-    fn an_address_below_4_gib_is_held_in_the_window_and_above_in_the_range() {
-        assert!(std::ptr::eq(kept_at(0), low_kept()));
-        assert!(std::ptr::eq(kept_at(LOW_WINDOW.0 + 1), low_kept()));
-        assert!(std::ptr::eq(kept_at(LOW - 1), low_kept()));
-        assert!(std::ptr::eq(kept_at(LOW), kept()));
-        assert!(std::ptr::eq(kept_at(1 << 40), kept()));
-    }
-
-    /// A window something took part of before it was held: what is free is held, and the rest is
-    /// left alone (the shortfall `keep_low_window` says in a line).
-    #[test]
-    fn a_window_partly_taken_holds_what_is_free() {
-        let at = reserve_within(120 * G, 136 * G, 4 * MIB);
-        assert_ne!(at, 0);
-        release(at);
-        // SAFETY: a fresh reservation at a free place of the test's own.
-        let squatter =
-            unsafe { VirtualAlloc((at + 2 * MIB) as *const c_void, MIB, MEM_RESERVE, PAGE_NOACCESS) };
-        assert_eq!(squatter as usize, at + 2 * MIB, "another thread took the place");
-        let range = Range::reserve(at, at + 4 * MIB);
-        assert_eq!(range.held(), 3 * MIB);
-        assert!(!foreign_fits_at(at, GRANULE), "the free part before it was not held");
-        assert!(!foreign_fits_at(at + 3 * MIB, GRANULE), "the free part after it was not held");
-        drop(range);
-        release(squatter as usize);
     }
 
     #[test]

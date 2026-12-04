@@ -7,7 +7,6 @@ mod agility;
 mod census;
 mod inspect;
 mod leonida;
-mod out;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod native_scan;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -30,8 +29,6 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
-
-use crate::out::say;
 
 #[derive(Parser)]
 #[command(
@@ -273,17 +270,17 @@ fn show_config() -> Result<()> {
         Some(p) => format!("{}  (does not exist)", p.display()),
         None => "(not set)".to_owned(),
     };
-    say!(
+    println!(
         "config file : {}",
         cfg.source
             .as_ref()
             .map_or("(none)".into(), |p| p.display().to_string())
     );
-    say!("game_dir    : {}", status(&cfg.game_dir));
-    say!("cache_dir   : {}", cfg.cache_dir.display());
-    say!("data_dir    : {}", cfg.data_dir.display());
+    println!("game_dir    : {}", status(&cfg.game_dir));
+    println!("cache_dir   : {}", cfg.cache_dir.display());
+    println!("data_dir    : {}", cfg.data_dir.display());
     for t in &cfg.test_titles {
-        say!("test_title  : {}", status(&Some(t.clone())));
+        println!("test_title  : {}", status(&Some(t.clone())));
     }
     for p in cfg
         .game_dir
@@ -292,7 +289,7 @@ fn show_config() -> Result<()> {
         .chain([&cfg.cache_dir, &cfg.data_dir])
     {
         if let Err(e) = leonida_core::ensure_outside_repo(p) {
-            say!("POLICY VIOLATION: {e}");
+            println!("POLICY VIOLATION: {e}");
         }
     }
     Ok(())

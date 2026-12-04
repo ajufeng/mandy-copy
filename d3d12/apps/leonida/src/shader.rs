@@ -9,8 +9,6 @@ use leonida_game::sgd5;
 use leonida_shader::gfx10::{self, Instruction};
 use leonida_shader::{Container, DxilProgram, FourCC, HwStage, ShaderError, native_programs};
 
-use crate::out::{say, say_err};
-
 /// Files above this size are skipped (read whole into memory for now).
 pub(crate) const MAX_FILE: u64 = 2 << 30;
 
@@ -86,7 +84,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             }
             let path = entry.path();
             if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE {
-                say_err!("skipping large file {}", path.display());
+                eprintln!("skipping large file {}", path.display());
                 continue;
             }
             let Ok(data) = std::fs::read(path) else {
@@ -95,7 +93,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
             let mut found_here = 0;
             for source in sources(&data) {
                 let Some(bytes) = source.bytes() else {
-                    say_err!("corrupt record {}{}", path.display(), source.label());
+                    eprintln!("corrupt record {}{}", path.display(), source.label());
                     continue;
                 };
                 let Ok(container) = Container::parse(&bytes) else {
@@ -175,50 +173,50 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 if verbose {
                     // As a run's log and a replay name it (`hash=`).
                     let hash = blake3::hash(&bytes).to_hex();
-                    say!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
+                    println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
                     for l in &listing {
-                        say!("{l}");
+                        println!("{l}");
                     }
                 }
             }
             t.files_with_shaders += usize::from(found_here > 0);
         }
     }
-    say!(
+    println!(
         "containers found       {} (in {} files)",
         t.containers, t.files_with_shaders
     );
-    say!("  with DXIL part       {}", t.with_dxil_part);
-    say!("  with LLVM bitcode    {}", t.with_bitcode);
-    say!("  PC-standard layout   {}", t.standard_layout);
-    say!("  XDAT prefix          {}", t.xdat);
-    say!("  xbop trailer         {}", t.xbop);
+    println!("  with DXIL part       {}", t.with_dxil_part);
+    println!("  with LLVM bitcode    {}", t.with_bitcode);
+    println!("  PC-standard layout   {}", t.standard_layout);
+    println!("  XDAT prefix          {}", t.xdat);
+    println!("  xbop trailer         {}", t.xbop);
     for (k, n) in &t.kinds {
-        say!("  {k:<20} {n}");
+        println!("  {k:<20} {n}");
     }
-    say!("  with native code     {}", t.with_native);
+    println!("  with native code     {}", t.with_native);
     for (stage, n) in &t.native_stages {
-        say!("    {:<18} {n}", format!("{stage:?}"));
+        println!("    {:<18} {n}", format!("{stage:?}"));
     }
     for (e, n) in &t.native_errors {
-        say!("  native unreadable    {n}: {e}");
+        println!("  native unreadable    {n}: {e}");
     }
     if t.with_native > 0 {
-        say!(
+        println!(
             "  decoded programs     {} ({} instructions)",
             t.decoded, t.instructions
         );
         for (e, n) in &t.decode_errors {
-            say!("  decode failed        {n}: {e}");
+            println!("  decode failed        {n}: {e}");
         }
         let mut unnamed: Vec<_> = t.unnamed.iter().collect();
         unnamed.sort_by_key(|&(_, n)| std::cmp::Reverse(*n));
         for (op, n) in unnamed.iter().take(10) {
-            say!("  opcode not in table  {op} x{n}");
+            println!("  opcode not in table  {op} x{n}");
         }
     }
     if t.containers == 0 {
-        say!("(none found: shaders may sit in compressed or encrypted archives)");
+        println!("(none found: shaders may sit in compressed or encrypted archives)");
     }
     Ok(())
 }

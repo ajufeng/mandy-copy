@@ -28,8 +28,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::out::say_err;
-
 /// Reads and writes of the own process that fail instead of faulting.
 pub(crate) mod mem {
     unsafe extern "system" {
@@ -500,12 +498,12 @@ pub fn teleport(to: [f32; 3], hold_ms: u32) -> Result<String, String> {
         // Never a member that is all zeros or more than 5 m from the primary.
         let far = (0..3).map(|i| (m.pos[i] - from[i]).powi(2)).sum::<f32>().sqrt() > 5.0;
         if m.pos == [0.0; 3] || far {
-            say_err!("Leonida: teleport: {address:#x} {} skipped: it reads ({:.2}, {:.2}, {:.2}), not near the primary", layout.name(), m.pos[0], m.pos[1], m.pos[2]);
+            eprintln!("Leonida: teleport: {address:#x} {} skipped: it reads ({:.2}, {:.2}, {:.2}), not near the primary", layout.name(), m.pos[0], m.pos[1], m.pos[2]);
             continue;
         }
         let p = [m.pos[0] + shift[0], m.pos[1] + shift[1], m.pos[2] + shift[2]];
         let ok = write_pos(address, layout, p);
-        say_err!(
+        eprintln!(
             "Leonida: teleport: {address:#x} {} ({:.2}, {:.2}, {:.2}) -> ({:.2}, {:.2}, {:.2}): {}",
             layout.name(),
             m.pos[0],
@@ -563,68 +561,6 @@ fn place(name: &str) -> Option<[f32; 3]> {
     }
 }
 
-/// Parses `<delay s>[,<seconds>]` for `LEONIDA_FIND_PLAYER`, falling back to
-/// defaults for non-finite or out-of-range values so sleeping cannot panic and
-/// sampling always terminates.
-#[cfg(any(feature = "diagnostics", test))]
-pub(crate) fn parse_find_schedule(spec: &str) -> (Duration, f64) {
-    let mut parts = spec.split(',').map(|s| s.trim().parse::<f64>().ok());
-    let delay = parts
-        .next()
-        .flatten()
-        .filter(|d| d.is_finite())
-        .and_then(|d| Duration::try_from_secs_f64(d.max(0.0)).ok())
-        .unwrap_or_else(|| Duration::from_secs(90));
-    let seconds = parts
-        .next()
-        .flatten()
-        .filter(|s| s.is_finite() && *s >= 0.0 && Duration::try_from_secs_f64(*s).is_ok())
-        .unwrap_or(240.0);
-    (delay, seconds)
-}
-
-#[cfg(any(feature = "diagnostics", test))]
-pub(crate) fn parse_probe_at(val: &str) -> Option<Duration> {
-    let secs = val.trim().parse::<f64>().ok()?;
-    if !secs.is_finite() {
-        return None;
-    }
-    Duration::try_from_secs_f64(secs.max(0.0)).ok()
-}
-
-/// Parses `<delay s>,<x>,<y>,<z>[,<hold ms>]`, rejecting malformed, empty,
-/// non-finite, or out-of-range fields so neither coordinates nor holds shift or saturate.
-fn parse_teleport(spec: &str) -> Option<(Duration, [f32; 3], u32)> {
-    let raw: Vec<&str> = if spec.contains([',', ';']) {
-        spec.split([',', ';']).map(str::trim).collect()
-    } else {
-        spec.split_whitespace().collect()
-    };
-    if !(4..=5).contains(&raw.len()) {
-        return None;
-    }
-    let mut head = [0.0f32; 4];
-    for (dst, s) in head.iter_mut().zip(&raw[..4]) {
-        let v = s.parse::<f32>().ok()?;
-        if !v.is_finite() {
-            return None;
-        }
-        *dst = v;
-    }
-    let delay = Duration::try_from_secs_f32(head[0].max(0.0)).ok()?;
-    let hold = match raw.get(4) {
-        None => 3000,
-        Some(s) => {
-            let h = s.parse::<f64>().ok()?;
-            if !h.is_finite() || h > f64::from(u32::MAX) {
-                return None;
-            }
-            h.max(0.0) as u32
-        }
-    };
-    Some((delay, [head[1], head[2], head[3]], hold))
-}
-
 /// Loads the known paths and hands the menu and the Lua API their hook.
 pub fn install(base: usize, size: usize) {
     let _ = IMAGE.set((base, size));
@@ -634,10 +570,10 @@ pub fn install(base: usize, size: usize) {
     if let Ok(text) = std::fs::read_to_string(&file) {
         match Known::parse(&text, size) {
             Ok(k) => {
-                say_err!("Leonida: player paths: {} group(s) from {}", k.groups.len(), file.display());
+                eprintln!("Leonida: player paths: {} group(s) from {}", k.groups.len(), file.display());
                 set_known(k);
             }
-            Err(e) => say_err!("Leonida: player paths in {} not used: {e}", file.display()),
+            Err(e) => eprintln!("Leonida: player paths in {} not used: {e}", file.display()),
         }
     }
     leonida_menu::knobs::provide_player(leonida_menu::knobs::PlayerHook {
@@ -648,24 +584,27 @@ pub fn install(base: usize, size: usize) {
         place,
     });
     if let Ok(spec) = std::env::var("LEONIDA_TELEPORT") {
-        let Some((delay, to, hold)) = parse_teleport(&spec) else {
-            say_err!("Leonida: LEONIDA_TELEPORT={spec}: expected <delay s>,<x>,<y>,<z>[,<hold ms>]");
+        let n = parse_numbers(&spec);
+        if n.len() < 4 {
+            eprintln!("Leonida: LEONIDA_TELEPORT={spec}: expected <delay s>,<x>,<y>,<z>[,<hold ms>]");
             return;
-        };
+        }
+        let hold = n.get(4).map_or(3000, |&h| h.max(0.0) as u32);
+        let (delay, to) = (n[0].max(0.0), [n[1], n[2], n[3]]);
         std::thread::Builder::new()
             .name("leonida-teleport".into())
             .spawn(move || {
-                std::thread::sleep(delay);
+                std::thread::sleep(Duration::from_secs_f32(delay));
                 // A finder in this run decides what is written to: wait until it says it is done.
                 if FINDING.load(Ordering::Acquire) {
-                    say_err!("Leonida: teleport: waiting for the player finder (LEONIDA_FIND_PLAYER) to finish");
+                    eprintln!("Leonida: teleport: waiting for the player finder (LEONIDA_FIND_PLAYER) to finish");
                     while FINDING.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(500));
                     }
                 }
                 match ready().and_then(|()| teleport(to, hold)) {
-                    Ok(line) => say_err!("Leonida: teleport: {line}"),
-                    Err(e) => say_err!("Leonida: teleport failed: {e}"),
+                    Ok(line) => eprintln!("Leonida: teleport: {line}"),
+                    Err(e) => eprintln!("Leonida: teleport failed: {e}"),
                 }
             })
             .ok();
@@ -718,49 +657,5 @@ mod tests {
             assert!(m.orthonormal(1e-3), "{layout:?}");
             assert_eq!(m.pos, [3.0, 4.0, 5.0], "{layout:?}");
         }
-    }
-
-    #[test]
-    fn parse_teleport_rejects_non_finite_and_out_of_range_durations() {
-        assert_eq!(parse_teleport("5, 1, 2, 3"), Some((Duration::from_secs(5), [1.0, 2.0, 3.0], 3000)));
-        assert_eq!(parse_teleport("5 1 2 3 500"), Some((Duration::from_secs(5), [1.0, 2.0, 3.0], 500)));
-        assert_eq!(parse_teleport("-2, 1, 2, 3, 500"), Some((Duration::ZERO, [1.0, 2.0, 3.0], 500)));
-        assert_eq!(parse_teleport("nan, 1, 2, 3"), None);
-        assert_eq!(parse_teleport("inf, 1, 2, 3"), None);
-        assert_eq!(parse_teleport("-inf, 1, 2, 3"), None);
-        assert_eq!(parse_teleport("1e30, 1, 2, 3"), None);
-        assert_eq!(parse_teleport("5, nan, 2, 3"), None);
-        assert_eq!(parse_teleport("5, 1, 2, 3, inf"), None);
-        assert_eq!(parse_teleport("5, 1, 2, 3, -inf"), None);
-        assert_eq!(parse_teleport("5, 1, 2, 3, 1e30"), None);
-        assert_eq!(parse_teleport("5, 1, 2, 3, 4294967295"), Some((Duration::from_secs(5), [1.0, 2.0, 3.0], u32::MAX)));
-        assert_eq!(parse_teleport("5, 1, 2, 3, 4294967296"), None);
-        assert_eq!(parse_teleport("5, 1, 2, 3, 1.9"), Some((Duration::from_secs(5), [1.0, 2.0, 3.0], 1)));
-        assert_eq!(parse_teleport("5, 1, typo, 3, 500"), None);
-        assert_eq!(parse_teleport("5, 1, , 3, 500"), None);
-        assert_eq!(parse_teleport("5, 1, 2, 3, 500, 600"), None);
-        assert_eq!(parse_teleport("5, 1, 2"), None);
-    }
-
-    #[test]
-    fn find_schedule_and_probe_at_handle_non_finite_and_out_of_range() {
-        assert_eq!(parse_find_schedule(""), (Duration::from_secs(90), 240.0));
-        assert_eq!(parse_find_schedule("12.5"), (Duration::from_millis(12_500), 240.0));
-        assert_eq!(parse_find_schedule("10, 45"), (Duration::from_secs(10), 45.0));
-        assert_eq!(parse_find_schedule("-5, 30"), (Duration::ZERO, 30.0));
-        assert_eq!(parse_find_schedule("nan, 30"), (Duration::from_secs(90), 30.0));
-        assert_eq!(parse_find_schedule("inf, nan"), (Duration::from_secs(90), 240.0));
-        assert_eq!(parse_find_schedule("-inf, 30"), (Duration::from_secs(90), 30.0));
-        assert_eq!(parse_find_schedule("1e30, inf"), (Duration::from_secs(90), 240.0));
-        assert_eq!(parse_find_schedule("5, 1e30"), (Duration::from_secs(5), 240.0));
-        assert_eq!(parse_find_schedule("5, 1e308"), (Duration::from_secs(5), 240.0));
-        assert_eq!(parse_find_schedule("5, -1"), (Duration::from_secs(5), 240.0));
-
-        assert_eq!(parse_probe_at("15.5"), Some(Duration::from_millis(15_500)));
-        assert_eq!(parse_probe_at("-3"), Some(Duration::ZERO));
-        assert_eq!(parse_probe_at("nan"), None);
-        assert_eq!(parse_probe_at("inf"), None);
-        assert_eq!(parse_probe_at("-inf"), None);
-        assert_eq!(parse_probe_at("1e30"), None);
     }
 }

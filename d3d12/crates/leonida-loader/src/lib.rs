@@ -37,9 +37,9 @@ pub mod natives;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolve;
-#[cfg(all(windows, any(feature = "diagnostics", test)))]
+#[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
-#[cfg(all(windows, any(feature = "diagnostics", test)))]
+#[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;
 #[cfg(windows)]
 mod threads;

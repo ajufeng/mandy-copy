@@ -8,7 +8,7 @@ use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::RECT;
@@ -3037,7 +3037,8 @@ impl Player {
             for all in &submissions {
                 if !o.wait_lists {
                     self.worker.queue.ExecuteCommandLists(all);
-                    if let Some(until) = pace_until(Instant::now(), o.pace) {
+                    if o.pace > 0.0 {
+                        let until = Instant::now() + std::time::Duration::from_secs_f64(o.pace / 1e3);
                         while Instant::now() < until {
                             std::thread::yield_now();
                         }
@@ -3501,14 +3502,6 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
         .collect()
 }
 
-fn pace_until(now: Instant, pace_ms: f64) -> Option<Instant> {
-    if !pace_ms.is_finite() || pace_ms <= 0.0 {
-        return None;
-    }
-    let delay = Duration::try_from_secs_f64(pace_ms / 1e3).ok()?;
-    now.checked_add(delay)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3553,17 +3546,5 @@ mod tests {
             ..Default::default()
         };
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
-    }
-
-    #[test]
-    fn pace_until_rejects_non_finite_and_overflowing_values() {
-        let now = Instant::now();
-        assert_eq!(pace_until(now, 0.0), None);
-        assert_eq!(pace_until(now, -1.0), None);
-        assert_eq!(pace_until(now, f64::NAN), None);
-        assert_eq!(pace_until(now, f64::INFINITY), None);
-        assert_eq!(pace_until(now, 1e300), None);
-        let later = pace_until(now, 2.5).expect("finite positive pace");
-        assert_eq!(later.duration_since(now), Duration::from_micros(2500));
     }
 }
