@@ -259,7 +259,7 @@ fn the_catalog_is_read_with_care() {
         "# native_pso_hashes 1\nzz\tvs\ta\n",
         "# native_pso_hashes 1\n11111111111111111111111111111111\tvs\n",
         "# native_pso_hashes 1\n11111111111111111111111111111111\tzz\ta\n",
-        "# native_pso_hashes 1\n11111111111111111111111111111111\tvs\t../a\n",
+        "# native_pso_hashes 1\n11111111111111111111111111111111\tvs\t../../a\n",
         "# native_pso_hashes 1\n11111111111111111111111111111111\tvs\t/a\n",
         "# native_pso_hashes 1\n11111111111111111111111111111111\tvs\tC:/a\n",
         "# native_pso_hashes 1\n11111111111111111111111111111111\tvs\ta\n11111111111111111111111111111111\tvs\tb\n",
@@ -268,6 +268,20 @@ fn the_catalog_is_read_with_care() {
     }
     // The same line twice is the same container.
     assert!(parse_catalog("# native_pso_hashes 1\n11111111111111111111111111111111\tvs\ta\n11111111111111111111111111111111\tvs\ta\n").is_ok());
+}
+
+#[test]
+fn a_path_to_a_sibling_folder_is_inside_the_work_folder() {
+    // What native_pso_hashes.py writes: the carved folder is a sibling of spirv.
+    let line = "# native_pso_hashes 1
+11111111111111111111111111111111	vs	../dxbc/a.dxbc
+";
+    assert_eq!(parse_catalog(line).expect("accepted")[&[0x11; 16]].path, "../dxbc/a.dxbc");
+    assert!(path_stays_in_work_folder("../dxbc/a.dxbc"));
+    assert!(path_stays_in_work_folder("dxbc/a.dxbc"));
+    for bad in ["../../a", "../../../x", "../a/../../b", "/a", "../C:/a", "..\\a", "../", "./a", ""] {
+        assert!(!path_stays_in_work_folder(bad), "{bad:?}");
+    }
 }
 
 #[test]

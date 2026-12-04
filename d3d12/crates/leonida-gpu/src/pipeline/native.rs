@@ -675,9 +675,33 @@ fn parse_digest(text: &str) -> Option<Digest> {
     Some(d)
 }
 
+/// Whether a catalog path, relative to the catalog's folder (`<work>/shaders/spirv`),
+/// stays inside the work folder: that is what `tools/native_pso_hashes.py` writes
+/// (`os.path.relpath` of the carved folder, a sibling of `spirv`, so `../dxbc/<name>.dxbc`).
+/// Resolved lexically, no step may go below the folder's parent, and no path is
+/// absolute, has a drive, a backslash or an empty step.
+pub(super) fn path_stays_in_work_folder(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains(['\\', ':']) {
+        return false;
+    }
+    // 0 is the catalog's folder, -1 its parent, the work folder.
+    let mut depth = 0i32;
+    for part in path.split('/') {
+        match part {
+            "" | "." => return false,
+            ".." => depth -= 1,
+            _ => depth += 1,
+        }
+        if depth < -1 {
+            return false;
+        }
+    }
+    true
+}
+
 /// `native_hashes.txt`: a first line `# native_pso_hashes 1`, then one
 /// `<32 hex digits>\t<stage>\t<path>` line per container. A path that leaves
-/// the folder (absolute, `..`, a drive) is refused: the file names the user's
+/// the work folder (absolute, a drive, [`path_stays_in_work_folder`]) is refused: the file names the user's
 /// own, but a line is not trusted to say where.
 pub(super) fn parse_catalog(text: &str) -> Result<HashMap<Digest, Entry>, String> {
     let mut lines = text.lines();
@@ -700,12 +724,8 @@ pub(super) fn parse_catalog(text: &str) -> Result<HashMap<Digest, Entry>, String
         if !matches!(stage, "vs" | "ps" | "gs" | "ms" | "cs") {
             return Err(format!("native_hashes.txt line {n}: unknown stage"));
         }
-        if path.is_empty()
-            || path.starts_with('/')
-            || path.contains(['\\', ':'])
-            || path.split('/').any(|part| part == ".." || part.is_empty())
-        {
-            return Err(format!("native_hashes.txt line {n}: a path outside the folder"));
+        if !path_stays_in_work_folder(path) {
+            return Err(format!("native_hashes.txt line {n}: a path outside the work folder"));
         }
         let entry = Entry { stage: stage.to_owned(), path: path.to_owned() };
         if let Some(old) = map.insert(digest, entry.clone())
