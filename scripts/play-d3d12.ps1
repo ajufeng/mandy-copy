@@ -16,6 +16,10 @@
 #                default: the one start made that way on 2026-11-27 ended 2.4 s in with the title's own breakpoint
 #                (0x80000003 in its main loop), and the next start without it ran. Not looked into yet.
 # -NoDlss        the picture is stretched instead of going through DLSS
+# -SeriesSOutput 1440 or 2160 with -SeriesS: the Series S profile outputs 2560x1440 or 3840x2160 instead of 1920x1080
+#                (LEONIDA_SERIES_S_OUTPUT; after Darner, TrustNo1/Darner, GPL-3.0-or-later, commits f3080a5, d55c9fd,
+#                cb07682 by Jesper-Andersson). EXPERIMENTAL, DLSS only (refused without it), the scene held to 1280x720;
+#                about 5.6 GB of video memory at 2160 in Darner's one run.
 # -Dlss          DLSS makes the output, on Series X too: quality (rendered at 1440 lines of the 2160), balanced
 #                (1296), performance (1080) or ultra (720). Leave -Resolution out with it.
 # -FrameGen      DLSS frame generation: 2 shows twice the frames rendered (up to 6 where the card does more). On
@@ -53,6 +57,7 @@ param(
     [string]$Data = (Join-Path $env:LOCALAPPDATA "Leonida\d3d12"),
     [switch]$SeriesX,
     [switch]$SeriesS,
+    [ValidateSet('', '1440', '2160')][string]$SeriesSOutput = '',
     [switch]$Quality,
     [ValidateSet('', '2160', '1440', '1080', '720', '540', '480')][string]$Resolution = '',
     [ValidateSet('', '1440', '1080', '720', '540', '480')][string]$Lowest = '',
@@ -113,6 +118,10 @@ if (-not $SeriesS) {
     # 1080 to 1440 lines by the title's own dynamic resolution and its own upscaler, unless a height is held
     # (-Resolution) or DLSS (which -FrameGen brings with it) makes the output.
     if (-not $Resolution -and -not $Lowest -and -not $Dlss -and -not $FrameGen) { $Lowest = '1080' }
+}
+if ($SeriesSOutput) {
+    if (-not $SeriesS) { Write-Host '-SeriesSOutput is for the Series S profile: add -SeriesS.'; exit 1 }
+    $launch.SeriesSOutput = $SeriesSOutput
 }
 if ($Dlss) { $launch.Dlss = $Dlss }
 if ($FrameGen) { $launch.FrameGen = $FrameGen }

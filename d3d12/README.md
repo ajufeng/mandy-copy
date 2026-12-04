@@ -520,6 +520,16 @@ presets up to 1440p output 2560x1440 by default, and the 2160p preset
 outputs 3840x2160. The render scale is the world height divided by that
 preset's output height.
 
+Series S can also output 2560x1440 or 3840x2160 through DLSS, experimental and off by default:
+`-SeriesSOutput 1440|2160` on `play-nvidia.ps1` (with `-SeriesS` on `scripts\play-d3d12.ps1`), or
+`LEONIDA_SERIES_S_OUTPUT=1440|2160`. The loader writes the output size into the title's video settings and grows its
+Series S UI pool to fit (`leonida-loader/src/hooks.rs`, each place checked against the 1.0.2.1 executable first), and
+the scene is held to 1280x720 at most: DLSS performance at 1440, ultra performance at 2160. At 2160 the title also gets
+the Series X render-target pool (2199 MB) and 64 KiB-page heap (710 MB). Without DLSS the Series S title stops at boot
+with a scene of 1080 lines or more, so the scripts refuse that start and the runtime keeps 1920x1080. Video memory:
+Darner's one 4K run peaked at 5.6 GB; on a card under 10 GB the script says so. After Darner (TrustNo1/Darner,
+GPL-3.0-or-later) commits f3080a5, d55c9fd and cb07682 by Jesper-Andersson; not run in game here yet.
+
 | Script | Console | World drawn at | Render scale | Tested on the RTX 5070 |
 |---|---|---|---|---|
 | `play-S-1080p.ps1` | Series S | 1920x1080 | 1.0 | not yet; it crashed at start until the loader gave Series S larger budgets (below), and runs since on an RTX 3060 (11-22 fps in the world) |
