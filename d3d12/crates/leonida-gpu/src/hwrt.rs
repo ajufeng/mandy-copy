@@ -4480,28 +4480,69 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
 /// Evicts any host acceleration structures keyed inside `[at, at + len)` when
 /// the title frees or unmaps that memory.
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
-    if len == 0 || !requested() {
+    title_memory_freed_many(&[(at as u64, len as u64)]);
+}
+
+/// Whether a page-mapping copy's unmapped views leave the tables in one walk at the copy's end
+/// (`LEONIDA_HWRT_FREED_GATHERED`, on unless `0`; `=0`: a walk per view, as before).
+/// The copies are `xmem::map_aliases` and the second step of `xmem::map_aliases_later`. Each
+/// call of [`title_memory_freed_many`] walks every table here (structures, waiting requests, the
+/// LRU, decoded and validated index buffers) under their locks. After Darner (TrustNo1/Darner,
+/// GPL-3.0-or-later) commit 7a9d3fd by f41, which measured the walk a view at a time at 97% of
+/// those copies' time with hardware RT on while driving (their numbers, not ours).
+pub(crate) fn freed_gathered() -> bool {
+    crate::toggled!("LEONIDA_HWRT_FREED_GATHERED")
+}
+
+/// `ranges` (`(address, length)`, in any order, empty ones left out) joined
+/// where they overlap or touch, in order, as `(first, past the last)`.
+fn joined_spans(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut spans: Vec<(u64, u64)> =
+        ranges.iter().filter(|r| r.1 != 0).map(|&(at, len)| (at, at.saturating_add(len))).collect();
+    spans.sort_unstable();
+    let mut joined: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for (lo, hi) in spans {
+        match joined.last_mut() {
+            Some(last) if lo <= last.1 => last.1 = last.1.max(hi),
+            _ => joined.push((lo, hi)),
+        }
+    }
+    joined
+}
+
+/// Whether `va` is inside one of `spans` ([`joined_spans`]).
+fn in_spans(spans: &[(u64, u64)], va: u64) -> bool {
+    let i = spans.partition_point(|s| s.1 <= va);
+    spans.get(i).is_some_and(|s| s.0 <= va)
+}
+
+/// [`title_memory_freed`] of many ranges: each table walked once for all.
+pub(crate) fn title_memory_freed_many(ranges: &[(u64, u64)]) {
+    if !requested() {
+        return;
+    }
+    let spans = joined_spans(ranges);
+    if spans.is_empty() {
         return;
     }
     let Some(mgr) = manager() else { return };
-    let lo = at as u64;
-    let hi = lo.saturating_add(len as u64);
+    let gone = |va: u64| in_spans(&spans, va);
     let mut map = mgr.as_map.write().unwrap_or_else(|e| e.into_inner());
     let before = map.len();
-    map.retain(|&va, _| !(lo <= va && va < hi));
+    map.retain(|&va, _| !gone(va));
     let mut removed = before - map.len();
     drop(map);
     // Requests waiting for a structure there go with it.
-    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !(lo <= va && va < hi));
+    removed += mgr.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.retain(|va| !gone(va));
     // Nor are those evicted built again.
-    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(|va| lo <= va && va < hi);
+    mgr.lru.lock().unwrap_or_else(|e| e.into_inner()).forget(gone);
     {
         let mut ibs = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-        ibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+        ibs.retain(|&(ib_va, ..), _| !gone(ib_va));
     }
     {
         let mut vibs = mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner());
-        vibs.retain(|&(ib_va, ..), _| !(lo <= ib_va && ib_va < hi));
+        vibs.retain(|&(ib_va, ..), _| !gone(ib_va));
     }
     if removed > 0 {
         mgr.as_map_version.fetch_add(1, Ordering::Release);
@@ -4909,6 +4950,88 @@ mod tests {
         let s = lru.submit(70);
         lru.complete(s, [0xA]);
         assert!(lru.take_wanted().is_empty());
+    }
+
+    // --- A page-mapping copy's freed ranges, at once (LEONIDA_HWRT_FREED_GATHERED) ---
+
+    use super::{in_spans, joined_spans};
+
+    /// The keys each table of `title_memory_freed_many` keeps (structures,
+    /// waiting requests, the LRU's uses and recipes, index buffers) after
+    /// `ranges` are freed a view at a time, or gathered and walked once.
+    fn tables_after(ranges: &[(u64, u64)], gathered: bool) -> [Vec<u64>; 5] {
+        let keys: Vec<u64> = (0..0x60u64).map(|k| k * 0x380 + (k % 3) * 0x40).collect();
+        let mut as_map: std::collections::HashMap<u64, u32> = keys.iter().map(|&k| (k, 0)).collect();
+        let mut waiting: Backlog<u64> = Backlog::new();
+        let mut lru = BlasLru::new(10);
+        let mut ibs: std::collections::HashMap<(u64, u32, u32, bool), u32> = std::collections::HashMap::new();
+        for &k in &keys {
+            waiting.push(k, k, BlasJob::Build, 10);
+            lru.asked(&blas(k, 0), 1);
+            ibs.insert((k, 1, 2, false), 0);
+        }
+        let mut walk = |gone: &dyn Fn(u64) -> bool| {
+            as_map.retain(|&va, _| !gone(va));
+            waiting.retain(|va| !gone(va));
+            lru.forget(gone);
+            ibs.retain(|&(ib_va, ..), _| !gone(ib_va));
+        };
+        if gathered {
+            let spans = joined_spans(ranges);
+            walk(&|va| in_spans(&spans, va));
+        } else {
+            for &(at, len) in ranges.iter().filter(|r| r.1 != 0) {
+                walk(&|va| at <= va && va < at.saturating_add(len));
+            }
+        }
+        let sorted = |mut v: Vec<u64>| {
+            v.sort_unstable();
+            v
+        };
+        [
+            sorted(as_map.keys().copied().collect()),
+            waiting.keys().collect(),
+            sorted(lru.last.keys().copied().collect()),
+            sorted(lru.recipes.keys().copied().collect()),
+            sorted(ibs.keys().map(|k| k.0).collect()),
+        ]
+    }
+
+    /// Overlapping, touching, disjoint, nested, empty and unordered ranges:
+    /// walked once, the tables keep exactly what a walk per view keeps.
+    #[test]
+    fn freed_ranges_gathered_leave_the_tables_as_a_walk_per_view() {
+        let cases: [&[(u64, u64)]; 7] = [
+            &[(0x1000, 0x1000), (0x2000, 0x1000), (0x3000, 0x1000)],
+            &[(0x3000, 0x2000), (0x1000, 0x2800), (0x9000, 0x800)],
+            &[(0x800, 0x400), (0x4000, 0x100), (0xc000, 0x1000)],
+            &[(0x2000, 0x4000), (0x3000, 0x100), (0x2000, 0x4000)],
+            &[(0x5000, 0), (0x5040, 0x40), (0x13000, 0x1000)],
+            &[(0, 0x20000)],
+            &[],
+        ];
+        for ranges in cases {
+            let per_view = tables_after(ranges, false);
+            assert_eq!(tables_after(ranges, true), per_view, "{ranges:x?}");
+            if ranges.iter().any(|r| r.1 != 0) {
+                assert!(per_view[0].len() < 0x60, "{ranges:x?}: the case frees something");
+            }
+        }
+    }
+
+    /// The spans themselves: joined where ranges overlap or touch, and a
+    /// key inside one exactly when it is inside one of the ranges.
+    #[test]
+    fn freed_ranges_joined_name_what_each_alone_names() {
+        let ranges = [(0x3000, 0x1000), (0x1000, 0x1000), (0x2000, 0x1000), (0x9000, 0x2000), (0x5000, 0), (0x9800, 0x100)];
+        let spans = joined_spans(&ranges);
+        assert_eq!(spans, vec![(0x1000, 0x4000), (0x9000, 0xb000)]);
+        for va in (0..0xc000u64).step_by(0x40) {
+            let alone = ranges.iter().any(|&(at, len)| at <= va && va < at + len);
+            assert_eq!(in_spans(&spans, va), alone, "{va:#x}");
+        }
+        assert!(joined_spans(&[(0x1000, 0)]).is_empty());
+        assert_eq!(joined_spans(&[(u64::MAX - 0x10, 0x100)]), vec![(u64::MAX - 0x10, u64::MAX)]);
     }
 
     #[test]

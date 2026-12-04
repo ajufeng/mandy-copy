@@ -166,7 +166,7 @@ pub use shadow::{
 };
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, remap_boost, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    kernel_writing, remap_boost, title_memory_allocated, title_memory_freed, title_memory_freed_gathered, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };
