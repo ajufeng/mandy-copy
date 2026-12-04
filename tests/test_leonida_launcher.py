@@ -3624,5 +3624,334 @@ class NewDefaultSourceTests(unittest.TestCase):
         self.assertEqual(launcher.stored_branch("", "main"), "")
 
 
+class AutoPresetTests(unittest.TestCase):
+    """The Auto preset (LAUNCHER-AUTO-DETECT): the tier of the card's memory and the PC's RAM, and the first start."""
+
+    G = 1 << 30
+
+    def pick(self, vram_gb, ram_gb=32, name="NVIDIA GeForce RTX 4070"):
+        return launcher.auto_pick(int(vram_gb * self.G), int(ram_gb * self.G) if ram_gb else None, name)
+
+    def test_tier_edges(self):
+        for vram, tier in ((4, 0), (5.49, 0), (5.5, 1), (8, 1), (8.99, 1), (9, 2), (12, 2), (13.99, 2), (14, 3),
+                           (16, 3), (19.99, 3), (20, 4), (24, 4), (32, 4)):
+            self.assertEqual(self.pick(vram, ram_gb=64)["tier"], tier, vram)
+        self.assertEqual(launcher.auto_tier(0), 1)   # memory unknown: the tier measured on the most PCs
+
+    def test_picks_by_tier_on_an_rtx_40(self):
+        p = self.pick(4, name="NVIDIA GeForce RTX 4050 Laptop GPU")
+        self.assertEqual((p["series_s"], p["dlss"], p["dlss_mode"], p["no_frame_gen"]), (True, True, "ultra", True))
+        for vram, mode in ((5.5, "performance"), (8, "performance"), (9, "quality"), (12, "quality")):
+            p = self.pick(vram)
+            self.assertEqual((p["series_s"], p["dlss"], p["dlss_mode"], p["resolution"], p["no_frame_gen"]),
+                             (True, True, mode, "", False), vram)
+        # Series S 960x540 DLSS Performance and 1280x720 DLSS Quality are -SeriesS -Dlss <mode>, nothing new.
+        self.assertEqual(launcher.switch_args(launcher.apply_auto(settings(), self.pick(8), windows=True))[:3],
+                         ["-SeriesS", "-Dlss", "performance"])
+        self.assertEqual(launcher.switch_args(launcher.apply_auto(settings(), self.pick(12), windows=True))[:3],
+                         ["-SeriesS", "-Dlss", "quality"])
+        p = self.pick(16, name="NVIDIA GeForce RTX 4060 Ti")
+        self.assertEqual((p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (False, "", False))
+        p = self.pick(24, name="NVIDIA GeForce RTX 4090")
+        self.assertEqual((p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (False, "quality", False))
+        self.assertEqual(p["frame_gen"], 0)   # Auto: the script's own 2x rule decides
+
+    def test_16_gb_of_ram_caps_at_series_s(self):
+        for ram in (8, 15.8, 16, 16.4):
+            p = self.pick(24, ram_gb=ram, name="NVIDIA GeForce RTX 4090")
+            self.assertEqual((p["tier"], p["memory_tier"], p["cap"], p["series_s"], p["dlss_mode"]),
+                             (1, 4, "ram", True, "performance"), ram)
+        p = self.pick(24, ram_gb=31.8, name="NVIDIA GeForce RTX 4090")
+        self.assertEqual((p["tier"], p["cap"], p["series_s"]), (4, "", False))
+        # RAM unknown: no cap; the cap never raises a tier.
+        self.assertEqual(self.pick(16, ram_gb=None)["tier"], 3)
+        self.assertEqual(self.pick(4, ram_gb=8)["tier"], 0)
+
+    def test_laptop_cards_stay_on_series_s(self):
+        p = self.pick(16, ram_gb=64, name="NVIDIA GeForce RTX 4090 Laptop GPU")
+        self.assertEqual((p["tier"], p["cap"], p["series_s"], p["dlss_mode"]), (2, "laptop", True, "quality"))
+        p = self.pick(8, ram_gb=64, name="NVIDIA GeForce RTX 4070 Laptop GPU")   # under the cap: its own tier
+        self.assertEqual((p["tier"], p["cap"], p["dlss_mode"]), (1, "", "performance"))
+        p = self.pick(16, ram_gb=16, name="NVIDIA GeForce RTX 4090 Laptop GPU")   # the RAM cap goes lower
+        self.assertEqual((p["tier"], p["cap"]), (1, "ram"))
+
+    def test_amd_and_intel_get_no_dlss_and_no_frame_generation(self):
+        for name in ("AMD Radeon RX 6800", "Intel(R) Arc(TM) A770 Graphics", "NVIDIA GeForce GTX 1660 SUPER"):
+            for vram in (4, 8, 16, 24):
+                p = self.pick(vram, name=name)
+                self.assertFalse(p["dlss"], name)
+                self.assertEqual(p["dlss_mode"], "", name)
+                self.assertTrue(p["no_frame_gen"], name)
+                self.assertFalse(p["fsr_frame_gen"], name)
+            self.assertEqual(self.pick(4, name=name)["resolution"], "540")   # tier 0 without DLSS
+            self.assertEqual(self.pick(16, name=name)["series_s"], False)    # RX 6800 16 GB: Series X, measured
+
+    def test_rtx_20_30_keep_their_tier_without_dlss_frame_generation(self):
+        p = self.pick(24, ram_gb=64, name="NVIDIA GeForce RTX 3090")
+        self.assertEqual((p["tier"], p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (4, False, "quality", True))
+        p = self.pick(8, name="NVIDIA GeForce RTX 2070 SUPER")
+        self.assertEqual((p["tier"], p["dlss"], p["dlss_mode"], p["no_frame_gen"]), (1, True, "performance", True))
+        p = self.pick(16, name="NVIDIA GeForce RTX 3080 Ti")
+        self.assertEqual((p["tier"], p["series_s"], p["no_frame_gen"]), (3, False, True))
+        # An RTX the name does not date: frame generation left to the script.
+        self.assertFalse(self.pick(16, name="NVIDIA RTX A4000")["no_frame_gen"])
+        self.assertFalse(self.pick(8, name="NVIDIA GeForce RTX 5070")["no_frame_gen"])
+
+    def test_unknown_card(self):
+        p = launcher.auto_pick(0, None, "")
+        self.assertEqual((p["tier"], p["series_s"], p["dlss"], p["no_frame_gen"]), (1, True, True, False))
+        self.assertIn("card memory not read", launcher.auto_summary(p))
+        # A card read without its memory: tier 1, judged by its name.
+        p = launcher.auto_pick(0, 32 * self.G, "AMD Radeon RX 7900 XTX")
+        self.assertEqual((p["tier"], p["dlss"]), (1, False))
+
+    def test_auto_card_takes_the_largest_of_the_chosen(self):
+        entries = card_class(("Intel(R) UHD Graphics", 1), ("NVIDIA GeForce RTX 4070 Laptop GPU", 8))
+        self.assertEqual(launcher.auto_card(entries), ("NVIDIA GeForce RTX 4070 Laptop GPU", 8 * self.G))
+        self.assertEqual(launcher.auto_card(entries, "UHD"), ("Intel(R) UHD Graphics", 1 * self.G))
+        self.assertEqual(launcher.auto_card(entries, "#1")[0], "NVIDIA GeForce RTX 4070 Laptop GPU")
+        self.assertEqual(launcher.auto_card([]), ("", 0))
+
+    def test_summary_and_apply(self):
+        p = self.pick(8, ram_gb=32)
+        self.assertEqual(launcher.auto_summary(p),
+                         "Series S 960x540, DLSS Performance, frame generation Auto (8 GB card, 32 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(12, ram_gb=32)),
+                         "Series S 1280x720, DLSS Quality, frame generation Auto (12 GB card, 32 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(16, ram_gb=32)),
+                         "Series X 1440p, frame generation Auto (16 GB card, 32 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(24, ram_gb=64, name="NVIDIA GeForce RTX 3090")),
+                         "Series X, DLSS Quality, no frame generation (24 GB card, 64 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(4, ram_gb=16, name="AMD Radeon RX 6500 XT")),
+                         "Series S, no DLSS, 540 lines, no frame generation (4 GB card, 16 GB of RAM)")
+        old = settings(series_s=False, dlss_mode="balanced", hardware_rt=True, log=True)
+        got = launcher.apply_auto(old, self.pick(4, name="AMD Radeon RX 6500 XT"), windows=True)
+        self.assertEqual(launcher.switch_args(got)[:3], ["-SeriesS", "-NoDlss", "-NoFrameGen"])
+        self.assertIn("-Resolution", launcher.switch_args(got))
+        self.assertTrue(got["hardware_rt"] and got["log"])            # what Auto does not pick stays
+        self.assertEqual(got["game_dir"], "D:/Games/TheGame")
+        x = launcher.apply_auto(settings(series_s=True), self.pick(16), windows=True)
+        self.assertNotIn("-SeriesX", launcher.switch_args(x))          # Windows: Series X is the script's default
+        self.assertNotIn("-SeriesS", launcher.switch_args(x))
+        self.assertTrue(launcher.apply_auto(settings(), self.pick(16), windows=False)["series_x"])   # Linux
+
+    def test_first_start_applies_once(self):
+        entries = card_class(("NVIDIA GeForce RTX 4070 Laptop GPU", 8))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "launcher.json")
+            first = launcher.load_settings(path)                        # no file yet
+            self.assertFalse(first["auto_offered"])
+            got, pick = launcher.auto_first_start(first, entries, 32 * self.G, path, windows=True)
+            self.assertEqual(pick["tier"], 1)
+            self.assertTrue(got["series_s"] and got["auto_offered"])
+            saved = launcher.load_settings(path)
+            self.assertTrue(saved["series_s"] and saved["auto_offered"])
+            # The player picks Series X and saves: the next starts leave it.
+            saved["series_s"] = False
+            launcher.save_settings(saved, path)
+            again = launcher.load_settings(path)
+            got, pick = launcher.auto_first_start(again, entries, 32 * self.G, path, windows=True)
+            self.assertIsNone(pick)
+            self.assertFalse(got["series_s"])
+            self.assertFalse(launcher.load_settings(path)["series_s"])
+
+    def test_never_over_saved_settings(self):
+        entries = card_class(("NVIDIA GeForce RTX 4090", 24))
+        with tempfile.TemporaryDirectory() as tmp:
+            # A file from before the Auto preset (no auto_offered): the player's own, never replaced.
+            path = os.path.join(tmp, "launcher.json")
+            Path(path).write_text(json.dumps({"series_s": True, "dlss_mode": "performance"}), encoding="utf-8")
+            loaded = launcher.load_settings(path)
+            self.assertTrue(loaded["auto_offered"])
+            got, pick = launcher.auto_first_start(loaded, entries, 64 * self.G, path, windows=True)
+            self.assertIsNone(pick)
+            self.assertEqual((got["series_s"], got["dlss_mode"]), (True, "performance"))
+            # Saved again by this launcher, it stays the player's.
+            launcher.save_settings(got, path)
+            self.assertTrue(launcher.load_settings(path)["auto_offered"])
+            # The installed app's first start wrote only its repository: Auto still runs, the repository stays.
+            fresh = os.path.join(tmp, "fresh.json")
+            launcher.remember_repo(tmp, fresh)
+            loaded = launcher.load_settings(fresh)
+            got, pick = launcher.auto_first_start(loaded, entries, 64 * self.G, fresh, windows=True)
+            self.assertEqual(pick["tier"], 4)
+            self.assertEqual(launcher.load_settings(fresh)["repo_dir"], os.path.abspath(tmp))
+            # Off Windows nothing is applied.
+            none = os.path.join(tmp, "linux.json")
+            got, pick = launcher.auto_first_start(launcher.load_settings(none), entries, None, none, windows=False)
+            self.assertIsNone(pick)
+            self.assertFalse(os.path.exists(none))
+
+
+class BranchMenuTests(unittest.TestCase):
+    """The status corner's main/beta menu: two copies side by side, main's never touched by beta."""
+
+    HOME = os.path.abspath(os.path.join("C:\\", "Mandy", "repo"))
+
+    def test_menu_shows_main_beta_and_a_custom_branch(self):
+        self.assertEqual(launcher.branch_menu(settings(), "main"), ("main", ["main", "beta"]))
+        self.assertEqual(launcher.branch_menu(settings(), "beta"), ("beta", ["main", "beta"]))
+        custom = settings(repo_url="https://example.org/me/mandy", repo_branch="feature/x")
+        self.assertEqual(launcher.branch_menu(custom, "main"), ("feature/x", ["main", "beta", "feature/x"]))
+        self.assertEqual(launcher.branch_menu(custom, "beta"), ("beta", ["main", "beta", "feature/x"]))
+        self.assertEqual(launcher.branch_menu(settings(repo_branch="main"), "main"), ("main", ["main", "beta"]))
+
+    def test_popup_rows_mark_the_one_in_use_and_explain_beta(self):
+        rows = launcher.branch_menu_rows(settings(), "main")
+        self.assertEqual([(r["value"], r["active"], r["beta"]) for r in rows],
+                         [("main", True, False), ("beta", False, True)])
+        self.assertEqual([r["help"] for r in rows], ["", "changes under test"])
+        on_beta = launcher.branch_menu_rows(settings(repo_branch="feature/x"), "beta")
+        self.assertEqual([(r["value"], r["active"]) for r in on_beta],
+                         [("main", False), ("beta", True), ("feature/x", False)])
+
+    def test_popup_keyboard_wraps(self):
+        self.assertEqual(launcher.menu_step(-1, 1, 2), 0)
+        self.assertEqual(launcher.menu_step(-1, -1, 2), 1)
+        self.assertEqual(launcher.menu_step(1, 1, 2), 0)
+        self.assertEqual(launcher.menu_step(0, -1, 3), 2)
+        self.assertEqual(launcher.menu_step(0, 1, 0), -1)
+
+    def test_plan_asks_only_for_beta(self):
+        first = launcher.branch_menu_plan(settings(), "main", "beta", beta_present=False)
+        self.assertEqual((first["action"], first["confirm"], first["changes"], first["then"]),
+                         ("clone", True, {}, "clone"))
+        again = launcher.branch_menu_plan(settings(), "main", "beta", beta_present=True)
+        self.assertEqual((again["action"], again["confirm"], again["changes"], again["then"]),
+                         ("beta", True, {"channel": "beta"}, "restart"))
+        back = launcher.branch_menu_plan(settings(), "beta", "main", beta_present=True)
+        self.assertEqual((back["action"], back["confirm"], back["changes"], back["then"]),
+                         ("main", False, {"channel": "main"}, "restart"))
+        for same in (("main", "main"), ("beta", "beta")):
+            self.assertEqual(launcher.branch_menu_plan(settings(), *same, beta_present=True)["action"], "none")
+        self.assertEqual(launcher.branch_menu_plan(settings(), "main", "nope", True)["action"], "none")
+
+    def test_plan_with_a_custom_branch(self):
+        custom = settings(repo_branch="feature/x")
+        to_main = launcher.branch_menu_plan(custom, "main", "main", beta_present=True)
+        self.assertEqual((to_main["action"], to_main["then"], to_main["confirm"]), ("main_update", "update", False))
+        self.assertEqual(to_main["changes"], {"channel": "main", "repo_branch": "main"})
+        from_beta = launcher.branch_menu_plan(custom, "beta", "main", beta_present=True)
+        self.assertEqual(from_beta["then"], "restart")
+        own = launcher.branch_menu_plan(custom, "beta", "feature/x", beta_present=True)
+        self.assertEqual((own["action"], own["changes"]), ("main", {"channel": "main"}))
+
+    def test_choosing_runs_the_existing_update_path(self):
+        calls = []
+        write = lambda changes: calls.append(("write", changes))   # noqa: E731
+        update, restart, clone = (lambda n=n: calls.append(n) for n in ("update", "restart", "clone"))
+        plan = launcher.branch_menu_plan(settings(repo_branch="feature/x"), "main", "main", True)
+        self.assertEqual(launcher.apply_branch_plan(plan, write, update, restart, clone), "update")
+        self.assertEqual(calls, [("write", {"channel": "main", "repo_branch": "main"}), "update"])
+        calls.clear()
+        launcher.apply_branch_plan(launcher.branch_menu_plan(settings(), "main", "beta", False), write, update,
+                                   restart, clone)
+        self.assertEqual(calls, ["clone"])   # the channel is written only once the download succeeded
+        calls.clear()
+        launcher.apply_branch_plan(launcher.branch_menu_plan(settings(), "main", "beta", True), write, update,
+                                   restart, clone)
+        self.assertEqual(calls, [("write", {"channel": "beta"}), "restart"])
+
+    def test_settings_written_are_the_ones_settings_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "launcher.json")
+            saved = launcher.load_settings(path)
+            saved.update(launcher.branch_menu_plan(settings(repo_branch="feature/x"), "main", "main", True)["changes"])
+            launcher.save_settings(saved, path)
+            loaded = launcher.load_settings(path)
+            self.assertEqual((loaded["channel"], loaded["repo_branch"]), ("main", "main"))
+            self.assertEqual(launcher.chosen_branch(loaded), "main")
+        self.assertEqual(launcher.normalise({"channel": "nightly"})["channel"], "")
+
+    def test_beta_has_its_own_folder_and_main_is_untouched(self):
+        home = self.HOME
+        beta = home + "-beta"
+        self.assertEqual(launcher.beta_folder(settings(), home), beta)
+        self.assertEqual(launcher.beta_folder(settings(beta_dir="D:\\Beta"), home), os.path.abspath("D:\\Beta"))
+        there = lambda folder: launcher.same_folder(folder, beta)   # noqa: E731
+        on_beta = settings(channel="beta")
+        self.assertEqual(launcher.channel_repo(on_beta, home, there), beta)
+        self.assertEqual(launcher.active_channel(on_beta, home, there), "beta")
+        # Not downloaded (yet): the main copy stays in use.
+        self.assertEqual(launcher.channel_repo(on_beta, home, lambda _f: False), home)
+        # Back to main: the main copy again, and nothing names the beta folder to change.
+        back = dict(on_beta, **launcher.branch_menu_plan(on_beta, "beta", "main", True)["changes"])
+        self.assertEqual(launcher.channel_repo(back, home, there), home)
+        self.assertEqual(launcher.followed_branch(back, "main"), None)
+        self.assertEqual(launcher.followed_branch(on_beta, "beta"), "beta")
+        # The launcher started from the beta folder itself (recorded as beta_dir by the download) is on beta.
+        self.assertEqual(launcher.active_channel(settings(beta_dir=beta), beta, there), "beta")
+        self.assertEqual(launcher.channel_repo(settings(beta_dir=beta), beta, there), beta)
+
+    def test_first_beta_download_is_a_clone_of_beta(self):
+        command = launcher.clone_command("git", "C:\\Mandy\\repo-beta", launcher.REPO_URL, launcher.BETA_BRANCH)
+        self.assertEqual(command, ["git", "clone", "--branch", "beta", launcher.REPO_URL, "C:\\Mandy\\repo-beta"])
+        with tempfile.TemporaryDirectory() as tmp:
+            main, beta = os.path.join(tmp, "repo"), os.path.join(tmp, "repo-beta")
+            os.makedirs(os.path.join(main, "d3d12"))
+            os.makedirs(os.path.join(beta, "d3d12"))
+            Path(main, "d3d12", "leonida-settings.txt").write_text("LEONIDA_X=1\n", encoding="utf-8")
+            Path(main, "game_path.txt").write_text("D:\\Games\\GameFolder\n", encoding="utf-8")
+            Path(beta, "game_path.txt").write_text("E:\\Other\n", encoding="utf-8")
+            self.assertEqual(launcher.seed_beta_copy(main, beta), ["d3d12/leonida-settings.txt"])
+            self.assertEqual(Path(beta, "game_path.txt").read_text(encoding="utf-8"), "E:\\Other\n")
+            self.assertEqual(Path(beta, "d3d12", "leonida-settings.txt").read_text(encoding="utf-8"), "LEONIDA_X=1\n")
+            self.assertEqual(Path(main, "game_path.txt").read_text(encoding="utf-8"), "D:\\Games\\GameFolder\n")
+
+    def test_each_channel_has_its_cache_and_shares_the_saves(self):
+        s = settings(data_dir="E:\\Leonida\\d3d12")
+        self.assertEqual(launcher.channel_data_root(s, "main"), "E:\\Leonida\\d3d12")
+        self.assertEqual(launcher.channel_data_root(s, "beta"), "E:\\Leonida\\d3d12-beta")
+        self.assertEqual(launcher.beta_saves_variable(s, "main"), {})
+        self.assertEqual(launcher.beta_saves_variable(s, "beta"),
+                         {"LEONIDA_DATA_DIR": os.path.join("E:\\Leonida\\d3d12", "data")})
+        self.assertEqual(launcher.beta_saves_variable(settings(advanced="LEONIDA_DATA_DIR=D:\\S"), "beta"), {})
+        main = launcher.play_command(s, repo="R", windows=True, channel="main")
+        self.assertEqual(main[6:], ["-Game", "D:/Games/TheGame", "-Data", "E:\\Leonida\\d3d12"])
+        beta = launcher.play_command(s, repo="R-beta", windows=True, channel="beta")
+        self.assertEqual(beta[4], "-Command")
+        self.assertIn("-Data 'E:\\Leonida\\d3d12-beta'", beta[5])
+        self.assertIn("LEONIDA_DATA_DIR='" + os.path.join("E:\\Leonida\\d3d12", "data") + "'", beta[5])
+        with patch.object(launcher, "CHANNEL", "beta"):
+            self.assertEqual(launcher.runtime_dir(s, "LEONIDA_CACHE_DIR", windows=True),
+                             os.path.join("E:\\Leonida\\d3d12-beta", "cache-2"))
+            self.assertEqual(launcher.runtime_dir(s, "LEONIDA_DATA_DIR", windows=True),
+                             os.path.join("E:\\Leonida\\d3d12", "data"))
+
+    def test_copy_info_names_branch_commit_and_beta_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(launcher.beta_built_line(tmp), "")
+            Path(tmp, "BETA.md").write_text("# Beta\n\n**Built on 2026-12-04 03:00 UTC from main at 528614662.**\n",
+                                            encoding="utf-8")
+            built = launcher.beta_built_line(tmp)
+        self.assertEqual(built, "Built on 2026-12-04 03:00 UTC from main at 528614662.")
+        lines = launcher.channel_lines("beta", "beta", built)
+        self.assertEqual(lines, ["Branch: beta", "Channel: beta", "Beta: " + built])
+        self.assertEqual(launcher.channel_lines("main", "main"), ["Branch: main"])
+        text = launcher.info_text(settings(), "abc1234 2026-12-04", [], "3.12", "8.6", "Windows 11",
+                                  channel=lines)
+        self.assertIn("Mandy: abc1234 2026-12-04\nBranch: beta\nChannel: beta\nBeta: Built on", text)
+        report = launcher._bug_report_module().build_report("abc1234 2026-12-04", "Windows 11", "Series X", [], {},
+                                                            None, None, branch="beta", beta=built)
+        self.assertIn("Version: abc1234 2026-12-04\nBranch: beta\nChannel: beta\nBeta: Built on 2026-12-04", report)
+        plain = launcher._bug_report_module().build_report("abc1234", "Windows 11", "Series X", [], {}, None, None,
+                                                           branch="main")
+        self.assertIn("Branch: main\n", plain)
+        self.assertNotIn("Channel:", plain)
+
+    def test_head_branch(self):
+        class Git:
+            def __init__(self, out):
+                self.out = out
+
+            def __call__(self, repo, *args, **kw):
+                return subprocess.CompletedProcess(args, 0, self.out + "\n", "")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(launcher.head_branch(tmp, Git("main")), "")   # not a clone
+            os.makedirs(os.path.join(tmp, ".git"))
+            self.assertEqual(launcher.head_branch(tmp, Git("beta")), "beta")
+            self.assertEqual(launcher.head_branch(tmp, Git("HEAD")), "")
+
+
 if __name__ == "__main__":
     unittest.main()

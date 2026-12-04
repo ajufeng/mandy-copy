@@ -156,6 +156,30 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
 - **Settings**: the page of the launcher mockup OreoFR chose: cards in two columns
   with switches, segmented choices and lists, a short line under some options and the longer text when the pointer
   rests on one; saved with **Save** (PLAY saves too):
+  - *Preset* (top of Picture): **Auto (recommended)** sets the profile, DLSS, its mode, the resolution and frame
+    generation for this PC (`auto_pick`), from the memory of the card chosen in Graphics card (Default: the card with
+    the most, `qwMemorySize` as `play-nvidia.ps1` reads it) and the PC's RAM; the line under it says what Auto picks
+    here, and nothing is saved before **Save**. At the **first start** (no settings saved yet, or only the installed
+    app's repository) the launcher applies it once, saves it with `auto_offered`, and the Play card says what it
+    picked in one line, with **Change** to open Settings. A settings file from before the preset counts as the
+    player's own and is never replaced. Tiers after Darner (TrustNo1/Darner, GPL-3.0-or-later) `rig.rs`, commits
+    `fa6e1e1`..`cb4bc0d`, mixed with Mandy's own measurements. The render sizes are the DLSS modes' on the Series S
+    output of 1080 lines (`-SeriesS -Dlss <mode>`: Ultra performance 640x360, Performance 960x540, Quality 1280x720),
+    so no new switch is needed:
+
+    | Card memory | Pick | Basis |
+    |---|---|---|
+    | under 5.5 GB | Series S 640x360, DLSS Ultra performance (no DLSS: 540 lines), no frame generation | Darner (player reports); not measured by Mandy |
+    | 5.5 to 9 GB | Series S 960x540, DLSS Performance, frame generation Auto (2x on RTX 40/50) | render: Darner (RTX 2070 SUPER 8 GB, more room on 8 GB); frame generation: Mandy (RTX 4070 Laptop 8 GB, 15-18 fps, 2x shows about 30, one PC) |
+    | 9 to 14 GB | Series S 1280x720, DLSS Quality, frame generation Auto | both: Mandy runs Series S on an RTX 3080 10 GB and an RTX 5070 12 GB (`d3d12/docs/findings.md`); Series X crashed at boot on 12 GB in Darner's player reports |
+    | 14 to 20 GB | Series X 1440p (its defaults: 2560x1440 output, the game's own upscaler at 1080 to 1440 lines), frame generation Auto | both: Mandy measured an RTX 4060 Ti 16 GB (README) and an RX 6800 16 GB; Darner's native 1440 measured slower here when held (README) |
+    | 20 GB and more | Series X, DLSS Quality, frame generation Auto | Mandy: RTX 3090 24 GB, Series X DLSS Quality 26.5-32.8 fps against 20.6-24.5 at 1440 lines |
+
+    16 GB of RAM or less gives tier 1, Series S 960x540 DLSS Performance (Darner's cap; the Series X profile alone
+    commits about 59 GB here). A laptop card stays on Series S, at most tier 2 (Darner caps laptops; not measured by
+    Mandy). Cards without DLSS (AMD, Intel, a GTX) get DLSS off and no frame generation, with their tier's profile.
+    RTX 20 and 30 keep their tier (Darner caps them, Mandy's RTX 3090 run does not need it) without DLSS frame
+    generation, which they lack. Unknown memory counts as 5.5 to 9 GB.
   - *Picture*: the profile (Series S is `-SeriesS`; Series X is the script's default), DLSS (off is `-NoDlss`), the
     DLSS mode (`-Dlss quality|balanced|performance|ultra`, Auto = none; on Series X DLSS makes the picture only with
     one), the resolution (`-Resolution`, Default = none, left out with a DLSS mode), the window shape (`-Aspect`:
@@ -303,6 +327,24 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   rebuilds the runtime when `d3d12/` changed; on Linux it only says that `d3d12/` changed, and the rebuild is yours
   to run ([linux.md](linux.md#the-runtime-under-wine-or-proton)). A missing git, a failed check (with git's reason) or a
   branch that follows no upstream is shown in the Updates card and the rail instead of an update.
+- **main or beta**: the pill at the top of the rail's bottom-left corner (a dot, the branch's name, a chevron; a
+  click, Enter or Down opens its list above it: Up/Down/Enter, Escape or a click outside closes it) picks the copy
+  the launcher uses. `beta` is
+  `main` plus the pull requests under test (its `BETA.md` lists them; rebuilt at most once a day, history
+  rewritten). It lives in a second copy of its own beside the main one (`<main copy>-beta`, so
+  `%LOCALAPPDATA%\Mandy\repo-beta` for the installed app; setting `beta_dir`), cloned with `git clone --branch beta`
+  the first time beta is picked, after one question in the launcher's dark dialog. The launcher then restarts on that
+  copy (setting `channel`), draws the pill in violet, and *Update Mandy* updates that copy along
+  `beta` (a rewritten history keeps the old state as a `backup/before-update-*` branch, as on main). Picking `main`
+  restarts on the main copy at once and never touches the beta copy, nor beta the main one. Each copy builds its own
+  runtime; the F1 menu's settings and `game_path.txt` are copied once into the new beta copy. Beta's caches go to the
+  data folder + `-beta` (`%LOCALAPPDATA%\Leonida\d3d12-beta\cache-2`), so its shaders and pipelines never mix with
+  main's; the **saves are shared**: on beta, PLAY sets `LEONIDA_DATA_DIR` to the main data folder's `data` (unless
+  Advanced names one), and the Saves page shows the same saves on both. *Copy my info* and *Copy info for a bug report*
+  name the branch and the commit, and on beta add `Channel: beta` and `BETA.md`'s "Built on ..." line. A custom
+  repository or branch set in Settings stays the main copy's: the menu shows that branch as its value, with main and
+  beta as the other choices (main makes the main copy follow `main` again, through the normal *Update Mandy*). The
+  list is fixed: no network call fills it.
 - **A copy downloaded as a zip** has no `.git`. Its Updates card says so, with **Update Mandy**, which makes the
   folder a clone in place (`zip_to_clone`): `git init`, `origin` set to `https://git.leonida.now/leonida/mandy.git`,
   a fetch of `main`, a local `main` following it, and the index set to it with the files left as they are. Every
@@ -387,7 +429,9 @@ options and their quoting, the Advanced mode window's reading of `switches.md` a
 options (unknown pairs kept, `"` and `;` refused), the F1 menu's file (reading it and deleting only that file), which
 console the warning follows, Settings' greying (`settings_rules`: frame generation with hardware ray tracing over
 Series S / X, 8 / 16 / 24 GB and `LEONIDA_FG_WITH_RT` unset / 1 / 0, and the NVIDIA-only controls on NVIDIA, AMD,
-Intel or a chosen card, the registry stubbed), the output pump's batches (`take_output`: 10 001 lines are one insert a turn), the
+Intel or a chosen card, the registry stubbed), the Auto preset (`AutoPresetTests`: the 5.5 / 9 / 14 / 20 GB
+edges, the 16 GB RAM and laptop caps, AMD, Intel and GTX without DLSS, RTX 20 / 30, an unknown card, and the first
+start applied once and never over saved settings), the output pump's batches (`take_output`: 10 001 lines are one insert a turn), the
 translations (every text of the window in every language), the language choice, the driver number, Copy my info, the
 mod list, what is new upstream (the pull requests' titles) and the Python offer of `Launcher.bat`.
 

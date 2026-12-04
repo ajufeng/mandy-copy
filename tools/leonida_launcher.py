@@ -163,17 +163,23 @@ DEFAULTS: dict = {
     "repo_url": "",          # where Update Mandy pulls from (the clone's origin); "" = leave origin as it is
     "repo_branch": "",       # the branch Update Mandy follows there; "" = main, and the copy's branch is left alone
     "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
+    "channel": "",           # the copy in use: "" or "main" = the one above (or this file's), "beta" = beta_folder's
+    "beta_dir": "",          # the beta copy's folder, "" = the main copy's folder + "-beta" (beta_folder)
     "shortcut_offered": False,   # from source: the "Mandy" desktop shortcut was offered once (Add or No thanks)
                              # while a runtime is built (without one, PLAY always says what is missing)
+    "auto_offered": False,   # the Auto preset was applied once at the first start (auto_first_start); a file
+                             # from before it counts as done (load_settings), so a player's own choices stay
 }
 # The remembered answer to "Install the build tools?".
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
 FG_LIMITS = ("", "30", "40", "60", "0")
 # The languages the window is translated into (tools/launcher_i18n/<code>.json); "" follows the system.
 LANGUAGES = ("", "en", "fr", "es", "pt", "de")
+CHANNELS = ("", "main", "beta")   # the status corner's branch menu (channel_repo)
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
-                 "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS}
+                 "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS,
+                 "channel": CHANNELS}
 PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER}
 
 
@@ -216,9 +222,14 @@ def normalise(data: object) -> dict:
 def load_settings(path: str | None = None) -> dict:
     try:
         with open(path or config_path(), encoding="utf-8") as f:
-            return normalise(json.load(f))
+            data = json.load(f)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return normalise(None)
+    settings = normalise(data)
+    if isinstance(data, dict) and "auto_offered" not in data:
+        # Saved by a launcher from before the Auto preset: the player's own choices, never replaced by it.
+        settings["auto_offered"] = True
+    return settings
 
 
 def save_settings(settings: dict, path: str | None = None) -> None:
@@ -257,6 +268,50 @@ if FROZEN:
     # Every function below takes REPO as its default: it is the chosen repository from here on. Before the first
     # start's choice it is the download folder, and run_gui asks first (first_run).
     REPO = frozen_repo() or default_repo_dir()
+
+
+# ---------------------------------------------------------------- main and beta: two copies side by side
+
+BETA_BRANCH = "beta"   # main plus the pull requests under test, rebuilt at most once a day (history rewritten)
+BETA_FILE = "BETA.md"  # the beta branch's list of pull requests and switches, with its "Built on ..." line
+
+
+def beta_folder(settings: dict, home: str) -> str:
+    """The beta copy's folder: the setting, else the main copy's folder + "-beta" (%LOCALAPPDATA%\\Mandy\\repo-beta
+    for the installed app). The main copy is never touched by beta, nor beta's by main."""
+    folder = (settings.get("beta_dir") or "").strip()
+    return os.path.abspath(folder) if folder else os.path.abspath(home).rstrip("\\/") + "-beta"
+
+
+def same_folder(a: str, b: str) -> bool:
+    return bool(a) and bool(b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def active_channel(settings: dict, home: str, is_repo=None) -> str:
+    """"beta" when the beta copy is the one in use (chosen and there, or the launcher started from it), else "main"."""
+    is_repo = is_repo or is_mandy_repo
+    beta = beta_folder(settings, home)
+    if same_folder(home, beta):
+        return "beta"
+    return "beta" if settings.get("channel") == "beta" and is_repo(beta) else "main"
+
+
+def channel_repo(settings: dict, home: str, is_repo=None) -> str:
+    """The copy the launcher runs its scripts from: the beta copy on beta, the main copy (`home`) otherwise."""
+    return beta_folder(settings, home) if active_channel(settings, home, is_repo) == "beta" and not same_folder(
+        home, beta_folder(settings, home)) else home
+
+
+# The main copy: the installed app's repository, or the checkout this file is in. A launcher run as the program (not
+# imported by a test) runs the scripts of the copy its channel names; switching restarts it (every default below is
+# REPO as it was at the start).
+HOME_REPO = REPO
+CHANNEL = "main"
+RUN_AS_PROGRAM = __name__ == "__main__"   # not a test importing this file (the frozen app runs it as __main__ too)
+if RUN_AS_PROGRAM:
+    _saved = load_settings()
+    CHANNEL = active_channel(_saved, HOME_REPO)
+    REPO = channel_repo(_saved, HOME_REPO)
 
 
 def game_exe_present(folder: str) -> bool:
@@ -785,7 +840,7 @@ def ps_quote(text: str) -> str:
 
 
 def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chosen: list[str] | None = None,
-                 extra: dict | None = None, mask: list[str] | None = None) -> list[str]:
+                 extra: dict | None = None, mask: list[str] | None = None, channel: str | None = None) -> list[str]:
     """The command PLAY runs. Raises ValueError when the game folder is not set. With `chosen`, only those switches
     count as typed for the F1 menu (-Chosen; `none` for none); `mask` (card_mask) is -CardMask. With variables to pass
     (extra_variables), the script is started with -Command, since -More takes a hashtable that -File cannot hand
@@ -797,14 +852,17 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chos
     if windows:
         script = os.path.join(repo, "scripts", "play-d3d12.ps1")
         args = ["-Game", game]
-        if settings["data_dir"].strip():
+        beta = (CHANNEL if channel is None else channel) == "beta"
+        if beta:   # beta's own caches (channel_data_root), main's saves (beta_saves_variable)
+            args += ["-Data", channel_data_root(settings, "beta")]
+        elif settings["data_dir"].strip():
             args += ["-Data", settings["data_dir"].strip()]
         if chosen is not None:
             args += ["-Chosen", ",".join(chosen) or "none"]
         if mask:
             args += ["-CardMask", ",".join(mask)]
         args += switch_args(settings)
-        more = extra_variables(settings, extra)
+        more = {**beta_saves_variable(settings, "beta" if beta else "main"), **extra_variables(settings, extra)}
         if not more:
             return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script] + args
         words = [a if re.fullmatch(r"-[A-Za-z]+", a) else ps_quote(a) for a in args]
@@ -1174,6 +1232,118 @@ def stored_branch(old: str, new: str) -> str:
     if not new or new == REPO_BRANCH:
         return REPO_BRANCH if (old or "").strip() and old.strip() != REPO_BRANCH else ("" if not old else old)
     return new
+
+
+def followed_branch(settings: dict, channel: str = "main") -> str | None:
+    """The branch Update Mandy and the update check follow in the copy in use: beta in the beta copy, the Repository
+    setting's (chosen_branch) in the main copy."""
+    return BETA_BRANCH if channel == "beta" else chosen_branch(settings)
+
+
+def main_label(settings: dict) -> str:
+    """What the branch menu calls the main copy: main, or the other branch set in Settings for it (a custom setup)."""
+    name = chosen_branch(settings)
+    return name if name and name != REPO_BRANCH else REPO_BRANCH
+
+
+def branch_menu(settings: dict, channel: str) -> tuple[str, list[str]]:
+    """The status corner's branch menu: (the value shown, the choices). main and beta, plus the main copy's own branch
+    when Settings names another one; no network call."""
+    label = main_label(settings)
+    current = BETA_BRANCH if channel == "beta" else label
+    choices = [REPO_BRANCH, BETA_BRANCH] + ([label] if label not in (REPO_BRANCH, BETA_BRANCH) else [])
+    return current, choices
+
+
+def branch_menu_rows(settings: dict, channel: str) -> list[dict]:
+    """The branch popup's lines, in order: {"value", "help" (a grey line under it, "" for none), "active" (the value
+    shown, which gets the check mark), "beta" (drawn in the beta accent)}."""
+    current, choices = branch_menu(settings, channel)
+    return [{"value": value, "help": t("changes under test") if value == BETA_BRANCH else "",
+             "active": value == current, "beta": value == BETA_BRANCH} for value in choices]
+
+
+def menu_step(index: int, delta: int, count: int) -> int:
+    """The popup's highlighted line after Up (-1) or Down (+1), wrapping; the first line from none (-1)."""
+    if count <= 0:
+        return -1
+    if index < 0:
+        return 0 if delta > 0 else count - 1
+    return (index + delta) % count
+
+
+def branch_menu_plan(settings: dict, channel: str, choice: str, beta_present: bool) -> dict:
+    """What picking `choice` in the branch menu does: {"action", "confirm", "changes"}. `changes` are the settings it
+    writes (the same keys the Settings page and the next start read). Actions: "none"; "clone" (first beta: download
+    the beta copy, then restart on it); "beta" (restart on the beta copy); "main" (restart on the main copy);
+    "main_update" (the main copy follows main again instead of its custom branch: the normal Update Mandy). Only a
+    move to beta asks first."""
+    current, choices = branch_menu(settings, channel)
+    if choice == current or choice not in choices:
+        return {"action": "none", "confirm": False, "changes": {}, "then": None}
+    if choice == BETA_BRANCH:
+        if beta_present:
+            return {"action": "beta", "confirm": True, "changes": {"channel": BETA_BRANCH}, "then": "restart"}
+        # The channel is written once the download succeeded (finish_beta_clone).
+        return {"action": "clone", "confirm": True, "changes": {}, "then": "clone"}
+    if choice == REPO_BRANCH and main_label(settings) != REPO_BRANCH:
+        return {"action": "main_update", "confirm": False,
+                "changes": {"channel": "main",
+                            "repo_branch": stored_branch(settings.get("repo_branch", ""), REPO_BRANCH)},
+                "then": "update" if channel != "beta" else "restart"}
+    return {"action": "main", "confirm": False, "changes": {"channel": "main"}, "then": "restart"}
+
+
+def apply_branch_plan(plan: dict, write, update, restart, clone) -> str | None:
+    """Carries out branch_menu_plan's answer (after its question, when it has one): the settings written first
+    (`write(changes)`), then the normal Update Mandy (`update()`), a restart on the other copy (`restart()`) or the
+    beta copy's first download (`clone()`). Returns what ran."""
+    then = plan.get("then")
+    if plan.get("changes"):
+        write(dict(plan["changes"]))
+    {"update": update, "restart": restart, "clone": clone}.get(then, lambda: None)()
+    return then
+
+
+def beta_confirm_text(action: str, folder: str) -> str:
+    """The question before moving to beta (one short paragraph): the download is named the first time."""
+    if action == "clone":
+        return t("Beta is main plus changes still under test, so it may be less stable. Mandy downloads a second "
+                 "copy into {folder} (about the size of this one) and builds it at the first PLAY; your main copy "
+                 "and your saves are not touched. Report problems with Copy my info, which says beta. You can go back "
+                 "to main here at any time.", folder=folder)
+    return t("Beta is main plus changes still under test, so it may be less stable. Your main copy and your saves "
+             "are not touched. Report problems with Copy my info, which says beta. You can go back to main here at any "
+             "time.")
+
+
+def beta_built_line(repo: str) -> str:
+    """BETA.md's "Built on ... from main at ..." line, as plain text ("" without the file or the line)."""
+    try:
+        with open(os.path.join(repo, BETA_FILE), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "Built on" in line:
+                    text = re.sub(r"[`*_#>]", "", line).strip(" -\t\r\n")
+                    return re.sub(r"\s+", " ", text)[:200]
+    except OSError:
+        pass
+    return ""
+
+
+def seed_beta_copy(main: str, beta: str) -> list[str]:
+    """Copies the main copy's own untracked choices the beta copy has not got yet (the F1 menu's settings, the game
+    folder make_game.py wrote): the first beta start feels like the player's. Returns what it copied."""
+    copied = []
+    for parts in (("d3d12", "leonida-settings.txt"), ("game_path.txt",)):
+        source, target = os.path.join(main, *parts), os.path.join(beta, *parts)
+        if os.path.isfile(source) and not os.path.exists(target):
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copyfile(source, target)
+                copied.append("/".join(parts))
+            except OSError:
+                pass
+    return copied
 
 
 def origin_change_due(old: str, new: str) -> bool:
@@ -2643,6 +2813,147 @@ def gb(n: int | None, digits: int = 0) -> str:
     return "?" if n is None else f"{n / GIB:.{digits}f}"
 
 
+# ---------------------------------------------------------------- the Auto preset (LAUNCHER-AUTO-DETECT)
+
+# Tiers after Darner (TrustNo1/Darner, GPL-3.0-or-later) rig.rs, commits fa6e1e1..cb4bc0d; adjusted to Mandy's own
+# measurements. Darner cuts on the DXGI local budget (about 93 % of the card's memory); the launcher reads the card's
+# own memory (qwMemorySize, as play-nvidia.ps1), and the same cut-offs fall between the sizes cards are sold in, so a
+# 6 or 8 GB card is tier 1 either way, a 10 or 12 GB one tier 2, a 16 GB one tier 3, a 24 GB one tier 4.
+#
+# A mix of Darner's tiers and Mandy's measurements, as OreoFR chose (review of #3405). The render sizes are the DLSS
+# modes' on the Series S output of 1080 lines (play-nvidia.ps1 $dlssScale): Ultra performance 1/3 = 640x360,
+# Performance 1/2 = 960x540, Quality on Series S its own 2/3 = 1280x720; no new switch is needed for them.
+# - tier 0, under 5.5 GB: Series S, DLSS Ultra performance (640x360; no DLSS: 540 lines), no frame generation.
+#   Basis: Darner (player reports, 4-6 GB laptops); NOT measured by Mandy.
+# - tier 1, 5.5 to 9 GB: Series S, DLSS Performance (960x540), frame generation Auto (2x on RTX 40/50). Basis: the
+#   render is Darner's (measured there on an RTX 2070 SUPER 8 GB; more room on 8 GB), frame generation Mandy's (RTX
+#   4070 Laptop 8 GB, 15-18 fps, 2x shows about 30, 2026-11-28, one PC; Darner leaves it off here).
+# - tier 2, 9 to 14 GB: Series S, DLSS Quality (1280x720), frame generation Auto. Basis: both; Mandy runs Series S on
+#   an RTX 3080 10 GB and an RTX 5070 12 GB (d3d12/docs/findings.md), Series X crashed at boot on a 12 GB card
+#   (Darner's player reports).
+# - tier 3, 14 to 20 GB: Series X 1440p: its defaults (2560x1440 output, the game's own upscaler at 1080 to 1440
+#   lines), frame generation Auto. Basis: both; Mandy measured an RTX 4060 Ti 16 GB, 16-18 fps (README), and an RX
+#   6800 16 GB, 14-16 fps. Darner renders 1440 natively with DLSS Quality; held 1440 lines measured slower here
+#   (66-68 ms against 57-60, README), so the defaults stay.
+# - tier 4, 20 GB and more: Series X, DLSS Quality, frame generation Auto. Basis: Mandy, an RTX 3090 24 GB, Series X
+#   DLSS Quality 26.5-32.8 fps against 20.6-24.5 at 1440 lines (issue #3312, comment 8164).
+#
+# Caps: 16 GB of RAM or less -> tier 1, Series S 960x540 DLSS Performance (Darner's cap, player reports; here the
+# Series X profile alone commits about 59 GB, memory_note); a laptop card -> Series S, at most tier 2 (Darner caps
+# laptops; not measured by Mandy). Darner also caps RTX 20/30 at tier 2; Mandy's RTX 3090 run plays Series X, so
+# RTX 20/30 keep their tier and only lose DLSS frame generation, which they do not have. Cards without DLSS (AMD,
+# Intel, a GTX): DLSS off and no frame generation (FSR 3 stays a choice in Settings; not measured as a default), the
+# profile of their tier at its own resolution (540 lines at tier 0). Unknown memory: tier 1.
+AUTO_TIER_LIMITS = (int(5.5 * GIB), 9 * GIB, 14 * GIB, 20 * GIB)   # the first memory of tiers 1, 2, 3 and 4
+AUTO_RAM_CAP = 16 * GIB + GIB // 2   # "16 GB" PCs show a little under 16 GiB
+AUTO_KEYS = ("series_s", "series_x", "dlss", "dlss_mode", "resolution", "frame_gen", "no_frame_gen", "fsr_frame_gen")
+AUTO_DLSS_MODES = ("ultra", "performance", "quality", "", "quality")   # by tier, with DLSS
+# The render each DLSS mode gives on the Series S profile (1080 output lines), for the summary line.
+SERIES_S_RENDER = {"ultra": "640x360", "performance": "960x540", "quality": "1280x720"}
+RTX_SERIES = re.compile(r"RTX\s*(\d\d)\d\d", re.I)   # RTX 2070 -> 20, RTX 4090 -> 40, RTX 5070 Ti -> 50
+
+
+def auto_tier(vram: int) -> int:
+    """The tier of a card's memory in bytes (AUTO_TIER_LIMITS): 0 under 5.5 GB up to 4 at 20 GB and more; 1 when the
+    memory is unknown (0), the tier measured on the most PCs."""
+    if vram <= 0:
+        return 1
+    return sum(1 for limit in AUTO_TIER_LIMITS if vram >= limit)
+
+
+def auto_card(entries: list, adapter: str = "") -> tuple[str, int]:
+    """(name, memory in bytes) of the card the Auto preset judges, from the display class `entries` (read_entries):
+    among the cards the Graphics card list's `adapter` names (all when it is empty or names none, as card_facts), the
+    one with the most memory, an NVIDIA one first on a tie. ("", 0) when no card is read."""
+    cards = card_entries(entries)
+    wanted = adapter.strip().lower()
+    judged = [c for c in cards if wanted and wanted in c["name"].lower()] or cards
+    if not judged:
+        return "", 0
+    best = max(judged, key=lambda c: (c["memory"], card_vendor(c["name"]) == "nvidia"))
+    return best["name"], best["memory"]
+
+
+def auto_pick(vram: int, ram: int | None, name: str) -> dict:
+    """The Auto preset for a card with `vram` bytes of its own memory (0: unknown) named `name` ("" when none was
+    read) on a PC with `ram` bytes of RAM (None or 0: unknown), as the table above: {"tier", "memory_tier" (before the
+    caps), "cap" ("ram", "laptop" or ""), "vram", "ram", "name"} and the settings of AUTO_KEYS but series_x (Windows:
+    apply_auto). Pure: nothing is read here."""
+    memory_tier = auto_tier(vram)
+    tier, cap = memory_tier, ""
+    if ram and ram <= AUTO_RAM_CAP and tier > 1:
+        tier, cap = 1, "ram"
+    if "laptop" in name.lower() and tier > 2:
+        tier, cap = 2, "laptop"
+    vendor = card_vendor(name)
+    rtx = vendor == "nvidia" and "rtx" in name.lower()
+    dlss = rtx or not name.strip()   # nothing read: the script's own defaults, as card_facts assumes NVIDIA
+    series = RTX_SERIES.search(name)
+    series = int(series.group(1)) if series and rtx else None
+    # DLSS frame generation: RTX 40 and later (or an RTX the name does not date, where the script decides), never at
+    # tier 0. Auto passes nothing, so play-nvidia.ps1's own rule (2x on RTX 40/50 with NVIDIA's files) still holds.
+    frame_gen = dlss and tier > 0 and (series is None or series >= 40)
+    return {"tier": tier, "memory_tier": memory_tier, "cap": cap, "vram": vram, "ram": ram or 0, "name": name,
+            "series_s": tier <= 2, "dlss": dlss,
+            "dlss_mode": AUTO_DLSS_MODES[tier] if dlss else "",
+            "resolution": "540" if tier == 0 and not dlss else "",
+            "frame_gen": 0, "no_frame_gen": not frame_gen, "fsr_frame_gen": False}
+
+
+def apply_auto(settings: dict, pick: dict, windows: bool = WINDOWS) -> dict:
+    """`settings` with the picture and frame generation settings of `pick` (auto_pick), the others as they are. On
+    Windows Series X is the script's default (series_x stays off, no -SeriesX); on Linux it is --series-x."""
+    out = dict(settings)
+    for key in AUTO_KEYS:
+        if key in pick:
+            out[key] = pick[key]
+    out["series_x"] = not pick["series_s"] and not windows
+    return normalise(out)
+
+
+def auto_summary(pick: dict) -> str:
+    """What the Auto preset picks, in one line: "Series S 960x540, DLSS Performance, frame generation Auto (8 GB card,
+    32 GB of RAM)"."""
+    if pick["series_s"]:
+        render = SERIES_S_RENDER.get(pick["dlss_mode"], "") if pick["dlss"] else ""
+        parts = ["Series S " + render if render else "Series S"]
+    else:
+        parts = ["Series X 1440p" if not pick["dlss_mode"] else "Series X"]
+    modes = {"quality": t("Quality"), "balanced": t("Balanced"), "performance": t("Performance"),
+             "ultra": t("Ultra performance")}
+    if pick["dlss"] and pick["dlss_mode"]:
+        parts.append(t("DLSS {mode}", mode=modes[pick["dlss_mode"]]))
+    elif pick["dlss"] and pick["series_s"]:
+        parts.append("DLSS")
+    elif not pick["dlss"]:
+        parts.append(t("no DLSS"))
+    if pick["resolution"]:
+        parts.append(t("{lines} lines", lines=pick["resolution"]))
+    parts.append(t("no frame generation") if pick["no_frame_gen"] else t("frame generation Auto"))
+    card = t("{gb} GB card", gb=gb(pick["vram"])) if pick["vram"] else t("card memory not read")
+    where = card + (", " + t("{gb} GB of RAM", gb=gb(pick["ram"])) if pick["ram"] else "")
+    return ", ".join(parts) + f" ({where})"
+
+
+def auto_first_start(settings: dict, entries: list, ram: int | None, path: str | None = None,
+                     windows: bool = WINDOWS) -> tuple[dict, dict | None]:
+    """At the first start (settings["auto_offered"] off: no settings file yet, or one the installed app's first start
+    wrote with only its repository), the Auto preset applied once and saved, with auto_offered on so it never runs
+    again: (settings, the pick). Otherwise, and off Windows, (settings, None) unchanged: settings a player saved are
+    never replaced."""
+    if settings.get("auto_offered") or not windows:
+        return settings, None
+    name, vram = auto_card(entries, settings.get("adapter", ""))
+    pick = auto_pick(vram, ram, name)
+    settings = apply_auto(settings, pick, windows)
+    settings["auto_offered"] = True
+    try:
+        save_settings(settings, path)
+    except OSError:
+        pass
+    return settings, pick
+
+
 def memory_note(series_x: bool, commit_limit: int | None, total_phys: int | None, short: bool = False) -> str | None:
     """The warning for a commit limit too low for the Series X profile: the long one under Settings' Profile, the
     `short` one on the Play card. None with Series S, a limit of SERIES_X_COMMIT_BYTES or more, or an unknown limit.
@@ -2672,12 +2983,35 @@ def page_file_steps(total_phys: int | None) -> str:
     return steps + "\n" + t("More in d3d12/docs/windows-memory.md.")
 
 
+def head_branch(repo: str = REPO, git=_git) -> str:
+    """The copy's branch ("" for a zip copy, a detached HEAD or when git does not run)."""
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return ""
+    try:
+        done = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    name = done.stdout.strip() if done.returncode == 0 else ""
+    return "" if name == "HEAD" else name
+
+
+def channel_lines(channel: str, branch: str, built: str = "") -> list[str]:
+    """Copy info's lines on the copy in use: its branch, and on beta "Channel: beta" with BETA.md's build line."""
+    lines = [f"Branch: {branch}"] if branch else []
+    if channel == "beta":
+        lines.append("Channel: beta")
+        if built:
+            lines.append(f"Beta: {built}")
+    return lines
+
+
 def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python: str, tk_version: str,
-              system: str, memory: tuple = (None, None)) -> str:
-    """What "Copy my info" puts on the clipboard, to paste when asking for help: the Mandy commit, the cards and
-    drivers, Windows, the RAM and commit limit (`memory`: commit_limit_bytes, physical_memory_bytes), Python and the
-    options PLAY passes. No folder names: they can carry the user's name."""
-    lines = ["Mandy launcher info", f"Mandy: {version}"]
+              system: str, memory: tuple = (None, None), channel: list[str] | None = None) -> str:
+    """What "Copy my info" puts on the clipboard, to paste when asking for help: the Mandy commit, its branch and
+    channel (`channel`: channel_lines), the cards and drivers, Windows, the RAM and commit limit (`memory`:
+    commit_limit_bytes, physical_memory_bytes), Python and the options PLAY passes. No folder names: they can carry
+    the user's name."""
+    lines = ["Mandy launcher info", f"Mandy: {version}", *(channel or [])]
     for name, driver in cards or [("unknown", "")]:
         shown = driver
         if "nvidia" in name.lower() and nvidia_driver(driver):
@@ -2706,7 +3040,7 @@ def _bug_report_module():
 
 
 def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, windows: bool = WINDOWS,
-                    git=_git, system: str | None = None, card: dict | None = None) -> str:
+                    git=_git, system: str | None = None, card: dict | None = None, channel: str | None = None) -> str:
     """What "Copy info for a bug report" puts on the clipboard (tools/bug_report_info.py): the commit (leonida_version),
     Windows, the card the runtime's newest play log in the logs folder names, the play settings in effect (the profile
     the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
@@ -2726,7 +3060,8 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
         leonida_version(repo, git),
         system or f"{platform.system()} {platform.release()} ({platform.version()})",
         values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
-        nvidia=(card or {}).get("nvidia", True))
+        nvidia=(card or {}).get("nvidia", True), branch=head_branch(repo, git),
+        beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None)
 
 
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
@@ -2787,6 +3122,23 @@ def data_root(settings: dict) -> str:
     return settings.get("data_dir", "").strip() or os.path.join(local_data_dir(), "Leonida", "d3d12")
 
 
+def channel_data_root(settings: dict, channel: str | None = None) -> str:
+    """The -Data folder PLAY passes for the copy in use: data_root on main, data_root + "-beta" on beta, so beta's
+    shader and pipeline cache (<data>/cache-2) never mixes with main's. The saves stay main's (beta_saves_variable)."""
+    channel = CHANNEL if channel is None else channel
+    root = data_root(settings)
+    return root.rstrip("\\/") + "-beta" if channel == "beta" else root
+
+
+def beta_saves_variable(settings: dict, channel: str | None = None) -> dict:
+    """On beta, LEONIDA_DATA_DIR (the saves, <data>/data) pointed at main's folder, so both copies share one set of
+    saves; {} on main or when Advanced already names a LEONIDA_DATA_DIR of its own."""
+    channel = CHANNEL if channel is None else channel
+    if channel != "beta" or parse_advanced(settings.get("advanced", ""))[0].get("LEONIDA_DATA_DIR", "").strip():
+        return {}
+    return {"LEONIDA_DATA_DIR": os.path.join(data_root(settings), "data")}
+
+
 SHADER_CACHE = "cache-2"   # scripts/play-d3d12.ps1: LEONIDA_CACHE_DIR = <data>\cache-2 (made again at each start)
 
 
@@ -2806,7 +3158,9 @@ def runtime_dir(settings: dict, key: str, windows: bool = WINDOWS, environ=None)
         base = os.path.join(REPO, "d3d12") if windows else REPO
         return os.path.normpath(os.path.join(base, value))
     if windows:
-        return os.path.join(data_root(settings), SHADER_CACHE if name == "cache" else "data")
+        if name == "cache":
+            return os.path.join(channel_data_root(settings), SHADER_CACHE)
+        return os.path.join(data_root(settings), "data")
     data = env.get("XDG_DATA_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".local", "share")
     return os.path.join(data, "leonida", name)
 
@@ -3470,6 +3824,196 @@ def run_gui() -> int:
             self.bind("<Enter>", lambda _e: self.itemconfigure(self.face, fill="#ffffff"))
             self.bind("<Leave>", lambda _e: self.itemconfigure(self.face, fill=TEXT))
 
+    def round_rect(canvas, x0, y0, x1, y1, r, **kw):
+        """A rectangle with round corners of radius `r` on `canvas` (a smoothed polygon)."""
+        r = max(1, min(r, (x1 - x0) // 2, (y1 - y0) // 2))
+        points = (x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1, x0, y1,
+                  x0, y1 - r, x0, y0 + r, x0, y0)
+        return canvas.create_polygon(points, smooth=True, **kw)
+
+    BETA_TEXT = blend(VIOLET, "#ffffff", 0.45)   # the beta accent for text on the dark surfaces
+
+    def branch_dot(value):
+        """The dot before a branch's name: green main, violet beta, grey a custom branch."""
+        return VIOLET if value == BETA_BRANCH else (OK if value == REPO_BRANCH else MUTED)
+
+    class BranchPill(tk.Canvas):
+        """The rail's branch choice, closed: a dark pill (the launcher's surface, a thin border) with a dot, the
+        branch's name and a chevron, all drawn here; on beta its border, dot and name take the beta accent.
+        A click, Enter, Space or Down opens `open_popup()` (BranchPopup)."""
+
+        def __init__(self, parent, var, k, open_popup):
+            self.k = k
+            super().__init__(parent, height=int(30 * k), bg=parent["bg"], highlightthickness=0, cursor="hand2",
+                             takefocus=1)
+            self.var, self.open_popup, self.hot, self.popup = var, open_popup, False, None
+            self.bind("<Configure>", lambda _e: self.draw())
+            self.bind("<Enter>", lambda _e: self.set_hot(True))
+            self.bind("<Leave>", lambda _e: self.set_hot(False))
+            for key in ("<Button-1>", "<Return>", "<space>", "<Down>"):
+                self.bind(key, lambda _e: self.toggle())
+            var.trace_add("write", lambda *_: self.draw())
+
+        def set_hot(self, on):
+            self.hot = on
+            self.draw()
+
+        def toggle(self):
+            if self.popup is not None:
+                self.popup.close()
+            else:
+                self.popup = self.open_popup()
+                self.draw()
+
+        def popup_closed(self):
+            self.popup = None
+            self.draw()
+
+        def draw(self):
+            k = self.k
+            w, h = max(self.winfo_width(), int(60 * k)), int(30 * k)
+            self.delete("all")
+            value = self.var.get()
+            beta = value == BETA_BRANCH
+            fill = blend(PANEL2, VIOLET, 0.10) if beta else PANEL2
+            if self.hot or self.popup is not None:
+                fill = blend(fill, "#ffffff", 0.04)
+            outline = blend(LINE, VIOLET, 0.6) if beta else (EDGE if self.hot or self.popup is not None else LINE)
+            round_rect(self, 1, 1, w - 2, h - 2, (h - 3) // 2, fill=fill, outline=outline)
+            cx, cy, r = int(14 * k), h // 2, max(2, int(3.5 * k))
+            self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=branch_dot(value), outline="")
+            self.create_text(int(25 * k), cy, text=value, anchor="w", fill=BETA_TEXT if beta else TEXT,
+                             font=("Segoe UI Semibold" if beta else "Segoe UI", 9))
+            x, d = w - int(15 * k), max(2, int(3.5 * k))
+            up = self.popup is not None   # the popup opens above: the chevron points at it
+            ys = (cy + d // 2, cy - d // 2, cy + d // 2) if up else (cy - d // 2, cy + d // 2, cy - d // 2)
+            self.create_line(x - d, ys[0], x, ys[1], x + d, ys[2], fill=MUTED, width=max(1, int(1.4 * k)),
+                             capstyle="round", joinstyle="round")
+
+    class BranchPopup:
+        """The branch choice, open: a borderless dark panel with round corners above the pill (below when there is
+        no room), one line per branch_menu_rows entry with a hover highlight and a check mark on the one in use,
+        a grey help line under beta. Up/Down/Enter choose by keyboard; Escape or a click outside closes it.
+        `choose(value)` runs after it closed."""
+
+        KEY = "#010203"   # the window's transparent colour (Windows): what lies outside the round corners
+
+        def __init__(self, anchor, rows, k, choose):
+            self.anchor, self.rows, self.k, self.choose = anchor, rows, k, choose
+            self.hover = next((i for i, row in enumerate(rows) if row["active"]), -1)
+            px = lambda n: int(n * k)   # noqa: E731
+            win = self.win = tk.Toplevel(anchor)
+            win.withdraw()
+            win.wm_overrideredirect(True)   # borderless: no title bar to darken
+            bg = NAV
+            try:
+                win.attributes("-transparentcolor", self.KEY)
+                bg = self.KEY
+            except tk.TclError:
+                pass
+            self.w = max(anchor.winfo_width(), px(120))
+            self.pad, self.line, self.help = px(6), px(32), px(16)
+            self.spans, y = [], self.pad
+            for row in rows:
+                height = self.line + (self.help if row["help"] else 0)
+                self.spans.append((y, y + height))
+                y += height
+            self.h = y + self.pad
+            self.canvas = tk.Canvas(win, width=self.w, height=self.h, bg=bg, highlightthickness=0, cursor="hand2")
+            self.canvas.pack()
+            self.draw()
+            x = anchor.winfo_rootx()
+            top = anchor.winfo_rooty() - self.h - px(6)
+            if top < 0:
+                top = anchor.winfo_rooty() + anchor.winfo_height() + px(6)
+            win.geometry(f"{self.w}x{self.h}+{x}+{top}")
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            self.canvas.bind("<Motion>", lambda e: self.set_hover(self.row_at(e.y)))
+            win.bind("<Button-1>", self.click)
+            win.bind("<Escape>", lambda _e: self.close())
+            win.bind("<Up>", lambda _e: self.set_hover(menu_step(self.hover, -1, len(self.rows))))
+            win.bind("<Down>", lambda _e: self.set_hover(menu_step(self.hover, 1, len(self.rows))))
+            for key in ("<Return>", "<KP_Enter>", "<space>"):
+                win.bind(key, lambda _e: self.pick(self.hover))
+            win.bind("<FocusOut>", lambda _e: win.after(50, self.focus_gone))
+            self.grab(10)
+
+        def grab(self, tries):
+            """Every click of the app's windows comes here while it is open (a click outside closes it)."""
+            try:
+                if self.win.winfo_exists():
+                    self.win.grab_set()
+            except tk.TclError:
+                if tries > 1:
+                    self.win.after(50, lambda: self.grab(tries - 1))
+
+        def focus_gone(self):
+            """Another program took the focus: closed, as a click outside."""
+            try:
+                if self.win.winfo_exists() and self.win.focus_get() is None:
+                    self.close()
+            except (tk.TclError, KeyError):
+                self.close()
+
+        def row_at(self, y):
+            return next((i for i, (top, bottom) in enumerate(self.spans) if top <= y < bottom), -1)
+
+        def set_hover(self, index):
+            if index != self.hover:
+                self.hover = index
+                self.draw()
+
+        def click(self, event):
+            x = event.x_root - self.win.winfo_rootx()
+            y = event.y_root - self.win.winfo_rooty()
+            if 0 <= x < self.w and 0 <= y < self.h:
+                index = self.row_at(y)
+                if index >= 0:
+                    self.pick(index)
+            else:
+                self.close()
+
+        def pick(self, index):
+            if not 0 <= index < len(self.rows):
+                return
+            value = self.rows[index]["value"]
+            self.close()
+            self.anchor.after(0, lambda: self.choose(value))
+
+        def close(self):
+            try:
+                self.win.grab_release()
+                self.win.destroy()
+            except tk.TclError:
+                pass
+            closed = getattr(self.anchor, "popup_closed", None)
+            if closed is not None:
+                closed()
+
+        def draw(self):
+            k, c, w = self.k, self.canvas, self.w
+            px = lambda n: int(n * k)   # noqa: E731
+            c.delete("all")
+            round_rect(c, 0, 0, w - 1, self.h - 1, px(10), fill=PANEL2, outline=EDGE)
+            for index, (row, (top, bottom)) in enumerate(zip(self.rows, self.spans)):
+                if index == self.hover:
+                    round_rect(c, px(4), top, w - px(5), bottom, px(7), fill=RAISED, outline="")
+                mid = top + self.line // 2
+                r = max(2, int(3.5 * k))
+                c.create_oval(px(14) - r, mid - r, px(14) + r, mid + r, fill=branch_dot(row["value"]), outline="")
+                c.create_text(px(25), mid, text=row["value"], anchor="w", font=("Segoe UI", 9),
+                              fill=BETA_TEXT if row["beta"] else TEXT)
+                if row["help"]:
+                    c.create_text(px(25), mid + px(15), text=row["help"], anchor="w", font=("Segoe UI", 8),
+                                  fill=MUTED)
+                if row["active"]:
+                    x = w - px(20)
+                    c.create_line(x - px(4), mid, x - px(1), mid + px(3), x + px(5), mid - px(4),
+                                  fill=BETA_TEXT if row["beta"] else TEXT, width=max(1, int(1.6 * k)),
+                                  capstyle="round", joinstyle="round")
+
     class AdvancedWindow:
         """Advanced mode: every LEONIDA_* variable of d3d12/docs/switches.md in a second window, edited into the same
         advanced options as the Settings field (settings["advanced"], NAME=value pairs that PLAY passes to -More).
@@ -4088,6 +4632,7 @@ def run_gui() -> int:
             root.minsize(min(self.px(900), width), min(self.px(600), height))
             root.protocol("WM_DELETE_WINDOW", self.close)
             root.report_callback_exception = self.callback_failed
+            self.auto_shown = None   # the first start's Auto preset (auto_first_start), shown on the Play card
             root.columnconfigure(1, weight=1)
             root.rowconfigure(0, weight=1)
             self.build_all("Play")
@@ -4220,6 +4765,7 @@ def run_gui() -> int:
             # At the bottom of the rail, as in the mockup: up to date or not, the commit, the card and its driver.
             foot = tk.Frame(nav, bg=NAV)
             foot.pack(side="bottom", fill="x", padx=px(16), pady=(0, px(16)))
+            self.build_branch_menu(foot)
             state = tk.Frame(foot, bg=NAV)
             state.pack(fill="x")
             self.rail_dot = self.status_dot(state, NAV)
@@ -4251,6 +4797,78 @@ def run_gui() -> int:
                     lines.append(short + (f" \u00b7 {number}" if number else ""))
                 self.lines.put(("rail", None, "\n".join(x for x in lines if x)))
             threading.Thread(target=work, daemon=True).start()
+
+        # ---- main or beta (branch_menu): the copy the launcher runs, picked in the rail's corner
+        def build_branch_menu(self, foot):
+            current = branch_menu(self.settings, CHANNEL)[0]
+            self.branch_var = tk.StringVar(value=current)
+            pill = BranchPill(foot, self.branch_var, self.k,
+                              lambda: BranchPopup(pill, branch_menu_rows(self.settings, CHANNEL), self.k,
+                                                  self.pick_branch))
+            pill.pack(fill="x", pady=(0, self.px(10)))
+            self.branch_box = pill
+            Tip([pill], t("main: the tested version. beta: main plus changes under test, in a second copy of its own; "
+                          "your saves are shared."), self.k)
+
+        def pick_branch(self, choice):
+            current = branch_menu(self.settings, CHANNEL)[0]
+            folder = beta_folder(self.settings, HOME_REPO)
+            plan = branch_menu_plan(self.settings, CHANNEL, choice, is_mandy_repo(folder))
+            if plan["action"] == "none":
+                return
+            if self.process is not None:
+                messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
+                self.branch_var.set(current)
+                return
+            if plan["confirm"] and not messagebox.askokcancel(t("Switch to beta"),
+                                                              beta_confirm_text(plan["action"], folder)):
+                self.branch_var.set(current)
+                return
+            apply_branch_plan(plan, self.write_channel, self.update, self.restart_launcher,
+                              lambda: self.clone_beta(folder, current))
+
+        def write_channel(self, changes):
+            """The branch menu's choice into the saved settings (only these keys: an unsaved edit on the Settings page
+            stays unsaved) and into the Settings page's own fields."""
+            saved = load_settings()
+            saved.update(changes)
+            self.settings.update(changes)
+            try:
+                save_settings(saved)
+            except OSError as exc:
+                self.append(t("Could not save: {error}", error=exc) + "\n")
+            if "repo_branch" in changes and "repo_branch" in getattr(self, "vars", {}):
+                self.vars["repo_branch"].set(changes["repo_branch"] or REPO_BRANCH)
+
+        def clone_beta(self, folder, current):
+            """beta's first pick: git clone --branch beta into its own folder, then a restart on it."""
+            missing = self.missing_now()
+            git = find_git()
+            if update_gate(missing) == "locked" or git is None:
+                self.branch_var.set(current)
+                self.locked(missing or [deps.GIT])
+                return
+            if os.path.exists(folder) and os.listdir(folder):
+                self.branch_var.set(current)
+                messagebox.showwarning(t("Switch to beta"), t(
+                    "{folder} already exists and is not a Mandy copy: move or delete it, then pick beta again.",
+                    folder=folder))
+                return
+            self.beta_target, self.branch_shown = folder, current
+            self.show("Play")
+            self.run(clone_command(git, folder, source_url(self.settings), BETA_BRANCH), "beta_clone",
+                     t("the beta download"), "Updating")
+
+        def finish_beta_clone(self, code):
+            folder = getattr(self, "beta_target", "")
+            if code == 0 and is_mandy_repo(folder):
+                seed_beta_copy(HOME_REPO, folder)
+                self.write_channel({"channel": BETA_BRANCH, "beta_dir": folder})
+                self.append(t("Beta downloaded to {folder}: the launcher restarts on it.", folder=folder) + "\n")
+                self.restart_pending = True
+            else:
+                self.branch_var.set(getattr(self, "branch_shown", REPO_BRANCH))
+                self.append(t("Beta could not be downloaded: you stay on main.") + "\n")
 
         def nav_hover(self, name, inside):
             if name != self.current:
@@ -4354,6 +4972,21 @@ def run_gui() -> int:
             self.memory_line.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
             Tip([self.memory_line], page_file_steps(self.memory[1]), self.k)
             play.next_row += 1
+            # After the first start applied the Auto preset (auto_first_start): what it picked, in one line, and
+            # Change, which opens Settings. Hidden otherwise (render_auto).
+            self.auto_box = tk.Frame(play, bg=PANEL)
+            self.auto_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(4), 0))
+            self.auto_box.columnconfigure(0, weight=1)
+            self.auto_label = tk.Label(self.auto_box, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 8), anchor="w",
+                                       justify="left", wraplength=px(360), padx=0)
+            self.auto_label.grid(row=0, column=0, sticky="ew")
+            self.auto_label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(140), e.width - 4)))
+            change = tk.Label(self.auto_box, text=t("Change"), bg=PANEL, fg=TEXT, font=("Segoe UI", 8, "underline"),
+                              cursor="hand2", padx=0)
+            change.grid(row=0, column=1, sticky="ne", padx=(px(8), 0))
+            change.bind("<Button-1>", lambda _e: self.show("Settings"))
+            play.next_row += 1
+            self.render_auto()
             # What PLAY passes, so a player sees the options before starting (Settings changes them).
             self.options_var = tk.StringVar()
             options = tk.Label(play, textvariable=self.options_var, bg=PANEL, fg=MUTED, font=("Consolas", 8),
@@ -4707,6 +5340,22 @@ def run_gui() -> int:
                 self.options_var.set(t("Options: {switches}", switches=" ".join(args) or t("the defaults")))
             except (AttributeError, tk.TclError):
                 pass
+
+        def show_auto(self, pick):
+            """The Play card's line for the Auto preset the first start applied (`pick`: auto_pick)."""
+            self.auto_shown = pick
+            self.render_auto()
+
+        def render_auto(self):
+            box = getattr(self, "auto_box", None)
+            if box is None:
+                return
+            pick = getattr(self, "auto_shown", None)
+            if pick:
+                self.auto_label.configure(text=t("Settings picked for this PC: {what}", what=auto_summary(pick)))
+                box.grid()
+            else:
+                box.grid_remove()
 
         def refresh_memory(self):
             """The commit-limit warnings: Play's line from the profile the next PLAY runs (effective_console: the saved
@@ -5125,6 +5774,8 @@ def run_gui() -> int:
                     elif restart_due(True, code, game_running=False):
                         self.append(t("Launcher updated: restarting…") + "\n")
                         self.restart_pending = True
+            if self.kind == "beta_clone":
+                self.finish_beta_clone(code)
             if self.kind == "deps":
                 # A new git or cargo is found without starting again: PATH as Windows now has it, then the probes.
                 deps.refresh_path()
@@ -5174,7 +5825,8 @@ def run_gui() -> int:
                     text = info_text(settings, leonida_version(), graphics_cards(),
                                      f"{platform.python_version()} ({platform.architecture()[0]})", tk_version,
                                      f"{platform.system()} {platform.release()} ({platform.version()})",
-                                     (commit_limit_bytes(), physical_memory_bytes()))
+                                     (commit_limit_bytes(), physical_memory_bytes()),
+                                     channel_lines(CHANNEL, head_branch(), beta_built_line(REPO)))
                 except Exception as exc:
                     text = f"Mandy launcher info\n(could not be read: {exc})\n"
                 self.lines.put(("info", None, text))
@@ -5225,7 +5877,7 @@ def run_gui() -> int:
                     moved = migrate_origin(REPO, self.settings.get("repo_url") or "")
                     if moved:
                         self.lines.put(("lines", None, [t("Update source moved to git.leonida.now") + "\n"]))
-                    status = update_status(REPO, fetch=fetch, branch=chosen_branch(self.settings))
+                    status = update_status(REPO, fetch=fetch, branch=followed_branch(self.settings, CHANNEL))
                 except Exception as exc:   # a broken git must not take the launcher down
                     status = {"kind": "error", "behind": 0, "detail": str(exc)[:300]}
                 self.lines.put(("update", None, status))
@@ -5490,6 +6142,13 @@ def run_gui() -> int:
             branch_field.grid(row=0, column=2, sticky="e", ipady=px(6))
             Tip([field, branch_field, line], t("Change it only if Mandy moves to a new address: GitHub, GitLab, "
                                                "Codeberg or any git server, and its branch. Saved with Save."), self.k)
+            if CHANNEL == "beta":   # the branch menu's choice, said where the branch is set
+                tk.Label(card, text=t("In use: the beta copy in {folder} (branch beta). The branch above is the main "
+                                      "copy's; switch in the window's bottom-left corner.", folder=REPO),
+                         bg=PANEL, fg=MUTED, anchor="w", justify="left", wraplength=px(700), font=("Segoe UI", 8),
+                         padx=0).grid(row=card.next_row, column=0, columnspan=2, sticky="w", padx=px(16),
+                                      pady=(0, px(4)))
+                card.next_row += 1
             check = tk.StringVar()
             tk.Label(card, textvariable=check, bg=PANEL, fg=DANGER, anchor="w", justify="left", wraplength=px(700),
                      font=("Segoe UI", 8), padx=0).grid(row=card.next_row, column=0, columnspan=2, sticky="w",
@@ -5533,6 +6192,15 @@ def run_gui() -> int:
             picture = self.card(inner, 1, 0, t("Picture"), t("How the game is drawn and scaled"))
             # Windows: Series X is the script's default and -SeriesS the choice; Linux: play-linux.sh is Series S
             # unless --series-x.
+            # The Auto preset (auto_pick): fills Picture's and Frame generation's controls for this PC's card and
+            # RAM; Save keeps them, as any other change.
+            self.option(picture, t("Preset"), t("This PC: {what}", what=auto_summary(self.auto_now())),
+                        lambda parent: QuietButton(parent, t("Auto (recommended)"), self.apply_auto_preset, self.k),
+                        tip=t("Picks the profile, DLSS and frame generation from the card's memory and the PC's "
+                              "RAM: Series S under 14 GB of video memory, with 16 GB of RAM or less or on a laptop "
+                              "card; Series X from 14 GB; DLSS Quality from 20 GB. Press Save to keep it. Tiers "
+                              "after Darner's, set from Mandy's own runs."))
+            self.auto_note = self.rule_note(picture)
             profile = ("s" if s["series_s"] else "x") if WINDOWS else ("x" if s["series_x"] else "s")
             self.segmented(picture, "profile", profile, t("Profile"),
                            [("s", "Series S"), ("x", "Series X")],
@@ -5753,6 +6421,37 @@ def run_gui() -> int:
             note.grid_remove()
             card.next_row += 1
             return note
+
+        def auto_now(self):
+            """auto_pick for the card chosen in the Graphics card list (Default: this PC's card with the most memory)
+            and this PC's RAM, from the registry read once per window."""
+            if getattr(self, "card_read", None) is None:
+                self.card_read = read_entries()
+            adapter = self.settings.get("adapter", "")
+            if "adapter" in self.vars:
+                adapter = self.choices.get("adapter", {}).get(self.vars["adapter"].get(), "")
+            name, vram = auto_card(self.card_read, adapter)
+            return auto_pick(vram, self.memory[1], name)
+
+        def set_choice(self, key, value):
+            """A drop-down's or a row of buttons' control set to the entry of `value` (its label in the variable)."""
+            labels = {v: text for text, v in self.choices.get(key, {}).items()}
+            if key in self.vars and value in labels:
+                self.vars[key].set(labels[value])
+
+        def apply_auto_preset(self):
+            """Settings' Auto (recommended): the controls set to auto_pick's choices; nothing is saved before Save."""
+            pick = self.auto_now()
+            self.vars["profile"].set("s" if pick["series_s"] else "x")
+            self.vars["dlss"].set(pick["dlss"])
+            self.set_choice("dlss_mode", pick["dlss_mode"])
+            self.set_choice("resolution", pick["resolution"])
+            self.vars["fg_mode"].set("off" if pick["no_frame_gen"] else "dlss")
+            self.set_choice("frame_gen", "0")
+            note = getattr(self, "auto_note", None)
+            if note is not None:
+                note.configure(text=t("Auto set: {what}. Press Save to keep it.", what=auto_summary(pick)), fg=OK)
+                note.grid()
 
         def card_now(self):
             """card_facts of the card chosen in the Graphics card list (Default: this PC's cards; "vram" is always the
@@ -6697,8 +7396,8 @@ def run_gui() -> int:
             ttk.Label(inner, text=t(ABOUT), wraplength=px(700), justify="left").pack(anchor="w", pady=(px(16), 0))
             source = origin_url() or source_url(self.settings)
             ttk.Label(inner, text=t("Update source: {url} (branch {branch})", url=plain_repo(source),
-                                    branch=source_branch(self.settings)), style="Muted.TLabel",
-                      wraplength=px(700), justify="left").pack(anchor="w", pady=(px(8), 0))
+                                    branch=BETA_BRANCH if CHANNEL == "beta" else source_branch(self.settings)),
+                      style="Muted.TLabel", wraplength=px(700), justify="left").pack(anchor="w", pady=(px(8), 0))
             # The credits as secondary text; each "  - " line is a list item whose wrapped lines keep its indent.
             credits = ttk.Frame(inner)
             credits.pack(anchor="w", pady=(px(16), 0))
@@ -6935,8 +7634,12 @@ def run_gui() -> int:
     if not settings["game_dir"].strip():
         # A repository made with make_game.py names the game in game_path.txt: the installed app starts from it.
         settings["game_dir"] = game_dir_from_repo(REPO)
+    # The first start (no settings saved yet): the Auto preset once, said on the Play card. Never over saved ones.
+    settings, auto = auto_first_start(settings, read_entries(), physical_memory_bytes())
     try:
         app = Launcher(root, settings)
+        if auto:
+            app.show_auto(auto)
         if BOOTSTRAP_NOTE.get("setup"):
             app.append(t("Mandy Setup {version} or newer is needed for this update: download it from {url}",
                          version=BOOTSTRAP_NOTE["setup"], url=releases_url(settings)) + "\n")
@@ -6985,7 +7688,7 @@ def main() -> int:
             return answer.strip().lower() in ("y", "yes", "o", "oui")
         saved = load_settings()
         return run_update(paths[0] if paths else REPO, install="--install-git" in rest, ask=ask,
-                          url=source_url(saved), branch=chosen_branch(saved))
+                          url=source_url(saved), branch=followed_branch(saved, CHANNEL))
     return run_gui()
 
 

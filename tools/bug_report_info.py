@@ -219,6 +219,8 @@ SAFE_TOKEN = re.compile(r"[A-Za-z]{1,12}(?:-[A-Za-z0-9]{1,6})?|\d+(?:[.,]\d+)*x?
 SAFE_VALUE = re.compile(r"[-+]?\d+(?:[.,]\d+)?|true|false|on|off|yes|no|[A-Za-z]{1,12}")
 RESOLUTION = re.compile(r"\d{3,5}(?:x\d{3,5})?")
 VERSION = re.compile(r"(?:[0-9a-f]{7,40}(?: \d{4}-\d{2}-\d{2})?|zip copy|unknown)")
+BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,100}")              # a git branch name, as the launcher reads it
+BUILT = re.compile(r"Built on [\w .:,()+/-]{1,180}")        # BETA.md's build line: dates, times, short commits
 
 
 def safe_text(text: str) -> str:
@@ -286,11 +288,13 @@ def shown_args(args: list[str]) -> str:
 # ---------------------------------------------------------------- the block
 
 def build_report(version: str, system: str, console: str, args: list[str], variables: dict, log_head: str | None,
-                 log_tail: str | None, driver: str | None = None, nvidia: bool = True) -> str:
+                 log_tail: str | None, driver: str | None = None, nvidia: bool = True, branch: str = "",
+                 beta: str | None = None) -> str:
     """The block, at most MAX_LINES lines. `version`: leonida_version(); `system`: Windows' name and build; `console`:
     the profile the next PLAY runs; `args`: the switches PLAY passes; `variables`: the LEONIDA_* values in effect;
     `log_head` and `log_tail`: the ends of the newest play log, None when there is none. `driver` is only for a caller
-    that has it from elsewhere; otherwise it is the log's (#3325). `nvidia`: the start's card is an NVIDIA one."""
+    that has it from elsewhere; otherwise it is the log's (#3325). `nvidia`: the start's card is an NVIDIA one.
+    `branch`: the copy's branch; `beta`: on the beta copy, BETA.md's build line ("" without one), None on main."""
     gpu = gpu_from_log((log_head or "") + "\n" + (log_tail or ""))
     driver = driver or gpu["driver"]
     options = describe_options(args, nvidia)
@@ -298,6 +302,9 @@ def build_report(version: str, system: str, console: str, args: list[str], varia
     head = [
         "Leonida bug report info",
         f"Version: {version if VERSION.fullmatch(str(version).strip()) else safe_text(version)}",
+        *([f"Branch: {branch if BRANCH.fullmatch(branch) else safe_text(branch)}"] if branch else []),
+        *((["Channel: beta"] + ([f"Beta: {beta if BUILT.fullmatch(beta) else safe_text(beta)}"] if beta else []))
+          if beta is not None else []),
         f"Windows: {safe_text(system)}",
         f"GPU: {safe_text(gpu['name']) if gpu['name'] else NOT_IN_LOG}",
         f"Driver: {safe_text(driver) if driver else NOT_IN_LOG}",
