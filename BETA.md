@@ -28,6 +28,7 @@ its commit), plus the build below.
 - Updated on 2026-12-04: `main` at `863694e28` merged in (#3428: docs/beta.md, how maintainers fill, check and sync this branch).
 - Updated on 2026-12-04: `main` at `f70caeea4` merged in (the night's 34 merges, among them #3437: background shader work off by default on NVIDIA with Developer Mode on; #3433: the low 4 GiB window is listed when a title reservation fails; #3330: Agility SDK 1.621.0 as an option).
 - Updated on 2026-12-04: `main` at `30c683055` merged in (#3453: clippy -D warnings clean again on leonida-gpu, no behaviour change).
+- Updated on 2026-12-04: #3461, #3462 and #3465 (Darner ports) added on top at OreoFR's request, before any in-game run and before a separate review: they need AMD cards and an HDR screen to be checked. Documentation conflicts kept both sides; `switches.md` regenerated.
   the upscale record now (#3378's "motion vectors jittered" keeps bit 2, #3404's FSR 4 moved to bit 3, the field of view
   in the high half), and FSR 4's context takes the title's flags, its jitter flag included, as DLSS does. Whichever of
   the two is merged into `main` second needs the same fit.
@@ -46,13 +47,16 @@ its commit), plus the build below.
 | #3404 | `aa858e69f` | AMD's FSR 4 upscaler (AMD's signed PC DLL, FidelityFX SDK v2.4.0) makes the picture on AMD cards instead of the stretch to the screen | yes, on supported AMD cards only (see below); unchanged on NVIDIA and Intel | `LEONIDA_UPSCALE=stretch` |
 | #3403 | `a079dd5cf` | the relay is off on AMD cards when `LEONIDA_RELAY` is not set (Darner's players saw fewer device losses on AMD with it off) | yes on AMD cards (see below); unchanged on NVIDIA and Intel | `LEONIDA_RELAY=2` turns the relay back on |
 | #3420 | `6b3ad1688` | shader translation: programs that share work memory (LDS) take the exact path first (about 10 of 2,734 programs change; the two costliest drop from 417/427 barriers to 14/24). The shader cache is rebuilt once on the first start | yes (on by default in the PR itself) | `LEONIDA_LDS_EXACT_FIRST=0` |
+| #3461 | `f5cadd592` | AMD cards only: the breakable glass's alpha prepass (pixel shader `cad3ecfdcdcf2a7d`) is not compiled, since AMD's driver compiler crashes on it (Darner's finding) | yes, on AMD cards only; unchanged on NVIDIA and Intel | `LEONIDA_AMD_GLASS_PREPASS=1` compiles it again |
+| #3462 | `785efadf7` | HDR10 output: with Windows HDR on for the screen, the picture is sent in HDR10 (PQ), the interface at a paper white of 150 nits; Windows HDR off = one warning line and SDR as before | yes (beta default), but it only acts when Windows HDR is on for that screen | `LEONIDA_HDR=0` (`LEONIDA_HDR_PAPER_WHITE`, `LEONIDA_HDR_MAX_NITS` tune it) |
+| #3465 | `55009cb48` | FSR frame generation can use FSR 4's generator 4.0.2 where the card is offered it (RDNA 4), else FSR 3.1's; F3 shows which one answered. Builds on #3404 | **no**: only when FSR frame generation is asked for | `LEONIDA_FSR_FRAMEGEN=1` keeps FSR 3; `=4` or `=auto` asks for FSR 4 |
 
 Switches are set in the launcher's Advanced mode (Settings) or with `-More @{NAME='value'}` on the play scripts.
 
 ### Beta defaults
 
 `beta-defaults.txt`, at the repository's root and on this branch only, lists the switches turned on here so that
-the pull requests under test are tested: `LEONIDA_MIP_BIAS=1` (the heap twin was taken off this list: see #3399's row). `d3d12\scripts\play-nvidia.ps1`,
+the pull requests under test are tested: `LEONIDA_MIP_BIAS=1`, `LEONIDA_HDR=1` (the heap twin was taken off this list: see #3399's row). `d3d12\scripts\play-nvidia.ps1`,
 which every start on Windows goes through (the launcher and `scripts\play-d3d12.ps1` included), sets each one only
 when the start does not set it already, and says at the start which it set ("Beta defaults ..."). A value you set
 yourself always wins: in the launcher's Advanced mode, with `-More`, or in the F1 menu's file; `NAME=0` turns one
