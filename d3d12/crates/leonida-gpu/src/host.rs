@@ -3781,9 +3781,19 @@ struct CardRange {
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+    /// Picked by [`lazy`]: compared and stored (mode 2), and what is found tells `lazy` which pieces were written
+    /// lately.
+    lazy: bool,
 }
 
 impl CardPlan {
+    /// [`lazy`] is told which of its pieces the compare found written.
+    fn lazy_found(&self, differs: &[u32]) {
+        for r in self.ranges.iter().filter(|r| r.lazy && r.compared) {
+            lazy::found(&r.shadow, &r.span, |p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+        }
+    }
+
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
     fn picked_found(&self, differs: &[u32]) {
@@ -6176,6 +6186,8 @@ pub(crate) mod buffers_made;
 mod card_steps;
 // Leonida: refreshes that cross a flight's writes through another copy, mended on the card.
 mod cross;
+// Ported from Darner: big copies compared where written lately (`LEONIDA_LAZY_COMPARE=1`).
+mod lazy;
 // Leonida: what our own lists take of the card (`LEONIDA_OWN_STAMPS=1`).
 mod ownstamps;
 #[cfg(any(test, feature = "diagnostics"))]
@@ -6976,6 +6988,12 @@ impl Host {
                         };
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        // Pending pieces keep their hashes (`lazy`).
+                        let runs = if lazy::on(shadow) && !whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            lazy::hold_back(shadow, runs)
+                        } else {
+                            runs
+                        };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -7045,6 +7063,22 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
+        // A range of a copy to compare: the title addresses, the pieces, whether `lazy` picked it.
+        let mut add = |plan: &mut CardPlan, shadow: &Arc<crate::shadow::Shadow>, from: usize, to: usize, span: crate::shadow::CardSpan, lazy: bool| {
+            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+            // (For the five-second lines: which ranges the card compares,
+            // and how much, by the pieces it hashes.)
+            #[cfg(feature = "diagnostics")]
+            if compared {
+                // (Pieces of 64 KiB, as the compare cuts them.)
+                crate::copystat::compared(from, span.pieces as usize * (64 << 10), 0);
+            }
+            plan.ranges.push(CardRange { shadow: shadow.clone(), declared: (from, to), span, at, compared, picked: false, lazy });
+            if compared {
+                at += span.pieces;
+            }
+        };
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -7055,29 +7089,44 @@ impl Host {
                     _ => spans.push((from, to)),
                 }
             }
-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            // A copy brought up whole in this submission is compared whole.
+            let lazy_copy = lazy::on(shadow)
+                && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+                && !whole.iter().any(|s| Arc::ptr_eq(s, shadow));
+            let start = shadow.span().0 as usize;
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
-                // (For the five-second lines: which ranges the card compares,
-                // and how much, by the pieces it hashes.)
-                #[cfg(feature = "diagnostics")]
-                if compared {
-                    // (Pieces of 64 KiB, as the compare cuts them.)
-                    crate::copystat::compared(from, span.pieces as usize * (64 << 10), 0);
+                if lazy_copy {
+                    // Only what `lazy` picks; the rest is left pending.
+                    for (i0, i1) in lazy::select(shadow, &span) {
+                        let (lo, hi) = (shadow.card_piece(&span, i0).0, shadow.card_piece(&span, i1 - 1).1);
+                        if lo < hi {
+                            add(&mut plan, shadow, start + lo, start + hi, shadow.card_run(lo, hi), true);
+                        }
+                    }
+                    continue;
                 }
-                plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (from, to),
-                    span,
-                    at,
-                    compared,
-                    picked: false,
-                });
-                if compared {
-                    at += span.pieces;
+                add(&mut plan, shadow, from, to, span, false);
+            }
+        }
+        // `lazy`: the pieces forced by a send and the sweep's next ones, of the copies declared or sent up here.
+        if lazy::enabled() {
+            let mut copies: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
+            for shadow in declared.iter().map(|d| &d.0).chain(plan._synced.iter()) {
+                if lazy::on(shadow)
+                    && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+                    && !whole.iter().any(|s| Arc::ptr_eq(s, shadow))
+                    && !copies.iter().any(|s| Arc::ptr_eq(s, shadow))
+                {
+                    copies.push(shadow.clone());
+                }
+            }
+            for shadow in &copies {
+                let start = shadow.span().0 as usize;
+                for span in lazy::sweep(shadow) {
+                    add(&mut plan, shadow, start + span.from as usize, start + span.to as usize, span, true);
                 }
             }
         }
@@ -7094,6 +7143,7 @@ impl Host {
                     at,
                     compared: true,
                     picked: true,
+                    lazy: false,
                 });
                 at += span.pieces;
             }
@@ -7121,7 +7171,7 @@ impl Host {
                             size: size as u32,
                             span: r.span,
                             at: r.at,
-                            mode: if flown && !r.picked { 2 } else { 1 },
+                            mode: if (flown && !r.picked) || r.lazy { 2 } else { 1 },
                         })
                     })
                     .collect();
@@ -7160,7 +7210,7 @@ impl Host {
                             at: r.at,
                             // (What is only looked at keeps its hashes: what
                             // changed there is the next declared range's to land.)
-                            mode: if flown && !r.picked { 2 } else { 1 },
+                            mode: if (flown && !r.picked) || r.lazy { 2 } else { 1 },
                         })
                     });
                     let passes = joined_compares(passes, compare_join());
@@ -7303,6 +7353,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.lazy_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -7727,6 +7778,7 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        plan.lazy_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
