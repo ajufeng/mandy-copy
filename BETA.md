@@ -15,12 +15,15 @@ its commit), plus the build below.
 
 - Built on 2026-12-04 from `main` at `528614662`.
 - Only pull requests that compiled, passed their tests and were accepted by a separate reviewer are in it.
+- Updated on 2026-12-04: #3415 and #3416 added on top (no rebuild).
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
 | #3378 | `d72ecd346` | DLSS and frame generation follow the title's "motion vectors jittered" flag: fixes the whole picture shaking with DLSS | yes (it is the fix) | `LEONIDA_DLSS_MV_JITTERED=1` brings back the old behaviour |
 | #3399 | `4b9a9c1bd` | the title's graphics heap gets a write-only twin in the card's memory (needs resizable BAR) | no | it is off: `LEONIDA_HEAP_TWIN=1` turns it on to test it |
 | #3400 | `404daa462` | keeps 512 MB under Windows' video memory budget on cards under 7.5 GB | yes, on those cards only | `LEONIDA_VRAM_MARGIN_MB=0` |
+| #3415 | `6e80a61d1` | DLSS mip bias: the title's textures pick sharper mip levels to match the output size when DLSS upscales | no | it is off: `LEONIDA_MIP_BIAS=1` (or `auto-soft`, milder) turns it on to test it; takes full effect from the next start |
+| #3416 | `61f33457c` | diagnostics only, nothing drawn changes: a freeze report in the log after 15 s without a frame, the crash report shows the code around a fault without any of the game's bytes, repeated Streamline messages are logged once then every 1000th | the freeze report yes; the other two always | `LEONIDA_STALL_REPORT=0` turns the freeze report off; the other two have no switch |
 
 Switches are set in the launcher's Advanced mode (Settings) or with `-More @{NAME='value'}` on the play scripts.
 
