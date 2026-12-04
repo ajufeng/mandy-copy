@@ -17,7 +17,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+# The installed app (Mandy.exe) runs this file with its own frozen Python, which only carries the standard library
+# modules it was built with: an app built before concurrent.futures was added to its hidden imports has none, and the
+# mod manager stopped with "No module named 'concurrent'". Without it the files are hashed one at a time.
+try:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+except ImportError:
+    ThreadPoolExecutor = as_completed = None
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -531,7 +537,7 @@ def verify_manifest(
             progress_stream.write(f"[{pct:6.1%}] {completed_files}/{total_pending_files} files {rate_mib:7.0f} MiB/s\n")
             progress_stream.flush()
 
-    if jobs <= 1:
+    if jobs <= 1 or ThreadPoolExecutor is None:
         for rel, abs_p, size, expected_hash in pending:
             rel_res, size_res, status, err_msg = hash_worker(rel, abs_p, size, expected_hash)
             on_file_done(rel_res, size_res, status, err_msg)

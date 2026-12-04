@@ -86,6 +86,7 @@ jobs:
             --add-data "assets/mandy.png;." \
             --hidden-import argparse \
             --hidden-import collections \
+            --hidden-import concurrent.futures \
             --hidden-import dataclasses \
             --hidden-import hashlib \
             --hidden-import locale \

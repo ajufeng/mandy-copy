@@ -1284,5 +1284,37 @@ class TestSaveVerifyCache(unittest.TestCase):
         self.assertEqual(os.stat(self.cache).st_mode & 0o777, os.stat(self.neighbor).st_mode & 0o777)
 
 
+class FrozenAppWithoutConcurrentTests(unittest.TestCase):
+    """The installed app (Mandy.exe) runs this tool with its own frozen Python; one built without concurrent.futures
+    stopped the mod manager with "No module named 'concurrent'". Without it the files are hashed one at a time."""
+
+    def test_verifies_one_file_at_a_time_without_concurrent_futures(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            game = os.path.join(root, "game")
+            os.mkdir(game)
+            with open(os.path.join(game, "a.bin"), "wb") as f:
+                f.write(b"abc")
+            manifest = os.path.join(root, "m.json")
+            with open(manifest, "w", encoding="utf-8", newline="\n") as f:
+                json.dump({"a.bin": {"size": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}}, f)
+            code = "\n".join([
+                "import sys",
+                "sys.modules['concurrent'] = None",
+                "sys.modules['concurrent.futures'] = None",
+                f"sys.path.insert(0, {ROOT!r})",
+                "import tools.manifest_verifier as mv",
+                "assert mv.ThreadPoolExecutor is None",
+                f"report = mv.verify_manifest({game!r}, {manifest!r}, jobs=4)",
+                "print('passed' if report.passed else 'failed')",
+            ])
+            run = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout.strip(), "passed")
+
+    def test_the_installed_app_is_built_with_concurrent_futures(self) -> None:
+        with open(os.path.join(ROOT, ".github", "workflows", "release.yml"), encoding="utf-8") as f:
+            self.assertIn("--hidden-import concurrent.futures", f.read())
+
+
 if __name__ == "__main__":
     unittest.main()
