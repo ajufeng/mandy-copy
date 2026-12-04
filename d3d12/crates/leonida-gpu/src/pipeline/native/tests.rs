@@ -5,7 +5,6 @@
 use super::*;
 use crate::object::{E_NOTIMPL, S_OK, slot};
 
-type Create = extern "system" fn(This, *const u8, *const Iid, *mut This) -> HRESULT;
 
 fn put32(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
@@ -458,23 +457,38 @@ fn the_host_state_is_the_decoded_one() {
     assert!(graphics_state(&f).blend.IndependentBlendEnable.as_bool());
 }
 
-/// Through the device's table, as the title calls them: these answered
-/// `E_NOTIMPL` before the methods were written.
+/// The device's table holds the native methods, which are off unless
+/// `LEONIDA_NATIVE_PIPELINES` says so.
 #[test]
-fn the_device_table_makes_native_pipelines() {
+fn the_device_table_holds_the_native_methods() {
     let device = crate::device::device();
-    let c = Compute::new();
-    let desc = c.description();
-    let mut p = std::ptr::null();
-    let hr = slot::<Create>(device, 0x218)(device, desc.as_ptr(), &super::super::PIPELINE_IIDS[0], &mut p);
-    assert_eq!(hr, S_OK);
-    assert!(!p.is_null());
-    // And a graphics call with a description that names nothing is refused, not left as E_NOTIMPL.
-    let blank = vec![0u8; GRAPHICS_SIZE];
-    let mut q = 1usize as This;
-    let hr = slot::<Create>(device, 0x1c8)(device, blank.as_ptr(), &super::super::PIPELINE_IIDS[0], &mut q);
-    assert_eq!(hr, E_INVALIDARG);
-    assert!(q.is_null());
+    assert_eq!(slot::<*const ()>(device, 0x218), create_compute as *const ());
+    assert_eq!(slot::<*const ()>(device, 0x1c8), create_graphics as *const ());
+}
+
+/// Title pointers are read protected: a wrong word is a refusal, not a fault.
+#[test]
+fn a_wild_pointer_is_a_refusal_not_a_fault() {
+    let mut desc = vec![0u8; COMPUTE_SIZE];
+    put64(&mut desc, 0x08, 0x10);
+    put64(&mut desc, 0x10, 28);
+    let mut p = 1usize as This;
+    assert_eq!(compute_from(&desc, &super::super::PIPELINE_IIDS[0], &mut p), E_INVALIDARG);
+    assert!(p.is_null());
+    // The description itself.
+    let mut p = 1usize as This;
+    assert_eq!(create_compute_if(true, std::ptr::null(), 0x10 as *const u8, &super::super::PIPELINE_IIDS[0], &mut p), E_INVALIDARG);
+    assert!(p.is_null());
+    let mut p = 1usize as This;
+    assert_eq!(create_graphics_if(true, std::ptr::null(), 0x10 as *const u8, &super::super::PIPELINE_IIDS[0], &mut p), E_INVALIDARG);
+    assert!(p.is_null());
+}
+
+#[test]
+fn a_sample_mask_of_zero_is_refused() {
+    let mut b = state_b();
+    put32(&mut b, 0x1c, 0);
+    assert!(decode_state(None, &b).is_err());
 }
 
 #[test]

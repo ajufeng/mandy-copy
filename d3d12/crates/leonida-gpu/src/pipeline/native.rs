@@ -4,8 +4,24 @@
 //! id, out)`; the title asks for `ID3D12PipelineState` and goes without the
 //! pipeline when the call fails (it draws nothing with it, silently).
 //!
-//! Switch `LEONIDA_NATIVE_PIPELINES`: on unless `0`; `0` gives back the
-//! old answer (`E_NOTIMPL`, `out` null, the first descriptions logged).
+//! Switch `LEONIDA_NATIVE_PIPELINES`: OFF unless set to something but `0`
+//! (`=1` turns it on), until a run in the game of 300 s has gone through
+//! without a lost device. Off, the old answer stays (`E_NOTIMPL`, `out`
+//! null, the first descriptions logged).
+//!
+//! Every pointer of a description is the title's: the description, its
+//! blocks and the records are copied out through the protected read
+//! (`host::read_into`), never followed in place, so that a wrong word is a
+//! refusal in the journal and not an access violation. Only the first 0x68
+//! bytes of the graphics description are measured (`docs/fspx.md`); the rest
+//! is read from the console's header alone, so sizes, null pointers and
+//! counts are all checked.
+//!
+//! The root signature word (`+0x00`) is not read: the host pipeline gets
+//! the root signature the translated shaders define (`host.rs`), not the
+//! title's. A title that binds through a layout other than the one its
+//! shaders were translated for is therefore not caught here; the journal
+//! says so on every line ("title root signature not used").
 //!
 //! Graphics description, 0x108 bytes of 8-byte words (the first 0x68 bytes
 //! measured, `docs/fspx.md`; the rest from the console's header): `+0x00` root
@@ -60,16 +76,36 @@ const MAX_NAME: u32 = 256;
 
 type Digest = [u8; 16];
 
-/// Whether the native pipeline methods are on (read once): `LEONIDA_NATIVE_PIPELINES`, on unless `0`.
+/// Whether the native pipeline methods are on (read once): `LEONIDA_NATIVE_PIPELINES`, off unless set and not `0`.
 fn enabled() -> bool {
     #[cfg(windows)]
     {
-        crate::toggled!("LEONIDA_NATIVE_PIPELINES")
+        crate::asked!("LEONIDA_NATIVE_PIPELINES")
     }
     #[cfg(not(windows))]
     {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("LEONIDA_NATIVE_PIPELINES").is_none_or(|v| v != "0"))
+        *ON.get_or_init(|| crate::switch::on("LEONIDA_NATIVE_PIPELINES"))
+    }
+}
+
+/// `len` bytes of title memory at `ptr`, or none where a page of them is
+/// not readable (nothing faults).
+fn title_read(ptr: u64, len: usize) -> Option<Vec<u8>> {
+    if ptr == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; len];
+    #[cfg(windows)]
+    {
+        crate::host::read_into(ptr as *const u8, &mut bytes).then_some(bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: the runtime runs on Windows only; this build is for
+        // tests, whose pointers are their own.
+        unsafe { std::ptr::copy_nonoverlapping(ptr as *const u8, bytes.as_mut_ptr(), len) };
+        Some(bytes)
     }
 }
 
@@ -94,20 +130,16 @@ impl Pair {
         }
     }
 
-    /// The bytes it names: none when absent, an error when it has a size
-    /// and no pointer or more than [`PAIR_LIMIT`].
-    ///
-    /// # Safety
-    /// A present pair points at `size` readable bytes (the title's own).
-    unsafe fn bytes<'a>(self) -> Result<Option<&'a [u8]>, &'static str> {
-        if self.size == 0 {
+    /// A copy of the bytes it names: none when absent, an error when it
+    /// has a size and no pointer, more than [`PAIR_LIMIT`], or memory that
+    /// is not readable.
+    fn read(self) -> Result<Option<Vec<u8>>, &'static str> {
+        if !self.present()? {
             return Ok(None);
         }
-        if self.ptr == 0 || self.size > PAIR_LIMIT {
-            return Err("a pointer and size pair is inconsistent");
-        }
-        // SAFETY: the caller's.
-        Ok(Some(unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.size as usize) }))
+        title_read(self.ptr, self.size as usize)
+            .map(Some)
+            .ok_or("a block the description points at is not readable")
     }
 }
 
@@ -271,6 +303,10 @@ pub(super) fn decode_state_b(b: &[u8]) -> Result<StateB, &'static str> {
     }
     if topology > 4 {
         return Err("state block B has a topology type past patch");
+    }
+    // A mask of 0 would draw no sample; it is not turned into "all": refused.
+    if u32_at(b, 0x1c) == 0 {
+        return Err("state block B has a sample mask of 0");
     }
     let count = u32_at(b, 0x4c);
     if count > MAX_ELEMENTS {
@@ -709,9 +745,7 @@ pub(super) fn resolve_stages<'c>(
 ) -> Result<Vec<(usize, &'c Entry)>, String> {
     let mut found: Vec<(usize, &Entry)> = Vec::new();
     for (k, block) in desc.stages.iter().enumerate() {
-        // SAFETY: the title's own records (a description is read where its
-        // pairs are valid, `create_graphics`).
-        let (code, records) = (block.code.present(), unsafe { block.records.bytes() });
+        let (code, records) = (block.code.present(), block.records.read());
         let (code, records) = match (code, records) {
             (Ok(c), Ok(r)) => (c, r),
             _ => return Err(format!("stage block {k}: a pointer and size pair is inconsistent")),
@@ -723,7 +757,7 @@ pub(super) fn resolve_stages<'c>(
             return Err(format!("stage block {k}: code without records to name its container"));
         };
         let mut entry: Option<&Entry> = None;
-        for digest in record_digests(records) {
+        for digest in record_digests(&records) {
             let Some(e) = catalog.get(&digest) else { continue };
             if entry.is_some_and(|first| first != e) {
                 return Err(format!("stage block {k}: its records name two containers"));
@@ -830,7 +864,7 @@ fn journal(slot: u32, hash: &str, stages: &str, outcome: Result<(), &str>) {
     if line < LOG_LINES {
         let slot = format_args!("{slot:#x}");
         match outcome {
-            Ok(()) => tracing::info!(%slot, hash, stages, "native pipeline made"),
+            Ok(()) => tracing::info!(%slot, hash, stages, "native pipeline made (title root signature not used)"),
             Err(why) => tracing::warn!(%slot, hash, stages, why, "native pipeline refused"),
         }
     } else if line == LOG_LINES {
@@ -888,9 +922,10 @@ fn create_graphics_if(on: bool, this: This, desc: *const u8, iid: *const Iid, ou
     if desc.is_null() || out.is_null() {
         return refuse(0x1c8, "-", "-", "no description or no out pointer", out);
     }
-    // SAFETY: the title passes a description of 0x108 bytes.
-    let raw = unsafe { std::slice::from_raw_parts(desc, GRAPHICS_SIZE) };
-    graphics_from(raw, iid, out, catalog)
+    let Some(raw) = title_read(desc as u64, GRAPHICS_SIZE) else {
+        return refuse(0x1c8, "-", "-", "the description is not readable", out);
+    };
+    graphics_from(&raw, iid, out, catalog)
 }
 
 /// The body of [`create_graphics`], with the catalog's source as a
@@ -905,20 +940,20 @@ fn graphics_from(
     let Some(desc) = GraphicsDesc::parse(raw) else {
         return refuse(slot, "-", "-", "description shorter than 0x108 bytes", out);
     };
-    // SAFETY: the title's own blocks.
-    let (a, b) = unsafe { (desc.state_a.bytes(), desc.state_b.bytes()) };
+    // The catalog first: without it nothing else of the title's memory is read.
+    let catalog = match catalog() {
+        Ok(c) => c,
+        Err(why) => return refuse(slot, "-", "-", why, out),
+    };
+    let (a, b) = (desc.state_a.read(), desc.state_b.read());
     let (a, b) = match (a, b) {
         (Ok(a), Ok(Some(b))) => (a, b),
         (Ok(_), Ok(None)) => return refuse(slot, "-", "-", "state block B absent", out),
-        _ => return refuse(slot, "-", "-", "a state block pair is inconsistent", out),
+        (Err(why), _) | (_, Err(why)) => return refuse(slot, "-", "-", why, out),
     };
-    let hash = hash_of(&[a.unwrap_or(&[]), b]);
-    let fixed = match decode_state(a, b) {
+    let hash = hash_of(&[a.as_deref().unwrap_or(&[]), &b]);
+    let fixed = match decode_state(a.as_deref(), &b) {
         Ok(f) => f,
-        Err(why) => return refuse(slot, &hash, "-", why, out),
-    };
-    let catalog = match catalog() {
-        Ok(c) => c,
         Err(why) => return refuse(slot, &hash, "-", why, out),
     };
     let found = match resolve_stages(&desc, &catalog.entries) {
@@ -977,9 +1012,10 @@ fn create_compute_if(on: bool, this: This, desc: *const u8, iid: *const Iid, out
     if desc.is_null() || out.is_null() {
         return refuse(0x218, "-", "-", "no description or no out pointer", out);
     }
-    // SAFETY: the title passes a description of 0x48 bytes.
-    let raw = unsafe { std::slice::from_raw_parts(desc, COMPUTE_SIZE) };
-    compute_from(raw, iid, out)
+    let Some(raw) = title_read(desc as u64, COMPUTE_SIZE) else {
+        return refuse(0x218, "-", "-", "the description is not readable", out);
+    };
+    compute_from(&raw, iid, out)
 }
 
 fn compute_from(raw: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
@@ -987,15 +1023,15 @@ fn compute_from(raw: &[u8], iid: *const Iid, out: *mut This) -> HRESULT {
     let Some(desc) = ComputeDesc::parse(raw) else {
         return refuse(slot, "-", "-", "description shorter than 0x48 bytes", out);
     };
-    let mut parts: Vec<(u32, &[u8])> = Vec::new();
+    let mut owned: Vec<(u32, Vec<u8>)> = Vec::new();
     for (&kind, pair) in COMPUTE_KINDS.iter().zip(&desc.parts) {
-        // SAFETY: the title's own blocks.
-        match unsafe { pair.bytes() } {
-            Ok(Some(bytes)) => parts.push((kind, bytes)),
+        match pair.read() {
+            Ok(Some(bytes)) => owned.push((kind, bytes)),
             Ok(None) => {}
             Err(why) => return refuse(slot, "-", "compute", why, out),
         }
     }
+    let parts: Vec<(u32, &[u8])> = owned.iter().map(|(k, v)| (*k, v.as_slice())).collect();
     let payload = match fspx_payload(&parts) {
         Ok(p) => p,
         Err(why) => return refuse(slot, "-", "compute", why, out),
@@ -1057,7 +1093,7 @@ fn graphics_state(f: &Fixed) -> super::host::GraphicsState {
                 || rt.RenderTargetWriteMask != first.RenderTargetWriteMask
         })
         .into();
-    g.sample_mask = if b.sample_mask == 0 { u32::MAX } else { b.sample_mask };
+    g.sample_mask = b.sample_mask;
 
     let d = &f.depth_raster;
     g.rasterizer = D3D12_RASTERIZER_DESC {
