@@ -3113,7 +3113,6 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
 /// reference, whether it is 64 bits wide, the 32-bit wait's mask (all ones when there is none), the
 /// engine that waits (see [`values::ENGINES`]) and the method's own address, for the measure of a long
 /// call.
-#[derive(Clone, Copy)]
 struct ValueWaitCall {
     address: u64,
     comparison: u32,
