@@ -8,11 +8,16 @@
 # signature is valid and AMD's (crates/leonida-gpu/src/fsr.rs checks the signature again before loading it). Any
 # failure deletes what was fetched and ends with a non-zero code. -From takes the files from a local folder instead
 # of the network (the tests).
+# -Upscaler also fetches AMD's FSR 4 upscaler, amd_fidelityfx_upscaler_dx12.dll (about 55 MB more), for
+# LEONIDA_UPSCALE=fsr4 on AMD cards (crates/leonida-gpu/src/fsr4.rs, after Darner's get-amd-fsr.ps1): checked the same
+# way, and against its pinned SHA-256 as well.
+#   scripts\get-amd-fidelityfx.ps1 -Upscaler
 param(
     # The SDK whose structure versions fsr.rs speaks: FidelityFX SDK v2.4.0 (frame generation 4.0.2, its DX12 swap
     # chain 4.0.0). Another tag needs its sizes and hashes below, and fsr.rs's versions checked against its headers.
     [string]$Tag = 'v2.4.0',
-    [string]$From
+    [string]$From,
+    [switch]$Upscaler
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest's progress bar makes it many times slower
@@ -30,8 +35,23 @@ $pins = @{
         'amd_fidelityfx_framegeneration_dx12.dll' = @{ Size = 29679376; Blob = '445674331676665f18b5acd1b3c8621629cb0e75' }
     }
 }
+# FSR 4's upscaler (-Upscaler), which fsr4.rs loads alone: its size and blob hash from the tag's tree, and the SHA-256
+# of the copy at that tag (the same as Darner's scripts/get-amd-fsr.ps1 pins).
+$upscalerPins = @{
+    'v2.4.0' = [ordered]@{
+        'amd_fidelityfx_upscaler_dx12.dll' = @{ Size = 57664272; Blob = '6d01d9f52c412fc336350f04e948eb1bee196a38'; Sha256 = 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE' }
+    }
+}
 $want = $pins[$Tag]
-if (-not $want) { Write-Host "No sizes and hashes are pinned for FidelityFX SDK $Tag in this script."; exit 1 }
+if (-not $want -or ($Upscaler -and -not $upscalerPins[$Tag])) {
+    Write-Host "No sizes and hashes are pinned for FidelityFX SDK $Tag in this script."; exit 1
+}
+if ($Upscaler) {
+    $all = [ordered]@{}
+    foreach ($k in $want.Keys) { $all[$k] = $want[$k] }
+    foreach ($k in $upscalerPins[$Tag].Keys) { $all[$k] = $upscalerPins[$Tag][$k] }
+    $want = $all
+}
 
 # One file from a URL, with curl's progress line where Windows has curl (it has since Windows 10 1803).
 function Get-File([string]$Url, [string]$To) {
@@ -64,6 +84,10 @@ function Test-Dll([string]$Path, $Pin) {
     if ($size -ne $Pin.Size) { return "it is $size bytes, not the pinned $($Pin.Size)" }
     $blob = Get-BlobHash $Path
     if ($blob -ne $Pin.Blob) { return "its hash is $blob, not the pinned $($Pin.Blob)" }
+    if ($Pin.Sha256) {
+        $sha256 = (Get-FileHash $Path -Algorithm SHA256).Hash
+        if ($sha256 -ne $Pin.Sha256) { return "its SHA-256 is $sha256, not the pinned $($Pin.Sha256)" }
+    }
     $sig = Get-AuthenticodeSignature -FilePath $Path
     if ($sig.Status -ne 'Valid') { return "its signature is not valid ($($sig.Status))" }
     if ("$($sig.SignerCertificate.Subject)" -notmatch 'O="?Advanced Micro Devices') {
@@ -78,7 +102,8 @@ if ($ready.Count -eq $want.Count -and -not @($want.Keys | Where-Object { Test-Dl
     exit 0
 }
 
-Write-Host "AMD FidelityFX SDK $Tag, signed DLLs from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 29 MB):"
+$size = if ($Upscaler) { 'about 85 MB' } else { 'about 29 MB' }
+Write-Host "AMD FidelityFX SDK $Tag, signed DLLs from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (${size}):"
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 try {
     foreach ($name in $want.Keys) {
@@ -110,4 +135,5 @@ Write-Host "  in $bin, sizes, hashes and AMD's signatures checked"
 if (Test-Path (Join-Path $kit 'license.md')) { Write-Host "  AMD's licence for these: $(Join-Path $kit 'license.md')" }
 Write-Host ''
 Write-Host 'Done. FSR 3 frame generation (Settings > Frame generation > FSR 3, or -FsrFrameGen) uses them from the next start.'
+if ($Upscaler) { Write-Host "FSR 4 on an AMD card: scripts\play-nvidia.ps1 -More @{LEONIDA_UPSCALE='fsr4'} (d3d12\README.md, FSR 4 on AMD)." }
 exit 0

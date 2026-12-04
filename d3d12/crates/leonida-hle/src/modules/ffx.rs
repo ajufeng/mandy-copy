@@ -6,7 +6,9 @@
 //! upscaler's passes are compute pipelines in a container we do not
 //! translate: its output stayed black. `ffxDispatch` alone is taken here:
 //! an upscale dispatch becomes a plain stretch of the colour input
-//! (`leonida_gpu::list::upscale_stretch`); anything else, and an upscale we
+//! (`leonida_gpu::list::upscale_stretch`), DLSS (`LEONIDA_UPSCALE=dlss`) or, on
+//! AMD cards, AMD's PC FSR 4 (`LEONIDA_UPSCALE=fsr4`, `leonida_gpu`'s
+//! `fsr4.rs`, after Darner commit 5345be7); anything else, and an upscale we
 //! could not stretch, goes to the title's DLL.
 //!
 //! The structures are the public FidelityFX API's (`ffx_api.h`,
@@ -176,6 +178,9 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
                     far: d.camera_far,
                     frame_ms: d.frame_time_delta,
                     dlss: std::env::var_os("LEONIDA_UPSCALE").is_some_and(|v| v == "dlss"),
+                    // AMD's PC FSR 4 (`leonida_gpu`'s `fsr4.rs`, AMD cards only), else the stretch.
+                    fsr4: std::env::var_os("LEONIDA_UPSCALE").is_some_and(|v| v == "fsr4"),
+                    fov: d.camera_fov,
                 };
                 if leonida_gpu::list::upscale(d.list, &up) {
                     return 0;
@@ -283,6 +288,8 @@ extern "system" fn create(
         // SAFETY: an upscale context's description, by its type; the title's own memory,
         // which nothing else reads during its call.
         let d = unsafe { std::ptr::read_unaligned(desc.cast::<CreateUpscale>()) };
+        // What the title says of its inputs (HDR, inverted depth, ...): the PC FSR 4 context takes it.
+        leonida_gpu::list::note_upscale_create_flags(d.flags);
         let asked = (d.max_render, d.max_upscale);
         if let Some(stand_in) = sizes_to_stand_in(asked.0, asked.1) {
             write_sizes(desc, stand_in);

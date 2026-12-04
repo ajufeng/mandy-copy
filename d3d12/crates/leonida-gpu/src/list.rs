@@ -1030,6 +1030,10 @@ pub struct Upscale {
     pub frame_ms: f32,
     /// DLSS where it can (`crate::dlss`, the `dlss` feature), else a stretch.
     pub dlss: bool,
+    /// AMD's PC FSR 4 upscaler where it can (`crate::fsr4`, `LEONIDA_UPSCALE=fsr4`), else a stretch.
+    pub fsr4: bool,
+    /// The camera's vertical field of view in radians, as the title gives its upscale (FSR 4 takes it).
+    pub fov: f32,
 }
 
 impl Upscale {
@@ -1048,7 +1052,10 @@ impl Upscale {
             pair(self.motion_scale[0], self.motion_scale[1]),
             pair(self.pre_exposure, self.frame_ms),
             pair(self.near, self.far),
-            u64::from(self.reset) | u64::from(self.dlss) << 1,
+            u64::from(self.reset)
+                | u64::from(self.dlss) << 1
+                | u64::from(self.fsr4) << 2
+                | u64::from(self.fov.to_bits()) << 32,
         ]
     }
 
@@ -1074,8 +1081,26 @@ impl Upscale {
             far,
             reset: w[10] & 1 != 0,
             dlss: w[10] & 2 != 0,
+            fsr4: w[10] & 4 != 0,
+            fov: f32::from_bits((w[10] >> 32) as u32),
         })
     }
+}
+
+/// The flags the title made its upscale context with (its `ffxCreateContext`, `leonida_hle`'s `ffx.rs`), with bit
+/// 32 set once one was seen: the PC FSR 4 context is made with them (`crate::fsr4`), as the title asked its own.
+static UPSCALE_CREATE_FLAGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Notes the flags of the title's upscale context ([`UPSCALE_CREATE_FLAGS`]).
+pub fn note_upscale_create_flags(flags: u32) {
+    UPSCALE_CREATE_FLAGS.store(1 << 32 | u64::from(flags), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The flags of the title's upscale context, if it made one.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn upscale_create_flags() -> Option<u32> {
+    let v = UPSCALE_CREATE_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    (v >> 32 != 0).then_some(v as u32)
 }
 
 /// DLSS's quality mode (`PerfQualityValue`: 0 performance, 1 balanced, 2 quality, 3 ultra performance) for an
@@ -1129,8 +1154,39 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
         };
         ensure_state(list, colour, SHADER_READ);
         ensure_state(list, output, UNORDERED);
+        // AMD's PC FSR 4 (`LEONIDA_UPSCALE=fsr4`): only on an AMD adapter, and anything it cannot do (no DLL, a
+        // refused context, a refused dispatch) leaves this upscale to the stretch below.
+        if up.fsr4 {
+            let input = |a: u64| {
+                let r = t(a);
+                crate::resource::host_resource(r).inspect(|_| ensure_state(list, r, SHADER_READ))
+            };
+            let inputs = crate::fsr4::Inputs {
+                colour: from,
+                depth: input(up.depth),
+                motion: input(up.motion),
+                exposure: input(up.exposure),
+                output: to,
+                jitter: up.jitter,
+                motion_scale: up.motion_scale,
+                render: up.render,
+                reset: up.reset,
+                pre_exposure: up.pre_exposure,
+                near: up.near,
+                far: up.far,
+                frame_ms: up.frame_ms,
+                fov: up.fov,
+            };
+            done = crate::fsr4::record(host.adapter_vendor_id(), &host.device, &list.list, &inputs);
+            // Frame generation's inputs, as for a stretched upscale: the title's depth, motion vectors and jitter.
+            if done && crate::fg::collecting() {
+                // SAFETY: a live resource.
+                let colour = unsafe { from.GetDesc() };
+                crate::fg::tag_plain(up, [colour.Width as u32, colour.Height]);
+            }
+        }
         #[cfg(feature = "dlss")]
-        if up.dlss {
+        if !done && up.dlss {
             let input = |a: u64| {
                 let r = t(a);
                 crate::resource::host_resource(r).inspect(|_| ensure_state(list, r, SHADER_READ))
@@ -3138,6 +3194,8 @@ mod tests {
             far: 0.1,
             frame_ms: 91.0,
             dlss: true,
+            fsr4: true,
+            fov: 1.047,
         };
         let back = Upscale::from_words(&up.to_words()).expect("eleven words");
         assert_eq!(format!("{back:?}"), format!("{up:?}"));

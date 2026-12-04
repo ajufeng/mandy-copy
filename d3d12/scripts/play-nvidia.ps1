@@ -29,6 +29,9 @@
 #                  amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll in amd-sdk\FidelityFX\bin
 #                  (or -FidelityFxDir). Also in the F1 menu (FSR 3 FRAME GEN), from the next start.
 # -FidelityFxDir   the folder with AMD's two DLLs, if not amd-sdk\FidelityFX\bin
+#                  -More @{LEONIDA_UPSCALE='fsr4'}: AMD's FSR 4 upscaler for the title's upscale, AMD cards only (an
+#                  experiment: crates/leonida-gpu/src/fsr4.rs); needs amd_fidelityfx_upscaler_dx12.dll in that folder
+#                  (scripts\get-amd-fidelityfx.ps1 -Upscaler). Elsewhere, or without it, the upscale is stretched.
 # -Fullscreen      the game's window borderless over its whole monitor from the start (Alt+Enter switches back and
 #                  forth while it runs, with or without this; also FULLSCREEN in the F1 menu)
 # -Aspect          the window's shape: 21:9, 32:9, 16:9, W:H or auto (the screen's). The game still draws 16:9.
@@ -773,6 +776,16 @@ if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
         if (-not $settings.LEONIDA_TEXTURE_ROOM_PERCENT) { $settings.LEONIDA_TEXTURE_ROOM_PERCENT = '80' }
     }
 }
+# Leonida: AMD's FSR 4 upscaler (-More @{LEONIDA_UPSCALE='fsr4'}), after Darner's: its DLL is looked for where FSR 3's
+# are. The layer checks its signature and that the card is AMD's; without either it stretches, as said here.
+if ($settings.LEONIDA_UPSCALE -eq 'fsr4') {
+    if (-not $FidelityFxDir) { $FidelityFxDir = $env:LEONIDA_FIDELITYFX_DIR }
+    if (-not $FidelityFxDir) { $FidelityFxDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
+    if (-not (Test-Path (Join-Path $FidelityFxDir 'amd_fidelityfx_upscaler_dx12.dll'))) {
+        Write-Host "FSR 4 needs AMD's amd_fidelityfx_upscaler_dx12.dll in $FidelityFxDir (Get-AMD-FidelityFX.cmd -Upscaler fetches it): this start stretches the upscale."
+    }
+    $settings.LEONIDA_FIDELITYFX_DIR = $FidelityFxDir
+}
 # Series X: the title upscales with its own upscaler, as passes that hand nothing over. DLSS (or the stretch)
 # can stand in for its FidelityFX upscale instead, which the title is then made to use (LEONIDA_FSR_UPSCALER, the
 # loader's hooks.rs): only when -Dlss asks for it, because that path lights nothing yet (the world is black with
@@ -785,7 +798,7 @@ if ($console -eq 'series-x') {
         if (-not $settings.LEONIDA_RENDER_SCALE) { $settings.LEONIDA_RENDER_SCALE = $dlssScale.quality }
         $settings.LEONIDA_OWN_UPSCALER = '1'
     }
-    if ($settings.LEONIDA_UPSCALE -in 'dlss', 'stretch') {
+    if ($settings.LEONIDA_UPSCALE -in 'dlss', 'stretch', 'fsr4') {
         Write-Host 'Series X with DLSS: experimental, the world is not lit on this path yet (leave -Dlss out for the picture).'
         $settings.LEONIDA_FSR_UPSCALER = '1'; $settings.Remove('LEONIDA_OWN_UPSCALER')
         # Through FidelityFX the title renders 1.0 of its output there: 1440 lines (quality) unless a scale is set.
@@ -840,6 +853,7 @@ $picture = if ($own -and $settings.LEONIDA_RENDER_SCALE) { "render scale $($sett
     elseif ($own) { "the title's upscaler" }
     elseif ($settings.LEONIDA_UPSCALE -eq 'dlss') { "DLSS$scaled" }
     elseif ($settings.LEONIDA_UPSCALE -eq 'stretch') { "stretched$scaled (no DLSS)" }
+    elseif ($settings.LEONIDA_UPSCALE -eq 'fsr4') { "AMD FSR 4$scaled (AMD cards; stretched elsewhere)" }
     elseif ($settings.LEONIDA_RENDER_SCALE) { "render scale $($settings.LEONIDA_RENDER_SCALE), the title's upscaler" }
     else { "the title's upscaler" }
 $extras = ''

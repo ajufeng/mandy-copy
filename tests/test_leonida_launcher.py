@@ -1314,6 +1314,7 @@ class NeededFilesTests(unittest.TestCase):
         self.assertIn("fetches = needed_files(card, settings=settings)", source)
 
     FETCHER = ROOT / "d3d12" / "scripts" / "get-amd-fidelityfx.ps1"
+    UPSCALER = "amd_fidelityfx_upscaler_dx12.dll"
 
     def test_the_fetcher_pins_and_checks(self):
         text = self.FETCHER.read_text(encoding="utf-8")
@@ -1322,13 +1323,19 @@ class NeededFilesTests(unittest.TestCase):
         self.assertIn("[string]$Tag = 'v2.4.0'", text)
         self.assertIn("Get-AuthenticodeSignature", text)
         self.assertIn("Advanced Micro Devices", text)
-        # Only the two DLLs fsr.rs loads, each with a size and a git blob hash.
-        names = set(__import__("re").findall(r"'(amd_fidelityfx_\w+\.dll)' = @\{ Size = \d+; Blob = '[0-9a-f]{40}' \}",
-                                              text))
-        self.assertEqual(names, set(launcher.FIDELITYFX_DLLS))
+        # The two DLLs fsr.rs loads and, with -Upscaler, the one fsr4.rs loads, each with a size and a git blob hash.
+        names = set(__import__("re").findall(
+            r"'(amd_fidelityfx_\w+\.dll)' = @\{ Size = \d+; Blob = '[0-9a-f]{40}'(?:; Sha256 = '[0-9A-F]{64}')? \}", text))
+        self.assertEqual(names, set(launcher.FIDELITYFX_DLLS) | {self.UPSCALER})
         fsr = (ROOT / "d3d12" / "crates" / "leonida-gpu" / "src" / "fsr.rs").read_text(encoding="utf-8")
         for name in launcher.FIDELITYFX_DLLS:
             self.assertIn(f'"{name}"', fsr)
+        # FSR 4's upscaler: fetched only when asked (-Upscaler), pinned by SHA-256 too, and the name fsr4.rs loads.
+        self.assertIn("[switch]$Upscaler", text)
+        self.assertIn("Sha256 = 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE'", text)
+        self.assertIn("Get-FileHash $Path -Algorithm SHA256", text)
+        fsr4 = (ROOT / "d3d12" / "crates" / "leonida-gpu" / "src" / "fsr4.rs").read_text(encoding="utf-8")
+        self.assertIn(f'"{self.UPSCALER}"', fsr4)
         # The structure versions fsr.rs speaks are v2.4.0's (frame generation 4.0.2, its DX12 swap chain 4.0.0).
         self.assertIn("const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;", fsr)
         self.assertIn("const SWAPCHAIN_VERSION: u32 = 4 << 22;", fsr)
@@ -1363,6 +1370,15 @@ class NeededFilesTests(unittest.TestCase):
                                   capture_output=True, text=True, timeout=120)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn("No sizes and hashes are pinned", done.stdout)
+            # -Upscaler with a fake upscaler as well: nothing kept either.
+            with open(os.path.join(fake, self.UPSCALER), "wb") as f:
+                f.write(b"MZ not AMD's")
+            done = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                                   os.path.join(scripts, "get-amd-fidelityfx.ps1"), "-Upscaler", "-From", fake],
+                                  capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("were not kept", done.stdout)
+            self.assertFalse(os.path.exists(os.path.join(kit, "bin")))
 
 
 class NoControlCharactersTests(unittest.TestCase):

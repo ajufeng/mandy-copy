@@ -36,7 +36,7 @@ const FRAMEGEN: &str = "amd_fidelityfx_framegeneration_dx12.dll";
 
 // Structure types (ffx_api.h, ffx_framegeneration.h, ffx_api_dx12.h and ffx_api_framegeneration_dx12.h of the
 // FidelityFX SDK 2.x).
-const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
+pub(crate) const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 const CREATE_FRAMEGENERATION: u64 = 0x0002_0001;
 const CONFIGURE_FRAMEGENERATION: u64 = 0x0002_0002;
 const CREATE_FRAMEGENERATION_HUDLESS: u64 = 0x0002_0009;
@@ -70,25 +70,25 @@ const USAGE_UAV: u32 = 1 << 1;
 const USAGE_DEPTHTARGET: u32 = 1 << 2;
 const USAGE_STENCILTARGET: u32 = 1 << 5;
 
-const OK: u32 = 0;
+pub(crate) const OK: u32 = 0;
 /// The field of view the title's camera is taken to have (as [`crate::fg`]'s constants).
 const FOV_Y_DEGREES: f32 = 60.0;
 
 #[repr(C)]
-struct Header {
-    kind: u64,
-    next: *mut Header,
+pub(crate) struct Header {
+    pub(crate) kind: u64,
+    pub(crate) next: *mut Header,
 }
 
 impl Header {
-    fn new(kind: u64) -> Self {
+    pub(crate) fn new(kind: u64) -> Self {
         Header { kind, next: std::ptr::null_mut() }
     }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Dims {
+pub(crate) struct Dims {
     width: u32,
     height: u32,
 }
@@ -101,9 +101,9 @@ impl From<[u32; 2]> for Dims {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Floats {
-    x: f32,
-    y: f32,
+pub(crate) struct Floats {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
 }
 
 #[repr(C)]
@@ -117,7 +117,7 @@ struct Rect {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct ResourceDescription {
+pub(crate) struct ResourceDescription {
     kind: u32,
     format: u32,
     width: u32,
@@ -130,21 +130,21 @@ struct ResourceDescription {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Resource {
+pub(crate) struct Resource {
     resource: *mut c_void,
     description: ResourceDescription,
     state: u32,
 }
 
 impl Resource {
-    const NONE: Resource = Resource {
+    pub(crate) const NONE: Resource = Resource {
         resource: std::ptr::null_mut(),
         description: ResourceDescription { kind: 0, format: 0, width: 0, height: 0, depth: 0, mip_count: 0, flags: 0, usage: 0 },
         state: STATE_COMMON,
     };
 
     /// `ffxApiGetResourceDX12` of a 2D texture in the D3D12 state `state`.
-    fn texture(texture: &ID3D12Resource, state: u32) -> Resource {
+    pub(crate) fn texture(texture: &ID3D12Resource, state: u32) -> Resource {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let depth = match desc.Format {
@@ -198,9 +198,9 @@ struct CreateFrameGeneration {
 }
 
 #[repr(C)]
-struct CreateBackend {
-    header: Header,
-    device: *mut c_void,
+pub(crate) struct CreateBackend {
+    pub(crate) header: Header,
+    pub(crate) device: *mut c_void,
 }
 
 type FrameGenerationCallback = unsafe extern "C" fn(params: *mut Header, user: *mut c_void) -> u32;
@@ -245,14 +245,14 @@ struct PrepareV2 {
     camera_forward: [f32; 3],
 }
 
-type Context = *mut c_void;
-type Create = unsafe extern "C" fn(context: *mut Context, desc: *mut Header, memory: *const c_void) -> u32;
-type Destroy = unsafe extern "C" fn(context: *mut Context, memory: *const c_void) -> u32;
+pub(crate) type Context = *mut c_void;
+pub(crate) type Create = unsafe extern "C" fn(context: *mut Context, desc: *mut Header, memory: *const c_void) -> u32;
+pub(crate) type Destroy = unsafe extern "C" fn(context: *mut Context, memory: *const c_void) -> u32;
 type Configure = unsafe extern "C" fn(context: *mut Context, desc: *const Header) -> u32;
-type Dispatch = unsafe extern "C" fn(context: *mut Context, desc: *const Header) -> u32;
+pub(crate) type Dispatch = unsafe extern "C" fn(context: *mut Context, desc: *const Header) -> u32;
 
 /// A loaded DLL, let go with its owner.
-struct Library(windows_sys::Win32::Foundation::HMODULE);
+pub(crate) struct Library(pub(crate) windows_sys::Win32::Foundation::HMODULE);
 
 impl Drop for Library {
     fn drop(&mut self) {
@@ -343,7 +343,7 @@ fn wanted_now() -> bool {
 }
 
 /// `LEONIDA_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
-fn dir() -> PathBuf {
+pub(crate) fn dir() -> PathBuf {
     match std::env::var_os("LEONIDA_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => std::env::current_exe()
@@ -353,13 +353,13 @@ fn dir() -> PathBuf {
     }
 }
 
-fn wide(path: &Path) -> Vec<u16> {
+pub(crate) fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
 /// Whether the file at `path` carries a valid Authenticode signature (Windows' own check, no network).
-fn verify_signature(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_signature(path: &Path) -> Result<(), String> {
     use windows_sys::Win32::Security::WinTrust::*;
     let file = wide(path);
     let mut info = WINTRUST_FILE_INFO {
