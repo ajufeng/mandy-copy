@@ -1057,15 +1057,146 @@ fn submitting_phase(phase: u64, in_air: u64) -> String {
 
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed.
+///
+/// A thread that finds the device gone after another one did waits until
+/// that one has written the report, [`removal_wait`] at most (in case the
+/// writer waits for a lock this thread holds), before it goes on to end the
+/// process. Returning at once let a second thread's failure end the run
+/// before the report was in the log: Darner (tyr0nsur/Darner 6520fb2,
+/// PerchShorthair's patch) counted 5 of 13 device losses without one on an
+/// RTX 3090, and here many reports of 0x887A0005 end without it.
 pub(crate) fn log_removal_context() {
-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if !(trail_on() || dred_any()) || SAID.swap(true, Ordering::Relaxed) {
+    static REPORT: ReportOnce = ReportOnce::new();
+    if !(trail_on() || dred_any()) {
         return;
     }
-    tracing::error!("when the host device went: {}", removal_context());
-    if dred_any() {
-        let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
-        tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+    REPORT.write_or_wait(removal_wait(), || {
+        tracing::error!("when the host device went: {}", removal_context());
+        if dred_any() {
+            let data = host().map(|h| h.removal_data(&[])).unwrap_or_default();
+            tracing::error!("device-removed data{}", if data.is_empty() { "; none" } else { &data });
+        }
+    });
+}
+
+/// How long a thread that finds the host device removed waits for the
+/// report another thread is writing ([`log_removal_context`]):
+/// `LEONIDA_REMOVAL_WAIT_MS` milliseconds (3000 when unset, as Darner; 0: no
+/// wait; at most a minute).
+fn removal_wait() -> std::time::Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("LEONIDA_REMOVAL_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3000).min(60_000)
+    });
+    std::time::Duration::from_millis(ms)
+}
+
+/// A report written once by the first thread that asks, which the threads
+/// asking after it wait for, a bounded time ([`log_removal_context`]).
+pub(crate) struct ReportOnce {
+    /// A thread has started writing.
+    said: std::sync::atomic::AtomicBool,
+    /// It has finished.
+    done: std::sync::atomic::AtomicBool,
+}
+
+/// What [`ReportOnce::write_or_wait`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Reported {
+    /// This thread wrote the report.
+    Wrote,
+    /// Another thread wrote it, and had finished when this one went on.
+    Waited,
+    /// Another thread was still writing when the wait ran out.
+    TimedOut,
+}
+
+impl ReportOnce {
+    pub(crate) const fn new() -> Self {
+        Self { said: std::sync::atomic::AtomicBool::new(false), done: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// Runs `write` if no thread did before; otherwise waits until the
+    /// thread that does has finished, `limit` at most. Never waits without
+    /// a bound, and a thread that writes does not wait at all.
+    pub(crate) fn write_or_wait(&self, limit: std::time::Duration, write: impl FnOnce()) -> Reported {
+        if !self.said.swap(true, Ordering::AcqRel) {
+            write();
+            self.done.store(true, Ordering::Release);
+            return Reported::Wrote;
+        }
+        let since = std::time::Instant::now();
+        while !self.done.load(Ordering::Acquire) {
+            if since.elapsed() >= limit {
+                return Reported::TimedOut;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Reported::Waited
+    }
+}
+
+#[cfg(test)]
+mod report_once_tests {
+    use super::{ReportOnce, Reported};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// The first thread writes; a second one that asks meanwhile waits until
+    /// the writing is done, and finds it done.
+    #[test]
+    fn a_second_thread_waits_for_the_report() {
+        let report = ReportOnce::new();
+        let written = AtomicBool::new(false);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                report.write_or_wait(Duration::from_secs(10), || {
+                    started_tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(200));
+                    written.store(true, Ordering::Release);
+                })
+            });
+            started_rx.recv().unwrap();
+            let since = Instant::now();
+            let got = report.write_or_wait(Duration::from_secs(10), || panic!("written twice"));
+            assert_eq!(got, Reported::Waited);
+            assert!(written.load(Ordering::Acquire), "went on before the report was written");
+            assert!(since.elapsed() < Duration::from_secs(5));
+            assert_eq!(writer.join().unwrap(), Reported::Wrote);
+        });
+        // Asked again once it is written: no wait, no second report.
+        let since = Instant::now();
+        assert_eq!(report.write_or_wait(Duration::from_secs(10), || panic!("written twice")), Reported::Waited);
+        assert!(since.elapsed() < Duration::from_millis(100));
+    }
+
+    /// A writer that never finishes (it waits for a lock the asking thread
+    /// holds) holds the others up `limit` and no longer.
+    #[test]
+    fn the_wait_runs_out() {
+        let report = ReportOnce::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let report = &report;
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                report.write_or_wait(Duration::from_secs(10), move || {
+                    started_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                })
+            });
+            started_rx.recv().unwrap();
+            let since = Instant::now();
+            let got = report.write_or_wait(Duration::from_millis(100), || panic!("written twice"));
+            let waited = since.elapsed();
+            assert_eq!(got, Reported::TimedOut);
+            assert!(waited >= Duration::from_millis(100), "waited only {waited:?}");
+            assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+            // No wait asked: none made.
+            assert_eq!(report.write_or_wait(Duration::ZERO, || panic!("written twice")), Reported::TimedOut);
+            release_tx.send(()).unwrap();
+        });
     }
 }
 

@@ -1073,6 +1073,15 @@ the card's own 55 ms.
   the card 89.1 and 89.3 % busy against 82.6 and 83.3, the frames' means 66.7/65.0 against 65.1/65.0 ms (the
   submitting thread is the longer wall). The launcher keeps `faults`; `light` is for a removed device that needs the
   command it stopped at.
+- **A device loss without its report** (2026-12-04, not yet confirmed in a run). Many players' 0x887A0005 logs end
+  with "device-removed data; none" or with no report at all. The report is written once, by the first thread that
+  finds the device gone (`log_removal_context` in `crates/leonida-gpu/src/host.rs`); a second thread that found it
+  too returned at once and could end the process through `fail` while the first was still writing. Darner counted
+  5 of 13 losses without a report on an RTX 3090 for the same reason and fixed it in tyr0nsur/Darner 6520fb2
+  (PerchShorthair's patch, GPL-3.0-or-later like this repository): the other threads wait for the report, 3 s at most.
+  Taken here as `ReportOnce` (unit tests `report_once_tests`), the wait set by `LEONIDA_REMOVAL_WAIT_MS` (3000 by
+  default, 0 for none, at most 60000). Nothing changes while the device lives, nor without `LEONIDA_D3D12_DRED` or
+  the trail (no report is written then). Whether reports now come with every loss needs a run that loses the card.
 - **Ports of 2026-11-29 for the shader translator** (one re-translation of everything): global stores and atomics
   count as UAV writes for the early-depth decision (trustno1 788fe236); a sum of two high halves (`v_add_f16` with
   op_sel) is not taken for the wave reduction it resembles (Bebrik229); SDWA sign-extended 16-bit selects write

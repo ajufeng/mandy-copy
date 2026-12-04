@@ -479,6 +479,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_REMAP_BOOST` | on, `0` turns it off | yes |  |  | `leonida-gpu/watch.rs` | Whether the thread that changes a mapping runs at the highest priority while it holds title memory still (`LEONIDA_REMAP_BOOST=0`: at its own). |
 | `LEONIDA_REMAP_HISTORY` | on, `0` turns it off | yes |  |  | `leonida-gpu/descriptor/host.rs` | The cursor of the single shared pass with `LEONIDA_REMAP_HISTORY=0` (as before: the heap whose pass runs first takes the ranges). |
 | `LEONIDA_REMAP_SPANS` | on, `0` turns it off | yes |  | yes | `leonida-gpu/texture.rs` +1 | Whether a read in place that names its range ([`title_memory_reading_range`]) waits only for the changes of mapping that touch that range (`LEONIDA_REMAP_SPANS=0`: for every change, as before; `LEONIDA_AB` can name it).... |
+| `LEONIDA_REMOVAL_WAIT_MS` | see the code |  |  | yes | `leonida-gpu/host.rs` | `LEONIDA_REMOVAL_WAIT_MS` milliseconds (3000 when unset, as Darner; 0: no wait; at most a minute). |
 | `LEONIDA_RENDER_SCALE_MIN` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +2 |  |
 | `LEONIDA_REPLAY_GBV` | see the code |  |  |  | `leonida-gpu/replay/play.rs` |  |
 | `LEONIDA_REPLAY_PEEK` | see the code |  |  |  | `leonida-gpu/replay/play/diverge.rs` |  |
