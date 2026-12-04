@@ -22,7 +22,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
-| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +41 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
+| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +42 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
 | `LEONIDA_AUDIO_CAPTURE` | see the code |  |  |  | `leonida/main.rs` +1 | `LEONIDA_AUDIO_CAPTURE=&lt;file.wav&gt;` records what the title plays, 48 kHz stereo 16-bit, through process loopback: our own process tree only, never the rest of the host's mix. |
 | `LEONIDA_CAPTURE` | see the code |  | yes |  | `leonida/leonida.rs` +5 | Presented frames written to PNG files, to see what reaches the screen: with `LEONIDA_CAPTURE=&lt;folder&gt;`, every frame whose number is a power of two (the frames the log reports) is saved as `frame-&lt;n&gt;.png`, at half size. |
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
@@ -394,6 +394,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_MESH_TEST` | see the code |  |  |  | `leonida-gpu/draw.rs` | An experiment on mesh draws (`LEONIDA_MESH_TEST`): 1 for `skip` (none is issued), 2 for `scissor` (each runs its shaders but rasterises one pixel), 0 otherwise. |
 | `LEONIDA_METER_BESIDE` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | `LEONIDA_METER_BESIDE` (on unless `0`): the frame meter's lines of each second are made on a thread of their own instead of in the present, on the line's thread, which the frame waits for. |
 | `LEONIDA_MIN_LOD_KEPT` | on, `0` turns it off | yes |  |  | `leonida-gpu/tiles.rs` | `LEONIDA_MIN_LOD_KEPT=0`: reduced by as many levels as the view's start moved, as before (`LEONIDA_AB` can flip it for the views made from then on). |
+| `LEONIDA_MIP_BIAS` | see the code | yes |  | yes | `leonida-gpu/descriptor/host.rs` +2 | `LEONIDA_MIP_BIAS`: a texture LOD bias added to the samplers the title makes (`CreateSamplerX`, the console samplers of [`crate::sampler::console`]), off by default. |
 | `LEONIDA_NAN_SCRUB` | see the code |  | yes |  | `leonida-gpu/host/menu.rs` +4 | `LEONIDA_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`. |
 | `LEONIDA_NULL_SAMPLER_LINEAR` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` +1 | LOCAL (11/26, `LEONIDA_NULL_SAMPLER_LINEAR=1`): a linear one instead. |
 | `LEONIDA_OPEN_ONE_VIEW` | on, `0` turns it off | yes |  |  | `leonida-gpu/watch.rs` | Whether a write fault opens the view that was written and leaves the page's other views read-only, not clean any more (`LEONIDA_OPEN_ONE_VIEW=0`: opens them all, as before). |
