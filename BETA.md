@@ -27,6 +27,7 @@ its commit), plus the build below.
 - Updated on 2026-12-04: #3404 (FSR 4 on AMD) added on top (no rebuild), fitted next to #3378: each has its own bit of
 - Updated on 2026-12-04: `main` at `863694e28` merged in (#3428: docs/beta.md, how maintainers fill, check and sync this branch).
 - Updated on 2026-12-04: `main` at `f70caeea4` merged in (the night's 34 merges, among them #3437: background shader work off by default on NVIDIA with Developer Mode on; #3433: the low 4 GiB window is listed when a title reservation fails; #3330: Agility SDK 1.621.0 as an option).
+- Updated on 2026-12-04: `main` at `30c683055` merged in (#3453: clippy -D warnings clean again on leonida-gpu, no behaviour change).
   the upscale record now (#3378's "motion vectors jittered" keeps bit 2, #3404's FSR 4 moved to bit 3, the field of view
   in the high half), and FSR 4's context takes the title's flags, its jitter flag included, as DLSS does. Whichever of
   the two is merged into `main` second needs the same fit.
