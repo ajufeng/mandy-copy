@@ -30,6 +30,7 @@ its commit), plus the build below.
 - Updated on 2026-12-04: `main` at `30c683055` merged in (#3453: clippy -D warnings clean again on leonida-gpu, no behaviour change).
 - Updated on 2026-12-04: #3461, #3462 and #3465 (Darner ports) added on top at OreoFR's request, before any in-game run and before a separate review: they need AMD cards and an HDR screen to be checked. Documentation conflicts kept both sides; `switches.md` regenerated.
 - Updated on 2026-12-04: `main` at `44c480a5f` merged in (#3469: tests only on the lists' value waits, no change for players).
+- Updated on 2026-12-04: `main` at `ebbb84048` merged in (#3470: switches.md regenerated for LEONIDA_WAIT_TEST_CHILD, no change for players).
   the upscale record now (#3378's "motion vectors jittered" keeps bit 2, #3404's FSR 4 moved to bit 3, the field of view
   in the high half), and FSR 4's context takes the title's flags, its jitter flag included, as DLSS does. Whichever of
   the two is merged into `main` second needs the same fit.
