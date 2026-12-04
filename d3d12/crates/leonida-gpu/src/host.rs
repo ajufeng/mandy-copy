@@ -1782,6 +1782,30 @@ impl Host {
 /// its index in DXGI's order (`#1`). Unset: Windows' default card. A value
 /// that matches no hardware card is logged with the list and ignored.
 fn chosen_adapter() -> Option<IDXGIAdapter1> {
+    chosen_adapter_logged(true)
+}
+
+/// The vendor (`VendorId`) of the card the host device is made on, as
+/// `Host::new` chooses it (the software adapter when diagnostics ask for it,
+/// the card `LEONIDA_ADAPTER` names, else DXGI's first),
+/// asked before any device is made and without a log line. `None`: not known.
+pub(crate) fn host_card_vendor() -> Option<u32> {
+    if cfg!(feature = "diagnostics") && crate::switch::on("LEONIDA_D3D12_WARP") {
+        return None;
+    }
+    if let Some(adapter) = chosen_adapter_logged(false) {
+        // SAFETY: a plain query.
+        return unsafe { adapter.GetDesc1() }.ok().map(|d| d.VendorId);
+    }
+    // SAFETY: plain DXGI adapter queries.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        factory.EnumAdapters1(0).and_then(|a| a.GetDesc1()).ok().map(|d| d.VendorId)
+    }
+}
+
+/// [`chosen_adapter`], which says what it found only with `log`.
+fn chosen_adapter_logged(log: bool) -> Option<IDXGIAdapter1> {
     let want = std::env::var("LEONIDA_ADAPTER").ok()?;
     let want = want.trim();
     if want.is_empty() {
@@ -1803,6 +1827,9 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
                 None => name.to_lowercase().contains(&want.to_lowercase()),
             };
             if hit && !software {
+                if !log {
+                    return Some(adapter);
+                }
                 tracing::warn!(
                     adapter = %name,
                     index = i,
@@ -1812,6 +1839,9 @@ fn chosen_adapter() -> Option<IDXGIAdapter1> {
                 return Some(adapter);
             }
             seen.push(format!("#{i} {name}"));
+        }
+        if !log {
+            return None;
         }
         tracing::warn!(
             want,

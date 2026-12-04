@@ -1944,3 +1944,18 @@ Not measured in game yet; read from the code and from Darner `412a0ec` (ALeCs108
   With `LEONIDA_RETIRE_QUEUES=0` every thread shares one queue, so inversions are expected to be frequent there. To
   learn whether it happens: a run on an 8 GB card (memory is short there, so retired memory freed late counts most), and
   the line's numbers. No line in a whole run means no inversion, and the whole-queue look never ran.
+## The relay off by default on AMD cards (2026-12-04, not yet measured here)
+
+Device losses (0x887A0005) are the players' most frequent crash. Darner (tyr0nsur/Darner, `apps/darner/src/play.rs`,
+GPL-3.0-or-later like this repository) sets its relay to stage 0 on AMD cards unless the player set it, from its
+players' AMD runs of 2026-12-02/03 with ray tracing off: 4.8 device losses an hour at stage 2 with Resizable BAR and
+16 without, losses at stage 1 too (RX 6800), and 20 to 50 minutes clean at stage 0 for three players who lost the
+card every run before (RX 6700 XT, RX 6800, RX 7900 GRE). Stage 0 cost about half the frame rate there.
+
+Taken here in the runtime (`relay_wanted` in `crates/leonida-gpu/src/shadow.rs`, unit tests
+`relay_default_tests`): with `LEONIDA_RELAY` unset and the host's card an AMD one (`VendorId` 0x1002, the card
+`LEONIDA_ADAPTER` names or DXGI's first, `host::host_card_vendor`), the relay is off as with `LEONIDA_RELAY=0`, and
+the log says so once. A value set always decides, on any card. The launcher's scripts (`play.ps1`, `play-nvidia.ps1`,
+`scripts/play-linux.sh`) set `LEONIDA_RELAY=2` for every card, so this default only reaches AMD players once the
+launcher leaves the variable unset there. Still to measure: an A/B of 30 minutes on an AMD card, relay 0 against 2,
+counting device losses and the frame rate.
