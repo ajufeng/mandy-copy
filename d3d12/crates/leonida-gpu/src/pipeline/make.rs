@@ -105,7 +105,45 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if skip_rt_shadow() && RT_SHADOW_NAMES.iter().any(|name| named(shaders, name)) {
         return Some("traces shadows without BVH, left out (LEONIDA_SKIP_RT_SHADOW=1)");
     }
+    if shaders.iter().any(|s| s.hash == AMD_GLASS_PREPASS) && amd_glass_prepass_left_out() {
+        return Some("breakable glass alpha prepass on an AMD card (AMD's compiler crashes building it), left out (LEONIDA_AMD_GLASS_PREPASS=1 keeps it)");
+    }
     None
+}
+
+/// The breakable glass's alpha prepass pixel shader (`BreakableGlass_AlphaPrepass`, with vertex
+/// `4afb138ba2e54313`). AMD's driver shader compiler faulted building its pipeline at start, about
+/// a minute into loading, in every AMD crash report of Darner's v2026.12.03.01 that named a
+/// pipeline (8 logs: RX 9060 XT, RX 7900 XTX and others, drivers 26.6.2 and 26.10.44,
+/// `amdxc64.dll`+0xd7d464/+0xd7d274/+0xcde82c), with the loss guard on or off; both shaders
+/// translate byte for byte as in the build before. A crash in the driver's compiler, not a
+/// shader the translator rejects: on AMD cards the pipeline is left out, the breakable glass's
+/// prepass is not drawn, and `LEONIDA_AMD_GLASS_PREPASS=1` keeps it. Other cards build it as
+/// before.
+///
+/// From TrustNo1/Darner 8796899ef (trustno1-coder), GPL-3.0-or-later (there `darner play` adds
+/// the hash to its leave-out list on AMD cards).
+const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// PCI vendor ID of AMD's cards.
+const AMD: u32 = 0x1002;
+
+/// Whether the glass prepass ([`AMD_GLASS_PREPASS`]) is left out on this run: on an AMD card,
+/// unless `LEONIDA_AMD_GLASS_PREPASS=1`. Asked once, and only when a pipeline names that shader.
+fn amd_glass_prepass_left_out() -> bool {
+    static LEFT_OUT: OnceLock<bool> = OnceLock::new();
+    *LEFT_OUT.get_or_init(|| {
+        glass_prepass_left_out(std::env::var_os("LEONIDA_AMD_GLASS_PREPASS").as_deref(), || {
+            crate::host::host().and_then(|h| h.adapter_vendor_id())
+        })
+    })
+}
+
+/// [`amd_glass_prepass_left_out`] without the environment and the card: `keep` is
+/// `LEONIDA_AMD_GLASS_PREPASS`, `vendor` reads the host adapter's PCI vendor (not read when
+/// `keep` is `1`).
+fn glass_prepass_left_out(keep: Option<&std::ffi::OsStr>, vendor: impl FnOnce() -> Option<u32>) -> bool {
+    keep.is_none_or(|v| v != "1") && vendor() == Some(AMD)
 }
 
 /// The entry points of the compute programs that trace the shadows of the
@@ -1310,6 +1348,24 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+
+    /// The glass prepass is left out on AMD cards only, and `LEONIDA_AMD_GLASS_PREPASS=1` keeps
+    /// it without reading the card.
+    #[test]
+    fn the_glass_prepass_is_left_out_on_amd_cards_only() {
+        use std::ffi::OsStr;
+        const NVIDIA: u32 = 0x10DE;
+        const INTEL: u32 = 0x8086;
+        assert_eq!(super::AMD_GLASS_PREPASS, "cad3ecfdcdcf2a7d");
+        for keep in [None, Some(OsStr::new("0")), Some(OsStr::new("")), Some(OsStr::new("yes"))] {
+            assert!(super::glass_prepass_left_out(keep, || Some(super::AMD)), "{keep:?}");
+            for vendor in [Some(NVIDIA), Some(INTEL), None] {
+                assert!(!super::glass_prepass_left_out(keep, || vendor), "{keep:?} {vendor:?}");
+            }
+        }
+        let one = Some(OsStr::new("1"));
+        assert!(!super::glass_prepass_left_out(one, || panic!("1 must not read the card")));
+    }
 
     use super::*;
 
