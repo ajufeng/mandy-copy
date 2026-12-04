@@ -20,13 +20,14 @@ système de la console est réimplémenté sous forme de shims.
 > joignez et ne partagez jamais ces fichiers dans une issue ou une pull request (voir
 > [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Le projet en est à ses débuts : **le jeu ne démarre pas encore**.
+Jouable : le runtime Direct3D 12 de [`d3d12/`](../../../d3d12/README.md) fait tourner le jeu en monde ouvert sous Windows (environ 16 à 18 images par seconde sur le PC de référence). Le runtime recompilé ([`runtime/`](../../../runtime/README.md)) n'a pas encore affiché d'image du monde.
 
 ## Plateformes
 
-Rien n'est jouable, sur aucune plateforme. Ce qui tourne aujourd'hui :
+Ce qui tourne aujourd'hui :
 
-- **Windows** : tout (`make_game.py`, les outils, et le runtime `gta6rt` avec la couche D3D12 → Vulkan et ses tests).
+- **Windows** : pour jouer, le runtime Direct3D 12 ([`d3d12/`](../../../d3d12/README.md)) ; pour la chaîne d'origine,
+  `make_game.py`, les outils, et le runtime `gta6rt` avec la couche D3D12 → Vulkan et ses tests.
 - **Linux** : le traducteur, les outils de ressources et les outils de test GPU Vulkan tournent nativement (testés
   sur RADV et NVIDIA). Le runtime est du code Windows : il se compile en croisé avec clang-cl et xwin, et ses tests
   tournent sous Wine ou Proton. Le jeu est prévu pour tourner de la même façon (#217).
@@ -80,9 +81,9 @@ Les résultats GPU de toutes les plateformes sont envoyés sous forme de pull re
 1. Installez les prérequis ci-dessus.
 2. Clonez le dépôt **avec son sous-module** :
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    ```
-   Un « Download ZIP » depuis GitHub n'inclut pas `third_party/rpf9-explorer` : la compilation le récupère si `git`
+   Un « Download ZIP » depuis git.leonida.now n'inclut pas `third_party/rpf9-explorer` : la compilation le récupère si `git`
    est installé, et sinon vous dit quoi faire.
 3. Double-cliquez sur **`Build.bat`**.
 
@@ -151,7 +152,7 @@ encore ce cache.
 
 ## Problèmes courants
 
-- **Vous avez utilisé « Download ZIP » sur GitHub** : le ZIP ne contient pas le sous-module
+- **Vous avez utilisé « Download ZIP » sur git.leonida.now** : le ZIP ne contient pas le sous-module
   `third_party/rpf9-explorer`. Utilisez `git clone --recursive`, ou lancez `git submodule update --init --recursive`
   dans le dossier du dépôt.
 - **`llvm-mc` refuse `gfx1013` ou la cible AMDGPU** : vous utilisez probablement l'installateur officiel de LLVM pour
@@ -180,4 +181,4 @@ Le [guide des tests GPU](../../testing.md) explique comment lancer les tests san
 résultats sous forme de pull request ajoutant un fichier à [gpu-test-results/](../../../gpu-test-results), un
 fichier par GPU et par pilote.
 
-[coord]: https://github.com/ubiquitarianism/leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[coord]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what

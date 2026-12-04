@@ -16,13 +16,14 @@ Leonida 是一个把 Xbox Series 版 Grand Theft Auto VI **静态重编译**到 
 > （翻译后的着色器、导出的资源、工作目录和存档）都来自你自己的拷贝，**只能留在本机**——不要在 issue 或
 > pull request 中附带或分享这些文件（见 [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)）。
 
-项目处于早期：**目前还不能启动游戏**。
+可玩：[`d3d12/`](../../../d3d12/README.md) 中的 Direct3D 12 runtime 可在 Windows 的开放世界中运行游戏（参考 PC 上约每秒 16–18 帧）。重新编译的 runtime（[`runtime/`](../../../runtime/README.md)）尚未显示过世界画面。
 
 ## 平台
 
-目前在任何平台上都还不能游玩。各平台现在能运行的部分：
+各平台现在能运行的部分：
 
-- **Windows**：全部（`make_game.py`、各工具，以及带 D3D12 → Vulkan 层及其测试的 runtime `gta6rt`）。
+- **Windows**：玩游戏用 Direct3D 12 runtime（[`d3d12/`](../../../d3d12/README.md)）；原始构建链为 `make_game.py`、
+  各工具，以及带 D3D12 → Vulkan 层及其测试的 runtime `gta6rt`。
 - **Linux**：翻译器、资源工具和 Vulkan GPU 测试工具可原生构建并运行（在 RADV 和 NVIDIA 上测试过）。runtime 是
   Windows 代码：用 clang-cl 和 xwin 交叉编译，测试在 Wine 或 Proton 下运行。游戏将来也打算这样运行（#217）。
 - **macOS（Apple Silicon）**：Python 工具和 Vulkan 测试工具可在 MoltenVK（Homebrew）或 KosmicKrisp 上原生运行。
@@ -61,10 +62,10 @@ Leonida 是一个把 Xbox Series 版 Grand Theft Auto VI **静态重编译**到 
 2. **带子模块**克隆仓库：
 
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    ```
 
-   用 GitHub 的 “Download ZIP” 下载会缺少 `third_party/rpf9-explorer`：装了 `git` 时构建会自动获取，否则会告诉你该怎么做。
+   用 git.leonida.now 的 “Download ZIP” 下载会缺少 `third_party/rpf9-explorer`：装了 `git` 时构建会自动获取，否则会告诉你该怎么做。
 
 3. 双击 **`Build.bat`**。
 
@@ -134,7 +135,7 @@ commit 和 `tools/rpf9dump` 的源码）。其中任何一项改变时，只重�
 
 ## 常见问题
 
-- **用 GitHub 的 “Download ZIP” 下载**：ZIP 不含 `third_party/rpf9-explorer` 子模块。请用
+- **用 git.leonida.now 的 “Download ZIP” 下载**：ZIP 不含 `third_party/rpf9-explorer` 子模块。请用
   `git clone --recursive`，或在仓库目录里执行 `git submodule update --init --recursive`。
 - **`llvm-mc` 拒绝 `gfx1013` / AMDGPU**：多半是用了 Windows 官方 LLVM 安装包。改用
   `scripts\build_llvm_mc.ps1`，或把 `LLVM_MC` 指向 WSL 里的 `llvm-mc`（`llvm-21`）。

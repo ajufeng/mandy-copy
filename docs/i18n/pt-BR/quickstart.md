@@ -231,7 +231,7 @@ binário indicado em `WINE` — no Proton, seu `files/bin/wine`). Para inspecion
 
 ## Problemas comuns
 
-- **Baixou pelo botão "Download ZIP" do GitHub**: o ZIP não inclui `third_party/rpf9-explorer`. Use
+- **Baixou pelo botão "Download ZIP" de git.leonida.now**: o ZIP não inclui `third_party/rpf9-explorer`. Use
   `git clone --recursive` ou execute `git submodule update --init --recursive` dentro da pasta clonada.
 - **`llvm-mc` recusa `gfx1013` / AMDGPU**: o instalador oficial do LLVM para Windows não traz esse target. Use o pacote
   `llvm-tools` do conda-forge, `scripts\build_llvm_mc.ps1` ou `llvm-21` no WSL conforme descrito acima.

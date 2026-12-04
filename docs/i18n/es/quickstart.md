@@ -20,7 +20,7 @@ la consola se reimplementa como shims.
 > comparta nunca esos archivos en una issue o en una pull request (véase
 > [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-El proyecto está en una fase inicial: **el juego todavía no arranca**.
+Jugable: el runtime de Direct3D 12 de [`d3d12/`](../../../d3d12/README.md) ejecuta el juego en el mundo abierto en Windows (unas 16 a 18 imágenes por segundo en el PC de referencia). El runtime recompilado ([`runtime/`](../../../runtime/README.md)) todavía no ha mostrado ninguna imagen del mundo.
 
 ## Requisitos previos
 
@@ -61,7 +61,7 @@ El proyecto está en una fase inicial: **el juego todavía no arranca**.
 1. Instale los requisitos anteriores.
 2. Clone el repositorio **con su submódulo**:
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    ```
 3. Haga doble clic en **`Build.bat`**.
 
@@ -192,7 +192,7 @@ descomprimido. Así evita compilar el runtime; la misma opción funciona en Wind
 
 ## Problemas habituales
 
-- **Usó «Download ZIP» en GitHub**: el ZIP no contiene el submódulo `third_party/rpf9-explorer`. Use
+- **Usó «Download ZIP» en git.leonida.now**: el ZIP no contiene el submódulo `third_party/rpf9-explorer`. Use
   `git clone --recursive`, o ejecute `git submodule update --init --recursive` en la carpeta del repositorio.
 - **`llvm-mc` rechaza `gfx1013` o el destino AMDGPU**: probablemente usa el instalador oficial de LLVM para
   Windows. Ejecute `scripts\build_llvm_mc.ps1`, o apunte `LLVM_MC` al `llvm-mc` de WSL (`llvm-21`).
@@ -220,4 +220,4 @@ La [guía de pruebas de GPU](../../testing.md) explica cómo ejecutarlas sin nin
 resultados como pull request que añade un archivo a [gpu-test-results/](../../../gpu-test-results), un archivo
 por GPU y por controlador.
 
-[coord]: https://github.com/ubiquitarianism/leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[coord]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what

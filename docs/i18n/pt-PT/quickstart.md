@@ -19,7 +19,7 @@ reimplementado em *shims*. Tudo isto acontece **no seu PC, com a sua própria c�
 > execução e os seus saves) vem da sua cópia e **deve ficar apenas no seu PC**. Nunca anexe nem partilhe esses
 > ficheiros em issues ou pull requests (veja [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Ainda não é possível jogar o jogo em nenhuma plataforma; consulte a secção *Project status* do README inglês.
+Jogável: o runtime Direct3D 12 em [`d3d12/`](../../../d3d12/README.md) executa o jogo no mundo aberto no Windows (cerca de 16 a 18 imagens por segundo no PC de referência). O runtime recompilado ([`runtime/`](../../../runtime/README.md)) ainda não mostrou uma imagem do mundo.
 
 ## Pré-requisitos
 
@@ -59,10 +59,10 @@ faltam. Uma pasta `disasm` que seja uma ligação simbólica é recusada quando 
 1. Instale os pré-requisitos acima.
 2. Clone o repositório **com o submódulo**:
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    ```
-   Um *Download ZIP* do GitHub não inclui `third_party/rpf9-explorer`.
-3. Abra a pasta `leonida` e faça duplo clique em **`Build.bat`**.
+   Um *Download ZIP* de git.leonida.now não inclui `third_party/rpf9-explorer`.
+3. Abra a pasta `mandy` e faça duplo clique em **`Build.bat`**.
 
 O script procura a sua cópia do jogo em Downloads, Ambiente de Trabalho, Documentos (incluindo OneDrive), Games,
 pasta pessoal e raiz de cada unidade, até dois níveis. Reconhece a versão por alguns tamanhos de ficheiro, sem
@@ -158,7 +158,7 @@ está em [`docs/d3d12_vulkan.md`](../../d3d12_vulkan.md), os formatos de áudio 
 
 ## Problemas comuns
 
-- **Usou o botão “Download ZIP” do GitHub**: o ZIP não inclui o submódulo `third_party/rpf9-explorer`. Use
+- **Usou o botão “Download ZIP” de git.leonida.now**: o ZIP não inclui o submódulo `third_party/rpf9-explorer`. Use
   `git clone --recursive` ou `git submodule update --init --recursive`.
 - **`llvm-mc` recusa `gfx1013` / AMDGPU**: está provavelmente a usar o instalador oficial do LLVM para Windows.
   Siga uma das opções de `LLVM_MC` acima.
@@ -180,4 +180,4 @@ está em [`docs/d3d12_vulkan.md`](../../d3d12_vulkan.md), os formatos de áudio 
 O [guia de testes GPU](../../testing.md) explica como executar os testes sem ficheiros do jogo. Publique os
 resultados como um pull request que adiciona um ficheiro a [gpu-test-results/](../../../gpu-test-results).
 
-[coord]: https://github.com/ubiquitarianism/leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[coord]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what

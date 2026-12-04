@@ -20,7 +20,7 @@ texture e audio sono letti dal tuo pacchetto.
 > lavoro e salvataggi) deriva dalla tua copia e **deve restare solo sul tuo computer**: non allegare né
 > condividere questi file in issue o pull request (vedi [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Il progetto è in fase iniziale: **il gioco non si avvia ancora**.
+Giocabile: il runtime Direct3D 12 in [`d3d12/`](../../../d3d12/README.md) esegue il gioco nel mondo aperto su Windows (circa 16–18 fotogrammi al secondo sul PC di riferimento). Il runtime ricompilato ([`runtime/`](../../../runtime/README.md)) non ha ancora mostrato un fotogramma del mondo.
 
 ## Prerequisiti
 
@@ -65,10 +65,10 @@ Il progetto è in fase iniziale: **il gioco non si avvia ancora**.
 2. Scarica il progetto **con il suo sottomodulo**:
 
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    ```
 
-   Il «Download ZIP» di GitHub non include `third_party/rpf9-explorer`. La build lo scarica da sola se `git` è
+   Il «Download ZIP» di git.leonida.now non include `third_party/rpf9-explorer`. La build lo scarica da sola se `git` è
    installato, altrimenti ti dice cosa fare.
 3. Fai doppio clic su **`Build.bat`**.
 
@@ -124,7 +124,7 @@ La fase `check` viene eseguita sempre per prima; poi, quando sono selezionate, `
 
 ## Problemi comuni
 
-- **Hai scaricato con «Download ZIP» di GitHub**: lo ZIP non include il sottomodulo `third_party/rpf9-explorer`.
+- **Hai scaricato con «Download ZIP» di git.leonida.now**: lo ZIP non include il sottomodulo `third_party/rpf9-explorer`.
   Usa `git clone --recursive` oppure esegui `git submodule update --init --recursive` nella cartella del
   repository.
 - **`llvm-mc` rifiuta `gfx1013` / AMDGPU**: probabilmente hai l'installer ufficiale di LLVM per Windows. Segui
@@ -153,4 +153,4 @@ risultati (conteggi, esito dei test, classi di errore).
 La [guida ai test GPU](../../testing.md) spiega come eseguirli senza i file del gioco. I risultati dei test GPU
 vanno pubblicati come pull request che aggiunge un file a [gpu-test-results/](../../../gpu-test-results).
 
-[coord]: https://github.com/ubiquitarianism/leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[coord]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what

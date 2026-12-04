@@ -20,7 +20,7 @@ paketinizden okunur ve konsolun sistem yazılımları shim katmanlarıyla yenide
 > çalışma klasörü ve kayıtlar) kendi kopyanızdan gelir ve **yalnızca bilgisayarınızda kalmalıdır**; bunları asla issue
 > veya pull request'lerde paylaşmayın (bkz. [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Proje henüz erken aşamadadır: **oyun şu an açılmıyor**.
+Oynanabilir: [`d3d12/`](../../../d3d12/README.md) içindeki Direct3D 12 runtime'ı oyunu Windows'ta açık dünyada çalıştırır (referans PC'de saniyede yaklaşık 16–18 kare). Yeniden derlenen runtime ([`runtime/`](../../../runtime/README.md)) henüz bir dünya karesi göstermedi.
 
 ## Gereksinimler
 
@@ -62,7 +62,7 @@ Proje henüz erken aşamadadır: **oyun şu an açılmıyor**.
 1. Yukarıdaki gereksinimleri kurun.
 2. Depoyu **alt modülüyle birlikte** klonlayın:
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    ```
 3. **`Build.bat`** dosyasına çift tıklayın.
 
@@ -104,7 +104,7 @@ python -I make_game.py --wave64-emulate off            # auto (varsayılan), on 
 
 ## Sık Karşılaşılan Sorunlar
 
-- **GitHub'dan "Download ZIP" ile indirdiniz**: ZIP arşivi `third_party/rpf9-explorer` alt modülünü içermez.
+- **git.leonida.now'dan "Download ZIP" ile indirdiniz**: ZIP arşivi `third_party/rpf9-explorer` alt modülünü içermez.
   `git clone --recursive` kullanın veya depo klasöründe `git submodule update --init --recursive` çalıştırın.
 - **`llvm-mc`, `gfx1013` veya AMDGPU hedefini reddediyor**: Büyük olasılıkla resmi Windows LLVM kurulumu kullanılıyor.
   `scripts\build_llvm_mc.ps1` ile yerel derleyin veya `LLVM_MC` değişkenini WSL içindeki `llvm-21` `llvm-mc` yoluna
@@ -130,4 +130,4 @@ python -I make_game.py --wave64-emulate off            # auto (varsayılan), on 
 sonuçlarını [gpu-test-results/](../../../gpu-test-results) altına dosya ekleyen bir pull request ile (GPU ve
 sürücü başına bir dosya) paylaşabilirsiniz.
 
-[coord]: https://github.com/ubiquitarianism/leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[coord]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what

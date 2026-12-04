@@ -24,14 +24,14 @@ sang SPIR-V (Vulkan), các tài nguyên được đọc trực tiếp từ gói 
 Đây là dự án tiếp nối [Leonida của NotRexed](https://github.com/ItsNotRexed/Leonida): tác giả gốc đã rời dự
 án, và việc phát triển tiếp tục tại đây với toàn bộ lịch sử commit.
 
-Dự án còn rất sớm: **trò chơi chưa khởi động được**.
+Có thể chơi: runtime Direct3D 12 trong [`d3d12/`](../../../d3d12/README.md) chạy trò chơi trong thế giới mở trên Windows (khoảng 16–18 khung hình mỗi giây trên PC tham chiếu). Runtime biên dịch lại ([`runtime/`](../../../runtime/README.md)) chưa hiển thị khung hình nào của thế giới.
 
 ## Nền tảng
 
-Chưa nền tảng nào chơi được. Những gì chạy được hiện nay:
+Những gì chạy được hiện nay:
 
-- **Windows**: mọi thứ (`make_game.py`, các công cụ, và runtime `gta6rt` cùng lớp D3D12 → Vulkan) kèm các
-  kiểm thử của nó.
+- **Windows**: để chơi, runtime Direct3D 12 ([`d3d12/`](../../../d3d12/README.md)); cho chuỗi gốc, `make_game.py`,
+  các công cụ, và runtime `gta6rt` cùng lớp D3D12 → Vulkan kèm các kiểm thử của nó.
 - **Linux**: trình dịch, các công cụ tài nguyên và công cụ kiểm thử GPU Vulkan biên dịch và chạy nguyên bản
   (đã kiểm thử trên RADV và NVIDIA). Runtime là mã Windows: nó được biên dịch chéo bằng clang-cl và xwin, và
   các kiểm thử của nó chạy dưới Wine hoặc Proton. Trò chơi dự kiến cũng chạy theo cách đó (#217).
@@ -90,9 +90,9 @@ thô, không phải benchmark.
 1. Cài đặt các yêu cầu tiên quyết ở trên.
 2. Clone kho **kèm submodule của nó**:
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    ```
-   "Download ZIP" từ GitHub không gồm `third_party/rpf9-explorer`: quá trình biên dịch sẽ tự lấy nó nếu
+   "Download ZIP" từ git.leonida.now không gồm `third_party/rpf9-explorer`: quá trình biên dịch sẽ tự lấy nó nếu
    `git` đã được cài, và nếu không sẽ cho bạn biết cần làm gì.
 3. Nhấp đúp vào **`Build.bat`**. Trên Linux hoặc macOS, thay vào đó chạy **`./Build.sh`** từ terminal.
 
@@ -164,7 +164,7 @@ tra nó biên dịch được, báo cáo những shader nó phải bỏ qua và 
 
 ## Sự cố thường gặp
 
-- **Bạn đã dùng "Download ZIP" trên GitHub**: ZIP không chứa submodule `third_party/rpf9-explorer`. Hãy
+- **Bạn đã dùng "Download ZIP" trên git.leonida.now**: ZIP không chứa submodule `third_party/rpf9-explorer`. Hãy
   dùng `git clone --recursive`, hoặc chạy `git submodule update --init --recursive` trong thư mục của kho.
 - **`llvm-mc` từ chối `gfx1013` hoặc đích AMDGPU**: có thể bạn đang dùng bản cài đặt LLVM chính thức cho
   Windows. Chạy `scripts\build_llvm_mc.ps1`, hoặc trỏ `LLVM_MC` tới `llvm-mc` của WSL (`llvm-21`).
@@ -191,4 +191,4 @@ tra nó biên dịch được, báo cáo những shader nó phải bỏ qua và 
 chơi. Kết quả được nộp dưới dạng pull request thêm tệp vào [`gpu-test-results/`](../../../gpu-test-results),
 theo định dạng của các tệp đã có ở đó.
 
-[coord]: https://github.com/ubiquitarianism/leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[coord]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what

@@ -19,13 +19,14 @@ Windows. Процессор консоли x86-64, как у ПК, поэтом�
 > что создаёт сборка (переведённые шейдеры, извлечённые ресурсы, рабочая папка и ваши сохранения), берётся из
 > вашей игры и **остаётся на вашем ПК**. Не выкладывайте эти файлы (см. [`CONTRIBUTING.md`](../../../CONTRIBUTING.md)).
 
-Проект на раннем этапе: **игра пока не запускается**.
+Играбельна: runtime Direct3D 12 в [`d3d12/`](../../../d3d12/README.md) запускает игру в открытом мире под Windows (около 16–18 кадров в секунду на эталонном ПК). Перекомпилированный runtime ([`runtime/`](../../../runtime/README.md)) ещё не показал кадр мира.
 
 ## Платформы
 
-Ни на одной платформе пока ничего не играбельно. Что где работает сегодня:
+Что где работает сегодня:
 
-- **Windows**: всё (`make_game.py`, инструменты и runtime `gta6rt` со слоем D3D12 → Vulkan и его тестами).
+- **Windows**: для игры — runtime Direct3D 12 ([`d3d12/`](../../../d3d12/README.md)); для исходной цепочки —
+  `make_game.py`, инструменты и runtime `gta6rt` со слоем D3D12 → Vulkan и его тестами.
 - **Linux**: переводчик, инструменты ресурсов и инструменты GPU-тестов Vulkan собираются и работают нативно
   (проверено на RADV и NVIDIA). Runtime это код для Windows: он кросс-собирается через clang-cl и xwin, а его тесты
   идут под Wine или Proton. Игра должна запускаться так же (#217).
@@ -78,9 +79,9 @@ Windows. Процессор консоли x86-64, как у ПК, поэтом�
 1. Установите всё из списка выше.
 2. Склонируйте проект **вместе с подмодулем**:
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    ```
-   Кнопка «Download ZIP» на GitHub оставляет за бортом `third_party/rpf9-explorer`. Сборка подтянет его сама,
+   Кнопка «Download ZIP» на git.leonida.now оставляет за бортом `third_party/rpf9-explorer`. Сборка подтянет его сама,
    если установлен `git`, иначе скажет, что сделать.
 3. Запустите **`Build.bat`** двойным щелчком.
 
@@ -173,7 +174,7 @@ Windows этот же флаг пропускает сборку.
 
 ## Частые проблемы
 
-- **Скачали ZIP с GitHub**: в архиве нет подмодуля `third_party/rpf9-explorer`. Используйте
+- **Скачали ZIP с git.leonida.now**: в архиве нет подмодуля `third_party/rpf9-explorer`. Используйте
   `git clone --recursive` или выполните `git submodule update --init --recursive` в папке репозитория.
 - **`llvm-mc` не знает `gfx1013` или цель AMDGPU**: скорее всего установлен официальный LLVM для Windows.
   Соберите свой через `scripts\build_llvm_mc.ps1` или укажите в `LLVM_MC` путь к `llvm-mc` из WSL (`llvm-21`).
@@ -198,4 +199,4 @@ Windows этот же флаг пропускает сборку.
 складывают пулл-реквестами в [gpu-test-results/](../../../gpu-test-results), по одному файлу на карту и
 драйвер.
 
-[coord]: https://github.com/ubiquitarianism/leonida/issues?q=is%3Aissue%20is%3Aopen%20in%3Atitle%20%22Coordinating%20who%20works%20on%20what%22
+[coord]: https://git.leonida.now/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what

@@ -21,7 +21,7 @@ RDNA2 GPU プログラムは Vulkan 向けの SPIR-V に翻訳され、モデル
 > runtime フォルダー、セーブデータ）はすべてあなたのゲームに由来し、あなたの PC に残ります。これらの
 > ファイルを共有しないでください（[`CONTRIBUTING.md`](../../../CONTRIBUTING.md)）。
 
-プロジェクトはまだ初期段階で、**ゲームはまだ起動しません**。
+プレイ可能: [`d3d12/`](../../../d3d12/README.md) の Direct3D 12 runtime は、Windows のオープンワールドでゲームを動かします（参照 PC で毎秒約 16〜18 フレーム）。再コンパイル版 runtime（[`runtime/`](../../../runtime/README.md)）はまだワールドのフレームを表示していません。
 
 ## 前提条件
 
@@ -57,10 +57,10 @@ RDNA2 GPU プログラムは Vulkan 向けの SPIR-V に翻訳され、モデル
 2. サブモジュール込みでリポジトリを取得します。
 
    ```powershell
-   git clone --recursive https://github.com/ubiquitarianism/leonida
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    ```
 
-   GitHub の "Download ZIP" では `third_party/rpf9-explorer` が含まれません。`git` があればビルドが自動で
+   git.leonida.now の "Download ZIP" では `third_party/rpf9-explorer` が含まれません。`git` があればビルドが自動で
    取得し、なければ必要な操作を表示します。
 3. **`Build.bat`** をダブルクリックします。
 
@@ -115,7 +115,7 @@ python -I make_game.py --wave64-emulate off            # auto（既定）、on�
 
 ## よくある問題
 
-- **GitHub の "Download ZIP" を使った**: ZIP には `third_party/rpf9-explorer` サブモジュールが含まれません。
+- **git.leonida.now の "Download ZIP" を使った**: ZIP には `third_party/rpf9-explorer` サブモジュールが含まれません。
   `git clone --recursive` を使うか、リポジトリのフォルダーで `git submodule update --init --recursive` を
   実行してください。
 - **`llvm-mc` が `gfx1013` や AMDGPU を拒否する**: Windows 版の公式 LLVM を使っている可能性が高いです。
