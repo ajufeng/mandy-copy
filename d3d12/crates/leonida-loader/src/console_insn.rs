@@ -57,6 +57,114 @@ fn patches_waits() -> bool {
     *ON.get_or_init(|| std::env::var_os("LEONIDA_PATCH_WAITS").is_none_or(|v| v != "0"))
 }
 
+/// Whether `mwaitx` really waits: `monitorx` notes the address (and the 4 bytes there) and
+/// `mwaitx` sleeps on it with `WaitOnAddress` for at most [`WAIT_MAX_MS`] (less when the
+/// instruction's own timer, `ecx` bit 1 and `ebx`, is shorter: then the thread only yields),
+/// and returns at once if the value changed since `monitorx`, so a wake-up is not missed. A
+/// plain store does not wake a `WaitOnAddress` sleeper (the title does not call the wake
+/// function), so a wait ends at its timeout unless the value was already different: the loop
+/// that wraps `mwaitx` costs at most 1 000 passes a second instead of ~214 000 (run of
+/// 04/12, RTX 3090: one core, 17.8 ms of processor per frame, in the emulation of one
+/// `mwaitx` loop whose instructions straddle 16 aligned bytes and so are never replaced).
+/// While it is on, `monitorx` and `mwaitx` are not replaced (each pass faults, as with
+/// `LEONIDA_PATCH_WAITS=0`). Off by default: a title that expected the wake-up of a store the
+/// emulation cannot see waits up to 1 ms more than a spin did. `LEONIDA_MWAITX_WAIT=1` turns it on.
+fn waits_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_MWAITX_WAIT").is_some_and(|v| v == "1"))
+}
+
+/// The longest one `mwaitx` sleeps, in milliseconds (the loader asks Windows for 1 ms timers).
+const WAIT_MAX_MS: u32 = 1;
+
+/// Highest clock rate assumed when `ebx` of a timed `mwaitx` is turned into time: never
+/// waits longer than asked, whatever the real rate.
+const MAX_CYCLES_PER_MS: u64 = 5_000_000;
+
+thread_local! {
+    /// The address `monitorx` armed (4-byte aligned) and the 4 bytes read there; 0 for none.
+    static MONITOR: Cell<(usize, u32)> = const { Cell::new((0, 0)) };
+}
+
+/// `mwaitx` calls that waited, the time they spent in `WaitOnAddress` or yielding (ns), the
+/// ones that ended by their timeout, and the ones that returned at once (value changed or no
+/// address armed).
+static WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
+static WAIT_NS: AtomicU64 = AtomicU64::new(0);
+static WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+static WAIT_AT_ONCE: AtomicU64 = AtomicU64::new(0);
+
+/// `monitorx`: the address is `rax` (`eax` with an address-size prefix).
+fn arm_monitor(ctx: &CONTEXT, a32: bool) {
+    let at = (if a32 { ctx.Rax & 0xFFFF_FFFF } else { ctx.Rax } as usize) & !3;
+    let armed = if at != 0 && readable(at, 4) {
+        // SAFETY: 4 committed, readable bytes at a 4-aligned address.
+        (at, unsafe { std::ptr::read_volatile(at as *const u32) })
+    } else {
+        (0, 0)
+    };
+    MONITOR.with(|m| m.set(armed));
+}
+
+/// How long `mwaitx` sleeps for a timer setting: `None` yields the processor only (the
+/// instruction's own timer is shorter than a millisecond), `Some(ms)` sleeps on the address.
+fn wait_plan(ecx: u64, ebx: u64) -> Option<u32> {
+    if ecx & 2 == 0 {
+        return Some(WAIT_MAX_MS);
+    }
+    let ms = ((ebx & 0xFFFF_FFFF) / MAX_CYCLES_PER_MS) as u32;
+    (ms > 0).then_some(ms.min(WAIT_MAX_MS))
+}
+
+/// `mwaitx`: sleeps on the armed address while it still holds what `monitorx` read.
+fn wait_monitor(ctx: &CONTEXT) {
+    use windows_sys::Win32::System::Threading::{WaitOnAddress, SwitchToThread};
+    let (at, value) = MONITOR.with(|m| m.replace((0, 0)));
+    WAIT_CALLS.fetch_add(1, Relaxed);
+    if at == 0 {
+        WAIT_AT_ONCE.fetch_add(1, Relaxed);
+        std::hint::spin_loop();
+        return;
+    }
+    let start = std::time::Instant::now();
+    match wait_plan(ctx.Rcx, ctx.Rbx) {
+        Some(ms) => {
+            // SAFETY: `at` was readable when armed and holds 4 bytes; `value` is a local.
+            let woke = unsafe { WaitOnAddress(at as *const _, (&raw const value).cast(), 4, ms) };
+            if woke == 0 {
+                WAIT_TIMEOUTS.fetch_add(1, Relaxed);
+            }
+        }
+        None => {
+            // SAFETY: no preconditions.
+            unsafe { SwitchToThread() };
+        }
+    }
+    WAIT_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    wait_report();
+}
+
+/// A line every five seconds: calls a second, time waited a second, timeouts and returns at once.
+fn wait_report() {
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, [u64; 4])>> = std::sync::Mutex::new(None);
+    let Ok(mut last) = LAST.try_lock() else { return };
+    let now = [WAIT_CALLS.load(Relaxed), WAIT_NS.load(Relaxed), WAIT_TIMEOUTS.load(Relaxed), WAIT_AT_ONCE.load(Relaxed)];
+    let (since, before) = last.get_or_insert_with(|| (std::time::Instant::now(), [0; 4]));
+    let s = since.elapsed().as_secs_f64();
+    if s < 5.0 {
+        return;
+    }
+    let d = |i: usize| (now[i] - before[i]) as f64 / s;
+    tracing::info!(
+        "mwaitx waits, a second: {:.0} calls, {:.1} ms waited, {:.0} ended by timeout, {:.0} returned at once",
+        d(0),
+        d(1) / 1e6,
+        d(2),
+        d(3)
+    );
+    *last = Some((std::time::Instant::now(), now));
+}
+
 /// What replaces the 3 bytes of a wait instruction.
 fn wait_patch(what: ConsoleOnly) -> Option<[u8; 3]> {
     match what {
@@ -417,6 +525,17 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             }
         }
         ConsoleOnly::Monitorx | ConsoleOnly::Mwaitx => {
+            if waits_wait() {
+                // Left in the title's code (not replaced): each pass comes here, where the
+                // wait is a real one.
+                if what == ConsoleOnly::Monitorx {
+                    arm_monitor(ctx, code[..len - 3].contains(&0x67));
+                } else {
+                    wait_monitor(ctx);
+                }
+                ctx.Rip += len as u64;
+                return CONTINUE_EXECUTION;
+            }
             // Without a prefix, so 3 bytes: replaced, the next pass does not fault.
             if len == 3
                 && patches_waits()
@@ -555,6 +674,41 @@ mod tests {
         assert_eq!(new.to_le_bytes(), [1, 2, 3, 4, 5, 6, 7, 0xf3, 0x90, 0x90, 11, 12, 13, 14, 15, 16]);
         assert!(with_patch(word, 0x100d, &[0; 3]).is_some());
         assert!(with_patch(word, 0x100e, &[0; 3]).is_none(), "crosses into the next sixteen");
+    }
+
+    #[test]
+    fn a_timed_mwaitx_never_sleeps_longer_than_asked() {
+        assert_eq!(wait_plan(0, 0), Some(WAIT_MAX_MS), "no timer: the short default");
+        assert_eq!(wait_plan(2, 0), None, "a timer of zero yields only");
+        assert_eq!(wait_plan(2, 1_000_000), None, "under a millisecond even at 5 GHz");
+        assert_eq!(wait_plan(2, 5_000_000), Some(1));
+        assert_eq!(wait_plan(3, 500_000_000), Some(WAIT_MAX_MS), "capped");
+        assert_eq!(wait_plan(2, 0xFFFF_FFFF_0000_0000), None, "only ebx counts");
+    }
+
+    /// The value read at `monitorx` is compared by Windows at the wait: a store in between
+    /// ends it at once, an unchanged one at the timeout; no address armed is a spin.
+    #[test]
+    fn mwaitx_sleeps_on_the_armed_address_and_misses_no_store() {
+        let mut word = Box::new(0u32);
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rax = &raw mut *word as u64;
+        arm_monitor(&ctx, false);
+        let t = std::time::Instant::now();
+        wait_monitor(&ctx);
+        assert!(t.elapsed().as_micros() < 200_000, "bounded by the timeout");
+        // changed between monitorx and mwaitx: returns at once (well under the 1 ms cap)
+        arm_monitor(&ctx, false);
+        // SAFETY: our own word.
+        unsafe { std::ptr::write_volatile(&raw mut *word, 7) };
+        let (calls, timeouts) = (WAIT_CALLS.load(Relaxed), WAIT_TIMEOUTS.load(Relaxed));
+        wait_monitor(&ctx);
+        assert!(WAIT_CALLS.load(Relaxed) > calls);
+        assert_eq!(WAIT_TIMEOUTS.load(Relaxed), timeouts, "no timeout: the change was seen");
+        // nothing armed: a spin, counted as at once
+        let once = WAIT_AT_ONCE.load(Relaxed);
+        wait_monitor(&ctx);
+        assert!(WAIT_AT_ONCE.load(Relaxed) > once);
     }
 
     /// `monitorx; mwaitx; ret` in a page of its own: each is replaced at its first fault,
