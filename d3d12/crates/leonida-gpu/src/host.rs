@@ -13428,6 +13428,8 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.stalls.presented(std::time::Instant::now());
+        // A frame shown restarts the freeze report's clock (`LEONIDA_STALL_REPORT`).
+        crate::stall::presented();
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {
