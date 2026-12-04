@@ -17,6 +17,7 @@ its commit), plus the build below.
 - Only pull requests that compiled, passed their tests and were accepted by a separate reviewer are in it.
 - Updated on 2026-12-04: #3415 and #3416 added on top (no rebuild).
 - Updated on 2026-12-04: `main` at `4d9e4d05d` merged in (the launcher's main/beta menu and Auto preset; no rebuild).
+- Updated on 2026-12-04: `main` at `e1a13ab25` merged in (the DLSS shake fix #3378 is now in main too; the launcher's key-binding page, 8 GB frame-generation warning and Git error help from #3421).
 - Updated on 2026-12-04: `main` at `c43bc6410` merged in (the DLSS shake fix #3378 is now in main too; the launcher's key-binding page, 8 GB frame-generation warning and Git error help from #3421).
 - Updated on 2026-12-04: #3401, #3403, #3406, #3407, #3408, #3412 added on top (no rebuild). #3404 (FSR 4 on AMD) is
   left out: it conflicts in code with #3378 (both add a field to the upscale record and take the same bit of
