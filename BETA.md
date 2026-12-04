@@ -14,6 +14,7 @@ its commit), plus the build below.
 ## This build
 
 - Built on 2026-12-04 from `main` at `528614662`.
+- Updated on 2026-12-04: #3420 (LDS exact-first, enlighted) added on top at OreoFR's request, before its in-game run on the RTX 3090.
 - Only pull requests that compiled, passed their tests and were accepted by a separate reviewer are in it.
 - Updated on 2026-12-04: #3415 and #3416 added on top (no rebuild).
 - Updated on 2026-12-04: `main` at `4d9e4d05d` merged in (the launcher's main/beta menu and Auto preset; no rebuild).
@@ -40,6 +41,7 @@ its commit), plus the build below.
 | #3412 | `402eefcca` | Series S profile with its picture output at 2560x1440 or 3840x2160 through DLSS, instead of 1920x1080 | no: a player's choice (below) | it is off unless asked for |
 | #3404 | `aa858e69f` | AMD's FSR 4 upscaler (AMD's signed PC DLL, FidelityFX SDK v2.4.0) makes the picture on AMD cards instead of the stretch to the screen | yes, on supported AMD cards only (see below); unchanged on NVIDIA and Intel | `LEONIDA_UPSCALE=stretch` |
 | #3403 | `a079dd5cf` | the relay is off on AMD cards when `LEONIDA_RELAY` is not set (Darner's players saw fewer device losses on AMD with it off) | yes on AMD cards (see below); unchanged on NVIDIA and Intel | `LEONIDA_RELAY=2` turns the relay back on |
+| #3420 | `6b3ad1688` | shader translation: programs that share work memory (LDS) take the exact path first (about 10 of 2,734 programs change; the two costliest drop from 417/427 barriers to 14/24). The shader cache is rebuilt once on the first start | yes (on by default in the PR itself) | `LEONIDA_LDS_EXACT_FIRST=0` |
 
 Switches are set in the launcher's Advanced mode (Settings) or with `-More @{NAME='value'}` on the play scripts.
 
