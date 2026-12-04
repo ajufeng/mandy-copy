@@ -15,9 +15,9 @@ and event streams carry it as a cookie. A page on another site can therefore nei
 anything. Paths never come from the page: mods, captures and saves are named by folder, index or container name
 and looked up in the server's own lists.
 
-Standard library only. The one thing fetched from the internet is the game's key art for the background, once, when
-there is no background picture yet (fetch_art; --no-art leaves it). It is kept in the launcher's settings folder,
-never in the repository.
+Standard library only. Nothing is fetched from the internet by default: with no background picture chosen or kept,
+the page draws its own art. fetch_art stays for an address named explicitly (ART_URL is empty); a picture it fetches
+is kept in the launcher's settings folder, never in the repository.
 """
 from __future__ import annotations
 
@@ -46,8 +46,7 @@ MAX_CAPTURES = 60
 MAX_PICTURE = 40 * 1024 * 1024
 PICTURE_NAMES = ("background.webp", "background.png", "background.jpg", "background.jpeg")
 EXTENSIONS = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}
-ART_URL = ("https://www.rockstargames.com/VI/_next/static/media/Jason_and_Lucia_Robbery_landscape.09c8a~do21h4p.jpg"
-           "?akim=1&imdensity=1&imwidth=2560")
+ART_URL = ""   # no default picture from a third party: the page draws its own art
 QUIET_SECONDS = 12.0     # with no page connected for this long, and nothing running, the server ends
 
 
@@ -211,6 +210,8 @@ class Launcher:
     def ensure_art(self) -> None:
         """Fetches the key art once when no background picture is chosen or kept yet, so the window opens on it from
         then on. A failure leaves the newest capture or the drawn art in its place, and is tried again next start."""
+        if not ART_URL:
+            return
         settings = self.settings()
         if str(settings.get("background", "")).strip() or self.background(settings):
             return
@@ -734,7 +735,7 @@ def main() -> int:
     ap.add_argument("--repo", default=REPO,
                     help="the checkout whose start scripts and builds are meant (default: the one this file is in)")
     ap.add_argument("--no-art", action="store_true",
-                    help="do not fetch the key art when there is no background picture yet")
+                    help="do not fetch a background picture (none is fetched by default)")
     a = ap.parse_args()
 
     launcher = Launcher(settings_path=a.settings, can_run=not a.no_run, repo=os.path.abspath(a.repo))
@@ -747,7 +748,7 @@ def main() -> int:
     url = f"http://127.0.0.1:{server.server_address[1]}/"
     print(f"launcher: {url}" + ("  (preview: nothing is started)" if a.no_run else ""), flush=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    if not a.no_art:
+    if not a.no_art and ART_URL:
         threading.Thread(target=launcher.ensure_art, daemon=True).start()
     if not a.no_window:
         open_window(url)

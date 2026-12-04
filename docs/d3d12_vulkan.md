@@ -2491,6 +2491,12 @@ pixel or geometry shader reads SGPR i from push dword i, so it finds the argumen
 A graphics signature past s31 (more than 24 dwords from s8) keeps `pack()`'s layout (from s0, two dwords per table),
 logged as "keeps the s0 graphics layout": the graphics spill array is not modelled. `LEONIDA_GRAPHICS_STAGE_LAYOUT=0`
 keeps `pack()` for every graphics signature (`RootArgumentLayout::graphics_console` false).
+The Rust translator (`d3d12/crates/leonida-shader/src/spill.rs`) counts the graphics programs whose layout table has
+entries at user-data index 32 or above (one `graphics overflow:` log line per program: code hash, stage, parameters,
+dwords) and carries a rewrite of their scalar loads through the overflow pointer into entry values, as it does for
+compute. The register of that pointer is not measured: the rewrite is off unless `LEONIDA_GFX_SPILL_PTR=<sgpr>` names
+it, and the table layout behind it (starts at the lowest overflowing index, dword k at index first + k) is the compute
+one, unconfirmed. The census over the user's shaders (`tools/root_layout_census.py`) was not run for this change.
 **The graphics root window (D3D-448-GRAPHICS):** a mesh shader's root arguments start at s16, so the translator loads
 its s16..s31 from push dwords 8..23 instead (`user_data_dword` in `tools/rdna2spirv.py`); a mesh and a pixel shader
 of one pipeline then find each argument in the same dword. A mesh shader's s8..s15 are below its base and read 0;

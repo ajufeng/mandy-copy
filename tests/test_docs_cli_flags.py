@@ -21,7 +21,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FLAG = re.compile(r"(?<![\w-])(--[a-z][\w-]*)")
 SOURCE_SUFFIXES = (".py", ".ps1", ".cpp", ".cc", ".c", ".h", ".hpp", ".cmake", ".txt", ".cs", ".cjs", ".js", ".html",
-                   ".bat", ".sh", ".yml", ".yaml", ".csproj", ".rs")
+                   ".bat", ".sh", ".yml", ".yaml", ".csproj", ".rs", ".iss")
 # Flags of other programs the docs quote: gh (AGENTS.md), pip (docs/shader_validation.md), argparse itself,
 # cargo test / git-filter-repo (d3d12/docs/, launcher/native/README.md), and the spirv-opt passes
 # docs/embedded_shaders.md tried on one module.

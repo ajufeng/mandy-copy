@@ -181,8 +181,7 @@ fi
 
 # ---- the run folder ----
 mkdir -p "$OUT" || die "cannot create $OUT"
-OUT=$(readlink -f "$OUT")
-RUN=$OUT
+RUN=$(readlink -f -- "$OUT") && [ -n "$RUN" ] || die "cannot resolve output directory $OUT"
 if [ -e "$RUN/boot.jsonl" ] || [ -e "$RUN/stderr.log" ]; then
   die "$RUN already holds a run; name a new --out"
 fi
@@ -324,7 +323,8 @@ wait "$SESSION_PID"
 pkill -P "$WATCH" 2>/dev/null || true
 kill "$WATCH" 2>/dev/null || true
 wait "$WATCH" 2>/dev/null || true
-teardown; SESSION_PID=
+# Torn down before the summary; the EXIT trap is dropped so it does not run again.
+teardown; SESSION_PID=; trap - EXIT
 T1=$(date +%s)
 
 # The cgroup's peak memory (cgroup v2, kernel 5.19+): the run's own systemd scope when it has one (the unit

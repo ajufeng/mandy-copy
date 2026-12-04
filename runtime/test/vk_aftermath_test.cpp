@@ -9,6 +9,7 @@
 
 #include "vulkan_aftermath.h"
 #include "vulkan_device_fault.h"
+#include "shader_fixture_path.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -34,7 +35,7 @@ constexpr std::uint64_t bogus_address = 0x0000123400000000ull;
     } while (0)
 
 std::vector<std::uint32_t> read_spirv(const char* path) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    std::ifstream file(vktest::shader_fixture_path(path), std::ios::binary | std::ios::ate);
     if (!file) return {};
     const auto size = std::size_t(file.tellg());
     std::vector<std::uint32_t> words(size / 4);

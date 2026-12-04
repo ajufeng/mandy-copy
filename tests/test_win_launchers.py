@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -39,6 +40,126 @@ public class FakePython {
 
 
 class WinLaunchersTests(unittest.TestCase):
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_preflight_failures_return_nonzero_and_keep_the_dry_run_preview(self) -> None:
+        command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '19045' }
+}
+$options = @{
+    Exe = $env:TEST_LAUNCHER_EXE
+    Build = 'release'
+    NoDlss = $true
+    NoPrecompile = $true
+    WindowsBarMB = 0
+}
+switch ($env:TEST_LAUNCHER_CASE) {
+    'missing_title' { $options.Exe += '.missing' }
+    'dlss_and_height' { $options.Dlss = 'quality'; $options.Resolution = '1080'; $options.Remove('NoDlss') }
+    'fixed_and_dynamic' { $options.Resolution = '1080'; $options.Lowest = '720' }
+    'dlss_and_no_dlss' { $options.Dlss = 'quality' }
+    'no_cargo' { $options.Build = 'diag'; $env:PATH = '' }
+    'preview' { $options.DryRun = $true }
+}
+& $env:TEST_LAUNCHER_SCRIPT @options
+exit $LASTEXITCODE
+"""
+        cases = (
+            ("missing_title", 1, "synthetic title.exe.missing"),
+            ("dlss_and_height", 1, "-Dlss sets the render height by its mode"),
+            ("fixed_and_dynamic", 1, "-Resolution holds one height"),
+            ("dlss_and_no_dlss", 1, "-Dlss and -NoDlss: one or the other"),
+            ("no_cargo", 1, "No build and no cargo"),
+            ("missing_runtime", 1, "Build it first"),
+            ("missing_agility", 1, "Windows 10 (build 19045)"),
+            ("preview", 0, "LEONIDA_UPSCALE=stretch"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            title = root / "synthetic title.exe"
+            title.touch()
+            runtime = root / "target" / "release" / "leonida.exe"
+            runtime.parent.mkdir(parents=True)
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_LAUNCHER_SCRIPT=str(launcher), TEST_LAUNCHER_EXE=str(title))
+
+            for case, code, message in cases:
+                with self.subTest(case=case):
+                    if case == "missing_agility":
+                        runtime.touch()
+                    result = subprocess.run(
+                        [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                        env={**env, "TEST_LAUNCHER_CASE": case}, capture_output=True, text=True, encoding="utf-8",
+                        errors="replace", timeout=30,
+                    )
+                    self.assertIn(message, result.stdout, result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
+    def test_button_prompts_take_the_installed_app_s_python_first(self) -> None:
+        """play-nvidia.ps1 runs prompt_glyph_movies.py with LEONIDA_PYTHON (a JSON list: the installed Mandy.exe and
+        --run-python) before python or py, kept through its clean-up of LEONIDA_* variables (LAUNCHER-EXE-PREBUILT)."""
+        command = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -OutputAssembly $env:TEST_RUNTIME -OutputType ConsoleApplication -TypeDefinition @'
+public class FakeRuntime { public static void Main(string[] args) { } }
+'@
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -eq 'Win32_OperatingSystem') { [pscustomobject]@{ BuildNumber = '26100' } }
+}
+function Start-Process {
+    param($FilePath, $ArgumentList, [switch]$NoNewWindow, [switch]$PassThru,
+          [Parameter(ValueFromRemainingArguments = $true)]$Rest)
+    if ("$FilePath" -like '*fake mandy.exe') {
+        Write-Host ('tool python: ' + $FilePath + ' | ' + ($ArgumentList -join ' '))
+        $run = [pscustomobject]@{ Id = 0 }
+        $run | Add-Member ScriptMethod WaitForExit { param($ms) $true }
+        return $run
+    }
+    Write-Host 'title launch'
+    [pscustomobject]@{ ExitCode = 0 }
+}
+& $env:TEST_LAUNCHER -Game $env:TEST_GAME -Data $env:TEST_DATA -NoDlss -NoPrecompile
+"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            launcher = root / "scripts" / "play-d3d12.ps1"
+            nvidia = root / "d3d12" / "scripts" / NVIDIA_LAUNCHER.name
+            runtime = root / "d3d12" / "target" / "diag" / "leonida.exe"
+            game = root / "synthetic title"
+            app = root / "Programs" / "Mandy"
+            for folder in (launcher.parent, nvidia.parent, runtime.parent, game, root / "tools", app):
+                folder.mkdir(parents=True)
+            shutil.copyfile(ROOT / "scripts" / launcher.name, launcher)
+            shutil.copyfile(NVIDIA_LAUNCHER, nvidia)
+            (game / "game_scarlett_master.exe").touch()
+            (root / "tools" / "prompt_glyph_movies.py").write_text("", encoding="utf-8")
+            mandy = app / "fake mandy.exe"
+            mandy.touch()
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_RUNTIME=str(runtime), TEST_GAME=str(game), TEST_DATA=str(root / "data"),
+                       TEST_LAUNCHER=str(launcher), LOCALAPPDATA=str(root),
+                       LEONIDA_PYTHON=json.dumps([str(mandy), "--run-python"]))
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tools = [line for line in result.stdout.splitlines() if line.startswith("tool python: ")]
+        self.assertEqual(len(tools), 1, result.stdout + result.stderr)
+        tool = tools[0]
+        self.assertIn(f"tool python: {mandy} | --run-python -I ", tool)
+        self.assertIn("prompt_glyph_movies.py", tool)
+        self.assertIn("title launch", result.stdout)
+
     @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
     def test_d3d12_precompile_modes(self) -> None:
         command = r"""
@@ -445,6 +566,52 @@ $lines = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoPrecom
             wrapper = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
             self.assertIn("$launch.CardMask", wrapper)
 
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_menu_restart_preserves_pc_glyphs_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            glyphs = root / "Bob's prompts"
+
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '26100' }
+}
+$options = @{
+    Exe = $env:TEST_NVIDIA_EXE
+    DryRun = $true
+    NoDlss = $true
+    NoPrecompile = $true
+    WindowsBarMB = 0
+}
+& $env:TEST_NVIDIA_LAUNCHER @options -PcGlyphs $env:TEST_GLYPHS
+& $env:TEST_NVIDIA_LAUNCHER @options
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable), TEST_GLYPHS=str(glyphs))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env,
+                check=True,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            restart_args = [line for line in result.stdout.splitlines() if line.startswith("LEONIDA_MENU_ARGS=")]
+            self.assertEqual(len(restart_args), 2, result.stdout)
+            quoted = str(glyphs).replace("'", "''")
+            self.assertIn(f" -PcGlyphs '{quoted}' ", restart_args[0])
+            self.assertNotIn("-PcGlyphs", restart_args[1])
+
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")
         mods_txt = MODS_BAT.read_text(encoding="utf-8")
@@ -535,6 +702,51 @@ $lines = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoPrecom
             )
             self.assertEqual(r_missing.returncode, 1, r_missing.stdout + r_missing.stderr)
             self.assertIn("Python 3.12 or newer is needed", r_missing.stdout + r_missing.stderr)
+
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_relative_folders_are_made_whole_from_the_callers_folder(self) -> None:
+        # The runtime and the F1 menu's restart run from the launcher's root, not from where the start was typed.
+        with tempfile.TemporaryDirectory() as td:
+            # The long name: a TEMP given in 8.3 form (RUNNER~1 on the CI) is what PowerShell's location spells out.
+            root = Path(os.path.realpath(td))
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            caller = root / "caller's folder"
+            caller.mkdir()
+
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '26100' }
+}
+Set-Location -LiteralPath $env:TEST_CALLER
+& $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoPrecompile -WindowsBarMB 0 `
+    -DlssDir 'sdk\dlss' -StreamlineDir 'sdk\streamline' -FidelityFxDir 'sdk\fidelityfx'
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable), TEST_CALLER=str(caller))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env,
+                check=True,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            said = dict(line.split("=", 1) for line in result.stdout.splitlines() if line.startswith("LEONIDA_"))
+            dlss, streamline, fidelityfx = (str(caller / "sdk" / name) for name in ("dlss", "streamline", "fidelityfx"))
+            self.assertEqual(said.get("LEONIDA_DLSS_DIR"), dlss, result.stdout)
+            self.assertEqual(said.get("LEONIDA_STREAMLINE_DIR"), streamline, result.stdout)
+            restart = said["LEONIDA_MENU_ARGS"]
+            for switch, path in (("DlssDir", dlss), ("StreamlineDir", streamline), ("FidelityFxDir", fidelityfx)):
+                self.assertIn(f" -{switch} '{path.replace(chr(39), chr(39) * 2)}' ", restart)
 
     @unittest.skipUnless(POWERSHELL, "requires PowerShell")
     def test_dynamic_resolution_preset_forwards_explicit_motion_blur_values(self) -> None:

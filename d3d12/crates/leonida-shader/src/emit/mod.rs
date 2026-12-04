@@ -90,11 +90,14 @@ mod diff_tests;
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
+#[cfg(any(test, feature = "host"))]
+pub mod test_programs;
 mod lds_exact;
 mod lds_flags;
 mod lds_init;
 mod lower;
 mod mesh_counts;
+pub mod mesh_vs;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
@@ -132,7 +135,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{PixelMask, host_settings, set_host_inline_rt, set_host_max_wave, set_host_nvidia, set_host_rdna, take_pack_why, with_pixel_mask};
+pub use lower::{
+    PixelMask, host_settings, mesh_as_compute, set_host_inline_rt, set_host_max_wave, set_host_mesh_shaders, set_host_nvidia,
+    set_host_rdna, take_pack_why, with_pixel_mask,
+};
 
 /// The row of its output signature a translated vertex or mesh program (`dxil`, as [`translate`]
 /// makes it) writes `SV_Position` in: where a pixel program translated for the console's sample
@@ -142,9 +148,11 @@ pub fn position_row(dxil: &[u8]) -> Option<u32> {
     let c = Container::parse(dxil).ok()?;
     signature(c.part(FourCC::OSG1)?.data).ok()?.into_iter().find(|e| e.kind == 3)?.row
 }
+pub use mesh_vs::mesh_vs;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, mesh_payload, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_PAYLOAD_BYTES, MeshOut, mesh_payload, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_TLAS_BASE, SLOT_TLAS_MAX,
+    MESH_OUT_BYTES, MESH_OUT_HEADER, SLOT_MESH_IN, SLOT_MESH_OUT,
     SLOT_STRIDE_CONSTANT, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_BIAS_MASK, VIEW_BIAS_SHIFT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PACK_GROUPS, USER_PACK_X, USER_PACK_Y, PACK_FOLD, pack_grid, pack_group, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     constant_marks, quad_pixels, quad_place, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -749,6 +757,10 @@ pub struct HostShader {
     /// With [`hw_rt`]: its ray queries (empty otherwise, and for programs
     /// without any).
     pub ray_queries: RayQueries,
+    /// A mesh program lowered as compute ([`set_host_mesh_shaders`]): the
+    /// shader is `cs_6_6` and writes what its outputs would to the root UAV
+    /// [`SLOT_MESH_OUT`] in this layout; [`mesh_vs::mesh_vs`] reads it back.
+    pub mesh_out: Option<MeshOut>,
 }
 
 impl HostShader {
@@ -1688,6 +1700,7 @@ fn emit_program_plain(
         outputs,
         prims,
         mesh_stride,
+        mesh_compute: matches!(native.io, crate::native::StageIo::Ms(_)) && lower::host_mesh_compute(),
     })?;
     let counted = match early {
         EarlyDepth::NotAsked => None,
@@ -1725,6 +1738,7 @@ fn emit_program_plain(
         root_indexed_views: res.root_indexed_views.clone(),
         half_views: l.half_views,
         ray_queries: RayQueries { tlas_srvs: l.tlas_srvs, ..l.ray_queries },
+        mesh_out: l.mesh_out,
     };
     Ok((shader, wave_size))
 }
@@ -1884,7 +1898,6 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
-    use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
 
@@ -2035,7 +2048,6 @@ mod tests {
         }
     }
     use super::container::SigElement;
-    use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
 
@@ -2199,6 +2211,7 @@ mod tests {
                 outputs,
                 prims: vec![],
                 mesh_stride: 0,
+                mesh_compute: false,
             })
             .unwrap();
             let out = emit(&c, &native, &p, &st, &io, &res).unwrap();
@@ -2586,31 +2599,7 @@ mod tests {
     /// A pixel shader writing a constant colour.
     #[cfg(windows)]
     pub(super) fn constant_color() -> Vec<u8> {
-        let mut s = Shader::new(true);
-        s.outputs.push(SigElement {
-            name: "SV_Target".into(),
-            index: 0,
-            kind: 16,
-            comp: 9,
-            interp: 0,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 15,
-            half: false,
-        });
-        let b = s.entry;
-        for (c, v) in [1.0f32, 0.5, 0.25, 1.0].into_iter().enumerate() {
-            let args = [
-                s.m.i32(0),
-                s.m.i32(0),
-                s.m.i8(c as u8),
-                s.m.f32(v.to_bits()),
-            ];
-            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
-        }
-        s.m.terminate(b, super::bitcode::Term::Ret);
-        s.finish()
+        super::test_programs::color_ps([1.0, 0.5, 0.25, 1.0]).dxil
     }
 
     #[test]
@@ -2635,6 +2624,7 @@ mod tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            mesh_out: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2649,6 +2639,7 @@ mod tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                mesh_out: None,
             })
         };
         let ps = file("LEONIDA_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2808,6 +2799,8 @@ mod tests {
                         stride: 0,
                         size: (16, 16),
                         mesh_groups: 1,
+                        vertex_count: 0,
+                        instances: 0,
                     },
                 )
                 .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
@@ -2921,6 +2914,8 @@ mod tests {
                                 stride: 0,
                                 size: (16, 16),
                                 mesh_groups: 1,
+                                vertex_count: 0,
+                                instances: 0,
                             },
                         )
                         .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
@@ -2947,85 +2942,17 @@ mod tests {
         }
     }
 
-    /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
-    const TRIANGLE: u32 = 1 << 10 | 2 << 20;
-    /// The edge flags of the three corners (bits 9, 19 and 29).
-    const EDGE_FLAGS: u32 = 1 << 9 | 1 << 19 | 1 << 29;
-    /// The culling bit.
-    const CULL: u32 = 1 << 31;
+    use super::test_programs::{MESH_CULL as CULL, MESH_EDGE_FLAGS as EDGE_FLAGS, MESH_TRIANGLE as TRIANGLE};
 
-    /// A one-wave (32-lane) triangle mesh program whose lanes all export
-    /// primitive `prim` and, as vertex `lane`, the position
-    /// (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1, 0.5, 1): triangle (0, 1, 2)
-    /// covers the whole target.
+    /// The triangle mesh program covering the whole target
+    /// ([`super::test_programs::triangle_mesh_program`]).
     fn triangle_mesh(prim: u32) -> Result<HostShader, ShaderError> {
         triangle_mesh_to(prim, 4.0)
     }
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
-        // (the second corner's y comes out as 2 x its lane bit: half of it)
-        let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
-        let words = [
-            0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
-            0x0001_00C1,
-            0x3604_0281, // v_and_b32 v2, 1, v1
-            0x3606_0282, // v_and_b32 v3, 2, v1
-            0x7E04_0D02, // v_cvt_f32_u32 v2, v2
-            0x7E06_0D03, // v_cvt_f32_u32 v3, v3
-            0x1008_04FF, // v_mul_f32 v4, reach, v2
-            x,
-            0x0608_08F3, // v_add_f32 v4, -1.0, v4
-            0x100A_06FF, // v_mul_f32 v5, reach / 2, v3
-            y,
-            0x060A_0AF3, // v_add_f32 v5, -1.0, v5
-            0x7E0C_02F0, // v_mov_b32 v6, 0.5
-            0x7E0E_02F2, // v_mov_b32 v7, 1.0
-            0x7E12_02FF, // v_mov_b32 v9, prim
-            prim,
-            0xF800_0941, // exp prim v9, off, off, off done
-            0x0000_0009,
-            0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
-            0x0706_0504,
-            0xBF81_0000, // s_endpgm
-        ];
-        let native = NativeProgram {
-            stage: HwStage::Ms,
-            wave64: false,
-            vgprs: 10,
-            layout: vec![],
-            used: vec![],
-            io: StageIo::Ms(crate::native::MeshIo {
-                outputs: vec![],
-                clip_cntl: 0,
-                threads: 32,
-                max_vertices: 32,
-                max_primitives: 32,
-                topology: 2,
-                lds_bytes: 0,
-            }),
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let position = SigElement {
-            name: "SV_Position".into(),
-            index: 0,
-            kind: 3,
-            comp: 9,
-            interp: 0,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 0xF,
-            half: false,
-        };
-        let osg1 = container::signature(&[position], false);
-        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
-        let c = Container::parse(&bytes)?;
-        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
-        let st = structure::structure(&p)?;
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-        let io = io::raise(&p, &native)?;
-        emit(&c, &native, &p, &st, &io, &res)
+        super::test_programs::triangle_mesh_program(prim, reach)
     }
 
     /// A primitive export's corners are 9-bit indices: the edge flag above
@@ -3053,6 +2980,75 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             }
         }
+    }
+
+    /// On a host without mesh shaders a mesh program translates as compute
+    /// (`D3D12-MESH-COMPUTE-FALLBACK`): no output signatures, the root UAV
+    /// [`SLOT_MESH_OUT`], and the layout of its outputs: one position (16
+    /// bytes a vertex) and three indices (12 bytes a primitive) for each of
+    /// its 32 vertices and primitives. dxil.dll, where there is one, takes
+    /// the module for every primitive export the native path takes.
+    #[test]
+    fn a_mesh_program_translates_as_compute_without_mesh_shaders() {
+        #[cfg(windows)]
+        let mut validator = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        super::lower::TEST_MESH_COMPUTE.set(Some(true));
+        for prim in [
+            TRIANGLE,
+            TRIANGLE | EDGE_FLAGS,
+            TRIANGLE | EDGE_FLAGS | CULL,
+        ] {
+            let cs = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            let layout = cs.mesh_out.as_ref().unwrap_or_else(|| panic!("{prim:#x}: no layout"));
+            assert_eq!(
+                (
+                    layout.max_vertices,
+                    layout.max_primitives,
+                    layout.vertex_stride,
+                    layout.primitive_stride
+                ),
+                (32, 32, 16, 12),
+                "{prim:#x}"
+            );
+            assert_eq!((&layout.vertex_at[..], &layout.primitive_at[..]), (&[0][..], &[][..]), "{prim:#x}");
+            // The mesh program's position, for the pass-through vertex shader.
+            let position = signature(&layout.osg1).unwrap();
+            assert_eq!(position.len(), 1, "{prim:#x}");
+            assert_eq!((position[0].kind, position[0].cols), (3, 4), "{prim:#x}");
+            assert!(cs.root_uavs.contains(&SLOT_MESH_OUT), "{prim:#x}: {:?}", cs.root_uavs);
+            let c = Container::parse(&cs.dxil).unwrap();
+            // A compute shader's output signature is there and empty.
+            let outputs = c.part(FourCC::OSG1).map(|p| signature(p.data).unwrap());
+            assert_eq!(outputs, Some(vec![]), "{prim:#x}");
+            assert!(c.part(FourCC::PSG1).is_none(), "{prim:#x}");
+            #[cfg(windows)]
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut cs.dxil.clone())
+                    .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            }
+        }
+        // Its pass-through vertex shader: SV_VertexID in, the program's
+        // position out (register for register), and dxil.dll takes it.
+        let cs = triangle_mesh(TRIANGLE).unwrap();
+        let vs = mesh_vs(cs.mesh_out.as_ref().unwrap(), None).unwrap();
+        let c = Container::parse(&vs).unwrap();
+        let inputs = signature(c.part(FourCC::ISG1).unwrap().data).unwrap();
+        assert_eq!(inputs.iter().map(|e| (e.kind, e.comp)).collect::<Vec<_>>(), [(1, 5), (2, 5)]);
+        let outputs = signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        assert_eq!(outputs.iter().map(|e| (e.kind, e.row, e.cols)).collect::<Vec<_>>(), [(3, Some(0), 4)]);
+        #[cfg(windows)]
+        if let Some(v) = validator.as_mut() {
+            v.validate(&mut vs.clone()).unwrap_or_else(|e| panic!("mesh_vs: {e}"));
+        }
+        // The same program on a host with mesh shaders stays one.
+        super::lower::TEST_MESH_COMPUTE.set(Some(false));
+        let ms = triangle_mesh(TRIANGLE).unwrap();
+        assert_eq!(ms.mesh_out, None);
+        assert!(!ms.root_uavs.contains(&SLOT_MESH_OUT));
+        super::lower::TEST_MESH_COMPUTE.set(None);
     }
 
     /// A triangle mesh program on the host GPU and on WARP (where they have
@@ -3113,6 +3109,8 @@ mod tests {
                             stride: 0,
                             size: (16, 16),
                             mesh_groups: 1,
+                            vertex_count: 0,
+                            instances: 0,
                         },
                     )
                     .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
@@ -3132,6 +3130,265 @@ mod tests {
         if ran == 0 {
             eprintln!("no device with mesh shaders; skipped");
         }
+    }
+
+    /// `D3D12-MESH-COMPUTE-FALLBACK` on a device: the triangle mesh program
+    /// run as compute, then drawn as a triangle list with its pass-through
+    /// vertex shader, lights the texels the mesh pipeline lights (all of
+    /// them in the pixel shader's colour, none when the program culls its
+    /// triangle), with or without edge flags. Where the device has mesh
+    /// shaders the two draws are compared texel for texel; the fallback
+    /// itself needs none (WARP, or a shader model 6.6 card).
+    #[test]
+    #[cfg(windows)]
+    fn a_mesh_program_run_as_compute_draws_what_the_mesh_pipeline_draws() {
+        use super::host::{Dispatch, Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+            D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_SHADER_VISIBILITY_ALL,
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_VERTEX,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ps = constant_color();
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            // SAFETY: the query writes the structure of the given size.
+            let queried = unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS7,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            };
+            let mesh_shaders =
+                queried.is_ok() && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+            let draw = |roots, mesh_groups, vertex_count| Draw {
+                roots,
+                textures: &[],
+                samplers: &[],
+                vertices: &[],
+                stride: 0,
+                size: (16, 16),
+                mesh_groups,
+                vertex_count,
+                instances: 0,
+            };
+            for (prim, culled) in [
+                (TRIANGLE, false),
+                (TRIANGLE | EDGE_FLAGS, false),
+                (TRIANGLE | EDGE_FLAGS | CULL, true),
+            ] {
+                // The program as compute: its outputs into the root UAV.
+                super::lower::TEST_MESH_COMPUTE.set(Some(true));
+                let cs = triangle_mesh(prim);
+                super::lower::TEST_MESH_COMPUTE.set(None);
+                let cs = cs.unwrap();
+                let layout = cs.mesh_out.clone().unwrap();
+                let root = host
+                    .root_signature_for(&[(&cs, D3D12_SHADER_VISIBILITY_ALL)])
+                    .unwrap();
+                let pso = host
+                    .compute_pipeline_with(&root, &cs.dxil)
+                    .unwrap_or_else(|e| panic!("{label}: compute pipeline: {e}"));
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![
+                                (0, Root::Constants(vec![0])),
+                                (1, Root::Uav((MESH_OUT_HEADER + layout.group_bytes()) / 4)),
+                            ],
+                            views: &[],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: dispatch: {e}"));
+                let written = out.last().unwrap().clone();
+                // Drawn with the pass-through vertex shader.
+                let vs = mesh_vs(&layout, Some(&ps)).unwrap();
+                let vs_shader = HostShader {
+                    stage: HwStage::Vs,
+                    dxil: vs.clone(),
+                    user_data: vec![],
+                    samplers: vec![],
+                    static_samplers: vec![],
+                    root_cbvs: vec![],
+                    root_srvs: vec![SLOT_MESH_IN],
+                    root_uavs: vec![],
+                    root_indexed_views: vec![],
+                    half_views: vec![],
+                    ray_queries: Default::default(),
+                    mesh_out: None,
+                };
+                let root = host
+                    .root_signature_for(&[(&vs_shader, D3D12_SHADER_VISIBILITY_VERTEX)])
+                    .unwrap();
+                let pso = host
+                    .pipeline_with(&root, &vs, &ps)
+                    .unwrap_or_else(|e| panic!("{label}: pass-through pipeline: {e}"));
+                let roots = vec![
+                    (0, Root::Constants(vec![0])),
+                    (1, Root::View { srv: true, data: written }),
+                ];
+                let texels = host
+                    .draw(&root, &pso, &draw(roots, 0, 3 * layout.max_primitives))
+                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                let lit = texels.iter().filter(|t| t[3] != 0.0).count();
+                if culled {
+                    assert_eq!(lit, 0, "{label}, {prim:#x}: a culled triangle lit texels");
+                } else {
+                    assert!(
+                        texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
+                        "{label}, {prim:#x}: {lit} of 256 texels lit"
+                    );
+                }
+                if mesh_shaders {
+                    let ms = triangle_mesh(prim).unwrap();
+                    let root = host
+                        .root_signature_for(&[(&ms, D3D12_SHADER_VISIBILITY_MESH)])
+                        .unwrap();
+                    let pso = host
+                        .mesh_pipeline_with(&root, &ms.dxil, &ps)
+                        .unwrap_or_else(|e| panic!("{label}: mesh pipeline: {e}"));
+                    let native = host
+                        .draw(&root, &pso, &draw(vec![(0, Root::Constants(vec![0]))], 1, 0))
+                        .unwrap_or_else(|e| panic!("{label}: mesh draw: {e}"));
+                    assert_eq!(texels, native, "{label}, {prim:#x}: the fallback and the mesh pipeline differ");
+                }
+            }
+            eprintln!("{label}: the mesh program drew as compute (mesh shaders there: {mesh_shaders})");
+            ran += 1;
+        }
+        if ran == 0 {
+            eprintln!("no SM 6.6 device; skipped");
+        }
+    }
+
+    /// The sink slot (`MeshOut::groups_cap`) takes the writes of every
+    /// group past the cap at once, so the pass-through vertex shader draws
+    /// nothing of it: a triangle there, in a buffer drawn with one instance
+    /// more than the cap, lights no texel, where the same triangle in slot 0
+    /// lights them all.
+    #[test]
+    #[cfg(windows)]
+    fn the_mesh_sink_slot_draws_nothing() {
+        use super::host::{Dispatch, Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_ALL, D3D12_SHADER_VISIBILITY_VERTEX};
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 hardware device; skipped");
+            return;
+        };
+        let ps = constant_color();
+        super::lower::TEST_MESH_COMPUTE.set(Some(true));
+        let cs = triangle_mesh(TRIANGLE);
+        super::lower::TEST_MESH_COMPUTE.set(None);
+        let cs = cs.unwrap();
+        let layout = cs.mesh_out.clone().unwrap();
+        let root = host.root_signature_for(&[(&cs, D3D12_SHADER_VISIBILITY_ALL)]).unwrap();
+        let pso = host.compute_pipeline_with(&root, &cs.dxil).unwrap();
+        let slot_words = (layout.group_bytes() / 4) as usize;
+        let header_words = (MESH_OUT_HEADER / 4) as usize;
+        let one = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![
+                        (0, Root::Constants(vec![0])),
+                        (1, Root::Uav((MESH_OUT_HEADER + layout.group_bytes()) / 4)),
+                    ],
+                    views: &[],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap();
+        let group0 = one.last().unwrap()[header_words..header_words + slot_words].to_vec();
+        let vs = mesh_vs(&layout, Some(&ps)).unwrap();
+        let vs_shader = HostShader {
+            stage: HwStage::Vs,
+            dxil: vs.clone(),
+            user_data: vec![],
+            samplers: vec![],
+            static_samplers: vec![],
+            root_cbvs: vec![],
+            root_srvs: vec![SLOT_MESH_IN],
+            root_uavs: vec![],
+            root_indexed_views: vec![],
+            half_views: vec![],
+            ray_queries: Default::default(),
+            mesh_out: None,
+        };
+        let root = host.root_signature_for(&[(&vs_shader, D3D12_SHADER_VISIBILITY_VERTEX)]).unwrap();
+        let pso = host.pipeline_with(&root, &vs, &ps).unwrap();
+        let cap = layout.groups_cap();
+        // The triangle in slot `at` of a whole buffer, drawn with `instances`.
+        let lit = |at: u32, instances: u32| {
+            let mut data = vec![0u32; (MESH_OUT_BYTES / 4) as usize];
+            let first = header_words + at as usize * slot_words;
+            data[first..first + slot_words].copy_from_slice(&group0);
+            let texels = host
+                .draw(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots: vec![(0, Root::Constants(vec![0])), (1, Root::View { srv: true, data })],
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &[],
+                        stride: 0,
+                        size: (16, 16),
+                        mesh_groups: 0,
+                        vertex_count: 3 * layout.max_primitives,
+                        instances,
+                    },
+                )
+                .unwrap();
+            texels.iter().filter(|t| t[3] != 0.0).count()
+        };
+        assert_eq!(lit(0, 1), 256, "the triangle in slot 0");
+        assert_eq!(lit(cap, cap + 1), 0, "the sink slot (cap {cap}) drew");
+    }
+
+    /// A mesh program's outputs out of register order (the position in a
+    /// row of its own after a parameter, as the 2020 compiler's first entry
+    /// can be) keep each element beside its byte offset: the layout's parts
+    /// list them in the order the offsets were made, which is the order the
+    /// pass-through vertex shader pairs them in.
+    #[test]
+    fn mesh_out_parts_keep_their_elements_beside_their_offsets() {
+        let el = |name: &str, kind: u8, row: u32, cols: u8| container::SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: if kind == 0 { 2 } else { 0 },
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: (1 << cols) - 1,
+            half: false,
+        };
+        let outputs = [el("TEXCOORD", 0, 2, 2), el("SV_Position", 3, 0, 4), el("COLOR", 0, 1, 3)];
+        let prims = [el("PRIMDATA", 0, 4, 1), el("PRIMFLAGS", 0, 3, 2)];
+        let layout = MeshOut::new(3, 1, &outputs, &prims);
+        assert_eq!(layout.vertex_at, [0, 8, 24]);
+        assert_eq!(layout.primitive_at, [12, 16]);
+        let names = |part: &[u8]| signature(part).unwrap().into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(&layout.osg1), ["TEXCOORD", "SV_Position", "COLOR"]);
+        assert_eq!(names(&layout.psg1), ["PRIMDATA", "PRIMFLAGS"]);
     }
 
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE
@@ -3355,6 +3612,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            mesh_compute: false,
         })
         .unwrap();
         // The calls that read the SRV: 28 a dword, 7 with four a call.
@@ -3382,6 +3640,7 @@ mod tests {
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            mesh_out: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -3485,6 +3744,7 @@ mod tests {
                 outputs: Vec::new(),
                 prims: Vec::new(),
                 mesh_stride: 0,
+                mesh_compute: false,
             })
             .unwrap();
             super::shader::CONSTANTS_RAW_HERE.set(None);
@@ -3519,6 +3779,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                mesh_out: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -3647,6 +3908,7 @@ mod tests {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            mesh_compute: false,
         })
         .unwrap();
         let mut dxil = l.dxil;
@@ -3670,6 +3932,7 @@ mod tests {
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
                 half_views: l.half_views,
+                mesh_out: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -4109,6 +4372,7 @@ mod barycentric_tests {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            mesh_out: None,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
@@ -4151,6 +4415,8 @@ mod barycentric_tests {
                             stride: 32,
                             size: (8, 8),
                             mesh_groups: 0,
+                            vertex_count: 0,
+                            instances: 0,
                         },
                     )
                     .expect("draw partial interpolation");
@@ -4352,6 +4618,7 @@ mod barycentric_tests {
                     outputs: signature(c.part(FourCC::OSG1).unwrap().data).unwrap(),
                     prims: vec![],
                     mesh_stride: 0,
+                    mesh_compute: false,
                 };
                 let early = lower::lower(&parts).unwrap().early_depth;
                 (early, emit(&c, &native, &p, &st, &io, &res).unwrap())
@@ -4450,6 +4717,7 @@ mod barycentric_tests {
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
                 half_views: Vec::new(),
+                mesh_out: None,
             };
             validate(&vs);
             assert_eq!(position_row(&vs.dxil), Some(at));
@@ -4533,6 +4801,8 @@ mod barycentric_tests {
                                 stride: 32,
                                 size: (8, 8),
                                 mesh_groups: 0,
+                                vertex_count: 0,
+                                instances: 0,
                             },
                         )
                         .unwrap_or_else(|e| panic!("{what}: draw: {e}"));

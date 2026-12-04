@@ -138,6 +138,31 @@ def crate_repo(test):
 
 
 class Sides(unittest.TestCase):
+    def test_same_named_cargo_integration_targets_keep_separate_results(self):
+        tree = Path.cwd() / "workspace"
+        target = tree / "target"
+
+        def run(first, second, hashes):
+            artifacts, results = [], []
+            for package, status, digest in zip(("alpha", "omega"), (first, second), hashes):
+                executable = target / f"smoke-{digest}.exe"
+                artifacts.append(json.dumps({
+                    "reason": "compiler-artifact",
+                    "executable": str(executable),
+                    "manifest_path": str(tree / "d3d12" / "crates" / package / "Cargo.toml"),
+                    "target": {"kind": ["test"], "name": "smoke"},
+                }))
+                results += [f"     Running tests/smoke.rs ({executable})", f"test shared ... {status}"]
+            with mock.patch.object(rg, "run_output", return_value=(101, "\n".join(artifacts + results))):
+                return rg.cargo_once(tree, ["alpha", "omega"], "cargo", target, None)
+
+        red = run("ok", "FAILED", ("0" * 16, "1" * 16))
+        green = run("FAILED", "ok", ("2" * 16, "3" * 16))
+        rows = rg.compare(red, green)
+        self.assertEqual(rows["regressions"], ["crates/alpha/smoke::shared"])
+        self.assertEqual(rows["red_to_green"], ["crates/omega/smoke::shared"])
+        self.assertEqual(rg.verdict(None, None, red, green, rows), "green fails")
+
     def test_a_fix_with_its_test_goes_red_then_green(self):
         repo = crate_repo(self)
         repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": LIB.replace("    1\n", "    2\n").replace(
@@ -179,6 +204,16 @@ class Sides(unittest.TestCase):
         self.assertEqual(r["verdict"], "red not constructible")
         self.assertIn("changes no test", r["red_why"])
         self.assertEqual(code, 1)
+
+    def test_a_head_already_in_the_base_has_a_distinct_red_reason(self):
+        repo = crate_repo(self)
+        repo.commit("change a test", {"d3d12/crates/foo/src/lib.rs": LIB.replace(
+            "assert_eq!(super::value(), 1);", 'assert_eq!(super::value(), 1, "merged test");')})
+        repo.git("switch", "-q", "main")
+        repo.git("merge", "--no-ff", "-m", "Land the pull request", "pr")
+        code, r, _ = repo.run()
+        self.assertEqual((code, r["verdict"]), (1, "red not constructible"))
+        self.assertEqual(r["red_why"], "not constructible: the head is already included in the base")
 
     def test_a_pull_request_that_breaks_a_test_is_green_fails(self):
         repo = crate_repo(self)
@@ -231,6 +266,30 @@ class Python(unittest.TestCase):
             "import bar\n\n\nclass T(unittest.TestCase):\n    def test_two(self):\n"
             "        self.assertEqual(bar.two(), 2)\n")
 
+    def test_a_rejected_merge_does_not_run_the_base_as_green(self):
+        repo = Repo(self)
+        repo.git("config", "commit.gpgsign", "false")
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n",
+                             "tests/test_bar.py": self.TEST.replace("bar.two(), 2", "bar.two(), 1")})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": self.TEST})
+
+        # Require verification on the real Git command so inherited config cannot override the fixture.
+        run = rg.run
+
+        def verify_merge(args, cwd, env=None, data=None):
+            if args[:4] == ["git", "merge", "--no-commit", "--no-ff"]:
+                args = [*args[:2], "--verify-signatures", *args[2:]]
+            return run(args, cwd, env, data)
+
+        # Both tests have the same name. The old base test would pass if run as green after Git refuses the merge.
+        with mock.patch.object(rg, "run", verify_merge):
+            code, r, err = repo.run("--no-cargo")
+        self.assertEqual(code, 2, (r, err))
+        self.assertIsNone(r)
+        self.assertIn("git merge --no-commit --no-ff", err)
+        self.assertNotIn("green side...", err)
+
     def test_a_python_fix_with_its_test_goes_red_then_green(self):
         repo = Repo(self)
         repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
@@ -241,6 +300,33 @@ class Python(unittest.TestCase):
         self.assertEqual(r["rows"]["red_to_green"], ["tests/test_bar.py::test_bar.T.test_two"])
         self.assertEqual(code, 0)
 
+    def test_failed_python_subtests_count_against_their_parent_methods(self):
+        tests = self.TEST.split("    def test_two(self):", 1)[0] + '''
+    def test_subtest_assertion(self):
+        """The verbose runner prints this description on a separate line."""
+        for case in range(2):
+            with self.subTest("check the value", case=case):
+                self.assertEqual(bar.two(), 2)
+
+    def test_subtest_exception(self):
+        with self.subTest():
+            self.assertEqual(1 // (bar.two() - 1), 1)
+
+    def test_printed_failure_heading_is_not_a_subtest(self):
+        print("FAIL: test_printed_failure_heading_is_not_a_subtest "
+              "(test_bar.T.test_printed_failure_heading_is_not_a_subtest) (example=True)")
+'''
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": tests})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual(r["rows"]["red_to_green"], ["tests/test_bar.py::test_bar.T.test_subtest_assertion",
+                                                     "tests/test_bar.py::test_bar.T.test_subtest_exception"])
+        self.assertEqual(r["rows"]["pass_on_both"], 1)
+        self.assertEqual([(m["file"], m["result"]) for m in r["mutations"]], [("tools/bar.py", "caught")])
+
     def test_a_test_of_a_new_tool_does_not_import_on_red(self):
         repo = Repo(self)
         repo.commit("base", {"README.md": "base\n"})
@@ -250,6 +336,25 @@ class Python(unittest.TestCase):
         self.assertEqual(r["verdict"], "red does not build", r)
         self.assertIn("does not import", r["red"]["no_build"][0])
         self.assertEqual(code, 1)
+
+    def test_a_skipped_test_that_fails_on_green_is_a_regression(self):
+        tests = self.TEST + """
+    def test_available_on_green(self):
+        if bar.two() == 1:
+            self.skipTest("available only on green")
+        self.assertEqual(bar.two(), 3)
+"""
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": tests})
+        code, r, _ = repo.run("--no-cargo")
+        regression = "tests/test_bar.py::test_bar.T.test_available_on_green"
+        self.assertEqual(r["red"]["tests"][regression], "ignored")
+        self.assertEqual(r["green"]["tests"][regression], "failed")
+        self.assertEqual(r["rows"]["red_to_green"], ["tests/test_bar.py::test_bar.T.test_two"])
+        self.assertEqual((code, r["verdict"]), (1, "green fails"))
+        self.assertEqual(r["rows"]["regressions"], [regression])
 
     # The same test, and once more in a process it starts, as the tests of a command-line tool do.
     CHILD_TEST = TEST + (
@@ -466,6 +571,25 @@ class Mutation(unittest.TestCase):
         self.assertEqual(r["verdict"], "red then green", r)
         self.assertEqual([(m["file"], m["result"]) for m in r["mutations"]], [("tools/bar.py", "caught")])
 
+    def test_a_powershell_fix_undone_with_crlf_checkout_is_caught(self):
+        script = "scripts/launch.ps1"
+        fixture = r'''
+from pathlib import Path
+import unittest
+
+class Launch(unittest.TestCase):
+    def test_status(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "launch.ps1"
+        self.assertEqual(script.read_bytes(), b"param()\r\nexit 1\r\n")
+'''
+        repo = Repo(self)
+        repo.commit("base", {".gitattributes": "*.ps1 text eol=crlf\n", script: "param()\nexit 0\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {script: "param()\nexit 1\n", "tests/test_launch.py": fixture})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual([(m["file"], m["result"]) for m in r["mutations"]], [(script, "caught")])
+
     # tools/bar.py with two hunks far apart, two() at line 2 (the fix) and settled() at line 15; a test of two().
     BAR = ("def two():\n    return 1\n" + "".join(f"# padding line {i}\n" for i in range(10))
            + "\ndef settled():\n    return False\n")
@@ -553,9 +677,9 @@ class Mutation(unittest.TestCase):
         # The verdict and exit code are those of any test that passes on both.
         self.assertEqual((code, r["verdict"]), (1, "no red"), r)
         self.assertEqual(r["mutations"], [])
-        self.assertEqual(r["mutations_not_run"], "nothing to undo: the diff changes no Rust or Python code outside its "
-                                                 "tests")
-        self.assertIn("mutations: nothing to undo: the diff changes no Rust or Python code outside its tests",
+        self.assertEqual(r["mutations_not_run"], "nothing to undo: the diff changes no Rust, Python or PowerShell code "
+                                                                  "outside its tests")
+        self.assertIn("mutations: nothing to undo: the diff changes no Rust, Python or PowerShell code outside its tests",
                       rg.report(r))
 
     def test_code_only_in_added_files_has_nothing_to_undo_in_the_files_it_modifies(self):
@@ -616,6 +740,58 @@ class Mutation(unittest.TestCase):
         _code, r, _ = repo.run("--no-cargo")
         self.assertIsNone(r["mutations"])
         self.assertNotIn("mutations", rg.report(r))
+
+    def test_a_broken_suite_in_a_mixed_run_is_does_not_build_not_not_caught(self):
+        # A PR with red-to-green targets in both Rust and Python: undoing the second Rust hunk breaks the Rust
+        # build while the Python target still passes, so that hunk must be reported as `does not build`.
+        repo = Repo(self)
+        repo.commit("base", {"d3d12/crates/foo/Cargo.toml": '[package]\nname = "foo"\n',
+                             "d3d12/crates/foo/src/lib.rs": self.BASE,
+                             "tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": self.BASE.replace("    1\n", "    2\n").replace(
+            "    5\n", "    6\n").replace("fn value_is_one() {\n        assert_eq!(super::value(), 1);",
+                                          "fn value_is_two() {\n        assert_eq!(super::value(), 2);"),
+                            "tools/bar.py": "def two():\n    return 2\n",
+                            "tests/test_bar.py": Python.TEST})
+        broken_build = ("if fns.get('value') == '2' and fns.get('spare') == '5':\n"
+                        "    print('error[E0425]: cannot find value `x` in this scope')\n"
+                        "    sys.exit(101)\n")
+        stub = os.path.join(repo.tmp.name, "cargo_broken_mut.py")
+        with open(stub, "w", encoding="utf-8", newline="\n") as f:
+            f.write(STUB_CARGO.replace('print("     Running', broken_build + 'print("     Running'))
+        code, r, _ = repo.run("--mutate", "--cargo", stub)
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        by_key = {(m["file"], m["line"]): m["result"] for m in r["mutations"]}
+        self.assertEqual(by_key[("d3d12/crates/foo/src/lib.rs", 2)], "caught", r["mutations"])
+        self.assertEqual(by_key[("d3d12/crates/foo/src/lib.rs", 17)], "does not build", r["mutations"])
+        self.assertEqual(by_key[("tools/bar.py", 2)], "caught", r["mutations"])
+
+    def test_a_python_import_failure_with_another_passing_suite_is_does_not_build(self):
+        # Two Python test files both go red -> green. Undoing the helper definition in `tools/a.py` breaks
+        # `tests/test_a.py` at import time while `tests/test_b.py` still passes -> `does not build`.
+        base_a = ("def helper():\n    return 1\n" + "".join(f"# padding {i}\n" for i in range(10))
+                  + "\nVALUE = helper()\n")
+        pr_a = (base_a
+                .replace("def helper():\n    return 1\n", "def two():\n    return 2\n")
+                .replace("VALUE = helper()\n", "VALUE = two()\n"))
+        test_a = ("import os, sys, unittest\n"
+                  "sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools'))\n"
+                  "import a\n\n\nclass TA(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(a.VALUE, 2)\n")
+        test_b = ("import os, sys, unittest\n"
+                  "sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools'))\n"
+                  "import b\n\n\nclass TB(unittest.TestCase):\n    def test_b(self):\n        self.assertEqual(b.VALUE, 2)\n")
+        repo = Repo(self)
+        repo.commit("base", {"tools/a.py": base_a, "tools/b.py": "VALUE = 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/a.py": pr_a, "tools/b.py": "VALUE = 2\n",
+                            "tests/test_a.py": test_a, "tests/test_b.py": test_b})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        by_key = {(m["file"], m["line"]): m["result"] for m in r["mutations"]}
+        self.assertEqual(by_key[("tools/a.py", 1)], "does not build", r["mutations"])
+        self.assertEqual(by_key[("tools/a.py", 14)], "does not build", r["mutations"])
+        self.assertEqual(by_key[("tools/b.py", 1)], "caught", r["mutations"])
 
 
 class CompilerCrash(unittest.TestCase):

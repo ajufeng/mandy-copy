@@ -15,11 +15,11 @@ slightly different translator would prove nothing. Checked here, with nothing bu
   files of tools/ also in pieces of the size the loader uses: the two trees agree in every field and position
   (`same_tree`, which is held against the dumps on the hand-written sources);
 * the code object compiled from the pieces against the one `compile` makes from the file's bytes, for some files;
-* tools/rdna2spirv.py, tree (by its dump) and code object, in one test of its own: on the interpreters the pieces
-  are for (CPython 3.12 to 3.14.7) each of its two whole-file parses takes 7 s, which is why it is `_slow`;
+* tools/rdna2spirv.py, tree (by its dump) and code object: in tests/test_piecewise_parse_translator.py, so that the
+  standard-library runner, which runs a file at a time per worker, runs it beside the repository scan below;
 * support.py's finder and loader on throwaway folders, and that support.py installs them only where needed.
 
-About 45 s in all on those interpreters, most of it the repository scan and the translator.
+About 110 s here, nearly all of it the repository scan (105 s on CPython 3.14.0, Windows 11, 2 December 2026).
 """
 import ast
 import importlib.machinery
@@ -794,7 +794,7 @@ class RepositoryTest(unittest.TestCase):
         checked = cut = 0
         for path in python_files():
             if os.path.samefile(path, TRANSLATOR):
-                continue                    # test_the_translator_tree_and_code_object_slow
+                continue                    # tests/test_piecewise_parse_translator.py
             data = read(path)
             with self.subTest(os.path.relpath(path, ROOT)):
                 try:
@@ -828,22 +828,6 @@ class RepositoryTest(unittest.TestCase):
                     code = compile(pp.parse(data, path, size), path, "exec", dont_inherit=True)
                     self.assertEqual(code, expected)
                     self.assertTrue(code_facts(code) == code_facts(expected), "positions or nested code differ")
-
-    def test_the_translator_tree_and_code_object_slow(self):
-        data = read(TRANSLATOR)
-        expected = dump(whole(data, TRANSLATOR))                            # seconds where the pieces are needed
-        tree = pp.parse_pieces(data, TRANSLATOR)
-        if SPLITS:
-            self.assertIsNotNone(tree, "the pieces were given up")
-        if tree is not None:
-            got = dump(tree)
-            self.assertTrue(got == expected, difference(got, expected))
-            del got
-        del expected, tree
-        reference = compile(data, TRANSLATOR, "exec", dont_inherit=True)    # and seconds again
-        code = support.PiecewiseLoader("rdna2spirv", TRANSLATOR).source_to_code(data, TRANSLATOR)
-        self.assertEqual(code, reference)
-        self.assertTrue(code_facts(code) == code_facts(reference), "positions or nested code differ")
 
 
 MODULE = '''"""A module of a throwaway tools folder."""

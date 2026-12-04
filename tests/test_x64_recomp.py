@@ -169,7 +169,6 @@ class DecodeTests(unittest.TestCase):
         ins = self.one(asm("f3 0f 1e fa"))      # endbr64 (decoded, no crash)
         self.assertEqual(ins.size, 4)
 
-
     def test_vzeroupper_and_vzeroall_have_no_modrm(self):
         # VEX.128/256.0F.WIG 77 (vzeroupper / vzeroall) is the one map-1 VEX opcode with no
         # ModRM byte. Reading one behind the three-byte instruction swallowed the byte that
@@ -213,6 +212,64 @@ class DecodeTests(unittest.TestCase):
                 except IndexError as e:
                     self.fail(f"decode_one read past end on {code.hex()}: {e}")
                 self.assertLessEqual(ins.size, n, code.hex())
+
+    def test_in_out_immediate_port_consumes_imm8(self):
+        # E4 ib / E5 ib and E6 ib / E7 ib are the immediate-port forms of in/out. The port number
+        # is a byte, so the instruction is two bytes, not one.
+        ins = self.one(asm("e4 3d"))            # in $0x3d,al
+        self.assertEqual((ins.mnem, ins.size), ("in", 2))
+        self.assertEqual(ins.ops, (("r", 0, 1), ("i", 0x3D, 1)))
+        ins = self.one(asm("e5 73"))            # in $0x73,eax
+        self.assertEqual((ins.mnem, ins.size), ("in", 2))
+        ins = self.one(asm("e6 40"))            # out $0x40,al
+        self.assertEqual((ins.mnem, ins.size), ("out", 2))
+        ins = self.one(asm("e7 40"))            # out $0x40,eax
+        self.assertEqual((ins.mnem, ins.size), ("out", 2))
+        for code in ("ec", "ed", "ee", "ef"):   # the dx forms have no immediate
+            ins = self.one(asm(code))
+            self.assertEqual(ins.size, 1, code)
+            self.assertIn(ins.mnem, ("in", "out"), code)
+
+    def test_simd_opcodes_outside_the_ranges_carry_modrm(self):
+        # The generated 0F SIMD opcode ranges skip 7C/7D, D0, D7, E6, E7, F0 and F7, all of which
+        # are SSE opcodes with a ModRM byte. They decoded as the unknown op0f_XX of the two opcode
+        # bytes, so the walk stopped one byte early; the SSE forms all take the V W shape.
+        for code, size in (("f3 0f e6 c9", 4),      # cvtdq2pd xmm1,xmm1
+                           ("66 0f e6 c0", 4),      # cvttpd2dq xmm0,xmm0
+                           ("f2 0f e6 c0", 4),      # cvtpd2dq xmm0,xmm0
+                           ("66 48 0f d7 d0", 5),   # pmovmskb rdx,xmm0
+                           ("0f d7 c1", 3),         # pmovmskb eax,mm1
+                           ("66 0f d0 c1", 4),      # addsubpd xmm0,xmm1
+                           ("f2 0f d0 c1", 4),      # addsubps xmm0,xmm1
+                           ("66 0f e7 04 24", 5),   # movntdq [rsp],xmm0
+                           ("f2 0f f0 01", 4),      # lddqu xmm0,[rcx]
+                           ("66 0f f7 c1", 4),      # maskmovdqu xmm0,xmm1
+                           ("66 0f 7c c1", 4),      # haddpd xmm0,xmm1
+                           ("f2 0f 7d c1", 4)):     # hsubps xmm0,xmm1
+            ins = self.one(asm(code))
+            self.assertFalse(ins.unknown, code)
+            self.assertEqual(ins.size, size, code)
+            self.assertEqual(ins.kind, "simd", code)
+
+    def test_sse4a_0f78_two_imm8(self):
+        # SSE4a: with a mandatory prefix, 0F 78 reads two imm8 bytes. Reading one
+        # leaves the decoder in the middle of the second immediate.
+        ins = self.one(asm("f2 0f 78 c1 10 10"))       # insertq xmm0,xmm1,16,16
+        self.assertEqual(ins.mnem, "sse")
+        self.assertEqual(ins.size, 6)
+        self.assertEqual(ins.ops[-2:], (("i", 16, 1), ("i", 16, 1)))
+
+        ins = self.one(asm("66 0f 78 c1 02 04"))       # extrq xmm0,2,4
+        self.assertEqual(ins.size, 6)
+        self.assertEqual(ins.ops[-2:], (("i", 2, 1), ("i", 4, 1)))
+
+        ins = self.one(asm("f2 45 0f 78 dc 10 10"))    # REX.RB: insertq xmm11,xmm12,16,16
+        self.assertEqual(ins.size, 7)
+        self.assertEqual(ins.ops[-2:], (("i", 16, 1), ("i", 16, 1)))
+
+        # the register form 0F 79 takes no immediate and keeps its length
+        ins = self.one(asm("f2 0f 79 ca"))
+        self.assertEqual(ins.size, 4)
 
     def test_group7_0f01_carries_modrm(self):
         # 0F 01 /r is the system-instruction group. Every form has a ModRM byte, so
@@ -324,6 +381,7 @@ class ShiftCarryAnalysisTests(unittest.TestCase):
         tr.translate()
         cmp_ins = next(i for i in insns if i.mnem == "cmp")
         self.assertIn(cmp_ins.addr, tr.mat)
+
 
 
 def run(code):

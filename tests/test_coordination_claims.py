@@ -51,6 +51,13 @@ class Parsing(unittest.TestCase):
         ])
         self.assertEqual(sorted(state), ["AA-1", "BB-2", "CC-3"])
 
+    def test_text_after_a_spaced_en_or_em_dash_is_not_an_id_list(self):
+        state = claims([
+            comment("ann", "11-20", "claiming: AA-1, BB-2 — verified with GPT-6"),
+            comment("bob", "11-20", "**claiming:** CI-CHECK-123 – follow the example from OLD-99"),
+        ])
+        self.assertEqual(sorted(state), ["AA-1", "BB-2", "CI-CHECK-123"])
+
     def test_the_keyword_must_start_the_line(self):
         state = claims([comment("ann", "11-20", "I am not claiming: AA-1\nsee claiming: BB-2 above\nclaiming: CC-3")])
         self.assertEqual(sorted(state), ["CC-3"])
@@ -94,6 +101,14 @@ class Closing(unittest.TestCase):
     def test_done_closes_every_id_named_before_the_arrow(self):
         state = claims([comment("ann", "11-20", "claiming: AA-1, BB-2"), comment("ann", "11-21", "done: AA-1, BB-2 -> #4")])
         self.assertEqual(state, {})
+
+    def test_closing_comments_keep_ids_in_dash_separated_prose_open(self):
+        state = claims([
+            comment("ann", "11-20", "claiming: AA-1, BB-2, CC-3"),
+            comment("ann", "11-21", "done: AA-1 — see CC-3 for a follow-up"),
+            comment("ann", "11-21", "released: BB-2 – still working on CC-3"),
+        ])
+        self.assertEqual(sorted(state), ["CC-3"])
 
     def test_a_claim_after_a_release_opens_it_again(self):
         state = claims([

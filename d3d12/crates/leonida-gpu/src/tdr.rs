@@ -55,7 +55,13 @@ impl Tdr {
 
 /// A DWORD value under [`KEY`]; `None` when it is missing or not a DWORD.
 fn dword(name: &str) -> Option<u32> {
-    let key = wide(KEY);
+    machine_dword(KEY, name)
+}
+
+/// A DWORD value under `HKEY_LOCAL_MACHINE\key`, read only; `None` when it
+/// is missing or not a DWORD.
+pub(crate) fn machine_dword(key: &str, name: &str) -> Option<u32> {
+    let key = wide(key);
     let name = wide(name);
     let mut value = 0u32;
     let mut size = size_of::<u32>() as u32;

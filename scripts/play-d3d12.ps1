@@ -96,7 +96,7 @@ $title = Join-Path $Game "game_scarlett_master.exe"
 if (-not (Test-Path $title)) { throw "missing: $title" }
 if (-not $DryRun -and ($Rebuild -or -not (Test-Path $exe))) {
     & (Join-Path $runtime "scripts\build-nvidia.ps1")
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) { throw "building leonida.exe failed ($LASTEXITCODE): the lines above say why" }
 }
 # A shader cache of its own: one filled before the renderer changed (cache\) does not fit its pipelines.
 New-Item -ItemType Directory -Force (Join-Path $Data "cache-2"), (Join-Path $Data "data") | Out-Null

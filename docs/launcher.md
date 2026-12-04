@@ -24,6 +24,106 @@ its text is sharp at 125-200 %; sizes in pixels follow that scale. Nothing slow 
 it first draws (no picture is read at all; git and the card's name are read by workers), so it cannot open white.
 An error in a button's code is written into the output box instead of being lost.
 
+## Installed Mandy (Setup.exe) vs running from the repository
+
+`Mandy-Setup-<tag>.exe` (the release's one asset, LAUNCHER-EXE-PREBUILT with RELEASE-V1-CI-INSTALLER) installs this
+launcher frozen by PyInstaller in `%LOCALAPPDATA%\Programs\Mandy`, with "Mandy" shortcuts and Mandy's icon, then Rust
+and the C++ Build Tools. It installs no repository and no runtime:
+
+- **First start.** The launcher asks for the repository: a Mandy folder you have (it must hold
+  `scripts/play-d3d12.ps1` and `d3d12/scripts/play-nvidia.ps1`), or a download into `%LOCALAPPDATA%\Mandy\repo`
+  (git clone when Git is there, else the repository's zip, which Update Mandy later makes a git copy). It says what
+  it downloads and where before it does. The folder is kept as `repo_dir` in the settings file, and the launcher
+  starts again with it.
+- **The runtime is always built on this PC**, from the code the PC has, by the start scripts as from the
+  repository (`build-nvidia.ps1`, with DLSS on NVIDIA cards once NVIDIA's files are fetched). No release carries a
+  runtime: NVIDIA's DLSS library may not be passed on, and a runtime built here always matches its scripts. PLAY
+  first checks Rust and the C++ build tools (cargo on `PATH`, in `%CARGO_HOME%\bin` or in
+  `%USERPROFILE%\.cargo\bin`; the tools through `vswhere`, previews included). Git, Rust and the C++ Build Tools
+  are **required**:
+  - with them, PLAY starts as always, and the script builds or rebuilds the runtime by itself;
+  - with Rust or the Build Tools missing, PLAY and **Update Mandy** are locked: the launcher says why ("Mandy needs
+    Git, Rust and the C++ Build Tools to build and update. Install them to continue.") and offers the install
+    (winget: `Git.Git`, `Rustlang.Rustup` and `Microsoft.VisualStudio.2022.BuildTools` with the C++ workload). A
+    failed install keeps them locked until it succeeds; there is no "Not now" and no remembered refusal;
+  - with only Git missing and a runtime built earlier, the game still starts (it does not need Git), and Update
+    Mandy waits for Git.
+
+  **Tools > Install build tools** runs the same install at any time. After **Update Mandy** changed `d3d12/`, the
+  runtime is rebuilt when cargo is there; without it, the next PLAY offers the tools.
+- **Python for the repository's tools.** The installed app carries a Python: `Mandy.exe --run-python [-I] <script.py>
+  [args...]` runs a tool with it (`runpy`, as `__main__`, with its `sys.argv`). The mod manager uses it, so no
+  Python is needed on the PC (a winget install is offered only if even that is missing). The start scripts get it
+  as `LEONIDA_PYTHON`, a JSON list (the path of `Mandy.exe`, then `--run-python`), which `play-nvidia.ps1` uses
+  first for the button prompts' tool (`prompt_glyph_movies.py`), before `python` or `py`.
+- **Update Mandy** runs `Mandy.exe --update`, the same update as from the repository.
+- **Installed Mandy updates like the repository.** Once the repository is set, `Mandy.exe` is a thin bootstrapper:
+  it runs the repository's own `tools/leonida_launcher.py` with the Python it carries (`runpy`, as `__main__`, the
+  repository's `tools/` first on `sys.path`, the same arguments, `MANDY_HOST=frozen` in the environment). The
+  launcher's code, translations and helper modules therefore always come from the repository, so *Update Mandy*
+  updates them and the launcher restarts by itself, with no new Mandy Setup. The app's own copy only runs the first
+  start (before a repository is chosen), and takes over again if the repository's launcher cannot start; the output
+  then says so. A new Mandy Setup is needed only when the bootstrapper itself changes: the repository's launcher
+  declares `MIN_BOOTSTRAP`, and when it is above the installed app's `BOOTSTRAP_VERSION` the launcher says
+  "Mandy Setup <version> or newer is needed" with the update source's releases page.
+- **The game folder.** When the settings have none and the chosen repository has a `game_path.txt` (written by
+  `make_game.py`) naming a folder with the game's executable, the launcher starts from it.
+
+From the repository (`Launcher.bat`, `python -I tools/leonida_launcher.py`) everything is as before, with the same
+build tools check at PLAY.
+
+**What Mandy needs on the PC, checked at every start** (installed app and `Launcher.bat` alike, so players who never
+ran Mandy Setup, or who have an old zip copy, are covered). `tools/mandy_deps.py` holds the probes and the winget
+packages, and Mandy Setup uses the same module:
+
+| | Found when | winget |
+|---|---|---|
+| Git | on `PATH`, or in Git for Windows' folders (Program Files, `%LOCALAPPDATA%\Programs`) | `Git.Git` |
+| Rust | cargo on `PATH`, in `%CARGO_HOME%\bin` or in `%USERPROFILE%\.cargo\bin` | `Rustlang.Rustup` |
+| C++ Build Tools | `vswhere -products * -prerelease -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64` | `Microsoft.VisualStudio.2022.BuildTools` with the VCTools workload (administrator rights) |
+
+The probes run off the window's thread. When something is missing, the Play page shows **Missing: Git, Rust ...**
+and the reason, with one action, **Install** (winget, or the official installers without it, one after the other in
+the Output panel; then the launcher reads Windows' `PATH` again, so a new git or cargo is found without starting
+again, and probes once more). At the first start with something missing, the launcher offers the install by itself
+(one question before anything is downloaded or asks Windows for rights). The banner stays until the tools are
+there.
+
+**The installed app's first start** downloads Mandy's folder with Git; without Git, it installs Git first. Only when
+that install fails does it offer **Download a zip instead** (Update Mandy then still waits for Git). When the clone
+fails, the window keeps its line on the kind of error (no connection, server busy, source unavailable) and adds
+**Git said: ...**, the last meaningful line of Git's own error (`Could not resolve host: ...`, `Failed to connect to
+... port 443`, `SSL certificate problem: ...`), without your user folder or any password in a URL and at most 120
+characters; a name that does not resolve also gets a hint: another DNS, or the VPN or proxy turned off.
+
+**Windows TLS (schannel) errors.** Git for Windows uses Windows' own TLS by default, which antivirus HTTPS scanning, a
+VPN or a proxy can break (`schannel: ... SEC_E_INVALID_TOKEN`, `failed to receive handshake`). When the first
+download's `git clone` or Update Mandy's `fetch`, `pull` or `ls-remote` fails that way, the launcher runs the same
+command once more with `-c http.sslBackend=openssl` (Git's own TLS) and says so in one line; for
+`CRYPT_E_NO_REVOCATION_CHECK` (the certificate's revocation list cannot be reached) the retry is
+`-c http.schannelCheckRevoke=false`. Only that one command gets the option: your global Git configuration is never
+changed. If the retry fails too, the error says what Git said and that the antivirus's HTTPS scanning, a VPN or a
+proxy may be blocking Git.
+
+**The desktop shortcut** (from the repository only; Mandy Setup makes the installed app's). Once, when the desktop
+has no `Mandy.lnk`, the launcher asks **Add a Mandy shortcut to your desktop?** (Add, or No thanks: kept as
+`shortcut_offered`). The shortcut starts `Launcher.bat` in the repository, its console minimized, with Mandy's icon
+(`assets/mandy.ico`, else one made once from `assets/mandy.png` in the settings folder) and the AppUserModelID
+`ProjectLeonida.Mandy`, so it groups with the launcher's window. **Tools > Create desktop shortcut** makes it later.
+An existing `Mandy.lnk` is never changed.
+
+## Troubleshooting
+
+The same steps are on the launcher's **Help** page, each with its button where the launcher does it:
+
+1. Press **Update Mandy** in the launcher, then update your graphics card's driver.
+2. The first start is slow and stutters: tick **Precompile every pipeline** in Settings and let it finish once.
+3. NVIDIA: set **Shader Cache Size** to **Unlimited** in the NVIDIA Control Panel (Manage 3D settings).
+4. A card with 8 GB: use the **Series S** profile. Series X with ray tracing or frame generation fills 8 GB.
+5. Stutter or broken pictures after an update: **Clear shader cache** in Tools, then start once to rebuild it.
+6. A crash or "device removed": close overlays and recorders, lower the settings, try again.
+7. Still broken? **Copy info for a bug report** and paste it in the help channel.
+
 ## Languages
 
 English, French, Spanish, Portuguese and German. The launcher follows Windows' display language
@@ -69,6 +169,30 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
 - **Settings**: the page of the launcher mockup OreoFR chose: cards in two columns
   with switches, segmented choices and lists, a short line under some options and the longer text when the pointer
   rests on one; saved with **Save** (PLAY saves too):
+  - *Preset* (top of Picture): **Auto (recommended)** sets the profile, DLSS, its mode, the resolution and frame
+    generation for this PC (`auto_pick`), from the memory of the card chosen in Graphics card (Default: the card with
+    the most, `qwMemorySize` as `play-nvidia.ps1` reads it) and the PC's RAM; the line under it says what Auto picks
+    here, and nothing is saved before **Save**. At the **first start** (no settings saved yet, or only the installed
+    app's repository) the launcher applies it once, saves it with `auto_offered`, and the Play card says what it
+    picked in one line, with **Change** to open Settings. A settings file from before the preset counts as the
+    player's own and is never replaced. Tiers after Darner (TrustNo1/Darner, GPL-3.0-or-later) `rig.rs`, commits
+    `fa6e1e1`..`cb4bc0d`, mixed with Mandy's own measurements. The render sizes are the DLSS modes' on the Series S
+    output of 1080 lines (`-SeriesS -Dlss <mode>`: Ultra performance 640x360, Performance 960x540, Quality 1280x720),
+    so no new switch is needed:
+
+    | Card memory | Pick | Basis |
+    |---|---|---|
+    | under 5.5 GB | Series S 640x360, DLSS Ultra performance (no DLSS: 540 lines), no frame generation | Darner (player reports); not measured by Mandy |
+    | 5.5 to 9 GB | Series S 960x540, DLSS Performance, frame generation Auto (2x on RTX 40/50) | render: Darner (RTX 2070 SUPER 8 GB, more room on 8 GB); frame generation: Mandy (RTX 4070 Laptop 8 GB, 15-18 fps, 2x shows about 30, one PC) |
+    | 9 to 14 GB | Series S 1280x720, DLSS Quality, frame generation Auto | both: Mandy runs Series S on an RTX 3080 10 GB and an RTX 5070 12 GB (`d3d12/docs/findings.md`); Series X crashed at boot on 12 GB in Darner's player reports |
+    | 14 to 20 GB | Series X 1440p (its defaults: 2560x1440 output, the game's own upscaler at 1080 to 1440 lines), frame generation Auto | both: Mandy measured an RTX 4060 Ti 16 GB (README) and an RX 6800 16 GB; Darner's native 1440 measured slower here when held (README) |
+    | 20 GB and more | Series X, DLSS Quality, frame generation Auto | Mandy: RTX 3090 24 GB, Series X DLSS Quality 26.5-32.8 fps against 20.6-24.5 at 1440 lines |
+
+    16 GB of RAM or less gives tier 1, Series S 960x540 DLSS Performance (Darner's cap; the Series X profile alone
+    commits about 59 GB here). A laptop card stays on Series S, at most tier 2 (Darner caps laptops; not measured by
+    Mandy). Cards without DLSS (AMD, Intel, a GTX) get DLSS off and no frame generation, with their tier's profile.
+    RTX 20 and 30 keep their tier (Darner caps them, Mandy's RTX 3090 run does not need it) without DLSS frame
+    generation, which they lack. Unknown memory counts as 5.5 to 9 GB.
   - *Picture*: the profile (Series S is `-SeriesS`; Series X is the script's default), DLSS (off is `-NoDlss`), the
     DLSS mode (`-Dlss quality|balanced|performance|ultra`, Auto = none; on Series X DLSS makes the picture only with
     one), the resolution (`-Resolution`, Default = none, left out with a DLSS mode), the window shape (`-Aspect`:
@@ -89,7 +213,10 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
     (`-FrameGen n`, the range `play-nvidia.ps1` takes), passed with the DLSS mode only (Off wins over FSR 3, FSR 3 over
     the multiplier). 3x and up are marked RTX 50: the scripts pass any of them whatever the card, and the runtime
     makes no more than the card does (`fg.rs` asks Streamline for its most), so an RTX 40 makes 2x and logs that it
-    was asked for more; a card without DLSS frame generation starts none. On Series X a multiplier also brings DLSS
+    was asked for more; a card without DLSS frame generation starts none. A DLSS multiplier of 4x or more on a
+    card of 8 GB of video memory or less (the `qwMemorySize` of the chosen card, as the Auto preset reads it;
+    unknown memory gives nothing) gets a warning-coloured line under the multiplier and on the Play page: it can
+    freeze the game, 2x is safer. The choice is not blocked. On Series X a multiplier also brings DLSS
     in (`-Dlss quality` unless a mode is chosen), where Auto leaves the title's own path. A multiplier saved by the
     older launcher shows as chosen and can be set back to Auto. Then the frame limit, Auto (nothing passed: the
     runtime's followed limit), 30, 40, 60 or No limit (`LEONIDA_FG_LIMIT_FPS` through `-More`); `-SmoothMotion`.
@@ -170,18 +297,47 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   Leonida commit and its date, each graphics card with its driver (NVIDIA's own number, 621.47, from the Windows one,
   32.0.16.2147), Python, Tk and Windows versions, the RAM and Windows' commit limit, the switches and variables PLAY
   passes, and whether the game folder holds the game. No folder names: they can carry the user's name.
-- **Controls**: the keyboard and mouse binds of the D3D12 runtime's stand-in pad, `LEONIDA_KBM_BINDS`
-  ([gameinput.md](gameinput.md), "Your own binds"; the runtime reads it once #3276 is in). The
-  main default keys in short, then the player's binds as rows: where (Both, On foot, In a vehicle), the key
-  (its button reads "Press a key…" and takes the next key or the left or right mouse button; Esc cancels; F1,
-  F3, F4, F8, F9, Alt, Caps Lock and keys the runtime cannot read are refused with a red line) and the pad input
-  (Cross, Circle, Square, Triangle, the shoulders, triggers, stick clicks and pushes, the d-pad, View, Menu, or
-  Nothing, which frees the key). **Add bind**, a cross to remove a row, **Reset to defaults** after a
-  confirmation. Every change is saved at once as `kbm_binds`, in kbm.rs's syntax (`scope:key=action;...`), and
-  PLAY passes it to `-More` (`extra_variables`); a `LEONIDA_KBM_BINDS` in Settings' advanced options wins, and
-  the page says so. Entries of a saved value the page cannot read are kept as they are, shown, and written back after the
-  rows when it saves (adding a row keeps them). Copy my info lists it
-  with the other variables.
+- **Controls**: a key-binding page for the keyboard and mouse of the D3D12 runtime's stand-in pad
+  (`d3d12/crates/leonida-hle/src/modules/gameinput/kbm.rs`, written as `LEONIDA_KBM_BINDS`;
+  [gameinput.md](gameinput.md), "Your own binds").
+  - **The keyboard and mouse, drawn**: the main block, the arrows and the block above them, the numeric keypad
+    and a mouse, on a canvas that follows the window's width up to a height that keeps the whole page on one
+    screen (`KBM_BOARD_MAX_H`; narrower and centred when that limits it). Each bound key is tinted by its action's group
+    (Moving violet, Fighting pink, Around you green, Phone and menus amber), with the action's icon (and its
+    short name on a wide key); a free key is plain, and the keys the runtime keeps (F1, F3, F4, F8, F9, Alt, Caps
+    Lock: kbm.rs `RESERVED`) or cannot read (`` ` ``, `-`, `[`, Win, ...) are dark. The pointer on a key says what
+    it does. The mouse's left and right buttons are bindable; the wheel and the middle button are drawn but not
+    (kbm.rs `key_named` reads `MouseLeft` and `MouseRight` only).
+  - **On foot / In a vehicle**: kbm.rs's two tables (`SHARED` with `FOOT_ONLY` or `VEHICLE_ONLY`). The page edits
+    each on its own; an entry is written as `both:` when a key changed the same way in both.
+  - **The actions**, in four groups (two by two in a narrow window): what each pad input of `action_named` does
+    in that table, as kbm.rs's comments on its defaults say (on foot RT shoots, in a vehicle it accelerates), with
+    its keys as chips and **+** to add one. Click an action or one of its chips (or a bound key on the keyboard)
+    and press the new key, or click a mouse button on its row, or click a key on the drawn keyboard; Esc cancels
+    (Esc itself is bound by clicking it on the keyboard). Clicking a free key, then an action, binds it too.
+    Right-click a chip or a key to free it.
+  - **Conflicts**: a key does one action per table. A key another action holds is taken from it; when it
+    replaces one of this action's keys, the other action gets the replaced key (a swap), and the line under the
+    keyboard says which happened (and when an action is left with no key).
+  - **Undo** steps back one change at a time; **Default layout** is the runtime's own layout (GTA V's PC keys:
+    the page writes nothing then), and Undo brings the player's back.
+  - **Mouse look speed**, on the line under the drawing: a slider for `LEONIDA_MOUSE_SENSITIVITY` (the runtime takes 0.1 to 10, 1 by default;
+    the slider 0.25 to 3, a double-click sets 1), and **Invert up and down** (`LEONIDA_MOUSE_INVERT_Y=1`), both
+    read by `gameinput.rs` (`LookTune`). Neither is passed at its default.
+  - **Key captions**: kbm.rs reads Windows virtual keys, so a letter is the key that types it on the player's
+    layout; the keyboard is drawn as QWERTY and a note says so (on AZERTY, A is QWERTY's Q key).
+
+  The page fits the launcher's default window and the one a 1366x768 screen gets (1120x675) without scrolling:
+  the scroll bar shows only when a smaller window needs it.
+
+  Every change is saved at once as `kbm_binds`, only the keys that differ from kbm.rs's defaults, in kbm.rs's
+  syntax (`scope:key=action;...`, an action by its first name in `action_named`; PlayStation's names saved by an
+  older launcher are read too). PLAY passes it to `-More` (`extra_variables`) with the mouse speed and inverted
+  look; the same names in Settings' advanced options win, and the page says so for `LEONIDA_KBM_BINDS`. Entries
+  of a saved value the page cannot read are kept as they are, shown, and written back after its own. Copy my info
+  lists them with the other variables. Tests: `KeyBindingPageTests` (the default tables read from kbm.rs's text,
+  a round trip, conflicts, Undo, the default layout, unknown and reserved keys) and `ControlsTests` (every name
+  is kbm.rs's).
 - **Mods**: the `mods\*\mod.json` of the mods folder (this repository's `mods` unless changed), with the enabled flag
   written back as the mod manager does it (`tools/leonida_mods.py`); a button opens that manager.
 - **Saves**: the D3D12 runtime's saves under the data folder, `<data>\data\7952987A\saves\<user id>\<configuration>\<Name>~<FNV-1a 64
@@ -207,14 +363,42 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   folder and moved in with one rename; a ZIP's entries are checked as Restore checks them (no `..`, drive or absolute
   path).
 - **Updates**: at every start the launcher runs `git fetch` in
-  its own folder and, when the clone is behind the branch it follows, lists the new commits in the Play page's
+  the copy in use (the beta copy and its `beta` branch on beta) and, when the clone is behind the branch it follows,
+  lists the new commits in the Play page's
   Updates card (`git log --first-parent HEAD..@{u}`) with an **Update Mandy** button. Update runs `git pull --ff-only`
-  (it stops, changing nothing, if local changes or another branch are in the way), then, on Windows, rebuilds the
-  runtime when `d3d12/` changed; on Linux it only says that `d3d12/` changed, and the rebuild is yours to run
-  ([linux.md](linux.md#the-runtime-under-wine-or-proton)). A missing git, a failed check (with git's reason) or a
+  (it stops, changing nothing, if local changes or another branch are in the way). When the clone's branch is no
+  longer an ancestor of the server's (its history was rewritten, as `git.leonida.now`'s after 2026-11-23), it first
+  keeps the old state as a branch `backup/before-update-<date>-<time>`, then resets the branch to `origin`'s and
+  follows it (`git checkout -B <branch> --track origin/<branch>`) and says how to go back. Then, on Windows, it
+  rebuilds the runtime when `d3d12/` changed; on Linux it only says that `d3d12/` changed, and the rebuild is yours
+  to run ([linux.md](linux.md#the-runtime-under-wine-or-proton)). A missing git, a failed check (with git's reason) or a
   branch that follows no upstream is shown in the Updates card and the rail instead of an update.
+  While the window is open it checks again by itself (`auto_check_due`): every 30 minutes, and when the window comes
+  back to the front 10 minutes or more after the last check; never while a game or an update runs, never against a
+  source that is gone, and only every 2 hours after a failed check (no connection, server busy, an error). An update
+  it finds shows in the Updates card and the rail; nothing is installed until *Update Mandy* is pressed. The
+  `check_updates` setting of `launcher.json` set to `false` turns these automatic checks off (the one at start still
+  runs).
+- **main or beta**: the pill at the top of the rail's bottom-left corner (a dot, the branch's name, a chevron; a
+  click, Enter or Down opens its list above it: Up/Down/Enter, Escape or a click outside closes it) picks the copy
+  the launcher uses. `beta` is
+  `main` plus the pull requests under test (its `BETA.md` lists them; rebuilt at most once a day, history
+  rewritten). It lives in a second copy of its own beside the main one (`<main copy>-beta`, so
+  `%LOCALAPPDATA%\Mandy\repo-beta` for the installed app; setting `beta_dir`), cloned with `git clone --branch beta`
+  the first time beta is picked, after one question in the launcher's dark dialog. The launcher then restarts on that
+  copy (setting `channel`), draws the pill in violet, and *Update Mandy* updates that copy along
+  `beta` (a rewritten history keeps the old state as a `backup/before-update-*` branch, as on main). Picking `main`
+  restarts on the main copy at once and never touches the beta copy, nor beta the main one. Each copy builds its own
+  runtime; the F1 menu's settings and `game_path.txt` are copied once into the new beta copy. Beta's caches go to the
+  data folder + `-beta` (`%LOCALAPPDATA%\Leonida\d3d12-beta\cache-2`), so its shaders and pipelines never mix with
+  main's; the **saves are shared**: on beta, PLAY sets `LEONIDA_DATA_DIR` to the main data folder's `data` (unless
+  Advanced names one), and the Saves page shows the same saves on both. *Copy my info* and *Copy info for a bug report*
+  name the branch and the commit, and on beta add `Channel: beta` and `BETA.md`'s "Built on ..." line. A custom
+  repository or branch set in Settings stays the main copy's: the menu shows that branch as its value, with main and
+  beta as the other choices (main makes the main copy follow `main` again, through the normal *Update Mandy*). The
+  list is fixed: no network call fills it.
 - **A copy downloaded as a zip** has no `.git`. Its Updates card says so, with **Update Mandy**, which makes the
-  folder a clone in place (`zip_to_clone`): `git init`, `origin` set to `https://github.com/ProjectLeonida/mandy.git`,
+  folder a clone in place (`zip_to_clone`): `git init`, `origin` set to `https://git.leonida.now/leonida/mandy.git`,
   a fetch of `main`, a local `main` following it, and the index set to it with the files left as they are. Every
   tracked file that differs (the zip's older version or your own edit: they cannot be told apart) is then copied to
   `%LOCALAPPDATA%\Leonida\zip-copy-backup-<date>-<time>`, and `main`'s version is checked out over the tracked files.
@@ -236,7 +420,7 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   `Kits/FidelityFX/signedbin` on AMD's GitHub into `d3d12\amd-sdk\FidelityFX\bin`, the folder `play-nvidia.ps1` reads; each
   kept only with its pinned size and git blob hash and a valid signature of Advanced Micro Devices, otherwise nothing is
   kept), open the logs folder (`%LOCALAPPDATA%\Leonida\logs`) and the screenshots folder. The scripts are Windows only.
-- **The files the card needs, by itself** (Settings > Picture > *Download the files my card needs*, on by default): at
+- **The files the card needs, by itself** (always, no switch since #3348): at
   PLAY, before the game, `needed_files` names the fetches the card the game runs on lacks (`card_facts`, the chosen
   *Graphics card* or every card): NVIDIA's DLSS and Streamline files on an NVIDIA RTX card, and AMD's FidelityFX DLLs on
   a card DLSS frame generation does not run on (not an RTX 40 or 50 by `play-nvidia.ps1`'s own test of the card's name).
@@ -245,6 +429,24 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   again; with the setting off, or no card read, or off Windows, nothing at all. Stop during a fetch ends the game's
   start too. Under Frame generation, FSR 3 chosen without AMD's files gives a note: PLAY downloads them first, or, with
   the setting off, where Tools fetches them.
+- **Mandy repository (update source)** (Settings > Game folders): where *Update Mandy* and the update check go, and
+  its branch. Empty, or the default `https://git.leonida.now/leonida/mandy` on `main`, changes nothing. A clone still following the
+  project's earlier GitHub homes (taken down) is moved to the default by itself at the next check or *Update Mandy*
+  ("Update source moved to git.leonida.now"); an address of your own is never touched. Another
+  address (GitHub, GitLab, Codeberg, Gitea, Forgejo or any git server; never a user name or password in it) is set on
+  the clone's `origin` at *Save*, and only `origin`; another branch is checked out at the next *Update Mandy*
+  (`git fetch`, then `checkout` tracking `origin/<branch>` or `pull --ff-only`), never over local changes. Without
+  Git, the first download takes the host's zip (GitHub, GitLab, Gitea / Forgejo / Codeberg); other hosts need Git.
+  An overloaded or briefly unreachable server (HTTP 429/5xx, a timeout, a cut connection) is told as *The update
+  server is busy*, never as unavailable: the check runs again at the next start or on *Check now*.
+  *Reset to default* brings both back. *About* shows the update source.
+- **The launcher restarts after an update that changes it**: when *Update Mandy* changes one of the launcher's own
+  files, the launcher starts again once the update is over (never under a running game), from the repository and
+  in the installed Mandy app alike (it runs the repository's launcher, see above). The window tells the change
+  itself, without the update's output: it notes HEAD and a hash of the launcher's files before the update and
+  compares them after (`launcher_changed`). When git moved the copy and the update then stopped with an error (a
+  failed runtime build), it asks before restarting, so the output stays readable. The rail's corner reads the branch
+  and commit again after every update and every check.
 - **About**: what the port is, that it runs your own copy, the credits (see `d3d12/README.md`) and the licence.
 
 ## The launcher and the F1 menu: which one wins
@@ -283,7 +485,9 @@ options and their quoting, the Advanced mode window's reading of `switches.md` a
 options (unknown pairs kept, `"` and `;` refused), the F1 menu's file (reading it and deleting only that file), which
 console the warning follows, Settings' greying (`settings_rules`: frame generation with hardware ray tracing over
 Series S / X, 8 / 16 / 24 GB and `LEONIDA_FG_WITH_RT` unset / 1 / 0, and the NVIDIA-only controls on NVIDIA, AMD,
-Intel or a chosen card, the registry stubbed), the output pump's batches (`take_output`: 10 001 lines are one insert a turn), the
+Intel or a chosen card, the registry stubbed), the Auto preset (`AutoPresetTests`: the 5.5 / 9 / 14 / 20 GB
+edges, the 16 GB RAM and laptop caps, AMD, Intel and GTX without DLSS, RTX 20 / 30, an unknown card, and the first
+start applied once and never over saved settings), the output pump's batches (`take_output`: 10 001 lines are one insert a turn), the
 translations (every text of the window in every language), the language choice, the driver number, Copy my info, the
 mod list, what is new upstream (the pull requests' titles) and the Python offer of `Launcher.bat`.
 
@@ -320,8 +524,6 @@ tools print the command they would run. `Launcher.bat` still opens the Tkinter w
   header for `/api`, a cookie for pictures and the event stream). Mods, saves and captures are named by folder, name
   or index, never by path.
 - The picture behind PLAY: the one chosen in Settings, else the newest `background.webp`, `.png` or `.jpg` in the
-  launcher's settings folder (`%APPDATA%\Leonida`), else the newest capture, else art the page draws. When there is
-  none, the server fetches the game's key art from rockstargames.com once and keeps it there as `background.jpg` (or
-  `.webp`, by what comes back); `--no-art` leaves it. The request names a plain browser and nothing about you or the
-  project. The picture is never part of the repository. That download is the launcher's only internet access.
+  launcher's settings folder (`%APPDATA%\Leonida`), else the newest capture, else art the page draws. Nothing is
+  downloaded for it, and no third-party art is used. The picture is never part of the repository.
 - `python -I tests/test_launcher_serve.py` covers the above without a browser or the internet.

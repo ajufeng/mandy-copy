@@ -132,6 +132,20 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(s["exit"]["kind"], "device_lost")
         self.assertEqual(s["crash"]["kind"], "device_lost")
 
+    def test_a_crash_of_an_earlier_run_in_the_copied_template_is_not_this_runs(self):
+        f = passing()
+        start = int(START.replace(tzinfo=dt.timezone.utc).timestamp()) if START.tzinfo is None else int(START.timestamp())
+        fault = "Leonida: unhandled exception 0xc0000005 at leonida-image-0.dll+0x10 (write 0x0: nothing mapped there)"
+        f.crashes += [f"unix time {start - 86400}, process 1", fault, "  rax 0x0", ""]
+        s = f.summarize()
+        self.assertEqual(s["crash"]["kind"], "none", s["crash"])
+        self.assertEqual(s["verdict"]["result"], "PASS", s["verdict"])
+        g = passing()
+        g.crashes += [f"unix time {start + 30}, process 2", fault, "  rax 0x0", ""]
+        s = g.summarize()
+        self.assertEqual((s["crash"]["kind"], s["crash"]["count"]), ("fault", 1))
+        self.assertIn("fault_after_stop", s["verdict"]["warnings"])
+
     def test_an_out_of_memory_list_close_counts_as_a_lost_device(self):
         f = passing()
         f.log.append(f"{stamp(200)}  ERROR leonida_gpu::host: a host command list did not close (0x8007000E): "
@@ -195,6 +209,38 @@ class Verdicts(unittest.TestCase):
         f.event(250, "game_exited", exit_code=1)
         self.assertIn("exited_before_stop", f.summarize()["verdict"]["reasons"])
 
+    def test_a_launcher_only_exit_keeps_the_startup_error_and_records_the_code(self):
+        f = Fake()
+        self.addCleanup(shutil.rmtree, f.dir)
+        f.event(2.5, "launcher_exited", exit_code=23)
+        s = f.summarize()
+        self.assertEqual(s["verdict"]["result"], "ERROR")
+        self.assertEqual(s["verdict"]["reasons"], ["not_started"])
+        self.assertEqual(s["times"]["exit_at_s"], 2.5)
+        self.assertEqual(s["exit"], {"code_hex": "0x00000017", "kind": "other"})
+
+    def test_a_launcher_only_device_loss_fails_with_the_same_signed_or_unsigned_code(self):
+        for code in (0x887A0005, 0x887A0005 - (1 << 32)):
+            with self.subTest(exit_code=code):
+                f = Fake()
+                self.addCleanup(shutil.rmtree, f.dir)
+                f.event(2.5, "launcher_exited", exit_code=code)
+                s = f.summarize()
+                self.assertEqual(s["verdict"]["result"], "FAIL")
+                self.assertIn("device_lost", s["verdict"]["reasons"])
+                self.assertEqual(s["exit"], {"code_hex": "0x887A0005", "kind": "device_lost"})
+                self.assertEqual(s["crash"]["kind"], "device_lost")
+                self.assertEqual(s["crash"]["at_s"], 2.5)
+
+    def test_a_game_exit_takes_precedence_over_the_launcher_exit(self):
+        f = passing()
+        self.addCleanup(shutil.rmtree, f.dir)
+        f.event(391, "launcher_exited", exit_code=0x887A0005)
+        s = f.summarize()
+        self.assertEqual(s["verdict"]["result"], "PASS")
+        self.assertEqual(s["times"]["exit_at_s"], 390.5)
+        self.assertEqual(s["exit"], {"code_hex": "0x00000000", "kind": "clean"})
+
 
 class Measures(unittest.TestCase):
     def test_the_cache_is_warm_after_a_quiet_minute(self):
@@ -220,6 +266,35 @@ class Measures(unittest.TestCase):
         self.assertAlmostEqual(s["fps"]["end_median"], 25.0, delta=0.3)
         self.assertIsNone(s["fps"]["under_2_at_s"])
 
+    def test_the_median_is_not_the_fastest_half(self):
+        # Every fixture in this file writes one frame rate, so median, mean and maximum were the same number and
+        # replacing statistics.median() with max() in parse_frames left all of them passing. This case has two
+        # halves: 40 fps and then 60, equal in length, so the median gap sits between the two and the value
+        # that gets read as a median is 48, while max() would answer 40 (1000 / the longest gap).
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.frames(70, 130, 50.0, 4000)      # the world, first minute: not counted
+        f.frames(130, 190, 40.0, 4000)     # counted: 60 s at 25 ms a frame, 2400 presents
+        f.frames(190, 230, 60.0, 4000)     # counted: 40 s at 16.67 ms a frame, 2400 presents
+        f.clean_stop(430)
+        s = f.summarize()
+        self.assertAlmostEqual(s["fps"]["median"], 48.0, delta=1.0,
+                               msg="the median of two equal halves is between them, not the slowest one")
+        # The two halves are visible in the other statistics too: the 5th percentile of fps is the slow half.
+        self.assertAlmostEqual(s["fps"]["p5"], 40.0, delta=1.0)
+        # Two halves of the same length make the median and the mean the same number, so statistics.fmean()
+        # survives the fixture above (MoonEyes measured it: 36 tests OK with the mean in place). Unequal halves
+        # separate them: 60 s at 40 fps and 10 s at 60 leave the median at 40 and put the mean at about 42.9,
+        # where fmean() would answer 42.9 and this assertion stops it.
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.frames(70, 130, 50.0, 4000)      # the world, first minute: not counted
+        f.frames(130, 190, 40.0, 4000)     # counted: 60 s at 25 ms a frame, 2400 presents
+        f.frames(190, 200, 60.0, 4000)     # counted: 10 s at 16.67 ms a frame, 600 presents
+        f.clean_stop(430)
+        s = f.summarize()
+        self.assertAlmostEqual(s["fps"]["median"], 40.0, delta=1.0,
+                               msg="unequal halves keep the median in the longer, slower one")
     def test_a_dip_on_arrival_is_not_the_first_second_under_2(self):
         # One frame a second just after the world (streaming in), then steady, then a dip later on: under_2_at_s
         # counts from 60 s in the world, like the median, and finds the later dip.

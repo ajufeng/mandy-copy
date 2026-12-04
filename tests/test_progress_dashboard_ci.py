@@ -191,7 +191,8 @@ class CIReporting(unittest.TestCase):
             stack.enter_context(mock.patch.object(pd, "gh_json", side_effect=fake_gh))
             stack.enter_context(mock.patch.object(pd.shutil, "which", return_value="gh"))
             with contextlib.redirect_stdout(io.StringIO()):
-                result = pd.main(["--out", out, "--github", "--ci-branch", "integration/ci-recovery"])
+                result = pd.main(["--out", out, "--github", "--repo", "o/r",
+                                  "--ci-branch", "integration/ci-recovery"])
             self.assertEqual(result, 0)  # The reporting tool is not a CI gate.
             snapshot = json.loads(next(Path(out, "snapshots").glob("*.json")).read_text(encoding="utf-8"))
             row = next(c for c in snapshot["components"] if c["panel"] == "ci")

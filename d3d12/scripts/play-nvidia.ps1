@@ -109,11 +109,22 @@ param(
     [switch]$PrecompileUsed
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
-if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution and -Lowest out with it.'; return }
-if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; return }
-if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; return }
+if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
+if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution and -Lowest out with it.'; exit 1 }
+if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; exit 1 }
+if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; exit 1 }
 $Exe = (Resolve-Path $Exe).Path
+# The folders typed are read from where this start was made. The runtime runs from $root, and so does the F1 menu's
+# SAVE AND RESTART (LEONIDA_MENU_ARGS), so a relative one would point under it there: each is made whole here, both
+# the value and the switch replayed. A folder that is not there yet stays named as typed, made whole.
+foreach ($name in 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
+    if (-not $PSBoundParameters[$name]) { continue }
+    # A drive that is not there cannot be made whole: the folder stays as typed, for the checks below to name.
+    try { $whole = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PSBoundParameters[$name]) }
+    catch { continue }
+    Set-Variable -Name $name -Value $whole
+    $PSBoundParameters[$name] = $whole
+}
 
 # NVIDIA's own files: where they are (Get-NVIDIA-DLSS.cmd puts them in nvidia-sdk\). Nothing is downloaded here.
 if (-not $DlssDir) { $DlssDir = $env:LEONIDA_DLSS_DIR }
@@ -149,12 +160,12 @@ if ($stale -and $noCargo -and (Test-Path $leonida)) {
     Write-Host "NVIDIA's SDK is here: a start builds the layer again with DLSS first."
     $hasDlss = $true
 } elseif (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or $stale)) {
-    if ($noCargo) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; return }
+    if ($noCargo) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; exit 1 }
     Write-Host 'Building the layer (a few minutes the first time) ...'
     & (Join-Path $PSScriptRoot 'build-nvidia.ps1')
     $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
 }
-if (-not $DryRun -and -not (Test-Path $leonida)) { Write-Host "No $leonida. Build it first (scripts\build-nvidia.ps1)."; return }
+if (-not $DryRun -and -not (Test-Path $leonida)) { Write-Host "No $leonida. Build it first (scripts\build-nvidia.ps1)."; exit 1 }
 # Windows 10's own Direct3D 12 stops at shader model 6.5 and refuses every translated pipeline (6.6): there the
 # exe needs Microsoft's newer runtime beside it, which it asks Windows for (apps\leonida\src\agility.rs).
 # Nothing is downloaded here: Get-D3D12.cmd fetches it once.
@@ -164,7 +175,7 @@ if ($windowsBuild -lt 22000 -and -not (Test-Path $agility)) {
     Write-Host "Windows 10 (build $windowsBuild): its own Direct3D 12 refuses the game's shaders (shader model 6.6)."
     Write-Host "Get-D3D12.cmd in the d3d12 folder fetches Microsoft's newer runtime (about 22 MB, from nuget.org) into"
     Write-Host "$(Split-Path $agility); then start this again."
-    if (-not $DryRun) { return }
+    if (-not $DryRun) { exit 1 }
 }
 # A build nobody noted the making of (cargo by hand) is taken at its word: with DLSS if the files are there.
 # $dlssCan: DLSS can run (its files and a build with it), whoever asks for it: this start, or the F1 menu later.
@@ -686,6 +697,12 @@ foreach ($k in $More.Keys) { if (-not ($MenuRestart -and $menu.Contains($k))) { 
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
+    # Said, not done in silence: the F1 menu's choice looked lost ("it reverts") with nothing on screen to say why.
+    $why = if ($NoDlss) { '-NoDlss was given, or the launcher found a card that is not NVIDIA' }
+        elseif (-not $DlssDir) { "NVIDIA's DLSS files are not here (Get-NVIDIA-DLSS.cmd in the repository's folder fetches them)" }
+        else { 'the layer was built without DLSS (target\diag\built-with.txt): scripts\build-nvidia.ps1 builds it again with DLSS' }
+    $instead = if ($console -eq 'series-x') { "the title's own upscaler" } else { 'the stretch to the screen' }
+    Write-Host "DLSS is chosen but cannot run on this start: $why. This start uses $instead."
     if ($console -eq 'series-x') { $settings.Remove('LEONIDA_UPSCALE') } else { $settings.LEONIDA_UPSCALE = 'stretch' }
 }
 # A saved DLSS choice can replace the game upscaler implied by a fixed resolution on Series S.
@@ -786,13 +803,16 @@ $settings.LEONIDA_MENU_CONSOLE = $console
 $settings.LEONIDA_MENU_FILE = $menuFile
 $settings.LEONIDA_MENU_PLAY = $MyInvocation.MyCommand.Path
 $precompileUsedOnly = if ($PSBoundParameters.ContainsKey('PrecompileAll')) { -not $PrecompileAll } else { $PrecompileUsed }
-$again = @("-Exe '$($Exe -replace "'", "''")'", "-Build $Build")
+# A value in single quotes for the restart's command line. PowerShell also takes the typographic quotes (U+2018,
+# U+2019, U+201A, U+201B) for one, so each is doubled, not only the ASCII one: a folder named with one ended the string.
+function ConvertTo-Quoted([string]$text) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($text) + "'" }
+$again = @("-Exe $(ConvertTo-Quoted $Exe)", "-Build $Build")
 foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX', 'Quality', 'RayTracing', 'HardwareRT', 'FsrFrameGen', 'NoPrecompile', 'Log', 'Capture', 'Fullscreen') {
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 if ($precompileUsedOnly) { $again += '-PrecompileUsed' }
-foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir') {
-    if ($PSBoundParameters[$s]) { $again += "-$s '$($PSBoundParameters[$s] -replace "'", "''")'" }
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
+    if ($PSBoundParameters[$s]) { $again += "-$s $(ConvertTo-Quoted $PSBoundParameters[$s])" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }
 # -CardMask too: a card that cannot run the menu's DLSS, DLSS frame generation or Smooth Motion cannot run them after
@@ -850,7 +870,7 @@ if ($smooth) {
 Get-ChildItem (Join-Path (Split-Path $leonida) '*.old-*') -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
 
 # (Other settings left over in this window go; where your files are stays.)
-$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR'
+$paths = 'LEONIDA_CONFIG', 'LEONIDA_GAME_DIR', 'LEONIDA_CACHE_DIR', 'LEONIDA_DATA_DIR', 'LEONIDA_PYTHON'
 Get-ChildItem Env:LEONIDA_* | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 # Leonida: the keyboard-and-mouse and PlayStation button prompts. The title has only Xbox glyphs; the layer serves
@@ -863,12 +883,29 @@ $glyphTool = Join-Path (Split-Path $root) 'tools\prompt_glyph_movies.py'
 # python before py, and two minutes at most: where py is the Python install manager's alias, its first run waits for
 # an answer, and a start from a window nobody types in stood still there (10 minutes and 0 s of the processor's
 # time, 2026-11-30); python, the same manager's, ran the tool.
-$python = Get-Command python, py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+# The installed Mandy app passes its own Python first: LEONIDA_PYTHON, a JSON list (its Mandy.exe, --run-python).
+$python, $pythonFirst = $null, @()
+if ($env:LEONIDA_PYTHON) {
+    # Windows PowerShell's ConvertFrom-Json hands a JSON list on as one object: kept, then taken apart.
+    try { $parsed = $env:LEONIDA_PYTHON | ConvertFrom-Json; $toolCommand = @($parsed | ForEach-Object { [string]$_ }) }
+    catch { $toolCommand = @() }
+    if ($toolCommand.Count -ge 1 -and (Test-Path -LiteralPath $toolCommand[0] -PathType Leaf)) {
+        $python = [pscustomobject]@{ Source = $toolCommand[0]; Name = Split-Path -Leaf $toolCommand[0] }
+        $pythonFirst = @($toolCommand | Select-Object -Skip 1)
+    }
+}
+if (-not $python) {
+    $python = Get-Command python, py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+}
 if ((Test-Path $glyphTool) -and $python) {
-    $glyphArgs = @('-I', $glyphTool, '--game', (Split-Path $Exe))
+    $glyphArgs = $pythonFirst + @('-I', $glyphTool, '--game', (Split-Path $Exe))
     if ($python.Name -eq 'py.exe') { $glyphArgs = @('-3') + $glyphArgs }
     if ($PcGlyphs) { $glyphArgs += @('--pc-glyphs', $PcGlyphs) }
-    $quoted = $glyphArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    # Quoted as CommandLineToArgvW reads them back: the backslashes in front of a quote or of the closing quote are
+    # doubled, else a folder such as "C:\My glyphs\" would escape its closing quote. An empty one is "" (or it is gone).
+    $quoted = $glyphArgs | ForEach-Object {
+        if ($_ -match '^$|[\s"]') { '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)\z', '$1$1') + '"' } else { $_ }
+    }
     try {
         $glyphRun = Start-Process -FilePath $python.Source -ArgumentList $quoted -NoNewWindow -PassThru -ErrorAction Stop
         if (-not $glyphRun.WaitForExit(120000)) {

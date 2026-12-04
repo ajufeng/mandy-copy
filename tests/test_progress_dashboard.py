@@ -464,7 +464,22 @@ class Github(unittest.TestCase):
     def test_default_repo_is_the_one_the_readme_clones(self):
         # --github once read a repository that had gone private; the README is where the address is kept current
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
-            self.assertIn(f"`git clone --recursive https://github.com/{pd.DEFAULT_REPO}`", f.read())
+            self.assertIn(f"`git clone --recursive {pd.DEFAULT_REPO}`", f.read())
+
+    def test_github_mode_names_a_non_github_repository_instead_of_querying_it(self):
+        self.assertEqual(pd.github_repo("o/r"), "o/r")
+        self.assertEqual(pd.github_repo("https://github.com/o/r.git"), "o/r")
+        self.assertIsNone(pd.github_repo(pd.DEFAULT_REPO))
+        with tempfile.TemporaryDirectory() as out, \
+                mock.patch.object(pd, "collect_github", side_effect=AssertionError("queried")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            args = SimpleNamespace(repo=pd.DEFAULT_REPO, github=True, login=None, d3d_issue=None, ci_branch=None,
+                                   work=None, gpu_log=None, run_tests=False, tests=None, ctest_junit=None, junit=None)
+            snap = pd.build(args, out)
+        source = next(s for s in snap["sources"] if s["id"] == "github")
+        self.assertEqual(source["status"], "missing")
+        self.assertIn("not a GitHub repository", source["note"])
+        self.assertIn("not a GitHub repository", err.getvalue())
 
     def test_d3d_states(self):
         self.assertEqual(pd.d3d_state("@a", "#291 merged, #819, #831 on main", "")[0], "partial")

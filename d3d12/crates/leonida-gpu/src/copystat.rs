@@ -175,7 +175,34 @@ pub(crate) fn peek(c: C) -> u64 {
 
 /// Counter `i`, all sets together, from now on 0.
 fn taken(i: usize) -> u64 {
-    COUNT.iter().map(|b| b.0[i].swap(0, Relaxed)).sum()
+    // (Under the lock `total` takes too: a swap and its add are one step to it.)
+    let _one = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    let n = COUNT.iter().map(|b| b.0[i].swap(0, Relaxed)).sum();
+    // What the log took still counts for an A/B phase ([`total`]); the log is the cold path.
+    GONE[i].fetch_add(n, Relaxed);
+    n
+}
+
+/// Held by [`taken`] and [`total`] (both cold: the log, a phase's end).
+static TAKING: Mutex<()> = Mutex::new(());
+
+/// What [`log`] has taken of each counter so far, so that [`total`] never goes back to 0.
+static GONE: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+
+/// The counter since the run began, taken by the log or not yet ([`peek`] goes back to 0 with it).
+pub(crate) fn total(c: C) -> u64 {
+    let i = c as usize;
+    let _one = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+    GONE[i].load(Relaxed) + COUNT.iter().map(|b| b.0[i].load(Relaxed)).sum::<u64>()
+}
+
+/// Processor microseconds of the submitting threads since the run began (user, kernel), between
+/// and in their submissions, counted only when `LEONIDA_AB` is on ([`crate::ab::active`]).
+static SUBMIT_CPU_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`SUBMIT_CPU_US`] as it is now.
+pub(crate) fn submit_cpu_us() -> [u64; 2] {
+    [SUBMIT_CPU_US[0].load(Relaxed), SUBMIT_CPU_US[1].load(Relaxed)]
 }
 
 /// How copies run: 0 guarded (as always), 1 plain, 2 not at all.
@@ -1084,11 +1111,27 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
-/// A list call on this thread that began at `started` has returned.
-pub(crate) fn recorded(started: std::time::Instant) {
+/// A list call (`op`) on this thread that began at `started` has returned,
+/// carrying the list's bound title `pipeline` pointer (`0`: none) and the
+/// `list.rs` entry `anchors` used to resolve the external caller frame.
+#[inline(never)]
+pub(crate) fn recorded_op(
+    started: std::time::Instant,
+    op: &'static str,
+    pipeline: u64,
+    anchors: [usize; 2],
+) {
     let took = started.elapsed();
     let ns = took.as_nanos() as u64;
-    crate::timeline::called(took);
+    if crate::timeline::on() {
+        crate::timeline::called_from_list(
+            took,
+            op,
+            pipeline,
+            anchors,
+            recorded_op as *const () as usize,
+        );
+    }
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
@@ -1130,6 +1173,10 @@ pub(crate) fn submission_begins() {
         s.between_user += user.saturating_sub(u);
         s.between_kernel += kernel.saturating_sub(k);
         s.between_ours += ours;
+        if crate::ab::active() {
+            SUBMIT_CPU_US[0].fetch_add(user.saturating_sub(u), Relaxed);
+            SUBMIT_CPU_US[1].fetch_add(kernel.saturating_sub(k), Relaxed);
+        }
     }
 }
 
@@ -1149,6 +1196,10 @@ pub(crate) fn submission_ends(lock: u64) {
     s.lock += lock;
     s.inside_user += user.saturating_sub(u);
     s.inside_kernel += kernel.saturating_sub(k);
+    if crate::ab::active() {
+        SUBMIT_CPU_US[0].fetch_add(user.saturating_sub(u), Relaxed);
+        SUBMIT_CPU_US[1].fetch_add(kernel.saturating_sub(k), Relaxed);
+    }
 }
 
 /// The submissions being prepared now.
@@ -1504,5 +1555,24 @@ pub(crate) fn log(frames: f64) {
             bytes as f64 / 1e6 / frames,
             us as f64 / 1e3 / frames
         );
+    }
+}
+
+#[cfg(test)]
+mod total_tests {
+    use super::{C, add, taken, total};
+
+    /// `total` goes on counting what a log took (the counter is one no other test adds to).
+    #[test]
+    fn a_total_stays_right_after_the_log_took_the_counter() {
+        let before = total(C::GpuWritesLeftOutBytes);
+        add(C::GpuWritesLeftOutBytes, 7);
+        assert_eq!(total(C::GpuWritesLeftOutBytes), before + 7);
+        assert_eq!(taken(C::GpuWritesLeftOutBytes as usize), 7);
+        assert_eq!(total(C::GpuWritesLeftOutBytes), before + 7);
+        add(C::GpuWritesLeftOutBytes, 3);
+        assert_eq!(total(C::GpuWritesLeftOutBytes), before + 10);
+        assert_eq!(taken(C::GpuWritesLeftOutBytes as usize), 3);
+        assert_eq!(total(C::GpuWritesLeftOutBytes), before + 10);
     }
 }

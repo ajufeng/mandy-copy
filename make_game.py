@@ -1313,14 +1313,14 @@ def ensure_submodule() -> None:
     core = os.path.join(ROOT, "third_party", "rpf9-explorer", "Core")
     if submodule_ready():
         return
-    clone = "git clone --recursive https://github.com/ProjectLeonida/mandy"
+    clone = "git clone --recursive https://git.leonida.now/leonida/mandy.git"
     git = shutil.which("git")
     if not git:
-        fail("third_party/rpf9-explorer is missing (a \"Download ZIP\" from GitHub leaves it out). Install Git "
+        fail("third_party/rpf9-explorer is missing (a downloaded ZIP leaves it out). Install Git "
              f"(https://git-scm.com/downloads) and download the project with: {clone}")
     if subprocess.run([git, "-C", ROOT, "rev-parse", "--resolve-git-dir", ".git"],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
-        fail("third_party/rpf9-explorer is missing (a \"Download ZIP\" from GitHub leaves it out). "
+        fail("third_party/rpf9-explorer is missing (a downloaded ZIP leaves it out). "
              f"Download the project with: {clone}")
     log("fetching third_party/rpf9-explorer")
     r = subprocess.run([git, "-C", ROOT, "submodule", "update", "--init", "--recursive"])

@@ -461,9 +461,8 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         // Ranges of the heap to look at, and whether a range holds a page the
         // fallback of renderer port #2 looks at whole; the slots its marks told of.
-        let mut parts: Vec<(usize, usize, bool)> = Vec::new();
         let mut told: Vec<(u32, u32)> = Vec::new();
-        if crate::port_descriptors::adopted(start) {
+        let parts: Vec<(usize, usize, bool)> = if crate::port_descriptors::adopted(start) {
             // Renderer port #2: the slots the title's patched stores and our
             // calls marked, in place of the changed pages; and a few of the
             // pages the watch says were written (asked now and then), whole.
@@ -472,16 +471,11 @@ pub(crate) fn sync_heaps() {
                 crate::port_descriptors::asked(&written.take(start as usize, end as usize));
             }
             let pages = crate::port_descriptors::to_check(frame);
-            parts = crate::port_descriptors::plan_parts(start, end, step, mirrored_count, &told, &pages, crate::watch::PAGE);
+            crate::port_descriptors::plan_parts(start, end, step, mirrored_count, &told, &pages, crate::watch::PAGE)
         } else {
-            for (range_from, range_end) in written.take(start as usize, end as usize) {
-                let mut page = range_from & !(crate::watch::PAGE - 1);
-                while page < range_end {
-                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end), false));
-                    page += crate::watch::PAGE;
-                }
-            }
-        }
+            // Whole records, each in one part only.
+            sync_record_parts(written.take(start as usize, end as usize), start as usize, step, mirrored_count)
+        };
         spent[0] += since(began);
         // The marks' runs are short: more of them a job.
         let per_job = if told.is_empty() { SYNC_PAGES } else { SYNC_PAGES.max(parts.len() / 48) };
@@ -504,17 +498,16 @@ pub(crate) fn sync_heaps() {
                 if !crate::host::read_into(from as *const u8, &mut page_bytes) {
                     continue;
                 }
-                out.pages += 1;
+                // A record across a page boundary is no page of its own.
+                if from / crate::watch::PAGE == (to - 1) / crate::watch::PAGE {
+                    out.pages += 1;
+                }
                 out.views += u64::from(crate::watch::guarded(from, to));
                 out.bytes += (to - from) as u64;
-                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
+                let Some((first, count)) = part_records(from, to, start as usize, step, mirrored_count) else {
                     continue;
                 };
-                let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                let records = &page_bytes[..];
                 out.looked += count;
                 // Only the records that are not the ones last seen
                 // there (`host::Copied::changes`).
@@ -702,6 +695,46 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+}
+
+/// The parts of a heap to look at for the written byte ranges `taken`: the
+/// records (of `step` bytes from `start`, the first `count`) any of them
+/// touches, each in exactly one part. A part is a run of whole records within
+/// one watch page, or a single record that crosses a page boundary, so that a
+/// record written in two pieces, the second alone on the next page, is read
+/// whole and a failed read of one page cannot hide its neighbour's records.
+#[cfg(windows)]
+fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, count: u32) -> Vec<(usize, usize, bool)> {
+    if !taken.is_sorted_by_key(|part| part.0) {
+        taken.sort_unstable();
+    }
+    let mut parts = Vec::new();
+    // The first record no part has yet: written ranges may overlap.
+    let mut next = 0;
+    for (from, to) in taken {
+        if from >= to || from < start {
+            continue;
+        }
+        let slots = changed_slots(from, to, start, step, count);
+        crate::port_descriptors::each_page_run(start as u64, step, slots.start.max(next), slots.end, crate::watch::PAGE, |index, end| {
+            parts.push((start + (index * step) as usize, start + (end * step) as usize, false));
+        });
+        next = next.max(slots.end);
+    }
+    parts
+}
+
+/// The records a part `[from, to)` holds, `(first slot, count)`: the parts are
+/// whole records (`sync_record_parts`, the marks' runs), so the first record
+/// starts the part and a record across a watch-page boundary is a part of its
+/// own. `None` for a part with no record that has a host counterpart.
+#[cfg(windows)]
+fn part_records(from: usize, to: usize, start: usize, step: u64, mirrored_count: u32) -> Option<(u64, u64)> {
+    let slots = changed_slots(from, to, start, step, mirrored_count);
+    if slots.is_empty() || (start + (slots.start * step) as usize) != from {
+        return None;
+    }
+    Some((slots.start, ((to - from) as u64 / step).min(slots.end - slots.start)))
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -2433,6 +2466,19 @@ pub(crate) extern "system" fn create_heap(
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
     tracing::debug!(?desc, placed, "descriptor heap");
+    // Once per heap: a placed heap whose start is not a multiple of its record
+    // size has records across the watch pages' boundaries.
+    if placed && placement.address % u64::from(increment(desc.kind).unwrap_or(1).max(1)) != 0 {
+        tracing::info!(
+            kind = desc.kind,
+            count = desc.count,
+            start = format_args!("{:#x}", placement.address),
+            step = increment(desc.kind).unwrap_or(0),
+            rest_mod_32 = placement.address % 32,
+            rest_mod_16 = placement.address % 16,
+            "placed descriptor heap not aligned on its record size"
+        );
+    }
     let (start, memory) = if placed {
         if placement.address.checked_add(size).is_none() {
             return E_INVALIDARG;
@@ -2651,6 +2697,95 @@ mod tests {
         assert!(!recorded);
         let _ = crate::draw::test_record_passes_ahead(Some((0, 0)), &list);
         list.close();
+    }
+
+    /// A misaligned heap (start 16 below a page boundary, 32-byte records),
+    /// a record across the boundary written in two pieces of 16 bytes, the
+    /// second alone on the other page: the record is one part, whole. The old
+    /// split cut the written range at the page, and the record whose first
+    /// byte lay on the unwritten page was skipped (`div_ceil`), so this
+    /// expectation fails on it by reasoning: it gave one part from the page
+    /// start with no first record.
+    #[cfg(windows)]
+    #[test]
+    fn record_across_a_watch_page_is_one_whole_part() {
+        let page = crate::watch::PAGE;
+        for step in [16usize, 32] {
+            let start = page - 16;
+            // Second piece only: 16 bytes from the page boundary.
+            let parts = sync_record_parts(vec![(page, page + 16)], start, step as u64, 4);
+            if step == 32 {
+                assert_eq!(parts, vec![(start, start + 32, false)]);
+            } else {
+                // 16-byte records: the piece is record 1, within the page.
+                assert_eq!(parts, vec![(page, page + 16, false)]);
+            }
+        }
+        // Both pieces, written ranges overlapping: still the one record once.
+        let parts = sync_record_parts(vec![(page - 16, page), (page, page + 16), (page + 4, page + 8)], page - 16, 32, 4);
+        assert_eq!(parts, vec![(page - 16, page + 16, false)]);
+        // A write of the first byte of the second page only.
+        assert_eq!(sync_record_parts(vec![(page, page + 1)], page - 8, 32, 4), vec![(page - 8, page + 24, false)]);
+    }
+
+    /// The read loop's view of the parts of a misaligned heap: each part's
+    /// first record starts it and the records counted lie whole inside it,
+    /// for a record across the page boundary written by its second piece only.
+    #[cfg(windows)]
+    #[test]
+    fn read_loop_takes_whole_records_of_each_part() {
+        let page = crate::watch::PAGE;
+        let (start, step, count) = (page - 16, 32u64, 4u32);
+        let parts = sync_record_parts(vec![(page, page + 16), (page + 40, page + 41)], start, step, count);
+        assert_eq!(parts, vec![(start, start + 32, false), (page + 16, page + 48, false)]);
+        let found: Vec<_> = parts.iter().map(|&(a, b, _)| part_records(a, b, start, step, count)).collect();
+        assert_eq!(found, vec![Some((0, 1)), Some((1, 1))]);
+        // A part not starting on a record, or past the mirrored slots, is none.
+        assert_eq!(part_records(start + 8, start + 40, start, step, count), None);
+        assert_eq!(part_records(start + 4 * 32, start + 5 * 32, start, step, count), None);
+    }
+
+    /// A plan's parts, fed to the read loop's `part_records`: each starts on a
+    /// record and holds whole ones, and on a heap 16 bytes into a page with
+    /// 32-byte records, the record across a page's start (its second half alone
+    /// on the page) is a part of its own, read whole. `plan_parts` makes the
+    /// parts the read loop takes; this checks the two agree on where records
+    /// begin.
+    #[cfg(windows)]
+    #[test]
+    fn each_planned_part_starts_on_a_record_and_reads_the_straddler_whole() {
+        let page = crate::watch::PAGE;
+        let (step, count) = (32u64, 4096u32);
+        let start = page - 16;
+        let end = start + count as usize * step as usize;
+        // The two pages the heap crosses, looked at whole by the fallback: the
+        // record across the first one's start has its second half on it.
+        let parts = crate::port_descriptors::plan_parts(
+            start as u64,
+            end as u64,
+            step,
+            count,
+            &[],
+            &[page, page + crate::watch::PAGE],
+            crate::watch::PAGE,
+        );
+        let mut slots = Vec::new();
+        for &(from, to, _) in &parts {
+            let (first, n) = part_records(from, to, start, step, count)
+                .unwrap_or_else(|| panic!("a part does not start on a record: {from:#x}..{to:#x}"));
+            assert_eq!(start + (first * step) as usize, from, "a part's first record is not where it starts");
+            assert_eq!((to - from) as u64, n * step, "a part holds a record in part: {from:#x}..{to:#x}");
+            slots.push((first, n));
+        }
+        assert_eq!(slots, [(0, 1), (1, 2047), (2048, 1), (2049, 2047)], "{parts:?}");
+        // Each record across a page's end (the heap's 16-byte offset puts one
+        // there) is a part of its own, both halves.
+        for at in [page - 16, page + crate::watch::PAGE - 16] {
+            assert!(
+                parts.contains(&(at, at + step as usize, true)),
+                "the record at {at:#x} is not one whole part: {parts:?}"
+            );
+        }
     }
 
     #[test]

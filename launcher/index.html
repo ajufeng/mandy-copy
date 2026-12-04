@@ -341,11 +341,11 @@ h2.label { font: 700 12px/1 var(--font); letter-spacing: .16em; text-transform: 
       <section class="page" id="page-about" hidden>
         <header class="page-head"><h1>About</h1><p id="build"></p></header>
         <div class="prose">
-          <p>Leonida is a compatibility runtime that runs your own copy of the Xbox Series build of GTA VI on a PC: a loader that maps the
+          <p>Leonida is a compatibility runtime that runs your own copy of an Xbox Series game on a PC: a loader that maps the
              game's executable and a Direct3D 12 layer that draws its frames on your graphics card.</p>
           <p>It is an unofficial, independent project. It is not made, endorsed or supported by the game's publisher, and it contains none of
-             the game: you build it from a copy you own, and the game itself never goes online. The picture behind PLAY is the
-             game's key art, fetched once from rockstargames.com and kept on this PC, unless you choose your own in Settings; the logo is the repository's assets/logo.svg.</p>
+             the game: you build it from a copy you own, and the game itself never goes online. The picture behind PLAY is art the page
+             draws, unless you choose your own in Settings; the logo is the repository's assets/logo.svg.</p>
           <h2 class="label" style="margin:10px 0 0">Built on the work of others</h2>
           <ul>
             <li>VIctory by Marvisak and its contributors: the loader, the runtime services, the Direct3D 12 back end, the shader recompiler</li>
@@ -458,8 +458,8 @@ const GROUPS = [
     { key: "capture", kind: "switch", label: "Capture key", windows: true, help: "F9 in the game saves that frame to %LOCALAPPDATA%\\Leonida\\captures." },
     { key: "log", kind: "switch", label: "Write a log file", windows: true, help: "The runtime's log goes to %LOCALAPPDATA%\\Leonida\\logs." } ] },
   { title: "Launcher", fields: [
-    { key: "background", kind: "file", label: "Background picture", placeholder: "The key art, kept in %APPDATA%\\Leonida",
-      help: "A picture of your own behind PLAY. Without one, the launcher fetches the game's key art from rockstargames.com once and keeps it in %APPDATA%\\Leonida. Pictures are never part of the repository." } ] },
+    { key: "background", kind: "file", label: "Background picture", placeholder: "None: the page draws its own art",
+      help: "A picture of your own behind PLAY. Without one, the page draws its own art; nothing is downloaded. Pictures are never part of the repository." } ] },
 ];
 // Four ready setups, offered in the menu beside PLAY.
 const PRESETS = [

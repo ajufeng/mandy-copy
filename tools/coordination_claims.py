@@ -8,9 +8,10 @@
 comments. The comments follow the issue's own convention, one line each:
 
     claiming: D3D12-HLE-KERNEL-LOADER-PARITY, VERIFY-2285     (comma-separated IDs; **claiming:** also counts)
-    done: VERIFY-2285 -> #3301                                (text after `->`, a right arrow or `(` is not an ID list)
+    done: VERIFY-2285 -> #3301                                (text after the arrow is explanatory)
     released: D3D12-HLE-KERNEL-LOADER-PARITY
 
+An arrow (`->` or `→`), an opening parenthesis, or a spaced en or em dash starts explanatory text.
 A claim is open from its `claiming:` line until a later `done:` or `released:` (`releasing`, `dropped` and
 `dropping` count as released) names the same ID; a `claiming:` after that opens it again. The second claimant of an
 ID that is still open does not replace the first. Lines inside fenced code blocks and quoted lines (`>`) are
@@ -49,8 +50,8 @@ QUOTE = re.compile(r"^[ \t]*>.*$", re.M)
 
 
 def ids_in(rest):
-    """The IDs of the text after a `claiming:`/`done:` keyword; what follows `->`, a right arrow or `(` is prose."""
-    return ID.findall(re.split(r"->|→|\(", rest, maxsplit=1)[0])
+    """Read the IDs after a claim or close keyword, up to the start of explanatory text."""
+    return ID.findall(re.split(r"->|→|\(|\s+[–—]\s+", rest, maxsplit=1)[0])
 
 
 def strip_code_and_quotes(text):

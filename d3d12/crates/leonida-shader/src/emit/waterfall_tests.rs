@@ -69,10 +69,12 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        mesh_compute: false,
     })
     .expect("lower");
-    // One access with each lane's own heap index, no wave operation.
-    assert_eq!(lowered.nonuniform_handles, 1);
+    // One per-lane access, plus the optional conservative size-query handle.
+    // The counter includes queries that are removed later as unused.
+    assert_eq!(lowered.nonuniform_handles - lowered.size_query_handles, 1);
     assert!(!lowered.wave_ops);
     let shader = HostShader {
         ray_queries: Default::default(),
@@ -86,6 +88,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
         half_views: lowered.half_views,
+        mesh_out: None,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -373,6 +376,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            mesh_compute: false,
         })
         .unwrap_or_else(|e| panic!("{case_name}: lower failed: {e}"));
 
@@ -393,6 +397,7 @@ fn immediate_sampler_chosen_by_control_flow() {
             root_uavs: lowered.root_uavs,
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            mesh_out: None,
         };
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())

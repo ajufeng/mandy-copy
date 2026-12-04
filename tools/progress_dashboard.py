@@ -53,7 +53,14 @@ LOGO = os.path.join(ROOT, "assets", "logo.png")
 SCHEMA = "leonida.progress/1"
 STATUSES = ("verified", "implemented", "partial", "failed", "missing", "blocked", "unknown")
 PYTEST_MARKERS = re.compile(r"^import pytest|^ *HAVE_NUMPY =", re.M)   # the CI selection rule (ci.yml)
-DEFAULT_REPO = "ProjectLeonida/mandy"
+# the repository README.md tells people to clone; it is not on GitHub, so --github needs --repo owner/name
+DEFAULT_REPO = "https://git.leonida.now/leonida/mandy.git"
+
+
+def github_repo(repo):
+    """owner/name for a GitHub repository (owner/name or a github.com URL), None for a repository on another host."""
+    m = re.fullmatch(r"(?:https://github\.com/)?([\w.-]+/[\w.-]+?)(?:\.git)?/?", repo.strip())
+    return m.group(1) if m else None
 
 
 # ----------------------------------------------------------------------------------------------- helpers
@@ -1127,7 +1134,12 @@ def build(args, out_dir):
     collect_contract(col)
     collect_imports(col)
     collect_corpus(col, args.work)
-    gh = collect_github(col, args.repo, args.login, args.d3d_issue, args.ci_branch or "main") if args.github else {}
+    gh_repo = github_repo(args.repo) if args.github else None
+    if args.github and gh_repo is None:
+        note = f"--github reads GitHub through gh; {args.repo} is not a GitHub repository: pass --repo owner/name of one"
+        print(f"progress_dashboard: {note}", file=sys.stderr)
+        col.source("github", None, "missing", note=note)
+    gh = collect_github(col, gh_repo, args.login, args.d3d_issue, args.ci_branch or "main") if gh_repo else {}
     if not args.github:
         col.source("github", None, "skipped", note="pass --github to read pull requests into main, CI, the D3D12 tracking issue and the "
                                                     "coordination issue")
@@ -1211,7 +1223,8 @@ def main(argv=None):
                     help="saved output of runtime/test/shaders/check.py; LABEL names the GPU, driver and OS")
     ap.add_argument("--github", action="store_true", help="read pull requests into main, CI runs, the D3D12 tracking issue and the coordination issue "
                                                          "through gh")
-    ap.add_argument("--repo", default=DEFAULT_REPO, help=f"GitHub repository (default {DEFAULT_REPO})")
+    ap.add_argument("--repo", default=DEFAULT_REPO, help=f"repository for --github: owner/name or a github.com URL "
+                                                       f"(default {DEFAULT_REPO}, which is not on GitHub)")
     ap.add_argument("--ci-branch", help="with --github, CI branch to inspect (default main; PR panels still use main)")
     ap.add_argument("--d3d-issue", type=int, metavar="N",
                     help=f'with --github, the issue holding the D3D- table (default: the open issue titled '

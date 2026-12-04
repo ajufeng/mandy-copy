@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -182,6 +183,34 @@ class CommandTest(unittest.TestCase):
             self.assertNotIn(b"\r", data)
             # A moved folder must not turn the list into an empty one.
             self.assertGreater(data.count(b"| `LEONIDA_"), 300)
+
+    def test_check_compares_the_rendered_catalog_with_the_page(self):
+        found = ds.collect({
+            GPU + "a.rs": '// LEONIDA_RUNTIME collects synthetic samples.\nv("LEONIDA_RUNTIME");',
+            "d3d12/crates/leonida-loader/src/b.rs": 'v("LEONIDA_OTHER");',
+        })
+        page = ds.page(found)
+        runtime_row = next(line for line in page.splitlines() if line.startswith("| `LEONIDA_RUNTIME`"))
+        other_row = next(line for line in page.splitlines() if line.startswith("| `LEONIDA_OTHER`"))
+        self.assertIn("collects synthetic samples", runtime_row)
+        swapped = page.replace(runtime_row, "<move>").replace(other_row, runtime_row).replace("<move>", other_row)
+        cases = {
+            "unchanged": (page, 0),
+            "Windows line endings": (page.replace("\n", "\r\n"), 0),
+            "wrong section": (swapped, 1),
+            "stale description": (page.replace("collects synthetic samples", "prints synthetic samples"), 1),
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ds, "gather", return_value=found):
+            catalog = os.path.join(tmp, "switches.md")
+            for label, (contents, expected) in cases.items():
+                with self.subTest(case=label):
+                    with open(catalog, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(contents)
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(ds.main(["--check", catalog]), expected)
+                    if expected:
+                        self.assertIn("Regenerate it with --out", out.getvalue())
 
     def test_the_tracked_switches_page_matches_the_sources(self):
         switches = os.path.join(ROOT, "d3d12", "docs", "switches.md")

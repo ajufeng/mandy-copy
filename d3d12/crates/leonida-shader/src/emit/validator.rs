@@ -49,6 +49,16 @@ unsafe fn release(obj: Object) {
     }
 }
 
+/// One owned COM reference, released exactly once even on early returns.
+struct ComPtr(Object);
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        // SAFETY: we own one reference; `release` no-ops on null.
+        unsafe { release(self.0) };
+    }
+}
+
 /// An `IDxcBlob` over our bytes: QueryInterface, AddRef, Release,
 /// GetBufferPointer, GetBufferSize. Lives on the caller's stack.
 #[repr(C)]
@@ -190,52 +200,74 @@ impl Validator {
     /// Validates `container` and signs it in place; the error text if it
     /// is rejected.
     pub fn validate(&mut self, container: &mut [u8]) -> Result<(), String> {
-        let mut blob = Blob {
-            vtable: &BLOB_VTABLE,
-            data: container.as_mut_ptr(),
-            len: container.len(),
-        };
-        // SAFETY: IDxcValidator::Validate (slot 3) with our blob; then
-        // IDxcOperationResult GetStatus (3) and GetErrorBuffer (5), and
-        // IDxcBlob GetBufferPointer (3) / GetBufferSize (4).
-        unsafe {
-            let mut result: Object = std::ptr::null_mut();
-            let validate: unsafe extern "system" fn(
-                Object,
-                *mut Blob,
-                u32,
-                *mut Object,
-            ) -> Hresult = method(self.object, 3);
-            let hr = validate(self.object, &mut blob, IN_PLACE_EDIT, &mut result);
-            if hr < 0 || result.is_null() {
-                return Err(format!("Validate failed: {hr:#x}"));
-            }
-            let mut status = 0;
-            let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
-                method(result, 3);
-            get_status(result, &mut status);
-            let mut text = String::new();
-            if status < 0 {
-                let mut errors: Object = std::ptr::null_mut();
-                let get_errors: unsafe extern "system" fn(Object, *mut Object) -> Hresult =
-                    method(result, 5);
-                if get_errors(result, &mut errors) >= 0 && !errors.is_null() {
-                    let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors, 3);
-                    let len: unsafe extern "system" fn(Object) -> usize = method(errors, 4);
-                    let bytes = std::slice::from_raw_parts(ptr(errors), len(errors));
-                    text = String::from_utf8_lossy(bytes)
-                        .trim_end_matches('\0')
-                        .trim()
-                        .into();
-                    release(errors);
-                }
-                if text.is_empty() {
-                    text = format!("rejected ({status:#x})");
-                }
-            }
-            release(result);
-            if status < 0 { Err(text) } else { Ok(()) }
+        // SAFETY: `self.object` is a live validator and the caller holds the
+        // only mutable borrow of it for the duration of the call.
+        unsafe { validate_with(self.object, container) }
+    }
+}
+
+/// Calls `IDxcValidator::Validate` and reads the outcome from its result.
+///
+/// # Safety
+/// `object` must be a live `IDxcValidator` whose only owner is the caller.
+unsafe fn validate_with(object: Object, container: &mut [u8]) -> Result<(), String> {
+    let mut blob = Blob {
+        vtable: &BLOB_VTABLE,
+        data: container.as_mut_ptr(),
+        len: container.len(),
+    };
+    // SAFETY: IDxcValidator::Validate (slot 3) with our blob; then
+    // IDxcOperationResult GetStatus (3) and GetErrorBuffer (5), and
+    // IDxcBlob GetBufferPointer (3) / GetBufferSize (4). Every COM object
+    // returned by an out-parameter is owned by a `ComPtr` from that point.
+    unsafe {
+        let mut raw_result: Object = std::ptr::null_mut();
+        let validate: unsafe extern "system" fn(
+            Object,
+            *mut Blob,
+            u32,
+            *mut Object,
+        ) -> Hresult = method(object, 3);
+        let hr = validate(object, &mut blob, IN_PLACE_EDIT, &mut raw_result);
+        let result = ComPtr(raw_result);
+        if hr < 0 || result.0.is_null() {
+            return Err(format!("Validate failed: {hr:#x}"));
         }
+
+        let mut status = 0;
+        let get_status: unsafe extern "system" fn(Object, *mut Hresult) -> Hresult =
+            method(result.0, 3);
+        let status_hr = get_status(result.0, &mut status);
+        if status_hr < 0 {
+            return Err(format!("GetStatus failed: {status_hr:#x}"));
+        }
+        if status >= 0 {
+            return Ok(());
+        }
+
+        let mut raw_errors: Object = std::ptr::null_mut();
+        let get_errors: unsafe extern "system" fn(Object, *mut Object) -> Hresult =
+            method(result.0, 5);
+        let errors_hr = get_errors(result.0, &mut raw_errors);
+        let errors = ComPtr(raw_errors);
+        let mut text = String::new();
+        if errors_hr >= 0 && !errors.0.is_null() {
+            let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(errors.0, 3);
+            let len: unsafe extern "system" fn(Object) -> usize = method(errors.0, 4);
+            let ptr = ptr(errors.0);
+            let len = len(errors.0);
+            if !ptr.is_null() && len > 0 {
+                let bytes = std::slice::from_raw_parts(ptr, len);
+                text = String::from_utf8_lossy(bytes)
+                    .trim_end_matches('\0')
+                    .trim()
+                    .into();
+            }
+        }
+        if text.is_empty() {
+            text = format!("rejected ({status:#x})");
+        }
+        Err(text)
     }
 }
 
@@ -314,5 +346,290 @@ mod tests {
         };
         assert!(err.contains("leonida_nonexistent_dxil_99999.dll"), "{err:?}");
         assert!(!err.contains('\0'), "unexpected trailing NUL in error: {err:?}");
+    }
+}
+
+/// Synthetic COM objects for the HRESULT and ownership paths of `validate_with`.
+#[cfg(test)]
+mod com_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::LazyLock;
+
+    /// The first two slots every fake interface shares.
+    #[repr(C)]
+    struct Header {
+        vtable: *const usize,
+        releases: Cell<u32>,
+    }
+
+    #[repr(C)]
+    struct FakeValidator {
+        header: Header,
+        result: Object,
+        hr: Hresult,
+    }
+
+    #[repr(C)]
+    struct FakeResult {
+        header: Header,
+        status: Hresult,
+        status_hr: Hresult,
+        errors: Object,
+        errors_hr: Hresult,
+    }
+
+    #[repr(C)]
+    struct FakeBlob {
+        header: Header,
+        data: *const u8,
+        len: usize,
+    }
+
+    unsafe extern "system" fn count_release(obj: Object) -> u32 {
+        // SAFETY: every fake object starts with `Header`.
+        unsafe {
+            let header = &*obj.cast::<Header>();
+            header.releases.set(header.releases.get() + 1);
+            0
+        }
+    }
+
+    unsafe extern "system" fn fake_validate(
+        obj: Object,
+        _blob: *mut Blob,
+        _flags: u32,
+        out: *mut Object,
+    ) -> Hresult {
+        // SAFETY: this slot is only called on `FakeValidator` objects.
+        unsafe {
+            let fake = &*obj.cast::<FakeValidator>();
+            *out = fake.result;
+            fake.hr
+        }
+    }
+
+    unsafe extern "system" fn fake_get_status(obj: Object, out: *mut Hresult) -> Hresult {
+        // SAFETY: this slot is only called on `FakeResult` objects.
+        unsafe {
+            let fake = &*obj.cast::<FakeResult>();
+            *out = fake.status;
+            fake.status_hr
+        }
+    }
+
+    unsafe extern "system" fn fake_get_errors(obj: Object, out: *mut Object) -> Hresult {
+        // SAFETY: this slot is only called on `FakeResult` objects.
+        unsafe {
+            let fake = &*obj.cast::<FakeResult>();
+            *out = fake.errors;
+            fake.errors_hr
+        }
+    }
+
+    unsafe extern "system" fn fake_blob_ptr(obj: Object) -> *const u8 {
+        // SAFETY: this slot is only called on `FakeBlob` objects.
+        unsafe { (*obj.cast::<FakeBlob>()).data }
+    }
+
+    unsafe extern "system" fn fake_blob_len(obj: Object) -> usize {
+        // SAFETY: this slot is only called on `FakeBlob` objects.
+        unsafe { (*obj.cast::<FakeBlob>()).len }
+    }
+
+    // Function-to-integer casts are not allowed in const eval; `LazyLock`
+    // initializes each table once at runtime and gives it a stable address.
+    static VALIDATOR_VTABLE: LazyLock<[usize; 6]> =
+        LazyLock::new(|| [0, 0, count_release as *const () as usize, fake_validate as *const () as usize, 0, 0]);
+    static RESULT_VTABLE: LazyLock<[usize; 6]> = LazyLock::new(|| {
+        [
+            0,
+            0,
+            count_release as *const () as usize,
+            fake_get_status as *const () as usize,
+            0,
+            fake_get_errors as *const () as usize,
+        ]
+    });
+    static ERROR_BLOB_VTABLE: LazyLock<[usize; 6]> = LazyLock::new(|| {
+        [
+            0,
+            0,
+            count_release as *const () as usize,
+            fake_blob_ptr as *const () as usize,
+            fake_blob_len as *const () as usize,
+            0,
+        ]
+    });
+
+    fn header(vtable: &LazyLock<[usize; 6]>) -> Header {
+        Header {
+            vtable: vtable.as_ptr(),
+            releases: Cell::new(0),
+        }
+    }
+
+    fn as_object<T>(value: &mut T) -> Object {
+        value as *mut T as Object
+    }
+
+    fn call(validator: &mut FakeValidator) -> Result<(), String> {
+        let mut container = [0u8; 8];
+        // SAFETY: all fake objects live for the duration of the call and
+        // their vtables match their types.
+        unsafe { validate_with(as_object(validator), &mut container) }
+    }
+
+    #[test]
+    fn validate_failure_releases_the_returned_result() {
+        let mut result = FakeResult {
+            header: header(&RESULT_VTABLE),
+            status: 0,
+            status_hr: 0,
+            errors: std::ptr::null_mut(),
+            errors_hr: 0,
+        };
+        let mut validator = FakeValidator {
+            header: header(&VALIDATOR_VTABLE),
+            result: as_object(&mut result),
+            hr: -1,
+        };
+        assert!(call(&mut validator).unwrap_err().contains("Validate failed"));
+        assert_eq!(result.header.releases.get(), 1);
+    }
+
+    #[test]
+    fn get_status_failure_is_not_reported_as_success() {
+        let mut result = FakeResult {
+            header: header(&RESULT_VTABLE),
+            status: 0, // untouched because GetStatus failed
+            status_hr: -1,
+            errors: std::ptr::null_mut(),
+            errors_hr: 0,
+        };
+        let mut validator = FakeValidator {
+            header: header(&VALIDATOR_VTABLE),
+            result: as_object(&mut result),
+            hr: 0,
+        };
+        assert!(call(&mut validator)
+            .unwrap_err()
+            .contains("GetStatus failed"));
+        assert_eq!(result.header.releases.get(), 1);
+    }
+
+    #[test]
+    fn get_error_buffer_failure_releases_both_objects() {
+        let mut blob = FakeBlob {
+            header: header(&ERROR_BLOB_VTABLE),
+            data: b"unused".as_ptr(),
+            len: 6,
+        };
+        let mut result = FakeResult {
+            header: header(&RESULT_VTABLE),
+            status: -1,
+            status_hr: 0,
+            errors: as_object(&mut blob),
+            errors_hr: -1,
+        };
+        let mut validator = FakeValidator {
+            header: header(&VALIDATOR_VTABLE),
+            result: as_object(&mut result),
+            hr: 0,
+        };
+        assert!(call(&mut validator)
+            .unwrap_err()
+            .contains("rejected (0xffffffff)"));
+        assert_eq!(blob.header.releases.get(), 1);
+        assert_eq!(result.header.releases.get(), 1);
+    }
+
+    #[test]
+    fn null_error_blob_pointer_is_never_dereferenced() {
+        let mut blob = FakeBlob {
+            header: header(&ERROR_BLOB_VTABLE),
+            data: std::ptr::null(),
+            len: usize::MAX, // red on the old code: from_raw_parts panics
+        };
+        let mut result = FakeResult {
+            header: header(&RESULT_VTABLE),
+            status: -1,
+            status_hr: 0,
+            errors: as_object(&mut blob),
+            errors_hr: 0,
+        };
+        let mut validator = FakeValidator {
+            header: header(&VALIDATOR_VTABLE),
+            result: as_object(&mut result),
+            hr: 0,
+        };
+        assert!(call(&mut validator)
+            .unwrap_err()
+            .contains("rejected (0xffffffff)"));
+        assert_eq!(blob.header.releases.get(), 1);
+        assert_eq!(result.header.releases.get(), 1);
+    }
+
+    #[test]
+    fn rejection_text_comes_from_the_error_blob() {
+        let bytes = b" bad dxil\0";
+        let mut blob = FakeBlob {
+            header: header(&ERROR_BLOB_VTABLE),
+            data: bytes.as_ptr(),
+            len: bytes.len(),
+        };
+        let mut result = FakeResult {
+            header: header(&RESULT_VTABLE),
+            status: -1,
+            status_hr: 0,
+            errors: as_object(&mut blob),
+            errors_hr: 0,
+        };
+        let mut validator = FakeValidator {
+            header: header(&VALIDATOR_VTABLE),
+            result: as_object(&mut result),
+            hr: 0,
+        };
+        assert_eq!(call(&mut validator).unwrap_err(), "bad dxil");
+        assert_eq!(blob.header.releases.get(), 1);
+        assert_eq!(result.header.releases.get(), 1);
+    }
+
+    #[test]
+    fn null_error_blob_object_falls_back_to_the_status() {
+        let mut result = FakeResult {
+            header: header(&RESULT_VTABLE),
+            status: -1,
+            status_hr: 0,
+            errors: std::ptr::null_mut(),
+            errors_hr: 0,
+        };
+        let mut validator = FakeValidator {
+            header: header(&VALIDATOR_VTABLE),
+            result: as_object(&mut result),
+            hr: 0,
+        };
+        assert!(call(&mut validator)
+            .unwrap_err()
+            .contains("rejected (0xffffffff)"));
+        assert_eq!(result.header.releases.get(), 1);
+    }
+
+    #[test]
+    fn success_releases_the_result_once() {
+        let mut result = FakeResult {
+            header: header(&RESULT_VTABLE),
+            status: 0,
+            status_hr: 0,
+            errors: std::ptr::null_mut(),
+            errors_hr: 0,
+        };
+        let mut validator = FakeValidator {
+            header: header(&VALIDATOR_VTABLE),
+            result: as_object(&mut result),
+            hr: 0,
+        };
+        assert!(call(&mut validator).is_ok());
+        assert_eq!(result.header.releases.get(), 1);
     }
 }

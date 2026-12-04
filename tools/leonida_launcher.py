@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Launcher code: changes go through @OreoFR (see AGENTS.md).
 """Mandy Launcher (formerly Leonida): a desktop window to start the port, set its options and look after it.
 
 Pages: Play (the PLAY button, the launcher's output and the state), Settings (game and data folders, the switches of
@@ -30,6 +31,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
+import zipfile
 
 EXPECTED_EXE = "game_scarlett_master.exe"
 # Shown beside "Precompile every pipeline" and when it is ticked: players kept compiling in the game after the full
@@ -40,6 +44,80 @@ NVIDIA_CACHE_NOTE = ("Set NVIDIA's shader cache to Unlimited first: NVIDIA Contr
                      "compiles them again while it runs.")
 WINDOWS = os.name == "nt"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The installed Mandy app (Mandy-Setup-<tag>.exe): this file frozen by PyInstaller (--onedir). Its own files (the
+# translations, the helper modules, the icon) are then in the bundle, and the repository is the folder the player
+# chose or the launcher downloaded at its first start (REPO below, from the settings), not the folder above this file.
+FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def bundle_dir(frozen: bool = FROZEN, meipass: str | None = None, executable: str | None = None) -> str:
+    """Where the launcher's own files are: tools/ from the repository, or the PyInstaller bundle when frozen (its
+    _MEIPASS folder, else the exe's folder)."""
+    if not frozen:
+        return os.path.dirname(os.path.abspath(__file__))
+    meipass = meipass if meipass is not None else getattr(sys, "_MEIPASS", None)
+    return meipass or os.path.dirname(os.path.abspath(executable or sys.executable))
+
+
+# The installed app is a thin bootstrapper: once the player has a repository, Mandy.exe runs the repository's own
+# launcher (this file in <repo>/tools) with the Python it carries (hand_over), so Update Mandy updates the launcher
+# like it updates the repository, and a new Mandy Setup is needed only when the bootstrapper itself must change.
+PREVIEW_FIRST_RUN = "--preview-first-run"   # shows the first start's window from a checkout (screenshots)
+HOST_ENV = "MANDY_HOST"            # "frozen": this module is the repository's copy, run inside the installed app
+HOST_VERSION_ENV = "MANDY_BOOTSTRAP"   # the bootstrapper version of the installed app that runs it
+BOOTSTRAP_VERSION = 1   # this file's bootstrapper (hand_over), as the installed app carries it
+MIN_BOOTSTRAP = 1       # the oldest installed app this file runs under (needed_bootstrap reads it without running it)
+
+
+def inside_folder(path: str, folder: str | None) -> bool:
+    """Whether `path` is in `folder` (case-insensitive on Windows)."""
+    if not folder:
+        return False
+    path, folder = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(folder))
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def is_hosted(frozen: bool = FROZEN, environ=None, here: str | None = None, bundle: str | None = None) -> bool:
+    """Whether this module is the repository's launcher run by the installed app (hand_over), not the app's own copy:
+    frozen, told so by the host, and not a file of the bundle."""
+    environ = os.environ if environ is None else environ
+    if not frozen or environ.get(HOST_ENV) != "frozen":
+        return False
+    return not inside_folder(here or os.path.abspath(__file__), bundle or bundle_dir(True))
+
+
+HOSTED = is_hosted()
+
+
+def code_dir(frozen: bool = FROZEN, hosted: bool | None = None) -> str:
+    """Where this launcher's code and its own files (translations, helper modules) are: beside this file from source
+    and in the repository copy the installed app runs, else the bundle (the app's own copy, first start)."""
+    hosted = HOSTED if hosted is None else hosted
+    if not frozen or hosted:
+        return os.path.dirname(os.path.abspath(__file__))
+    return bundle_dir(True)
+
+
+def _load_deps():
+    """tools/mandy_deps.py (what Mandy needs on the PC: Git, Rust, the C++ Build Tools), shared with Mandy Setup:
+    the bundle's copy in the installed app, the one beside this file from source. Loaded by path, as the other
+    helper modules (`python -I` leaves this folder off sys.path)."""
+    path = os.path.join(code_dir(), "mandy_deps.py")
+    spec = importlib.util.spec_from_file_location("mandy_deps", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("mandy_deps", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+deps = _load_deps()
+
+
+def dark_window(window) -> None:
+    """Windows' dark title bar on one of the launcher's windows (the main one, its dialogs), once Tk has mapped it:
+    the same call as Mandy Setup's (deps.dark_title_bar). Windows only; nothing elsewhere."""
+    if WINDOWS:
+        window.after(0, lambda: deps.dark_title_bar(window))
 
 # Switches of scripts/play-d3d12.ps1 that the Settings page offers, with the value they have by default.
 RESOLUTIONS = ("", "2160", "1440", "1080", "720", "540", "480")
@@ -77,21 +155,36 @@ DEFAULTS: dict = {
     "adapter": "",           # -Adapter <part of the card's name, or #index>
     "last_switches": "",     # switch_args at the last PLAY, as JSON: only the ones changed since are -Chosen
     "background": "",        # the picture behind PLAY in launcher/; "" = background.* in config_dir()
-    "check_updates": True,   # kept for older files; the check runs at every start whatever it says
+    "check_updates": True,   # False: no automatic check while the window is open (auto_check_due); the one at
+                             # every start runs whatever it says (older launchers saved False for some players)
     "language": "",          # the window's language, "" = the system's (system_language)
     "dred": False,           # crash tracing: LEONIDA_D3D12_DRED=1 (names what the card was doing when it stopped)
     "advanced": "",          # LEONIDA_* variables for -More, "NAME=value" separated by ; or new lines
     "kbm_binds": "",         # the Controls page's binds: LEONIDA_KBM_BINDS, "scope:key=action;..." (kbm.rs syntax)
-    "fetch_needed": True,    # PLAY fetches the upscaler and frame generation files the card needs first (needed_files)
+    "mouse_speed": "",       # LEONIDA_MOUSE_SENSITIVITY, "" = the runtime's 1 (the Controls page's slider)
+    "mouse_invert_y": False,  # LEONIDA_MOUSE_INVERT_Y=1: the mouse's up looks down
+    "repo_url": "",          # where Update Mandy pulls from (the clone's origin); "" = leave origin as it is
+    "repo_branch": "",       # the branch Update Mandy follows there; "" = main, and the copy's branch is left alone
+    "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
+    "channel": "",           # the copy in use: "" or "main" = the one above (or this file's), "beta" = beta_folder's
+    "beta_dir": "",          # the beta copy's folder, "" = the main copy's folder + "-beta" (beta_folder)
+    "shortcut_offered": False,   # from source: the "Mandy" desktop shortcut was offered once (Add or No thanks)
+                             # while a runtime is built (without one, PLAY always says what is missing)
+    "auto_offered": False,   # the Auto preset was applied once at the first start (auto_first_start); a file
+                             # from before it counts as done (load_settings), so a player's own choices stay
 }
+# The remembered answer to "Install the build tools?".
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
 FG_LIMITS = ("", "30", "40", "60", "0")
 # The languages the window is translated into (tools/launcher_i18n/<code>.json); "" follows the system.
 LANGUAGES = ("", "en", "fr", "es", "pt", "de")
+CHANNELS = ("", "main", "beta")   # the status corner's branch menu (channel_repo)
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
-                 "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS}
-PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER}
+                 "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS,
+                 "channel": CHANNELS}
+PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER,
+                  "mouse_speed": re.compile(r"^(\d{1,2}(\.\d{1,2})?)?$")}
 
 
 # ---------------------------------------------------------------- settings
@@ -133,9 +226,14 @@ def normalise(data: object) -> dict:
 def load_settings(path: str | None = None) -> dict:
     try:
         with open(path or config_path(), encoding="utf-8") as f:
-            return normalise(json.load(f))
+            data = json.load(f)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return normalise(None)
+    settings = normalise(data)
+    if isinstance(data, dict) and "auto_offered" not in data:
+        # Saved by a launcher from before the Auto preset: the player's own choices, never replaced by it.
+        settings["auto_offered"] = True
+    return settings
 
 
 def save_settings(settings: dict, path: str | None = None) -> None:
@@ -144,6 +242,80 @@ def save_settings(settings: dict, path: str | None = None) -> None:
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(normalise(settings), f, indent=2, ensure_ascii=False)
         f.write("\n")
+
+
+# ---------------------------------------------------------------- the installed app's repository
+
+# What makes a folder a Mandy repository for the launcher: the start scripts it runs.
+REPO_MARKERS = (("scripts", "play-d3d12.ps1"), ("d3d12", "scripts", "play-nvidia.ps1"))
+
+
+def is_mandy_repo(folder: str) -> bool:
+    """Whether `folder` holds Mandy's start scripts (REPO_MARKERS), so the launcher can run them from it."""
+    return bool(folder) and all(os.path.isfile(os.path.join(folder, *parts)) for parts in REPO_MARKERS)
+
+
+def default_repo_dir(env=None) -> str:
+    """Where the installed app downloads the repository when the player has none: <local app data>/Mandy/repo."""
+    env = os.environ if env is None else env
+    base = env.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(base, "Mandy", "repo")
+
+
+def frozen_repo(path: str | None = None) -> str:
+    """The repository the installed app was given at its first start ("" before that)."""
+    folder = load_settings(path)["repo_dir"].strip()
+    return os.path.abspath(folder) if folder else ""
+
+
+if FROZEN:
+    # Every function below takes REPO as its default: it is the chosen repository from here on. Before the first
+    # start's choice it is the download folder, and run_gui asks first (first_run).
+    REPO = frozen_repo() or default_repo_dir()
+
+
+# ---------------------------------------------------------------- main and beta: two copies side by side
+
+BETA_BRANCH = "beta"   # main plus the pull requests under test, rebuilt at most once a day (history rewritten)
+BETA_FILE = "BETA.md"  # the beta branch's list of pull requests and switches, with its "Built on ..." line
+
+
+def beta_folder(settings: dict, home: str) -> str:
+    """The beta copy's folder: the setting, else the main copy's folder + "-beta" (%LOCALAPPDATA%\\Mandy\\repo-beta
+    for the installed app). The main copy is never touched by beta, nor beta's by main."""
+    folder = (settings.get("beta_dir") or "").strip()
+    return os.path.abspath(folder) if folder else os.path.abspath(home).rstrip("\\/") + "-beta"
+
+
+def same_folder(a: str, b: str) -> bool:
+    return bool(a) and bool(b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def active_channel(settings: dict, home: str, is_repo=None) -> str:
+    """"beta" when the beta copy is the one in use (chosen and there, or the launcher started from it), else "main"."""
+    is_repo = is_repo or is_mandy_repo
+    beta = beta_folder(settings, home)
+    if same_folder(home, beta):
+        return "beta"
+    return "beta" if settings.get("channel") == "beta" and is_repo(beta) else "main"
+
+
+def channel_repo(settings: dict, home: str, is_repo=None) -> str:
+    """The copy the launcher runs its scripts from: the beta copy on beta, the main copy (`home`) otherwise."""
+    return beta_folder(settings, home) if active_channel(settings, home, is_repo) == "beta" and not same_folder(
+        home, beta_folder(settings, home)) else home
+
+
+# The main copy: the installed app's repository, or the checkout this file is in. A launcher run as the program (not
+# imported by a test) runs the scripts of the copy its channel names; switching restarts it (every default below is
+# REPO as it was at the start).
+HOME_REPO = REPO
+CHANNEL = "main"
+RUN_AS_PROGRAM = __name__ == "__main__"   # not a test importing this file (the frozen app runs it as __main__ too)
+if RUN_AS_PROGRAM:
+    _saved = load_settings()
+    CHANNEL = active_channel(_saved, HOME_REPO)
+    REPO = channel_repo(_saved, HOME_REPO)
 
 
 def game_exe_present(folder: str) -> bool:
@@ -281,14 +453,18 @@ def parse_advanced(text: str) -> tuple[dict, list[str]]:
 
 
 def extra_variables(settings: dict, extra: dict | None = None) -> dict:
-    """What PLAY passes to -More: the frame limit when one is chosen, the Controls page's binds, the advanced options
-    over them (a LEONIDA_KBM_BINDS typed there wins), crash tracing when it is on, then `extra` (the diagnostic start's)
-    over them."""
+    """What PLAY passes to -More: the frame limit when one is chosen, the Controls page's binds, mouse speed and
+    inverted look, the advanced options over them (a LEONIDA_KBM_BINDS typed there wins), crash tracing when it is on,
+    then `extra` (the diagnostic start's) over them."""
     values = {}
     if settings.get("fg_limit"):
         values["LEONIDA_FG_LIMIT_FPS"] = settings["fg_limit"]
     if settings.get("kbm_binds", "").strip():
         values["LEONIDA_KBM_BINDS"] = settings["kbm_binds"].strip()
+    if settings.get("mouse_speed", ""):
+        values["LEONIDA_MOUSE_SENSITIVITY"] = settings["mouse_speed"]
+    if settings.get("mouse_invert_y"):
+        values["LEONIDA_MOUSE_INVERT_Y"] = "1"
     values.update(parse_advanced(settings.get("advanced", ""))[0])
     if settings.get("dred"):
         values["LEONIDA_D3D12_DRED"] = "1"
@@ -308,17 +484,18 @@ KBM_NAMED_KEYS = ("Space", "Enter", "Tab", "Esc", "Backspace", "LShift", "RShift
 # The runtime's own keys: kbm.rs skips an entry naming one (F1 settings menu, F3 numbers panel, F4 trainer, F8 ped
 # dump, F9 capture, Alt for Windows' shortcuts, Caps Lock the switch to the driving keys).
 KBM_RESERVED = ("F1", "F3", "F4", "F8", "F9", "LAlt", "RAlt", "CapsLock")
-# The pad's inputs, (the runtime's name, the page's label), in the list's order; "none" unbinds.
-KBM_ACTIONS = (("Cross", "Cross (A)"), ("Circle", "Circle (B)"), ("Square", "Square (X)"),
-               ("Triangle", "Triangle (Y)"), ("LB", "LB (L1)"), ("RB", "RB (R1)"), ("LT", "LT (L2)"),
-               ("RT", "RT (R2)"), ("LS", "Left stick click (L3)"), ("RS", "Right stick click (R3)"),
-               ("View", "View (map)"), ("Menu", "Menu (pause)"), ("DpadUp", "D-pad up"),
-               ("DpadDown", "D-pad down"), ("DpadLeft", "D-pad left"), ("DpadRight", "D-pad right"),
-               ("LeftY+", "Left stick up"), ("LeftY-", "Left stick down"), ("LeftX-", "Left stick left"),
-               ("LeftX+", "Left stick right"), ("RightY+", "Right stick up"), ("RightY-", "Right stick down"),
-               ("RightX-", "Right stick left"), ("RightX+", "Right stick right"), ("none", "Nothing"))
-# Other names kbm.rs reads for the same inputs, read back as the page's.
-KBM_ACTION_ALIASES = {"a": "Cross", "b": "Circle", "x": "Square", "y": "Triangle"}
+# The pad's inputs, (the runtime's name, a label), in kbm.rs's action_named order (the first name of each arm);
+# "none" unbinds. A test checks that the names are exactly action_named's.
+KBM_ACTIONS = (("A", "A (Cross)"), ("B", "B (Circle)"), ("X", "X (Square)"), ("Y", "Y (Triangle)"),
+               ("LB", "LB (L1)"), ("RB", "RB (R1)"), ("LS", "Left stick click (L3)"), ("RS", "Right stick click (R3)"),
+               ("View", "View"), ("Menu", "Menu"), ("DpadUp", "D-pad up"), ("DpadDown", "D-pad down"),
+               ("DpadLeft", "D-pad left"), ("DpadRight", "D-pad right"), ("LT", "LT (L2)"), ("RT", "RT (R2)"),
+               ("LeftX+", "Left stick right"), ("LeftX-", "Left stick left"), ("LeftY+", "Left stick up"),
+               ("LeftY-", "Left stick down"), ("RightX+", "Right stick right"), ("RightX-", "Right stick left"),
+               ("RightY+", "Right stick up"), ("RightY-", "Right stick down"), ("none", "Nothing"))
+KBM_PAD = tuple(name for name, _label in KBM_ACTIONS if name != "none")
+# Other names kbm.rs reads for the same inputs (PlayStation's), read back as the page's.
+KBM_ACTION_ALIASES = {"cross": "A", "circle": "B", "square": "X", "triangle": "Y"}
 # Tk's keysyms whose runtime name is not the keysym itself (letters, digits and F keys are).
 KBM_KEYSYMS = {"space": "Space", "Return": "Enter", "KP_Enter": "Enter", "Tab": "Tab", "Escape": "Esc",
                "BackSpace": "Backspace", "Shift_L": "LShift", "Shift_R": "RShift", "Control_L": "LCtrl",
@@ -362,7 +539,8 @@ def kbm_key_of_event(keysym: str, button: int = 0) -> str | None:
 
 
 def kbm_action_name(name: str) -> str | None:
-    """An action's name in the page's spelling (KBM_ACTIONS), any case and kbm.rs's other names; None if unknown."""
+    """An action's name in the page's spelling (KBM_ACTIONS: kbm.rs's first name of each), any case and kbm.rs's other
+    names (Cross, Circle, Square, Triangle); None if unknown."""
     low = name.strip().lower()
     if low in KBM_ACTION_ALIASES:
         return KBM_ACTION_ALIASES[low]
@@ -406,6 +584,242 @@ def split_kbm_binds(text: str) -> tuple[list[tuple[str, str, str]], list[str]]:
 def kbm_binds_text(rows) -> str:
     """The LEONIDA_KBM_BINDS value of the rows: `scope:key=action` joined by `;`; rows without a key are left out."""
     return ";".join(f"{scope}:{key}={action}" for scope, key, action in rows if key and action)
+
+
+# ---------------------------------------------------------------- the key-binding page's layout
+
+# kbm.rs's default tables (SHARED, FOOT_ONLY, VEHICLE_ONLY) as (key, action) in the page's spelling, in kbm.rs's
+# order. A test reads the three consts from kbm.rs's text and checks they are these.
+KBM_DEFAULT_SHARED = (("A", "LeftX-"), ("D", "LeftX+"), ("Space", "A"), ("F", "Y"), ("R", "X"), ("Tab", "LB"),
+                      ("C", "RS"), ("Esc", "Menu"), ("P", "Menu"), ("M", "View"), ("Up", "DpadUp"),
+                      ("Down", "DpadDown"), ("Left", "DpadLeft"), ("Right", "DpadRight"), ("Enter", "A"),
+                      ("Backspace", "B"), ("Z", "DpadDown"), ("Y", "Y"), ("I", "RightY+"), ("K", "RightY-"),
+                      ("J", "RightX-"), ("L", "RightX+"))
+KBM_DEFAULT_FOOT = (("W", "LeftY+"), ("S", "LeftY-"), ("MouseLeft", "RT"), ("MouseRight", "LT"), ("LShift", "LS"),
+                    ("LCtrl", "B"), ("Q", "RB"), ("E", "Y"))
+KBM_DEFAULT_VEHICLE = (("W", "RT"), ("S", "LT"), ("LShift", "LeftY+"), ("Numpad8", "LeftY+"), ("LCtrl", "LeftY-"),
+                       ("Numpad5", "LeftY-"), ("Numpad4", "LeftX-"), ("Numpad6", "LeftX+"), ("E", "LS"),
+                       ("MouseLeft", "RB"), ("X", "B"), ("H", "B"), ("Q", "DpadLeft"))
+# The two tables the page edits, in its order (kbm.rs's `both` is a way of writing an entry, not a table).
+KBM_TABLES = ("foot", "vehicle")
+# The page's groups of actions, in its order, and their colour on the drawn keyboard.
+KBM_GROUPS = ("move", "fight", "around", "phone")
+KBM_GROUP_NAMES = {"move": "Moving", "fight": "Fighting", "around": "Around you", "phone": "Phone and menus"}
+# What each pad input does in the title, by table: (action, short name, group, icon), as kbm.rs's comments on its
+# defaults say. Every input of KBM_PAD is in each table once (a test checks), so a key bound to any of them shows.
+KBM_MEANINGS = {
+    "foot": (
+        ("LeftY+", "Forward", "move", "\u2191"), ("LeftY-", "Back", "move", "\u2193"),
+        ("LeftX-", "Left", "move", "\u2190"), ("LeftX+", "Right", "move", "\u2192"),
+        ("LS", "Sprint", "move", "\u00bb"), ("A", "Jump / OK", "move", "\u2912"),
+        ("B", "Crouch / back", "move", "\u2913"),
+        ("RT", "Shoot", "fight", "\u2736"), ("LT", "Aim", "fight", "\u2316"),
+        ("X", "Reload, melee", "fight", "\u27f3"), ("LB", "Weapon wheel", "fight", "\u25d4"),
+        ("RB", "Cover", "fight", "\u25a3"), ("RS", "Look behind, zoom", "fight", "\u21b6"),
+        ("Y", "Get in, interact", "around", "\u2b95"),
+        ("RightY+", "Camera up", "around", "\u21e1"), ("RightY-", "Camera down", "around", "\u21e3"),
+        ("RightX-", "Camera left", "around", "\u21e0"), ("RightX+", "Camera right", "around", "\u21e2"),
+        ("DpadUp", "Phone", "phone", "\u260f"), ("DpadDown", "HUD, objective", "phone", "\u25ce"),
+        ("DpadLeft", "Radio menu", "phone", "\u266b"), ("DpadRight", "Partner menu", "phone", "\u263a"),
+        ("Menu", "Pause", "phone", "\u23f8"), ("View", "Map", "phone", "\u25a6"),
+    ),
+    "vehicle": (
+        ("RT", "Accelerate", "move", "\u2191"), ("LT", "Brake, reverse", "move", "\u2193"),
+        ("LeftX-", "Steer left", "move", "\u2190"), ("LeftX+", "Steer right", "move", "\u2192"),
+        ("LeftY+", "Lean forward", "move", "\u2197"), ("LeftY-", "Lean back", "move", "\u2199"),
+        ("A", "Handbrake / OK", "move", "\u2913"),
+        ("RB", "Shoot", "fight", "\u2736"), ("X", "Reload", "fight", "\u27f3"),
+        ("LB", "Weapon wheel", "fight", "\u25d4"), ("RS", "Look behind", "fight", "\u21b6"),
+        ("Y", "Get out", "around", "\u2b95"), ("LS", "Horn", "around", "\u266a"),
+        ("B", "Duck, lights / back", "around", "\u263c"),
+        ("RightY+", "Camera up", "around", "\u21e1"), ("RightY-", "Camera down", "around", "\u21e3"),
+        ("RightX-", "Camera left", "around", "\u21e0"), ("RightX+", "Camera right", "around", "\u21e2"),
+        ("DpadUp", "Phone", "phone", "\u260f"), ("DpadDown", "HUD, objective", "phone", "\u25ce"),
+        ("DpadLeft", "Radio menu", "phone", "\u266b"), ("DpadRight", "Partner menu", "phone", "\u263a"),
+        ("Menu", "Pause", "phone", "\u23f8"), ("View", "Map", "phone", "\u25a6"),
+    ),
+}
+
+
+def kbm_meaning(table: str, action: str) -> tuple[str, str, str, str] | None:
+    """(action, short name, group, icon) of a pad input in a table (KBM_MEANINGS), None if it has none there."""
+    return next((m for m in KBM_MEANINGS.get(table, ()) if m[0] == action), None)
+
+
+def kbm_default_layout() -> dict:
+    """kbm.rs's default tables: {"foot": [(key, action), ...], "vehicle": [...]}, each SHARED then its own."""
+    return {"foot": list(KBM_DEFAULT_SHARED + KBM_DEFAULT_FOOT),
+            "vehicle": list(KBM_DEFAULT_SHARED + KBM_DEFAULT_VEHICLE)}
+
+
+def kbm_apply(text: str, base: dict | None = None) -> tuple[dict, list[str]]:
+    """The tables a LEONIDA_KBM_BINDS value gives, as kbm.rs's Binds::parse builds them: in each table, a key named by
+    an entry that covers it (its scope, or `both`) loses every bind of `base` (the defaults when None), then gets the
+    entries' own (`none` gives nothing), no bind twice. Returns (tables, the entries the page cannot read, as they
+    are: an unknown key or action, a reserved key; split_kbm_binds keeps them and saving writes them back)."""
+    rows, kept = split_kbm_binds(text)
+    base = kbm_default_layout() if base is None else base
+    tables = {}
+    for table in KBM_TABLES:
+        ours = [(key, action) for scope, key, action in rows if scope in (table, "both")]
+        named = {key for key, _action in ours}
+        binds = [tuple(b) for b in base.get(table, ()) if b[0] not in named]
+        for key, action in ours:
+            if action != "none" and (key, action) not in binds:
+                binds.append((key, action))
+        tables[table] = binds
+    return tables, kept
+
+
+def kbm_keys(layout: dict, table: str, action: str) -> list[str]:
+    """The keys of an action in a table, in the table's order."""
+    return [key for key, act in layout.get(table, ()) if act == action]
+
+
+def kbm_actions(layout: dict, table: str, key: str) -> list[str]:
+    """The actions of a key in a table, in the table's order."""
+    return [act for k, act in layout.get(table, ()) if k == key]
+
+
+def kbm_same(a: dict, b: dict) -> bool:
+    """Whether two layouts bind the same keys to the same actions (the order of a table is not compared)."""
+    return all(sorted(a.get(t, ())) == sorted(b.get(t, ())) for t in KBM_TABLES)
+
+
+def kbm_layout_text(layout: dict) -> str:
+    """The shortest LEONIDA_KBM_BINDS of `layout`: an entry for each key whose actions differ from kbm.rs's defaults
+    in a table (all its actions, or `none`), written once as `both:` when they differ the same way in both tables.
+    "" for the default layout. kbm_apply(kbm_layout_text(L)) gives L back (kbm_same)."""
+    defaults = kbm_default_layout()
+    changed = {}
+    order: list[str] = []
+    for table in KBM_TABLES:
+        keys = [k for k, _a in layout.get(table, ())] + [k for k, _a in defaults[table]]
+        for key in dict.fromkeys(keys):
+            mine = sorted(kbm_actions(layout, table, key))
+            if mine != sorted(kbm_actions(defaults, table, key)):
+                changed[(table, key)] = kbm_actions(layout, table, key)
+                if key not in order:
+                    order.append(key)
+    entries = []
+    for key in order:
+        foot, vehicle = changed.get(("foot", key)), changed.get(("vehicle", key))
+        if foot is not None and vehicle is not None and sorted(foot) == sorted(vehicle):
+            parts = [("both", foot)]
+        else:
+            parts = [(t, v) for t, v in (("foot", foot), ("vehicle", vehicle)) if v is not None]
+        for scope, actions in parts:
+            entries += [f"{scope}:{key}={a}" for a in actions] or [f"{scope}:{key}=none"]
+    return ";".join(entries)
+
+
+class KbmEditor:
+    """The key-binding page's edits on the two tables, with Undo: bind a key to an action (a new key, or in place
+    of one of its keys), unbind one, reset to the default layout. Conflicts: a key is one action's in a table (the
+    page keeps it so, as kbm.rs's defaults are); binding a key another action holds there takes it from that
+    action, and when it replaces a key of this one, that action gets the replaced key (a swap), so no action loses
+    its only key by surprise. Every change is one step of Undo."""
+
+    def __init__(self, text: str = ""):
+        self.layout, self.kept = kbm_apply(text)
+        self.history: list[dict] = []
+
+    def _push(self):
+        self.history.append({t: list(v) for t, v in self.layout.items()})
+
+    def text(self) -> str:
+        """The LEONIDA_KBM_BINDS to save: the page's entries, then the ones it could not read, as they were."""
+        return ";".join(p for p in (kbm_layout_text(self.layout), ";".join(self.kept)) if p)
+
+    def bind(self, table: str, action: str, key: str, replace: str | None = None) -> dict:
+        """`key` does `action` in `table`, in place of `replace` (one of its keys) or beside its keys. Returns what
+        happened: {"changed": bool, "taken": [actions the key was taken from], "swapped": [actions that got
+        `replace` instead]}. A key kbm.rs cannot bind (unknown, reserved) raises ValueError."""
+        name = kbm_key_name(key or "")
+        if name is None or name in KBM_RESERVED:
+            raise ValueError(key)
+        if action not in KBM_PAD or table not in KBM_TABLES:
+            raise ValueError(action)
+        binds = self.layout[table]
+        others = [a for a in kbm_actions(self.layout, table, name) if a != action]
+        if name in kbm_keys(self.layout, table, action) and not others:
+            if replace and replace != name and replace in kbm_keys(self.layout, table, action):
+                self._push()
+                binds.remove((replace, action))
+                return {"changed": True, "taken": [], "swapped": []}
+            return {"changed": False, "taken": [], "swapped": []}
+        self._push()
+        swapped = []
+        for other in others:
+            at = binds.index((name, other))
+            if replace and replace != name and (replace, other) not in binds:
+                binds[at] = (replace, other)
+                swapped.append(other)
+            else:
+                del binds[at]
+        if replace and (replace, action) in binds:
+            at = binds.index((replace, action))
+            if (name, action) in binds:
+                del binds[at]
+            else:
+                binds[at] = (name, action)
+        elif (name, action) not in binds:
+            binds.append((name, action))
+        return {"changed": True, "taken": [a for a in others if a not in swapped], "swapped": swapped}
+
+    def unbind(self, table: str, action: str, key: str) -> bool:
+        if (key, action) not in self.layout.get(table, ()):
+            return False
+        self._push()
+        self.layout[table].remove((key, action))
+        return True
+
+    def reset(self) -> bool:
+        """The default layout (the entries the page could not read go too); False when it already is."""
+        if kbm_same(self.layout, kbm_default_layout()) and not self.kept:
+            return False
+        self._push()
+        self.layout, self.kept = kbm_default_layout(), []
+        return True
+
+    def undo(self) -> bool:
+        if not self.history:
+            return False
+        self.layout = self.history.pop()
+        return True
+
+
+# The mouse's look speed: LEONIDA_MOUSE_SENSITIVITY (d3d12/crates/leonida-hle/src/modules/gameinput.rs LookTune:
+# 1 by default, 0.1 to 10). The page's slider covers MOUSE_SPEED_RANGE; "" in the settings is the runtime's 1.
+MOUSE_SPEED_RANGE = (0.25, 3.0)
+MOUSE_SPEED = re.compile(r"^\d{1,2}(\.\d{1,2})?$")
+
+# The Controls page fits one screen without scrolling (the launcher's default window, and the one a 1366x768 screen
+# gets): the drawn keyboard is at most this tall (pixels at 96 dpi; px() scales it) and narrower when that limits it.
+KBM_BOARD_MAX_H = 176
+
+
+def kbm_key_unit(width: float, max_height: float, board_w: float, board_h: float) -> float:
+    """The drawn keyboard's key size in pixels: as wide as the canvas allows, unless that would make the drawing
+    taller than `max_height` (then it is scaled down and centred)."""
+    if width <= 0 or board_w <= 0 or board_h <= 0:
+        return 0.0
+    return min(width / board_w, max(0.0, max_height - 4) / board_h)
+
+
+def mouse_speed_value(text: str) -> float:
+    """The slider's value of the saved speed: 1 for "" or one that does not read, kept in the runtime's 0.1..10."""
+    try:
+        value = float(text) if MOUSE_SPEED.match((text or "").strip()) else 1.0
+    except ValueError:
+        value = 1.0
+    return min(10.0, max(0.1, value))
+
+
+def mouse_speed_text(value: float) -> str:
+    """What the settings keep for a slider value: "" at 1 (the runtime's default: nothing passed), else 2 decimals."""
+    value = round(min(10.0, max(0.1, value)) * 20) / 20
+    return "" if abs(value - 1.0) < 1e-9 else f"{value:.2f}".rstrip("0").rstrip(".")
 
 
 # ---------------------------------------------------------------- the runtime's variables (Advanced mode)
@@ -672,7 +1086,7 @@ def ps_quote(text: str) -> str:
 
 
 def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chosen: list[str] | None = None,
-                 extra: dict | None = None, mask: list[str] | None = None) -> list[str]:
+                 extra: dict | None = None, mask: list[str] | None = None, channel: str | None = None) -> list[str]:
     """The command PLAY runs. Raises ValueError when the game folder is not set. With `chosen`, only those switches
     count as typed for the F1 menu (-Chosen; `none` for none); `mask` (card_mask) is -CardMask. With variables to pass
     (extra_variables), the script is started with -Command, since -More takes a hashtable that -File cannot hand
@@ -684,14 +1098,17 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chos
     if windows:
         script = os.path.join(repo, "scripts", "play-d3d12.ps1")
         args = ["-Game", game]
-        if settings["data_dir"].strip():
+        beta = (CHANNEL if channel is None else channel) == "beta"
+        if beta:   # beta's own caches (channel_data_root), main's saves (beta_saves_variable)
+            args += ["-Data", channel_data_root(settings, "beta")]
+        elif settings["data_dir"].strip():
             args += ["-Data", settings["data_dir"].strip()]
         if chosen is not None:
             args += ["-Chosen", ",".join(chosen) or "none"]
         if mask:
             args += ["-CardMask", ",".join(mask)]
         args += switch_args(settings)
-        more = extra_variables(settings, extra)
+        more = {**beta_saves_variable(settings, "beta" if beta else "main"), **extra_variables(settings, extra)}
         if not more:
             return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script] + args
         words = [a if re.fullmatch(r"-[A-Za-z]+", a) else ps_quote(a) for a in args]
@@ -740,39 +1157,18 @@ def state_for_line(state: str, line: str) -> str:
 
 # ---------------------------------------------------------------- updates
 
-REPO_URL = "https://github.com/ProjectLeonida/mandy.git"   # what a zip copy becomes a clone of (README's)
+REPO_URL = "https://git.leonida.now/leonida/mandy.git"   # what a zip copy becomes a clone of: the default source
 REPO_BRANCH = "main"
+# The installed app's mod manager runs on the Python it carries (python_command); this is the last resort.
+PYTHON_WINGET = ["install", "--id", "Python.Python.3.12", "-e", "--source", "winget", "--accept-package-agreements",
+                 "--accept-source-agreements"]
 GIT_WINGET = ["install", "--id", "Git.Git", "-e", "--source", "winget", "--silent", "--accept-package-agreements",
               "--accept-source-agreements"]
 
 
-def find_git(windows: bool = WINDOWS, which=shutil.which, isfile=os.path.isfile, env=None) -> str | None:
-    """git's program: the one on PATH, else (Windows) where Git for Windows installs it, for the machine or for this
-    user. A launcher started before Git was installed (by Update, below) still has the PATH it started with."""
-    found = which("git")
-    if found:
-        return found
-    if not windows:
-        return None
-    env = os.environ if env is None else env
-    for base in (env.get("ProgramFiles"), env.get("ProgramW6432"), env.get("ProgramFiles(x86)"),
-                 os.path.join(env["LOCALAPPDATA"], "Programs") if env.get("LOCALAPPDATA") else None):
-        if base:
-            path = os.path.join(base, "Git", "cmd", "git.exe")
-            if isfile(path):
-                return path
-    return None
-
-
-def find_winget(which=shutil.which, isfile=os.path.isfile, env=None) -> str | None:
-    found = which("winget")
-    if found:
-        return found
-    env = os.environ if env is None else env
-    if not env.get("LOCALAPPDATA"):
-        return None
-    path = os.path.join(env["LOCALAPPDATA"], "Microsoft", "WindowsApps", "winget.exe")
-    return path if isfile(path) else None
+# Git and winget where Mandy Setup looks for them (tools/mandy_deps.py).
+find_git = deps.find_git
+find_winget = deps.find_winget
 
 
 def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProcess:
@@ -783,7 +1179,237 @@ def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProc
                           stdin=subprocess.DEVNULL, check=False, **kwargs)
 
 
-def update_status(repo: str = REPO, git=_git, fetch: bool = True) -> dict:
+# Git for Windows talks HTTPS through Windows' own TLS (schannel) by default. Antivirus HTTPS scanning, a VPN or a
+# proxy can make it refuse the connection (SEC_E_INVALID_TOKEN, a failed handshake), and a PC that cannot reach the
+# certificate's revocation list fails with CRYPT_E_NO_REVOCATION_CHECK. Each is retried once with a per-command
+# option (`git -c`); the player's global Git configuration is never changed.
+SCHANNEL_OPENSSL = "http.sslBackend=openssl"
+SCHANNEL_NO_REVOKE = "http.schannelCheckRevoke=false"
+TLS_RETRY_NOTES = {
+    SCHANNEL_OPENSSL: "Windows TLS (schannel) refused the connection: retried with Git's own TLS (OpenSSL)",
+    SCHANNEL_NO_REVOKE: "Windows TLS (schannel) could not check the certificate's revocation: retried without that "
+                        "check",
+}
+REVOCATION_MARKERS = ("crypt_e_no_revocation_check", "crypt_e_revocation_offline", "0x80092012", "0x80092013",
+                      "revocation")
+
+
+def tls_retry_option(output: str) -> str | None:
+    """The `git -c` option a failed network command is retried with once, from Git's error text: the revocation
+    check off for schannel's CRYPT_E_NO_REVOCATION_CHECK, Git's own TLS (OpenSSL) for any other schannel error, None
+    for everything else (no retry)."""
+    low = (output or "").lower()
+    if "schannel" not in low and "crypt_e_" not in low:
+        return None
+    if any(marker in low for marker in REVOCATION_MARKERS):
+        return SCHANNEL_NO_REVOKE
+    return SCHANNEL_OPENSSL if "schannel" in low else None
+
+
+def tls_retry(run, args, log=print) -> subprocess.CompletedProcess:
+    """Runs a network git command (`run(args)`: the arguments after `git` or `git -C repo`) and, when it failed on
+    Windows' TLS (tls_retry_option), runs it once more with `-c <option>` in front, saying so in one line. Once only:
+    the retry's result is returned as it is, with the antivirus/VPN hint logged when it failed on schannel again."""
+    done = run(tuple(args))
+    if done.returncode == 0:
+        return done
+    option = tls_retry_option((done.stderr or "") + (done.stdout or ""))
+    if option is None:
+        return done
+    log(TLS_RETRY_NOTES[option])
+    again = run(("-c", option, *args))
+    if again.returncode != 0 and tls_retry_option((again.stderr or "") + (again.stdout or "")):
+        log(tls_blocked_hint())
+    return again
+
+
+def git_network(git, repo: str, *args: str, **kw) -> subprocess.CompletedProcess:
+    """`git(repo, *args)` for a command that talks to the server (fetch, pull, ls-remote): tls_retry around it."""
+    return tls_retry(lambda a: git(repo, *a, **kw), args, log=lambda line: print(line, flush=True))
+
+
+def tls_blocked_hint() -> str:
+    """What to try when Windows' TLS refused Git's connection even after the retry."""
+    return t("Your antivirus's HTTPS/web scanning, a VPN or a proxy may be blocking Git: turn it off for a moment and "
+             "try again.")
+
+
+# What git or an HTTP server answers when the update source itself is gone (taken down, deleted, made private): no
+# retry helps, the player is told calmly and pointed at Settings > Mandy repository. Network trouble (offline, DNS,
+# a timeout) is told apart: it passes once the PC is back online.
+SOURCE_GONE_MARKERS = ("repository unavailable", "dmca", "repository not found", "returned error: 403",
+                       "returned error: 404", "returned error: 451", "does not appear to be a git repository")
+NETWORK_MARKERS = ("could not resolve host", "failed to connect", "network is unreachable", "connection refused",
+                   "unable to access", "no route to host", "getaddrinfo failed", "temporary failure in name resolution")
+# An overloaded or briefly broken server: a temporary problem, never "gone". The check runs again at the next start
+# or on Check now; nothing retries in a loop.
+BUSY_MARKERS = ("expected flush after ref listing", "rpc failed", "early eof", "unexpected disconnect",
+                "returned error: 429", "returned error: 500", "returned error: 502", "returned error: 503",
+                "returned error: 504", "timed out", "connection was reset", "connection reset", "reset by peer")
+GONE_HTTP_CODES = (403, 404, 451)
+BUSY_HTTP_CODES = (429, 500, 502, 503, 504)
+
+
+def source_gone(text: str) -> bool:
+    """Whether git's or a download's error text says the update source is gone (SOURCE_GONE_MARKERS)."""
+    low = (text or "").lower()
+    return any(marker in low for marker in SOURCE_GONE_MARKERS)
+
+
+def server_busy(text: str) -> bool:
+    """Whether the error text is a temporary server problem (BUSY_MARKERS): overloaded, timed out, cut off."""
+    low = (text or "").lower()
+    return not source_gone(text) and any(marker in low for marker in BUSY_MARKERS)
+
+
+def network_trouble(text: str) -> bool:
+    """Whether the error text is a network problem (NETWORK_MARKERS) rather than a source that is gone or busy."""
+    low = (text or "").lower()
+    return not source_gone(text) and not server_busy(text) and any(marker in low for marker in NETWORK_MARKERS)
+
+
+def classify_failure(detail: str) -> dict:
+    """An update check's failure as a status: "gone" (the source is unavailable), "offline" (no connection) or
+    "error" (anything else, `detail` kept for the log)."""
+    detail = (detail or "").strip()[:300]
+    if source_gone(detail):
+        return {"kind": "gone", "behind": 0, "detail": detail}
+    if server_busy(detail):
+        return {"kind": "busy", "behind": 0, "detail": detail}
+    if network_trouble(detail):
+        return {"kind": "offline", "behind": 0, "detail": detail}
+    return {"kind": "error", "behind": 0, "detail": detail}
+
+
+def download_failure(exc: BaseException) -> str:
+    """The first start's or a zip update's download error as "gone", "offline" or "error": an HTTP 403, 404 or 451
+    is a source that is gone; a URLError (no answer) is the network."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code in GONE_HTTP_CODES:
+        return "gone"
+    if isinstance(code, int) and code in BUSY_HTTP_CODES:
+        return "busy"
+    if isinstance(exc, urllib.error.HTTPError):
+        return "error"
+    reason = getattr(exc, "reason", None)
+    if isinstance(exc, (TimeoutError, ConnectionResetError)) or isinstance(reason, (TimeoutError, ConnectionResetError)):
+        return "busy"
+    if isinstance(exc, (urllib.error.URLError, ConnectionError)):
+        return "offline"
+    return classify_failure(str(exc))["kind"]
+
+
+def check_due(seen: dict | None, manual: bool) -> bool:
+    """Whether an update check runs: always when the player pressed Check now; an automatic one (at start, after an
+    update) not while the last answer was a source that is gone, so the launcher never retries it in a loop."""
+    return manual or (seen or {}).get("kind") != "gone"
+
+
+# The automatic checks while the window is open (auto_check_due): every 30 minutes, 2 hours after a failed one (no
+# connection, server busy, any error), and when the window comes back to the front 10 minutes or more after the
+# last one. Never while a game or an update runs, never against a source that is gone; none of them updates.
+AUTO_CHECK_EVERY = 30 * 60
+AUTO_CHECK_AFTER_FAILURE = 2 * 60 * 60
+AUTO_CHECK_ON_FOCUS = 10 * 60
+AUTO_CHECK_TICK_MS = 60 * 1000   # how often the window asks auto_check_due
+FAILED_CHECKS = ("error", "offline", "busy")
+
+
+def auto_check_due(now: float, last_check: float | None, seen: dict | None, running: bool, checking: bool,
+                   enabled: bool = True, focus: bool = False) -> bool:
+    """Whether an automatic update check runs now (the window's timer, or `focus`: it came back to the front).
+    `last_check` is when the last answer came (time.time(), None before the first); `seen` that answer. Off with the
+    check_updates setting, while a game or an update runs (`running`) or a check runs, and while the source is gone
+    (check_due); after a failed check the next waits AUTO_CHECK_AFTER_FAILURE, so a PC offline is not asked every
+    30 minutes."""
+    if not enabled or running or checking or not check_due(seen, False):
+        return False
+    if last_check is None:
+        return True
+    elapsed = now - last_check
+    if (seen or {}).get("kind") in FAILED_CHECKS:
+        return elapsed >= AUTO_CHECK_AFTER_FAILURE
+    return elapsed >= (AUTO_CHECK_ON_FOCUS if focus else AUTO_CHECK_EVERY)
+
+
+class GitCloneFailed(OSError):
+    """The first start's git clone failed: its text is the tail of Git's own output (git_error_detail reads it)."""
+
+
+GIT_DETAIL_MAX = 120
+# Git's lines that say what it was doing, not what went wrong: never the detail shown to the player.
+GIT_NOISE_PREFIXES = ("cloning into", "remote:", "receiving objects", "resolving deltas", "updating files",
+                      "hint:", "warning:")
+
+
+def scrub_user_text(text: str, home: str | None = None) -> str:
+    """A text shown or logged without the player's private parts: credentials in a URL (user:pass@ or a token@) are
+    dropped, the home folder becomes ~ and another C:\\Users\\<name> (or /home/<name>, /Users/<name>) loses its name."""
+    text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s'\"]+@", r"\1", text or "")
+    home = home if home is not None else os.path.expanduser("~")
+    if home and len(home) > 3:
+        for form in {home, home.replace("\\", "/"), home.replace("/", "\\")}:
+            text = re.sub(re.escape(form), "~", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?i)([a-z]:[\\/]+users[\\/]+)[^\\/\s'\"]+", r"\1…", text)
+    return re.sub(r"(?<![\w.])(/home/|/Users/)[^/\s'\"]+", r"\1…", text)
+
+
+def git_error_detail(output: str, home: str | None = None) -> str:
+    """The last meaningful line of Git's own error output, for the player: what it said went wrong ("Could not
+    resolve host: …", "Failed to connect to … port 443", "SSL certificate problem: …"), without its "fatal:" prefix
+    or the "unable to access '<url>':" in front, scrubbed (scrub_user_text) and at most GIT_DETAIL_MAX characters.
+    Empty when Git said nothing useful."""
+    for raw in reversed((output or "").replace("\r", "\n").splitlines()):
+        line = raw.strip()
+        if not line or line.lower().startswith(GIT_NOISE_PREFIXES):
+            continue
+        line = re.sub(r"^(fatal|error):\s*", "", line, flags=re.IGNORECASE)
+        line = re.sub(r"^unable to access '[^']*':\s*", "", line, flags=re.IGNORECASE)
+        line = scrub_user_text(line, home).strip()
+        if not line:
+            continue
+        if len(line) > GIT_DETAIL_MAX:
+            line = line[:GIT_DETAIL_MAX - 1].rstrip() + "…"
+        return line
+    return ""
+
+
+def git_error_hint(detail: str) -> str:
+    """One line of what to try for a Git error the player can fix on their side, or "": a name that does not
+    resolve is most often the DNS, a VPN or a proxy."""
+    if "could not resolve host" in (detail or "").lower():
+        return t("The address could not be found: try another DNS (such as 1.1.1.1), or turn off your VPN or proxy.")
+    if tls_retry_option(detail):
+        return tls_blocked_hint()
+    return ""
+
+
+def download_error_text(exc: BaseException) -> str:
+    """The first start's download error, told by kind (download_failure): a source that is gone, no connection, or
+    the error itself. After a failed git clone (GitCloneFailed), a second line says what Git said (git_error_detail)
+    and a third, for some errors, what to try (git_error_hint)."""
+    kind = download_failure(exc)
+    detail = git_error_detail(str(exc)) if isinstance(exc, GitCloneFailed) else ""
+    if kind == "gone":
+        text = t("The download source is unavailable. If the project announces a new address, set it in Settings > "
+                 "Mandy repository; or use a Mandy folder you already have.")
+    elif kind == "busy":
+        text = busy_text()
+    elif kind == "offline":
+        text = t("No connection: the download could not start. Check your internet, then try again.")
+    elif detail:
+        text = t("The download failed.")
+    else:
+        return t("The download failed: {error}", error=scrub_user_text(str(exc)))
+    if detail:
+        text += "\n" + t("Git said: {detail}", detail=detail)
+        hint = git_error_hint(detail)
+        if hint:
+            text += "\n" + hint
+    return text
+
+
+def update_status(repo: str = REPO, git=_git, fetch: bool = True, branch: str | None = None) -> dict:
     """Whether this copy can be updated, how far behind it is and what the new commits are.
 
     `kind` is "zip" (no .git: downloaded as an archive), "nogit" (git is not installed), "noupstream" (the branch
@@ -795,12 +1421,22 @@ def update_status(repo: str = REPO, git=_git, fetch: bool = True) -> dict:
     if not os.path.exists(os.path.join(repo, ".git")):
         return {"kind": "zip", "behind": 0}
     try:
+        if branch:
+            current = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+            if current.returncode == 0 and current.stdout.strip() != branch:
+                # Another branch chosen in the settings: Update Mandy moves the copy there if origin has it.
+                found = git_network(git, repo, "ls-remote", "--heads", "origin", branch)
+                if found.returncode != 0:
+                    return classify_failure(found.stderr or found.stdout)
+                if not found.stdout.strip():
+                    return {"kind": "error", "behind": 0, "detail": f"the repository has no branch {branch}"}
+                return {"kind": "switch", "behind": 1, "branch": branch}
         if git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").returncode != 0:
             return {"kind": "noupstream", "behind": 0}
         if fetch:
-            done = git(repo, "fetch", "--quiet")
+            done = git_network(git, repo, "fetch", "--quiet")
             if done.returncode != 0:
-                return {"kind": "error", "behind": 0, "detail": (done.stderr or done.stdout).strip()[:300]}
+                return classify_failure(done.stderr or done.stdout)
         # First-parent only: one per pull request merged (or commit pushed) on the followed branch, the same as the
         # lines of "what is new", not every commit inside each pull request.
         count = git(repo, "rev-list", "--first-parent", "--count", "HEAD..@{u}")
@@ -813,7 +1449,7 @@ def update_status(repo: str = REPO, git=_git, fetch: bool = True) -> dict:
     except FileNotFoundError:
         return {"kind": "nogit", "behind": 0}
     except subprocess.TimeoutExpired:
-        return {"kind": "error", "behind": 0, "detail": "git took too long"}
+        return {"kind": "busy", "behind": 0, "detail": "git took too long"}
     if count.returncode != 0 or not count.stdout.strip().isdigit():
         return {"kind": "error", "behind": 0, "detail": (count.stderr or count.stdout).strip()[:300]}
     behind = int(count.stdout.strip())
@@ -857,26 +1493,571 @@ def change_line(change: dict, limit: int = 70) -> str:
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
 
 
+# The launcher's own files: an update that changes one restarts the launcher (launcher_files_changed).
+LAUNCHER_FILES = ("tools/leonida_launcher.py", "tools/launcher_i18n/", "tools/mandy_deps.py",
+                  "tools/bug_report_info.py", "tools/leonida_mods.py", "tools/leonida_saves.py", "Launcher.bat")
+# The line --update prints when it changed one of them; the window restarts once the update is over.
+LAUNCHER_UPDATED = "@@launcher-updated"
+
+
+def launcher_files_changed(paths) -> bool:
+    """Whether one of `paths` (repository-relative, as git prints them) is one of the launcher's own files."""
+    for path in paths:
+        path = path.strip().replace("\\", "/")
+        if any(path == f or (f.endswith("/") and path.startswith(f)) for f in LAUNCHER_FILES):
+            return True
+    return False
+
+
+def restart_due(updated: bool, code: int, game_running: bool) -> bool:
+    """After Update Mandy: start the launcher again when the update changed its own files, succeeded and no game
+    runs. From source and in the installed app alike: Mandy.exe started again runs the repository's new launcher
+    (hand_over)."""
+    return updated and code == 0 and not game_running
+
+
+def launcher_fingerprint(repo: str, git=_git) -> dict:
+    """What the window notes before Update Mandy starts, to see afterwards whether the update changed the launcher
+    without counting on the update's output (launcher_changed): HEAD, and a hash of the launcher's own files as they
+    are on disk (a zip copy has no HEAD)."""
+    import hashlib
+    head = ""
+    if os.path.exists(os.path.join(repo, ".git")):
+        try:
+            done = git(repo, "rev-parse", "HEAD")
+            head = done.stdout.strip() if done.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            head = ""
+    digest = hashlib.sha256()
+    for name in LAUNCHER_FILES:
+        path = os.path.join(repo, *name.rstrip("/").split("/"))
+        files = [os.path.join(path, f) for f in sorted(os.listdir(path))] if os.path.isdir(path) else [path]
+        for file in files:
+            try:
+                with open(file, "rb") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            digest.update(os.path.relpath(file, repo).replace("\\", "/").encode("utf-8") + b"\0")
+            digest.update(hashlib.sha256(data).digest())
+    return {"head": head, "files": digest.hexdigest()}
+
+
+def launcher_changed(repo: str, before: dict | None, git=_git) -> bool:
+    """Whether the launcher's own files changed since `before` (launcher_fingerprint, taken when the update started):
+    their hash on disk differs, or HEAD moved and `git diff --name-only` names one of them. The window decides the
+    restart from this, so an update whose output never reached it (an installed app's child without a console) or
+    that stopped after git had moved the copy (a failed runtime build) still restarts the launcher."""
+    if not before:
+        return False
+    after = launcher_fingerprint(repo, git)
+    if after["files"] != before.get("files"):
+        return True
+    old, new = before.get("head") or "", after["head"]
+    if not old or not new or old == new:
+        return False
+    try:
+        names = git(repo, "diff", "--name-only", old, new)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return names.returncode == 0 and launcher_files_changed(names.stdout.splitlines())
+
+
+def update_restart(updated: bool, code: int, game_running: bool) -> str:
+    """What the window does once Update Mandy is over: "restart" (the launcher's files changed and the update
+    succeeded), "ask" (they changed, then the update stopped with an error, a failed runtime build for one: the window
+    runs old code over new files, so it offers the restart and keeps the output on screen until the player answers)
+    or "" (nothing of the launcher changed, or a game runs)."""
+    if restart_due(updated, code, game_running):
+        return "restart"
+    return "ask" if updated and not game_running else ""
+
+
+def repo_url_problem(url: str) -> str:
+    """What is wrong with `url` as the repository Update Mandy follows ("" = nothing; empty = the default one). Any
+    host: https://host/owner/name(.git), ssh://, git://, or git@host:owner/name; never a user name or password in an
+    https address, never spaces."""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if any(c.isspace() for c in url):
+        return "The address has spaces."
+    m = re.match(r"^(https|ssh|git)://([^/]+)(/.+)$", url)
+    if m:
+        if "@" in m.group(2) and m.group(1) == "https":
+            return "The address holds a user name or password: give the repository's plain address."
+        if "/" not in m.group(3).strip("/"):
+            return "Give the repository's full address, like https://host/owner/name."
+        return ""
+    if re.match(r"^git@[A-Za-z0-9.-]+:[^\s]+/[^\s]+$", url):
+        return ""
+    return "Give an https, ssh or git address, like https://host/owner/name."
+
+
+DEFAULT_REPO = "https://git.leonida.now/leonida/mandy"   # what the Repository setting shows and Reset brings back
+# The project's earlier homes on GitHub (both taken down): a clone still following one of them, with no address of
+# the player's own set, is moved to DEFAULT_REPO (migrate_origin).
+OLD_DEFAULT_REPOS = ("https://github.com/ProjectLeonida/mandy", "https://github.com/OreoFR/leonida")
+MOVED_LINE = "Update source moved to git.leonida.now"
+
+
+def plain_repo(url: str) -> str:
+    """`url` without spaces, a trailing slash or .git, lower-cased host: two spellings of one repository compare equal."""
+    url = (url or "").strip().rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
+    m = re.match(r"^([a-z]+://)([^/]+)(.*)$", url)
+    return (m.group(1) + m.group(2).lower() + m.group(3)) if m else url
+
+
+def is_default_repo(url: str) -> bool:
+    """Whether `url` is the default repository (empty counts as it)."""
+    return not (url or "").strip() or plain_repo(url) == plain_repo(DEFAULT_REPO) or is_old_default(url)
+
+
+def is_old_default(url: str) -> bool:
+    """Whether `url` is one of the project's earlier homes (OLD_DEFAULT_REPOS)."""
+    return bool((url or "").strip()) and plain_repo(url) in {plain_repo(u) for u in OLD_DEFAULT_REPOS}
+
+
+def source_url(settings: dict) -> str:
+    """The repository Update Mandy and the first download use: the setting when it is a valid other address, else the
+    default one (REPO_URL)."""
+    url = (settings.get("repo_url") or "").strip()
+    return url if url and not is_default_repo(url) and not repo_url_problem(url) else REPO_URL
+
+
+def branch_problem(name: str) -> str:
+    """What is wrong with `name` as the branch Update Mandy follows ("" = nothing; empty = main): a git ref name, so no
+    spaces, no "..", no leading "-", none of ~^:?*[\\ and no empty part."""
+    name = (name or "").strip()
+    if not name:
+        return ""
+    if (any(c.isspace() for c in name) or ".." in name or name.startswith("-") or name.startswith("/")
+            or name.endswith("/") or name.endswith(".") or name.endswith(".lock") or "//" in name or "@{" in name
+            or any(c in name for c in "~^:?*[\\")):
+        return "The branch is not a valid git branch name (no spaces, no .., not starting with -)."
+    return ""
+
+
+def source_branch(settings: dict) -> str:
+    """The branch Update Mandy and the first download use: the setting when valid, else main (REPO_BRANCH)."""
+    name = (settings.get("repo_branch") or "").strip()
+    return name if name and not branch_problem(name) else REPO_BRANCH
+
+
+def chosen_branch(settings: dict) -> str | None:
+    """The branch Update Mandy moves the copy to, or None to leave the copy's branch alone (the setting is empty: a
+    player who never touched it, a developer on a work branch)."""
+    name = (settings.get("repo_branch") or "").strip()
+    return name if name and not branch_problem(name) else None
+
+
+def shown_problem(text: str) -> str:
+    """repo_url_problem's, branch_problem's and set_origin's English messages in the window's language (each one a
+    literal t() call, so the translation files carry them); anything else (git's own words) as it is."""
+    return {
+        "The address has spaces.": t("The address has spaces."),
+        "The address holds a user name or password: give the repository's plain address.":
+            t("The address holds a user name or password: give the repository's plain address."),
+        "Give the repository's full address, like https://host/owner/name.":
+            t("Give the repository's full address, like https://host/owner/name."),
+        "Give an https, ssh or git address, like https://host/owner/name.":
+            t("Give an https, ssh or git address, like https://host/owner/name."),
+        "The branch is not a valid git branch name (no spaces, no .., not starting with -).":
+            t("The branch is not a valid git branch name (no spaces, no .., not starting with -)."),
+        "This copy is not a git clone yet: the next Update Mandy makes it one from that address.":
+            t("This copy is not a git clone yet: the next Update Mandy makes it one from that address."),
+        ZIP_NEEDS_GIT: t("Downloading without Git works from GitHub, GitLab, Codeberg, Gitea or Forgejo only: install "
+                         "Git (the Missing banner on the Play page) and try again."),
+    }.get(text, text)
+
+
+def stored_branch(old: str, new: str) -> str:
+    """What Save keeps for the branch: "" while it is main and was never set (nothing changes for that player), the
+    name otherwise; main after another branch is kept as "main", so the next Update Mandy moves the copy back."""
+    new = (new or "").strip()
+    if not new or new == REPO_BRANCH:
+        return REPO_BRANCH if (old or "").strip() and old.strip() != REPO_BRANCH else ("" if not old else old)
+    return new
+
+
+def followed_branch(settings: dict, channel: str = "main") -> str | None:
+    """The branch Update Mandy and the update check follow in the copy in use: beta in the beta copy, the Repository
+    setting's (chosen_branch) in the main copy."""
+    return BETA_BRANCH if channel == "beta" else chosen_branch(settings)
+
+
+def main_label(settings: dict) -> str:
+    """What the branch menu calls the main copy: main, or the other branch set in Settings for it (a custom setup)."""
+    name = chosen_branch(settings)
+    return name if name and name != REPO_BRANCH else REPO_BRANCH
+
+
+def branch_menu(settings: dict, channel: str) -> tuple[str, list[str]]:
+    """The status corner's branch menu: (the value shown, the choices). main and beta, plus the main copy's own branch
+    when Settings names another one; no network call."""
+    label = main_label(settings)
+    current = BETA_BRANCH if channel == "beta" else label
+    choices = [REPO_BRANCH, BETA_BRANCH] + ([label] if label not in (REPO_BRANCH, BETA_BRANCH) else [])
+    return current, choices
+
+
+def branch_menu_rows(settings: dict, channel: str) -> list[dict]:
+    """The branch popup's lines, in order: {"value", "help" (a grey line under it, "" for none), "active" (the value
+    shown, which gets the check mark), "beta" (drawn in the beta accent)}."""
+    current, choices = branch_menu(settings, channel)
+    return [{"value": value, "help": t("changes under test") if value == BETA_BRANCH else "",
+             "active": value == current, "beta": value == BETA_BRANCH} for value in choices]
+
+
+def menu_step(index: int, delta: int, count: int) -> int:
+    """The popup's highlighted line after Up (-1) or Down (+1), wrapping; the first line from none (-1)."""
+    if count <= 0:
+        return -1
+    if index < 0:
+        return 0 if delta > 0 else count - 1
+    return (index + delta) % count
+
+
+def branch_menu_plan(settings: dict, channel: str, choice: str, beta_present: bool) -> dict:
+    """What picking `choice` in the branch menu does: {"action", "confirm", "changes"}. `changes` are the settings it
+    writes (the same keys the Settings page and the next start read). Actions: "none"; "clone" (first beta: download
+    the beta copy, then restart on it); "beta" (restart on the beta copy); "main" (restart on the main copy);
+    "main_update" (the main copy follows main again instead of its custom branch: the normal Update Mandy). Only a
+    move to beta asks first."""
+    current, choices = branch_menu(settings, channel)
+    if choice == current or choice not in choices:
+        return {"action": "none", "confirm": False, "changes": {}, "then": None}
+    if choice == BETA_BRANCH:
+        if beta_present:
+            return {"action": "beta", "confirm": True, "changes": {"channel": BETA_BRANCH}, "then": "restart"}
+        # The channel is written once the download succeeded (finish_beta_clone).
+        return {"action": "clone", "confirm": True, "changes": {}, "then": "clone"}
+    if choice == REPO_BRANCH and main_label(settings) != REPO_BRANCH:
+        return {"action": "main_update", "confirm": False,
+                "changes": {"channel": "main",
+                            "repo_branch": stored_branch(settings.get("repo_branch", ""), REPO_BRANCH)},
+                "then": "update" if channel != "beta" else "restart"}
+    return {"action": "main", "confirm": False, "changes": {"channel": "main"}, "then": "restart"}
+
+
+def apply_branch_plan(plan: dict, write, update, restart, clone) -> str | None:
+    """Carries out branch_menu_plan's answer (after its question, when it has one): the settings written first
+    (`write(changes)`), then the normal Update Mandy (`update()`), a restart on the other copy (`restart()`) or the
+    beta copy's first download (`clone()`). Returns what ran."""
+    then = plan.get("then")
+    if plan.get("changes"):
+        write(dict(plan["changes"]))
+    {"update": update, "restart": restart, "clone": clone}.get(then, lambda: None)()
+    return then
+
+
+def beta_confirm_text(action: str, folder: str) -> str:
+    """The question before moving to beta (one short paragraph): the download is named the first time."""
+    if action == "clone":
+        return t("Beta is main plus changes still under test, so it may be less stable. Mandy downloads a second "
+                 "copy into {folder} (about the size of this one) and builds it at the first PLAY; your main copy "
+                 "and your saves are not touched. Report problems with Copy my info, which says beta. You can go back "
+                 "to main here at any time.", folder=folder)
+    return t("Beta is main plus changes still under test, so it may be less stable. Your main copy and your saves "
+             "are not touched. Report problems with Copy my info, which says beta. You can go back to main here at any "
+             "time.")
+
+
+def beta_built_line(repo: str) -> str:
+    """BETA.md's "Built on ... from main at ..." line, as plain text ("" without the file or the line)."""
+    try:
+        with open(os.path.join(repo, BETA_FILE), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "Built on" in line:
+                    text = re.sub(r"[`*_#>]", "", line).strip(" -\t\r\n")
+                    return re.sub(r"\s+", " ", text)[:200]
+    except OSError:
+        pass
+    return ""
+
+
+def seed_beta_copy(main: str, beta: str) -> list[str]:
+    """Copies the main copy's own untracked choices the beta copy has not got yet (the F1 menu's settings, the game
+    folder make_game.py wrote): the first beta start feels like the player's. Returns what it copied."""
+    copied = []
+    for parts in (("d3d12", "leonida-settings.txt"), ("game_path.txt",)):
+        source, target = os.path.join(main, *parts), os.path.join(beta, *parts)
+        if os.path.isfile(source) and not os.path.exists(target):
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copyfile(source, target)
+                copied.append("/".join(parts))
+            except OSError:
+                pass
+    return copied
+
+
+def origin_change_due(old: str, new: str) -> bool:
+    """Whether Save points origin somewhere: only when the setting changed and one side is another repository than the
+    default. A player who never touches it, or keeps the default, never gets a set-url."""
+    if is_default_repo(old) and is_default_repo(new):
+        return False
+    return plain_repo(old or DEFAULT_REPO) != plain_repo(new or DEFAULT_REPO)
+
+
+# Hosts known to run Gitea or Forgejo (their archive address is /archive/<branch>.zip), the project's own included.
+GITEA_HOSTS = ("codeberg.org", "git.leonida.now")
+
+
+def gitea_probe(host: str, timeout: float = 5) -> bool:
+    """Whether `host` answers Gitea's and Forgejo's /api/v1/version (an unknown host's archive address)."""
+    try:
+        request = urllib.request.Request(f"https://{host}/api/v1/version", headers={"User-Agent": "Mandy-Launcher"})
+        with urllib.request.urlopen(request, timeout=timeout) as answer:
+            return answer.status == 200 and b'"version"' in answer.read(512)
+    except (OSError, ValueError):
+        return False
+
+
+def archive_url(url: str, branch: str = REPO_BRANCH, probe=None) -> str:
+    """The branch's zip on the repository's host, for a download without Git ("" when the host is not one whose
+    archive address is known): GitHub, GitLab, and Gitea / Forgejo / Codeberg. `probe(host)` (gitea_probe), when
+    given, asks an unknown host whether it serves Gitea's or Forgejo's API, which then gives the same address form."""
+    base = plain_repo(url)
+    m = re.match(r"^https://([^/]+)/(.+)$", base)
+    if not m:
+        return ""
+    host, path = m.group(1), m.group(2)
+    name = path.rsplit("/", 1)[-1]
+    if host == "github.com":
+        return f"{base}/archive/refs/heads/{branch}.zip"
+    if host == "gitlab.com" or "gitlab" in host:
+        return f"{base}/-/archive/{branch}/{name}-{branch}.zip"
+    if host in GITEA_HOSTS or "gitea" in host or "forgejo" in host:
+        return f"{base}/archive/{branch}.zip"
+    if probe is not None and probe(host):
+        return f"{base}/archive/{branch}.zip"
+    return ""
+
+
+ZIP_NEEDS_GIT = ("Downloading without Git works from GitHub, GitLab, Codeberg, Gitea or Forgejo only: install Git (the "
+                 "Missing banner on the Play page) and try again.")
+
+
+def set_origin(repo: str, url: str, git=_git) -> tuple[bool, str]:
+    """Points the clone's origin at `url` (git remote set-url origin), the only remote touched; (done, message)."""
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return False, "This copy is not a git clone yet: the next Update Mandy makes it one from that address."
+    current = git(repo, "remote", "get-url", "origin")
+    if current.returncode == 0 and plain_repo(current.stdout.strip()) == plain_repo(url):
+        return True, ""
+    verb = ("set-url",) if current.returncode == 0 else ("add",)
+    done = git(repo, "remote", *verb, "origin", url)
+    if done.returncode != 0:
+        return False, (done.stderr or done.stdout).strip()[:300]
+    return True, ""
+
+
+def migrate_origin(repo: str, custom: str = "", git=_git) -> str:
+    """Moves a clone that still follows one of the project's earlier homes (OLD_DEFAULT_REPOS) to DEFAULT_REPO, when
+    the player set no address of their own (`custom`, the Repository setting); returns MOVED_LINE when it did, ""
+    otherwise. A player's own address is never touched; the move is made even while the new host is busy."""
+    if (custom or "").strip() and not is_default_repo(custom):
+        return ""
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return ""
+    try:
+        current = git(repo, "remote", "get-url", "origin")
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ""
+    if current.returncode != 0 or not is_old_default(current.stdout.strip()):
+        return ""
+    done = git(repo, "remote", "set-url", "origin", REPO_URL)
+    return MOVED_LINE if done.returncode == 0 else ""
+
+
+def origin_url(repo: str = REPO, git=_git) -> str:
+    """The clone's origin address, "" when there is none (a zip copy, no Git)."""
+    if not os.path.exists(os.path.join(repo, ".git")) or find_git() is None:
+        return ""
+    try:
+        done = git(repo, "remote", "get-url", "origin")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
 def update_note(status: dict) -> str:
     """The line the launcher shows for an update status ("" when there is nothing to say)."""
     kind = status.get("kind")
     if kind == "behind":
         return t("Update available: {n} new commit(s): the Update button, or Tools > Update Mandy.",
                  n=status["behind"])
+    if kind == "switch":
+        return t("Update Mandy moves this copy to the branch {branch}.", branch=status.get("branch", ""))
     if kind == "zip":
         return t("This copy was downloaded as a zip: Update Mandy turns it into a git copy that updates itself.")
     if kind == "nogit":
         return t("Git is not installed: the launcher cannot check for updates.")
+    if kind == "gone":
+        return gone_text()
+    if kind == "busy":
+        return busy_text()
+    if kind == "offline":
+        return t("No connection: the launcher could not reach the update source. Check your internet, then press "
+                 "Check now.")
     if kind == "error":
         return t("Could not check for updates: {detail}", detail=status.get("detail") or "git failed")
     return ""
 
 
+def busy_text() -> str:
+    """The calm line for an update server that is overloaded or briefly down (server_busy): try again later."""
+    return t("The update server is busy, try again in a moment. Your game stays playable.")
+
+
+def gone_text() -> str:
+    """The calm line for an update source that is gone (source_gone): the game stays playable, and where to set a
+    new address if the project announces one. No replacement address is ever built in."""
+    return t("The update source is unavailable. Your game stays playable. If the project announces a new address, "
+             "set it in Settings > Mandy repository.")
+
+
 def update_command(repo: str = REPO, install_git: bool = False) -> list[str]:
     """The Update button's command: this file's own --update (git pull --ff-only, then a rebuild if d3d12/ moved),
     so its output streams into the launcher like the other tools. `install_git`: the window asked already."""
-    command = [sys.executable, "-I", os.path.abspath(__file__), "--update", repo]
+    command = launcher_command("--update", repo)
     return command + ["--install-git"] if install_git else command
+
+
+def launcher_command(*args: str, frozen: bool = FROZEN, executable: str | None = None) -> list[str]:
+    """This launcher run again with `args`: the installed app's exe itself, or Python with this file."""
+    executable = executable or sys.executable
+    if frozen:
+        return [executable, *args]
+    return [executable, "-I", os.path.abspath(__file__), *args]
+
+
+# The installed app's hidden mode that runs one of the repository's Python tools with the Python it carries.
+RUN_PYTHON = "--run-python"
+
+
+def python_command(frozen: bool = FROZEN, which=shutil.which, executable: str | None = None,
+                   bundled: bool = True) -> list[str] | None:
+    """A Python to run one of the repository's tools (the mod manager) with: this launcher's own from source; in the
+    installed app the Python it carries (Mandy.exe --run-python), else the PC's (python, else the py launcher), or
+    None when there is none."""
+    if not frozen:
+        return [sys.executable, "-I"]
+    if bundled:
+        return [executable or sys.executable, RUN_PYTHON, "-I"]
+    found = which("python")
+    if found:
+        return [found, "-I"]
+    found = which("py")
+    return [found, "-3", "-I"] if found else None
+
+
+def tool_python_env(frozen: bool = FROZEN, executable: str | None = None) -> dict:
+    """LEONIDA_PYTHON for the start scripts: the program and first arguments (a JSON list) that run a Python tool
+    (play-nvidia.ps1's button prompts, prompt_glyph_movies.py). Only the installed app sets it; the scripts take
+    python or py otherwise."""
+    if not frozen:
+        return {}
+    return {"LEONIDA_PYTHON": json.dumps([executable or sys.executable, RUN_PYTHON])}
+
+
+def run_python(args: list[str]) -> int:
+    """`Mandy.exe --run-python [-I] [-3] <script.py> [args...]`: the script run as __main__ with this Python, its
+    sys.argv set as python would, the working folder left as it is. Returns its exit code."""
+    import runpy
+    while args and args[0] in ("-I", "-3", "-E", "-s"):
+        args = args[1:]
+    if not args:
+        print("--run-python needs a script.", file=sys.stderr)
+        return 2
+    saved, saved_path = sys.argv, list(sys.path)
+    sys.argv = list(args)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(args[0])))   # as python does: the script's siblings import
+    try:
+        runpy.run_path(args[0], run_name="__main__")
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        if isinstance(code, int):
+            return code
+        print(code, file=sys.stderr)
+        return 1
+    finally:
+        sys.argv = saved
+        sys.path[:] = saved_path
+    return 0
+
+
+def needed_bootstrap(launcher: str) -> int:
+    """The MIN_BOOTSTRAP a launcher file declares, read without running it (1 when it says none or cannot be read)."""
+    try:
+        with open(launcher, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^MIN_BOOTSTRAP\s*=\s*(\d+)", line)
+                if m:
+                    return int(m.group(1))
+    except OSError:
+        pass
+    return 1
+
+
+def host_bootstrap(environ=None) -> int:
+    """The bootstrapper version of the installed app running this launcher (this file's own when not hosted)."""
+    environ = os.environ if environ is None else environ
+    try:
+        return int(environ.get(HOST_VERSION_ENV) or BOOTSTRAP_VERSION)
+    except ValueError:
+        return BOOTSTRAP_VERSION
+
+
+def repo_launcher(repo: str = REPO, frozen: bool = FROZEN, hosted: bool | None = None) -> str:
+    """The repository's launcher the installed app hands over to: <repo>/tools/leonida_launcher.py when this is the
+    app's own copy and the repository is set ("" otherwise: from source, already hosted, or before the first start's
+    choice)."""
+    hosted = HOSTED if hosted is None else hosted
+    if not frozen or hosted or not is_mandy_repo(repo):
+        return ""
+    path = os.path.join(repo, "tools", "leonida_launcher.py")
+    return path if os.path.isfile(path) else ""
+
+
+def hand_over(launcher: str, argv: list[str], environ=None, run=None) -> int | None:
+    """Runs the repository's launcher in this process, as python would run the file: __main__, its tools/ first on
+    sys.path, the same arguments, the host's flags in the environment. Returns its exit code, or None when it could
+    not start (the caller then runs the installed app's own copy, which says why)."""
+    import runpy
+    import traceback
+    environ = os.environ if environ is None else environ
+    run = run or runpy.run_path
+    environ[HOST_ENV] = "frozen"
+    environ[HOST_VERSION_ENV] = str(BOOTSTRAP_VERSION)
+    saved_argv, saved_path = sys.argv, list(sys.path)
+    sys.argv = [launcher, *argv[1:]]
+    sys.path.insert(0, os.path.dirname(launcher))
+    try:
+        run(launcher, run_name="__main__")
+    except SystemExit as exc:
+        code = exc.code
+        return code if isinstance(code, int) else (0 if code is None else 1)
+    except Exception:
+        traceback.print_exc()
+        sys.argv, sys.path[:] = saved_argv, saved_path
+        environ.pop(HOST_ENV, None)
+        return None
+    return 0
+
+
+def releases_url(settings: dict) -> str:
+    """Where a new Mandy Setup is: the update source's releases page."""
+    return plain_repo(source_url(settings)) + "/releases"
+
+
+# Set by main() when the installed app could not hand over: what its own copy says in the output at start.
+BOOTSTRAP_NOTE: dict = {}
 
 
 def install_git(windows: bool = WINDOWS, run=None, find=find_git, winget=find_winget) -> str | None:
@@ -975,8 +2156,12 @@ def zip_to_clone(repo: str, git=_git, backup: str | None = None, url: str = REPO
             if done.returncode != 0:
                 return give_up(what, done)
         print(f"Downloading {url} ({branch}): a few minutes the first time ...", flush=True)
-        done = git(repo, "fetch", "--quiet", "origin", branch, timeout=3600)
+        done = git_network(git, repo, "fetch", "--quiet", "origin", branch, timeout=3600)
         if done.returncode != 0:
+            if source_gone(done.stderr + done.stdout):
+                print(gone_text(), flush=True)
+            elif server_busy(done.stderr + done.stdout):
+                print(busy_text(), flush=True)
             return give_up("the download failed", done)
         for args, what in ((("update-ref", f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"),
                             "git could not make the branch"),
@@ -1029,13 +2214,18 @@ def zip_to_clone(repo: str, git=_git, backup: str | None = None, url: str = REPO
     return 0, any(p.startswith("d3d12/") for p in replaced)
 
 
-def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WINDOWS) -> int:
-    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so)."""
+def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WINDOWS, cargo=None) -> int:
+    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so). Without cargo
+    nothing is built: the next PLAY offers the build tools (with_build_tools) and the start script builds it."""
     if not changed:
         print("Updated. The runtime did not change: no rebuild needed.", flush=True)
         return 0
     if not windows:
         print("Updated. d3d12/ changed: rebuild the runtime (docs/linux.md).", flush=True)
+        return 0
+    if build is None and (cargo or cargo_path)() is None:
+        print("Updated. d3d12/ changed, and there is no cargo here to rebuild the runtime: PLAY offers the build "
+              "tools (Rust and the C++ Build Tools), then builds it.", flush=True)
         return 0
     print("Updated. d3d12/ changed: rebuilding the runtime (a few minutes) ...", flush=True)
     if build is None:
@@ -1043,14 +2233,376 @@ def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WIN
     return build()
 
 
+# ---------------------------------------------------------------- the build tools (Rust, the C++ Build Tools)
+
+# The launcher builds the runtime on this PC (build-nvidia.ps1, with DLSS on NVIDIA cards): it needs Rust and
+# Visual Studio's C++ build tools, the same winget packages as Mandy Setup's installer.
+# The packages Mandy Setup installs for the build (tools/mandy_deps.py), and where it finds them.
+BUILD_TOOLS_WINGET = (deps.winget_args(deps.RUST), deps.winget_args(deps.BUILD_TOOLS))
+MSVC_COMPONENT = deps.MSVC_COMPONENT
+cargo_path = deps.find_cargo
+
+
+def add_cargo_to_path(env=None, find=cargo_path) -> None:
+    """cargo's folder on this launcher's PATH, which the start scripts inherit, when it is only in rustup's folder."""
+    env = os.environ if env is None else env
+    found = find(env=env)
+    if not found:
+        return
+    folder = os.path.dirname(found)
+    parts = env.get("PATH", "").split(os.pathsep)
+    if folder not in parts:
+        env["PATH"] = os.pathsep.join([folder] + [p for p in parts if p])
+
+
+msvc_present = deps.msvc_present
+
+
+def build_tools_present(cargo=cargo_path, msvc=msvc_present) -> bool:
+    """Whether this PC can build the runtime: cargo and the C++ build tools."""
+    return bool(cargo()) and msvc()
+
+
+def runtime_built(repo: str = REPO) -> bool:
+    """Whether a runtime is built here (target/diag/leonida.exe, where play-d3d12.ps1 and play-nvidia.ps1 take it)."""
+    return os.path.isfile(os.path.join(repo, "d3d12", "target", "diag", "leonida.exe"))
+
+
+# Git, Rust and the C++ Build Tools are required: what the banner, PLAY and Update Mandy say while one is missing.
+DEPS_REASON = "Mandy needs Git, Rust and the C++ Build Tools to build and update. Install them to continue."
+# Only Git missing and a runtime built: the game starts, Update Mandy waits for Git (play_gate).
+GIT_ONLY_NOTE = ("Git is missing: the game starts on the runtime built earlier, but Update Mandy needs Git. Install it "
+                 "from the banner on the Play page.")
+
+
+def deps_banner(names) -> str | None:
+    """The Play page's banner for what is missing (tools/mandy_deps.py's names), None when nothing is. There is no
+    "Not now": the tools are required, the banner stays until they are installed."""
+    if not names:
+        return None
+    return t("Missing: {names}", names=", ".join(deps.labels(names))) + ". " + t(DEPS_REASON)
+
+
+def deps_install_note(names, winget=True) -> str:
+    """What the install does, said before it runs: the Build Tools are the only ones that ask for permission."""
+    if winget:
+        note = t("Installs {names} with winget, one after the other, in the Output panel.",
+                 names=", ".join(deps.labels(names)))
+    else:
+        note = t("winget is not on this PC: Mandy downloads the official installer of {names}, checks each one's "
+                 "signature, then runs it, in the Output panel.", names=", ".join(deps.labels(names)))
+    if deps.BUILD_TOOLS in names:
+        note += " " + t("The C++ Build Tools (about 5 GB) ask Windows for administrator rights.")
+    return note
+
+
+def no_winget_text(names) -> str:
+    """Without winget: what to install by hand (no link, nothing downloaded)."""
+    return t("winget (Windows' package manager) is not on this PC, so Mandy cannot install these itself: {names}. "
+             "Install them, then start the launcher again.", names=", ".join(deps.labels(names)))
+
+
+def deps_install_command(names, winget: str | None) -> list[str]:
+    """One PowerShell run of the winget installs (deps.install_plan), stopping at nothing: each one's result shows.
+    Without winget: tools/mandy_deps.py --install, which downloads each tool's official installer, checks it and runs
+    it (as Mandy Setup does), with this launcher's Python."""
+    if not winget:
+        return [*(python_command() or [sys.executable, "-I"]), os.path.abspath(deps.__file__), "--install", *names]
+    steps = [f"& {ps_quote(c[0])} " + " ".join(ps_quote(a) for a in c[1:]) for c in deps.install_plan(names, winget)]
+    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(steps)]
+
+
+def game_dir_from_repo(repo: str = REPO) -> str:
+    """The game folder make_game.py noted in the repository (game_path.txt, its first line), when the game's
+    executable is there: what an existing copy brings into the installed app at its first start."""
+    try:
+        with open(os.path.join(repo, "game_path.txt"), encoding="utf-8") as f:
+            line = f.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if not line:
+        return ""
+    folder = os.path.dirname(line) if os.path.isfile(line) else line
+    return folder if game_exe_present(folder) else ""
+
+
+def desktop_shortcut(desktop: str | None = None) -> str:
+    """Where the "Mandy" desktop shortcut is (Mandy Setup's, or the one the launcher makes from source)."""
+    return os.path.join(desktop or deps.desktop_dir(), deps.SHORTCUT_NAME)
+
+
+def shortcut_offer_due(settings: dict, lnk_exists: bool, frozen: bool = FROZEN, windows: bool = WINDOWS) -> bool:
+    """Whether the launcher offers the desktop shortcut at this start: from source on Windows, once, and only when
+    the desktop has no Mandy.lnk (the installed app's shortcuts are Mandy Setup's)."""
+    return windows and not frozen and not settings.get("shortcut_offered") and not lnk_exists
+
+
+def shortcut_icon(repo: str = REPO, folder: str | None = None) -> str:
+    """The shortcut's icon: the repository's assets/mandy.ico, else one made once from assets/mandy.png in the
+    launcher's settings folder (deps.png_to_ico); "" when neither can be had (Windows then shows Launcher.bat's)."""
+    ico = os.path.join(repo, "assets", "mandy.ico")
+    if os.path.isfile(ico):
+        return ico
+    made = os.path.join(folder or config_dir(), "mandy.ico")
+    if os.path.isfile(made):
+        return made
+    try:
+        with open(os.path.join(repo, "assets", "mandy.png"), "rb") as f:
+            data = deps.png_to_ico(f.read())
+        os.makedirs(os.path.dirname(made), exist_ok=True)
+        with open(made, "wb") as f:
+            f.write(data)
+    except (OSError, ValueError):
+        return ""
+    return made
+
+
+def make_desktop_shortcut(repo: str = REPO, desktop: str | None = None, create=None, icon=None) -> str:
+    """The "Mandy" desktop shortcut from source: Launcher.bat (its console minimized), started in the repository,
+    Mandy's icon, the AppUserModelID the window and Mandy Setup's shortcuts have. Returns its path; an existing
+    Mandy.lnk is left as it is (FileExistsError). OSError when it could not be written."""
+    lnk = desktop_shortcut(desktop)
+    if os.path.lexists(lnk):
+        raise FileExistsError(lnk)
+    (create or deps.create_shortcut)(lnk, os.path.join(repo, "Launcher.bat"), "", repo,
+                                     (icon or shortcut_icon)(repo), APP_ID, deps.SHOW_MINIMIZED)
+    return lnk
+
+
+def deps_prompt_due(missing, prompted: bool, busy: bool) -> bool:
+    """Whether the launcher offers the install by itself: something is missing, it has not asked yet this session,
+    and nothing runs (the first start, without waiting for PLAY)."""
+    return bool(missing) and not prompted and not busy
+
+
+def play_gate(missing, built: bool) -> str:
+    """PLAY with Git, Rust and the C++ Build Tools required: "play" when none is missing, or when only Git is and a
+    runtime is already built (the game does not need Git to start); "locked" otherwise (the install is offered)."""
+    missing = set(missing)
+    if not missing or (missing == {deps.GIT} and built):
+        return "play"
+    return "locked"
+
+
+def update_gate(missing) -> str:
+    """Update Mandy needs every tool: "update" when none is missing, "locked" otherwise."""
+    return "locked" if missing else "update"
+
+
+class GitInstallFailed(Exception):
+    """The installed app's first start could not install Git (first_download_plan then allows the zip)."""
+
+
+def first_download_plan(git_found: bool, git_failed: bool, zip_url: str | None) -> str:
+    """The installed app's first download: "clone" with Git; without it, "install_git" first; the zip only once
+    Git's install failed ("zip", when the host serves one), else "need_git"."""
+    if git_found:
+        return "clone"
+    if not git_failed:
+        return "install_git"
+    return "zip" if zip_url else "need_git"
+
+
+def build_tools_command(winget: str | None) -> list[str]:
+    """The one-click install of the build tools (Rust and the C++ Build Tools), one after the other."""
+    return deps_install_command([deps.RUST, deps.BUILD_TOOLS], winget)
+
+
+# ---------------------------------------------------------------- the installed app's first start
+
+MAIN_ZIP = "https://git.leonida.now/leonida/mandy/archive/main.zip"   # archive_url(DEFAULT_REPO)
+
+
+def clone_command(git: str, folder: str, url: str = REPO_URL, branch: str = REPO_BRANCH) -> list[str]:
+    """The first start's download with git: a clone of the repository's branch into `folder`."""
+    return [git, "clone", "--branch", branch, url, folder]
+
+
+def http_download(url: str, target: str, timeout: float = 60) -> int:
+    """Downloads `url` into `target` (the repository's zip, on a PC without Git) and returns its size."""
+    request = urllib.request.Request(url, headers={"User-Agent": "Mandy-Launcher"})
+    size = 0
+    with urllib.request.urlopen(request, timeout=timeout) as response, open(target, "wb") as out:
+        while True:
+            block = response.read(1 << 20)
+            if not block:
+                return size
+            out.write(block)
+            size += len(block)
+
+
+def unpack_source_zip(archive: str, folder: str) -> int:
+    """The repository's zip (GitHub's: one top folder) unpacked into `folder`; returns the files written. Raises
+    ValueError for an entry that would land outside. Update Mandy later makes it a git copy (zip_to_clone)."""
+    written = 0
+    target_root = os.path.abspath(folder)
+    with zipfile.ZipFile(archive) as z:
+        for entry in z.infolist():
+            parts = entry.filename.replace("\\", "/").split("/")[1:]   # GitHub's <repo>-<branch>/ folder dropped
+            if not [p for p in parts if p]:
+                continue
+            target = os.path.abspath(os.path.join(target_root, *[p for p in parts if p]))
+            if ".." in parts or os.path.commonpath([target_root, target]) != target_root:
+                raise ValueError(f"an entry would land outside the folder: {entry.filename}")
+            if entry.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(entry) as source, open(target, "wb") as out:
+                shutil.copyfileobj(source, out)
+            written += 1
+    return written
+
+
+def remember_repo(folder: str, path: str | None = None) -> dict:
+    """Saves the installed app's repository in the settings and returns them."""
+    settings = load_settings(path)
+    settings["repo_dir"] = os.path.abspath(folder)
+    save_settings(settings, path)
+    return settings
+
+
+# ---------------------------------------------------------------- the window's icon
+
+ICON_PNG = "mandy.png"   # assets/mandy.png; the installed app has it at its bundle's root, and mandy.ico by the exe
+ICON_ICO = "mandy.ico"
+APP_ID = "ProjectLeonida.Mandy"   # the shortcuts' AppUserModelID (packaging/windows/mandy.iss): one taskbar icon
+
+
+def icon_files(frozen: bool = FROZEN, bundle: str | None = None, repo: str | None = None,
+               executable: str | None = None) -> tuple[str | None, str | None]:
+    """(png, ico) of Mandy's icon that exist: from source assets/mandy.png; in the installed app the bundle's copies
+    (its root, or its assets/), the .ico beside the exe too, else the repository's assets/."""
+    if frozen:
+        inside = bundle or bundle_dir(True)
+        places = [inside, os.path.join(inside, "assets"), os.path.dirname(os.path.abspath(executable or sys.executable)),
+                  os.path.join(repo or REPO, "assets")]
+    else:
+        places = [os.path.join(repo or REPO, "assets")]
+    png = next((os.path.join(p, ICON_PNG) for p in places if os.path.isfile(os.path.join(p, ICON_PNG))), None)
+    ico = next((os.path.join(p, ICON_ICO) for p in places if os.path.isfile(os.path.join(p, ICON_ICO))), None)
+    return png, ico
+
+
+def set_app_id(windows: bool = WINDOWS) -> None:
+    """An explicit AppUserModelID, so Windows' taskbar shows Mandy's icon for the window, not Python's."""
+    if not windows:
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except (OSError, AttributeError, ImportError):
+        pass
+
+
+def reaches(repo: str, ref: str, target: str, git=_git) -> bool:
+    """Whether `ref` is an ancestor of `target` (a fast-forward gets there). Only git's clear "no" (exit 1) is a no:
+    any other failure is left to the fast-forward, which then says what went wrong."""
+    return git(repo, "merge-base", "--is-ancestor", ref, target).returncode != 1
+
+
+def safe_ref_part(name: str) -> str:
+    """A branch name made one path part of a backup branch's name (feature/x -> feature-x)."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "branch"
+
+
+def backup_branch_name(now: float | None = None) -> str:
+    return "backup/before-update-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+
+
+def move_to_server_history(repo: str, branch: str, upstream: str, git=_git, extra=(), now: float | None = None) -> int:
+    """Moves the copy onto `upstream` (origin/<branch>) when a fast-forward cannot: the server's history was rewritten
+    or this copy diverged. Never over local changes to tracked files. HEAD is first kept as the branch
+    backup/before-update-<date>-<time>; each (commit, suffix) of `extra` (a local branch's own tip) as that name plus
+    the suffix. Then `branch` is reset to `upstream` and follows it (checkout -B --track). Prints what it did and how
+    to go back; returns git's exit code (0 when moved)."""
+    dirty = git(repo, "status", "--porcelain", "--untracked-files=no")
+    if dirty.returncode != 0 or dirty.stdout.strip():
+        print("The update stopped: this copy has local changes, and the server's history changed, so it cannot be "
+              "fast-forwarded. Nothing was changed: keep or undo them first (git stash, or git checkout -- <file>).",
+              flush=True)
+        return 1
+    name = backup_branch_name(now)
+    saved = []
+    for commit, suffix in [("HEAD", "")] + list(extra):
+        done = git(repo, "branch", name + suffix, commit)
+        if done.returncode != 0:
+            print("The update stopped: git could not save this copy's state as a backup branch. Nothing else was "
+                  "changed. " + (done.stderr or done.stdout).strip()[:300], flush=True)
+            return done.returncode
+        saved.append(name + suffix)
+    done = git(repo, "checkout", "-B", branch, "--track", upstream, timeout=600)
+    if done.returncode != 0:
+        print(f"The update stopped: git checkout failed. This copy's state is saved as the branch {saved[0]}. "
+              + (done.stderr or done.stdout).strip()[:300], flush=True)
+        return done.returncode
+    kept = saved[0] if len(saved) == 1 else ", ".join(saved[:-1]) + " and " + saved[-1]
+    print(f"The server's history changed, so this copy could not simply be fast-forwarded. Its old state was saved as "
+          f"the branch{'es' if len(saved) > 1 else ''} {kept}, and {branch} now follows {upstream}. "
+          f"To go back: git checkout {saved[0]}", flush=True)
+    return 0
+
+
+def switch_branch(repo: str, branch: str, git=_git, build=None, windows: bool = WINDOWS) -> int:
+    """Moves the clone to origin's `branch` (the Repository settings' branch): never over local changes; a branch new
+    here is checked out tracking origin's, an existing one is fast-forwarded (pull --ff-only), or, when origin's
+    history no longer contains it, kept as a backup branch and reset to origin's (move_to_server_history). Then the
+    runtime is rebuilt when d3d12/ differs and the launcher marked when its own files do."""
+    dirty = git(repo, "status", "--porcelain", "--untracked-files=no")
+    if dirty.returncode != 0 or dirty.stdout.strip():
+        print(f"The update stopped: this copy has local changes, so it was not moved to the branch {branch}. "
+              "Nothing was changed: keep or undo them first (git stash, or git checkout -- <file>).", flush=True)
+        return 1
+    print(f"Moving this copy to the branch {branch} ...", flush=True)
+    before = git(repo, "rev-parse", "HEAD").stdout.strip()
+    fetched = git_network(git, repo, "fetch", "origin", branch, timeout=600)
+    if fetched.returncode != 0:
+        print("The update stopped: git could not fetch the branch. Nothing was changed. "
+              + (fetched.stderr or fetched.stdout).strip()[:300], flush=True)
+        return fetched.returncode
+    if git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+        if not reaches(repo, f"refs/heads/{branch}", f"origin/{branch}", git):
+            # The local branch is not an ancestor of origin's (the server's history was rewritten): checking it out
+            # first would leave the copy on the stale branch if the pull then failed. Keep it, move to origin's.
+            tip = git(repo, "rev-parse", f"refs/heads/{branch}").stdout.strip()
+            code = move_to_server_history(repo, branch, f"origin/{branch}", git,
+                                          [] if tip == before else [(tip, f"-{safe_ref_part(branch)}")])
+            if code:
+                return code
+            steps = ()
+        else:
+            steps = (("checkout", branch), ("pull", "--ff-only", "origin", branch))
+    else:
+        steps = (("checkout", "-b", branch, "--track", f"origin/{branch}"),)
+    for step in steps:
+        if step[0] == "pull":
+            done = git_network(git, repo, *step, timeout=600)
+        else:
+            done = git(repo, *step, timeout=600)
+        if done.returncode != 0:
+            print(f"The update stopped: git {step[0]} failed. " + (done.stderr or done.stdout).strip()[:300],
+                  flush=True)
+            return done.returncode
+    after = git(repo, "rev-parse", "HEAD").stdout.strip()
+    names = git(repo, "diff", "--name-only", before, after)
+    if names.returncode == 0 and launcher_files_changed(names.stdout.splitlines()):
+        print(LAUNCHER_UPDATED, flush=True)
+    changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
+    return rebuild_if_changed(changed, repo, build, windows)
+
+
 def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install: bool = False, ask=None,
-               find=find_git, get_git=None, backup: str | None = None) -> int:
+               find=find_git, get_git=None, backup: str | None = None, url: str | None = None,
+               branch: str | None = None) -> int:
     """`--update`: fast-forward the clone to its upstream, then rebuild the runtime when d3d12/ changed. Prints what
     it does; returns the exit code. `build` runs the build (the tests replace it).
 
     A zip copy is made a clone first (zip_to_clone). Without Git, Git is installed first (install_git; `get_git` in
     the tests) when `install` is set (the launcher's window asked already) or `ask()` says yes (a console)."""
-    status = update_status(repo, git)
+    moved = migrate_origin(repo, "" if url is None or is_default_repo(url) else url, git)
+    if moved:
+        print(moved, flush=True)
+    status = update_status(repo, git, branch=branch) if branch else update_status(repo, git)
     if status["kind"] == "zip":
         if find() is None:
             if not (install or (ask is not None and ask())):
@@ -1059,10 +2611,18 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
                 return 1
             if (get_git or (lambda: install_git(windows)))() is None:
                 return 1
-        code, changed = zip_to_clone(repo, git, backup)
+        code, changed = zip_to_clone(repo, git, backup, url=url or REPO_URL, branch=branch or REPO_BRANCH)
         if code:
             return code
+        print(LAUNCHER_UPDATED, flush=True)   # every file is the repository's now: the launcher's too
         return rebuild_if_changed(changed, repo, build, windows)
+    if status["kind"] == "nogit" and (install or (ask is not None and ask())):
+        # A git copy on a PC without Git (an older install, or Git removed): Git first, then the update.
+        if (get_git or (lambda: install_git(windows)))() is None:
+            return 1
+        status = update_status(repo, git, branch=branch) if branch else update_status(repo, git)
+    if status["kind"] == "switch":
+        return switch_branch(repo, branch, git, build, windows)
     if status["kind"] not in ("behind", "current"):
         print(update_note(status) or f"Cannot update ({status['kind']}).", flush=True)
         return 1
@@ -1071,13 +2631,39 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
         print("Already up to date.", flush=True)
         return 0
     print(f"Updating: {status['behind']} new commit(s) ...", flush=True)
-    pulled = git(repo, "pull", "--ff-only", timeout=600)
+    if not reaches(repo, "HEAD", "@{u}", git):
+        # HEAD is not an ancestor of the upstream: the server's history was rewritten (or this copy has commits of
+        # its own), and a fast-forward cannot get there. Keep HEAD as a backup branch, then follow the server's.
+        local = git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        upstream = git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
+        if not local or local == "HEAD" or not upstream:
+            print("The update stopped: git could not fast-forward (local changes or another branch?). "
+                  "Nothing was changed.", flush=True)
+            return 1
+        code = move_to_server_history(repo, local, upstream, git)
+        if code:
+            return code
+        after = git(repo, "rev-parse", "HEAD").stdout.strip()
+        names = git(repo, "diff", "--name-only", before, after)
+        if names.returncode == 0 and launcher_files_changed(names.stdout.splitlines()):
+            print(LAUNCHER_UPDATED, flush=True)
+        changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
+        return rebuild_if_changed(changed, repo, build, windows)
+    pulled = git_network(git, repo, "pull", "--ff-only", timeout=600)
     print((pulled.stdout + pulled.stderr).strip(), flush=True)
     if pulled.returncode != 0:
-        print("The update stopped: git could not fast-forward (local changes or another branch?). "
-              "Nothing was changed.", flush=True)
+        if source_gone(pulled.stderr + pulled.stdout):
+            print(gone_text() + " Nothing was changed.", flush=True)
+        elif server_busy(pulled.stderr + pulled.stdout):
+            print(busy_text() + " Nothing was changed.", flush=True)
+        else:
+            print("The update stopped: git could not fast-forward (local changes or another branch?). "
+                  "Nothing was changed.", flush=True)
         return pulled.returncode
     after = git(repo, "rev-parse", "HEAD").stdout.strip()
+    names = git(repo, "diff", "--name-only", before, after)
+    if names.returncode == 0 and launcher_files_changed(names.stdout.splitlines()):
+        print(LAUNCHER_UPDATED, flush=True)
     changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
     return rebuild_if_changed(changed, repo, build, windows)
 
@@ -1105,7 +2691,16 @@ def screenshot_dirs(repo: str = REPO) -> list[str]:
 
 # ---------------------------------------------------------------- languages
 
-I18N_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launcher_i18n")
+def resource_path(*parts: str, frozen: bool = FROZEN, bundle: str | None = None, repo: str | None = None) -> str:
+    """One of the launcher's own files (the translations, a helper module): beside this file from source; in the
+    installed app the bundle's copy, else the repository's tools/ when the bundle lacks it."""
+    here = os.path.join(bundle or code_dir(frozen), *parts)
+    if not frozen or os.path.exists(here):
+        return here
+    return os.path.join(repo or REPO, "tools", *parts)
+
+
+I18N_DIR = resource_path("launcher_i18n")
 # The names the language menu shows, each in its own language; English is the text in this file.
 LANGUAGE_NAMES = {"en": "English", "fr": "Français", "es": "Español", "pt": "Português", "de": "Deutsch"}
 # Windows' primary language identifiers (the low 10 bits of a LANGID) of the languages above.
@@ -1477,6 +3072,35 @@ def fg_with_rt(ray_tracing: bool, console: str, vram: int, unlock: str | None) -
     return "asked"
 
 
+# Frame generation at 4x or more on a card of 8 GB or less can freeze the game (players' reports): a warning only,
+# the choice stays. qwMemorySize of an 8 GB card is exactly 8 GiB.
+FG_SMALL_CARD = 8 * 1024 ** 3
+FG_SMALL_CARD_MULT = 4
+
+
+def fg_memory_warning(frame_gen: int, vram: int, fg_mode: str = "dlss") -> bool:
+    """True when DLSS frame generation is asked for at FG_SMALL_CARD_MULT (4x) or more and the card's video memory
+    (auto_card's, the card the Auto preset judges; 0 when unknown) is known and FG_SMALL_CARD (8 GB) or less.
+    Auto (0), FSR 3 and Off never warn: the multiplier is DLSS's only (switch_args)."""
+    try:
+        frame_gen = int(frame_gen or 0)
+    except (TypeError, ValueError):
+        return False
+    return fg_mode == "dlss" and frame_gen >= FG_SMALL_CARD_MULT and 0 < (vram or 0) <= FG_SMALL_CARD
+
+
+def fg_memory_note(frame_gen: int, vram: int, fg_mode: str = "dlss") -> str | None:
+    """The warning line of fg_memory_warning, or None."""
+    if not fg_memory_warning(frame_gen, vram, fg_mode):
+        return None
+    return t("Frame generation {n}x on a card of 8 GB or less can freeze the game: 2x is safer", n=int(frame_gen))
+
+
+def saved_fg_mode(settings: dict) -> str:
+    """The frame generation mode the saved settings hold: "off", "fsr" or "dlss"."""
+    return "off" if settings.get("no_frame_gen") else ("fsr" if settings.get("fsr_frame_gen") else "dlss")
+
+
 def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     """Settings' greying and notes from the controls' values, the card (card_facts) and what the next PLAY's script
     will hold (launch_values: the console, ray tracing, frame generation and LEONIDA_FG_WITH_RT after the F1 menu's
@@ -1611,6 +3235,11 @@ def rail_version(repo: str = REPO, git=_git) -> str:
     return f"{name} {commit.stdout.strip()}".strip()
 
 
+def rail_text(version: str, card: str) -> str:
+    """The rail's corner: the branch and commit (rail_version), then the graphics card, each when known."""
+    return "\n".join(x for x in (version, card) if x)
+
+
 # ---------------------------------------------------------------- Windows' commit limit (RAM + page file)
 
 GIB = 1 << 30
@@ -1669,6 +3298,147 @@ def gb(n: int | None, digits: int = 0) -> str:
     return "?" if n is None else f"{n / GIB:.{digits}f}"
 
 
+# ---------------------------------------------------------------- the Auto preset (LAUNCHER-AUTO-DETECT)
+
+# Tiers after Darner (TrustNo1/Darner, GPL-3.0-or-later) rig.rs, commits fa6e1e1..cb4bc0d; adjusted to Mandy's own
+# measurements. Darner cuts on the DXGI local budget (about 93 % of the card's memory); the launcher reads the card's
+# own memory (qwMemorySize, as play-nvidia.ps1), and the same cut-offs fall between the sizes cards are sold in, so a
+# 6 or 8 GB card is tier 1 either way, a 10 or 12 GB one tier 2, a 16 GB one tier 3, a 24 GB one tier 4.
+#
+# A mix of Darner's tiers and Mandy's measurements, as OreoFR chose (review of #3405). The render sizes are the DLSS
+# modes' on the Series S output of 1080 lines (play-nvidia.ps1 $dlssScale): Ultra performance 1/3 = 640x360,
+# Performance 1/2 = 960x540, Quality on Series S its own 2/3 = 1280x720; no new switch is needed for them.
+# - tier 0, under 5.5 GB: Series S, DLSS Ultra performance (640x360; no DLSS: 540 lines), no frame generation.
+#   Basis: Darner (player reports, 4-6 GB laptops); NOT measured by Mandy.
+# - tier 1, 5.5 to 9 GB: Series S, DLSS Performance (960x540), frame generation Auto (2x on RTX 40/50). Basis: the
+#   render is Darner's (measured there on an RTX 2070 SUPER 8 GB; more room on 8 GB), frame generation Mandy's (RTX
+#   4070 Laptop 8 GB, 15-18 fps, 2x shows about 30, 2026-11-28, one PC; Darner leaves it off here).
+# - tier 2, 9 to 14 GB: Series S, DLSS Quality (1280x720), frame generation Auto. Basis: both; Mandy runs Series S on
+#   an RTX 3080 10 GB and an RTX 5070 12 GB (d3d12/docs/findings.md), Series X crashed at boot on a 12 GB card
+#   (Darner's player reports).
+# - tier 3, 14 to 20 GB: Series X 1440p: its defaults (2560x1440 output, the game's own upscaler at 1080 to 1440
+#   lines), frame generation Auto. Basis: both; Mandy measured an RTX 4060 Ti 16 GB, 16-18 fps (README), and an RX
+#   6800 16 GB, 14-16 fps. Darner renders 1440 natively with DLSS Quality; held 1440 lines measured slower here
+#   (66-68 ms against 57-60, README), so the defaults stay.
+# - tier 4, 20 GB and more: Series X, DLSS Quality, frame generation Auto. Basis: Mandy, an RTX 3090 24 GB, Series X
+#   DLSS Quality 26.5-32.8 fps against 20.6-24.5 at 1440 lines (issue #3312, comment 8164).
+#
+# Caps: 16 GB of RAM or less -> tier 1, Series S 960x540 DLSS Performance (Darner's cap, player reports; here the
+# Series X profile alone commits about 59 GB, memory_note); a laptop card -> Series S, at most tier 2 (Darner caps
+# laptops; not measured by Mandy). Darner also caps RTX 20/30 at tier 2; Mandy's RTX 3090 run plays Series X, so
+# RTX 20/30 keep their tier and only lose DLSS frame generation, which they do not have. Cards without DLSS (AMD,
+# Intel, a GTX): DLSS off and no frame generation (FSR 3 stays a choice in Settings; not measured as a default), the
+# profile of their tier at its own resolution (540 lines at tier 0). Unknown memory: tier 1.
+AUTO_TIER_LIMITS = (int(5.5 * GIB), 9 * GIB, 14 * GIB, 20 * GIB)   # the first memory of tiers 1, 2, 3 and 4
+AUTO_RAM_CAP = 16 * GIB + GIB // 2   # "16 GB" PCs show a little under 16 GiB
+AUTO_KEYS = ("series_s", "series_x", "dlss", "dlss_mode", "resolution", "frame_gen", "no_frame_gen", "fsr_frame_gen")
+AUTO_DLSS_MODES = ("ultra", "performance", "quality", "", "quality")   # by tier, with DLSS
+# The render each DLSS mode gives on the Series S profile (1080 output lines), for the summary line.
+SERIES_S_RENDER = {"ultra": "640x360", "performance": "960x540", "quality": "1280x720"}
+RTX_SERIES = re.compile(r"RTX\s*(\d\d)\d\d", re.I)   # RTX 2070 -> 20, RTX 4090 -> 40, RTX 5070 Ti -> 50
+
+
+def auto_tier(vram: int) -> int:
+    """The tier of a card's memory in bytes (AUTO_TIER_LIMITS): 0 under 5.5 GB up to 4 at 20 GB and more; 1 when the
+    memory is unknown (0), the tier measured on the most PCs."""
+    if vram <= 0:
+        return 1
+    return sum(1 for limit in AUTO_TIER_LIMITS if vram >= limit)
+
+
+def auto_card(entries: list, adapter: str = "") -> tuple[str, int]:
+    """(name, memory in bytes) of the card the Auto preset judges, from the display class `entries` (read_entries):
+    among the cards the Graphics card list's `adapter` names (all when it is empty or names none, as card_facts), the
+    one with the most memory, an NVIDIA one first on a tie. ("", 0) when no card is read."""
+    cards = card_entries(entries)
+    wanted = adapter.strip().lower()
+    judged = [c for c in cards if wanted and wanted in c["name"].lower()] or cards
+    if not judged:
+        return "", 0
+    best = max(judged, key=lambda c: (c["memory"], card_vendor(c["name"]) == "nvidia"))
+    return best["name"], best["memory"]
+
+
+def auto_pick(vram: int, ram: int | None, name: str) -> dict:
+    """The Auto preset for a card with `vram` bytes of its own memory (0: unknown) named `name` ("" when none was
+    read) on a PC with `ram` bytes of RAM (None or 0: unknown), as the table above: {"tier", "memory_tier" (before the
+    caps), "cap" ("ram", "laptop" or ""), "vram", "ram", "name"} and the settings of AUTO_KEYS but series_x (Windows:
+    apply_auto). Pure: nothing is read here."""
+    memory_tier = auto_tier(vram)
+    tier, cap = memory_tier, ""
+    if ram and ram <= AUTO_RAM_CAP and tier > 1:
+        tier, cap = 1, "ram"
+    if "laptop" in name.lower() and tier > 2:
+        tier, cap = 2, "laptop"
+    vendor = card_vendor(name)
+    rtx = vendor == "nvidia" and "rtx" in name.lower()
+    dlss = rtx or not name.strip()   # nothing read: the script's own defaults, as card_facts assumes NVIDIA
+    series = RTX_SERIES.search(name)
+    series = int(series.group(1)) if series and rtx else None
+    # DLSS frame generation: RTX 40 and later (or an RTX the name does not date, where the script decides), never at
+    # tier 0. Auto passes nothing, so play-nvidia.ps1's own rule (2x on RTX 40/50 with NVIDIA's files) still holds.
+    frame_gen = dlss and tier > 0 and (series is None or series >= 40)
+    return {"tier": tier, "memory_tier": memory_tier, "cap": cap, "vram": vram, "ram": ram or 0, "name": name,
+            "series_s": tier <= 2, "dlss": dlss,
+            "dlss_mode": AUTO_DLSS_MODES[tier] if dlss else "",
+            "resolution": "540" if tier == 0 and not dlss else "",
+            "frame_gen": 0, "no_frame_gen": not frame_gen, "fsr_frame_gen": False}
+
+
+def apply_auto(settings: dict, pick: dict, windows: bool = WINDOWS) -> dict:
+    """`settings` with the picture and frame generation settings of `pick` (auto_pick), the others as they are. On
+    Windows Series X is the script's default (series_x stays off, no -SeriesX); on Linux it is --series-x."""
+    out = dict(settings)
+    for key in AUTO_KEYS:
+        if key in pick:
+            out[key] = pick[key]
+    out["series_x"] = not pick["series_s"] and not windows
+    return normalise(out)
+
+
+def auto_summary(pick: dict) -> str:
+    """What the Auto preset picks, in one line: "Series S 960x540, DLSS Performance, frame generation Auto (8 GB card,
+    32 GB of RAM)"."""
+    if pick["series_s"]:
+        render = SERIES_S_RENDER.get(pick["dlss_mode"], "") if pick["dlss"] else ""
+        parts = ["Series S " + render if render else "Series S"]
+    else:
+        parts = ["Series X 1440p" if not pick["dlss_mode"] else "Series X"]
+    modes = {"quality": t("Quality"), "balanced": t("Balanced"), "performance": t("Performance"),
+             "ultra": t("Ultra performance")}
+    if pick["dlss"] and pick["dlss_mode"]:
+        parts.append(t("DLSS {mode}", mode=modes[pick["dlss_mode"]]))
+    elif pick["dlss"] and pick["series_s"]:
+        parts.append("DLSS")
+    elif not pick["dlss"]:
+        parts.append(t("no DLSS"))
+    if pick["resolution"]:
+        parts.append(t("{lines} lines", lines=pick["resolution"]))
+    parts.append(t("no frame generation") if pick["no_frame_gen"] else t("frame generation Auto"))
+    card = t("{gb} GB card", gb=gb(pick["vram"])) if pick["vram"] else t("card memory not read")
+    where = card + (", " + t("{gb} GB of RAM", gb=gb(pick["ram"])) if pick["ram"] else "")
+    return ", ".join(parts) + f" ({where})"
+
+
+def auto_first_start(settings: dict, entries: list, ram: int | None, path: str | None = None,
+                     windows: bool = WINDOWS) -> tuple[dict, dict | None]:
+    """At the first start (settings["auto_offered"] off: no settings file yet, or one the installed app's first start
+    wrote with only its repository), the Auto preset applied once and saved, with auto_offered on so it never runs
+    again: (settings, the pick). Otherwise, and off Windows, (settings, None) unchanged: settings a player saved are
+    never replaced."""
+    if settings.get("auto_offered") or not windows:
+        return settings, None
+    name, vram = auto_card(entries, settings.get("adapter", ""))
+    pick = auto_pick(vram, ram, name)
+    settings = apply_auto(settings, pick, windows)
+    settings["auto_offered"] = True
+    try:
+        save_settings(settings, path)
+    except OSError:
+        pass
+    return settings, pick
+
+
 def memory_note(series_x: bool, commit_limit: int | None, total_phys: int | None, short: bool = False) -> str | None:
     """The warning for a commit limit too low for the Series X profile: the long one under Settings' Profile, the
     `short` one on the Play card. None with Series S, a limit of SERIES_X_COMMIT_BYTES or more, or an unknown limit.
@@ -1698,12 +3468,35 @@ def page_file_steps(total_phys: int | None) -> str:
     return steps + "\n" + t("More in d3d12/docs/windows-memory.md.")
 
 
+def head_branch(repo: str = REPO, git=_git) -> str:
+    """The copy's branch ("" for a zip copy, a detached HEAD or when git does not run)."""
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return ""
+    try:
+        done = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    name = done.stdout.strip() if done.returncode == 0 else ""
+    return "" if name == "HEAD" else name
+
+
+def channel_lines(channel: str, branch: str, built: str = "") -> list[str]:
+    """Copy info's lines on the copy in use: its branch, and on beta "Channel: beta" with BETA.md's build line."""
+    lines = [f"Branch: {branch}"] if branch else []
+    if channel == "beta":
+        lines.append("Channel: beta")
+        if built:
+            lines.append(f"Beta: {built}")
+    return lines
+
+
 def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python: str, tk_version: str,
-              system: str, memory: tuple = (None, None)) -> str:
-    """What "Copy my info" puts on the clipboard, to paste when asking for help: the Mandy commit, the cards and
-    drivers, Windows, the RAM and commit limit (`memory`: commit_limit_bytes, physical_memory_bytes), Python and the
-    options PLAY passes. No folder names: they can carry the user's name."""
-    lines = ["Mandy launcher info", f"Mandy: {version}"]
+              system: str, memory: tuple = (None, None), channel: list[str] | None = None) -> str:
+    """What "Copy my info" puts on the clipboard, to paste when asking for help: the Mandy commit, its branch and
+    channel (`channel`: channel_lines), the cards and drivers, Windows, the RAM and commit limit (`memory`:
+    commit_limit_bytes, physical_memory_bytes), Python and the options PLAY passes. No folder names: they can carry
+    the user's name."""
+    lines = ["Mandy launcher info", f"Mandy: {version}", *(channel or [])]
     for name, driver in cards or [("unknown", "")]:
         shown = driver
         if "nvidia" in name.lower() and nvidia_driver(driver):
@@ -1723,7 +3516,7 @@ def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python
 
 def _bug_report_module():
     """tools/bug_report_info.py, loaded by path (`python -I` leaves this folder off sys.path)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bug_report_info.py")
+    path = resource_path("bug_report_info.py")
     spec = importlib.util.spec_from_file_location("bug_report_info", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("bug_report_info", module)
@@ -1732,11 +3525,13 @@ def _bug_report_module():
 
 
 def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, windows: bool = WINDOWS,
-                    git=_git, system: str | None = None) -> str:
+                    git=_git, system: str | None = None, card: dict | None = None, channel: str | None = None) -> str:
     """What "Copy info for a bug report" puts on the clipboard (tools/bug_report_info.py): the commit (leonida_version),
     Windows, the card the runtime's newest play log in the logs folder names, the play settings in effect (the profile
     the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
-    No game data, no folder names. Reads a log and runs git: not on the window's thread."""
+    No game data, no folder names. Reads a log and runs git: not on the window's thread. `card` (card_facts of the
+    chosen card) makes the switches the ones PLAY passes on it (for_card): no DLSS shown for an AMD or Intel card
+    (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read."""
     info = _bug_report_module()
     menu = read_menu_settings(repo) if windows else {}
     values = launch_values(settings, menu, windows)
@@ -1749,7 +3544,9 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
     return info.build_report(
         leonida_version(repo, git),
         system or f"{platform.system()} {platform.release()} ({platform.version()})",
-        values["console"], switch_args(settings), variables, head, tail)
+        values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
+        nvidia=(card or {}).get("nvidia", True), branch=head_branch(repo, git),
+        beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None)
 
 
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
@@ -1771,7 +3568,7 @@ def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
 
 def _mods_module():
     """tools/leonida_mods.py, loaded by path (`python -I` leaves this folder off sys.path)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leonida_mods.py")
+    path = resource_path("leonida_mods.py")
     spec = importlib.util.spec_from_file_location("leonida_mods", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("leonida_mods", module)
@@ -1797,7 +3594,7 @@ def set_mod_enabled(manifest_path: str, enabled: bool) -> None:
 
 def _saves_module():
     """tools/leonida_saves.py, loaded by path like the mod manager."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leonida_saves.py")
+    path = resource_path("leonida_saves.py")
     spec = importlib.util.spec_from_file_location("leonida_saves", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("leonida_saves", module)
@@ -1808,6 +3605,23 @@ def _saves_module():
 def data_root(settings: dict) -> str:
     """The data folder in use: the setting, else the default of scripts/play-d3d12.ps1 (<local>/Leonida/d3d12)."""
     return settings.get("data_dir", "").strip() or os.path.join(local_data_dir(), "Leonida", "d3d12")
+
+
+def channel_data_root(settings: dict, channel: str | None = None) -> str:
+    """The -Data folder PLAY passes for the copy in use: data_root on main, data_root + "-beta" on beta, so beta's
+    shader and pipeline cache (<data>/cache-2) never mixes with main's. The saves stay main's (beta_saves_variable)."""
+    channel = CHANNEL if channel is None else channel
+    root = data_root(settings)
+    return root.rstrip("\\/") + "-beta" if channel == "beta" else root
+
+
+def beta_saves_variable(settings: dict, channel: str | None = None) -> dict:
+    """On beta, LEONIDA_DATA_DIR (the saves, <data>/data) pointed at main's folder, so both copies share one set of
+    saves; {} on main or when Advanced already names a LEONIDA_DATA_DIR of its own."""
+    channel = CHANNEL if channel is None else channel
+    if channel != "beta" or parse_advanced(settings.get("advanced", ""))[0].get("LEONIDA_DATA_DIR", "").strip():
+        return {}
+    return {"LEONIDA_DATA_DIR": os.path.join(data_root(settings), "data")}
 
 
 SHADER_CACHE = "cache-2"   # scripts/play-d3d12.ps1: LEONIDA_CACHE_DIR = <data>\cache-2 (made again at each start)
@@ -1829,7 +3643,9 @@ def runtime_dir(settings: dict, key: str, windows: bool = WINDOWS, environ=None)
         base = os.path.join(REPO, "d3d12") if windows else REPO
         return os.path.normpath(os.path.join(base, value))
     if windows:
-        return os.path.join(data_root(settings), SHADER_CACHE if name == "cache" else "data")
+        if name == "cache":
+            return os.path.join(channel_data_root(settings), SHADER_CACHE)
+        return os.path.join(data_root(settings), "data")
     data = env.get("XDG_DATA_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".local", "share")
     return os.path.join(data, "leonida", name)
 
@@ -1890,21 +3706,85 @@ def cache_dir_problem(path: str, settings: dict, windows: bool = WINDOWS, enviro
     return None
 
 
+# What earlier runs recorded in <cache>/pipelines, which Clear shader cache keeps: every pipeline the title created
+# (leonida-gpu pipeline/known.rs, LEONIDA_PIPELINE_BOOK=1 from play-nvidia.ps1) and those it drew with (library.rs,
+# EARLY_FILE). `leonida warm` (play-nvidia.ps1's precompile) reads them to know what to make; deleted, it finds no
+# pipeline to make and every one is compiled in the game again, as the title meets it.
+KEPT_RECORD = ("known-pipelines.bin", "known-shaders.bin", "early-pipelines.txt")
+
+
+def shader_cache_entries(path: str, windows: bool = WINDOWS) -> list[str]:
+    """What Clear shader cache deletes in the cache `path`: everything (translated shaders, the pipeline library, the
+    precompile's notes, the title's prepared images), the record of earlier runs' pipelines (KEPT_RECORD) excepted.
+    A folder that cannot be read raises OSError: nothing is then deleted, since what it holds is not known (a failed
+    listing of pipelines/ taken for "delete it whole" lost the record, review of #3310). Windows: names are matched
+    whatever their case, as the runtime's lowercase paths open `Pipelines/Known-Pipelines.bin` too (review of #3310).
+    """
+    fold = str.casefold if windows else str
+    kept = {fold(n) for n in KEPT_RECORD}
+    found = []
+    for name in sorted(os.listdir(path)):
+        full = os.path.join(path, name)
+        if fold(name) == "pipelines" and os.path.isdir(full) and not os.path.islink(full):
+            found += [os.path.join(full, n) for n in sorted(os.listdir(full)) if fold(n) not in kept]
+        else:
+            found.append(full)
+    return found
+
+
+def entries_size(entries: list[str]) -> int:
+    """The bytes of `entries` (files or folders; links not followed)."""
+    total = 0
+    for entry in entries:
+        if os.path.isdir(entry) and not os.path.islink(entry):
+            total += folder_size(entry)
+        else:
+            try:
+                total += os.lstat(entry).st_size
+            except OSError:
+                pass
+    return total
+
+
 def clear_shader_cache(settings: dict, running=None, windows: bool = WINDOWS) -> tuple[bool, str]:
-    """Tools > Clear shader cache: deletes the data folder's cache-2 (shader_cache_dir), nothing else, the saves in
-    <data>/data included; the next start makes it again. Refused while the game runs. (done, message)."""
+    """Tools > Clear shader cache: deletes what the data folder's cache-2 (shader_cache_dir) holds, nothing else, the
+    saves in <data>/data included, and keeps the record of the pipelines earlier runs created (KEPT_RECORD): without
+    it the next start's precompile has none to make again. Refused while the game runs. (done, message)."""
     if (running or game_running)():
         return False, t("Close the game first: its cache is in use.")
     path = shader_cache_dir(settings, windows=windows)
     problem = cache_dir_problem(path, settings, windows=windows)
     if problem:
         return False, problem
-    if not os.path.isdir(path):
+    try:
+        entries = shader_cache_entries(path, windows) if os.path.isdir(path) else []
+    except OSError as exc:   # not read: nothing deleted
+        return False, t("The shader cache could not be deleted: {error}", error=exc)
+    if not entries:
         return True, t("The shader cache is already empty.")
     try:
-        _remove_tree(path)
+        for entry in entries:
+            if os.path.isdir(entry) and not os.path.islink(entry):
+                _remove_tree(entry)
+            else:
+                try:
+                    os.remove(entry)
+                except PermissionError:   # read-only, as some cache files are
+                    os.chmod(entry, stat.S_IWRITE)
+                    os.remove(entry)
     except OSError as exc:
         return False, t("The shader cache could not be deleted: {error}", error=exc)
+    # Gone when nothing was kept, as before (pipelines/ in whatever case it has on Windows).
+    fold = str.casefold if windows else str
+    try:
+        folders = [os.path.join(path, n) for n in os.listdir(path) if fold(n) == "pipelines"] + [path]
+    except OSError:
+        folders = []
+    for folder in folders:
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
     return True, t("Shader cache deleted. The next start makes it again, which takes a while.")
 
 
@@ -2019,7 +3899,29 @@ def blend(a: str, b: str, f: float) -> str:
     return "#%02x%02x%02x" % tuple(int(p + (q - p) * f) for p, q in zip(x, y))
 
 
-ABOUT = """Mandy (formerly Leonida) is a compatibility runtime that runs your own copy of the Xbox Series build of GTA VI on a PC: a \
+# The launcher's own dialogs (DarkDialog in run_gui) in place of Windows' white message boxes. Each kind: its buttons
+# (label, value) left to right, the value Enter gives (the first) and the one Escape or closing the window gives. The
+# show* kinds answer "ok" like tkinter.messagebox; the ask* kinds True or False.
+DIALOG_KINDS = {
+    "info": ((("OK", "ok"),), "ok", "ok"),
+    "warning": ((("OK", "ok"),), "ok", "ok"),
+    "error": ((("OK", "ok"),), "ok", "ok"),
+    "yesno": ((("Yes", True), ("No", False)), True, False),
+    "okcancel": ((("OK", True), ("Cancel", False)), True, False),
+}
+
+
+def dialog_plan(kind: str):
+    """(buttons, Enter's value, Escape's value) for a dialog kind of DIALOG_KINDS (an unknown kind is "info")."""
+    return DIALOG_KINDS.get(kind, DIALOG_KINDS["info"])
+
+
+def dialog_mark(kind: str) -> str:
+    """The colour of the small mark beside a dialog's title: amber for a warning, red for an error, violet else."""
+    return {"warning": WARN, "error": DANGER}.get(kind, VIOLET)
+
+
+ABOUT = """Mandy (formerly Leonida) is a compatibility runtime that runs your own copy of an Xbox Series game on a PC: a \
 loader that maps the game's executable and a Direct3D 12 layer that draws its frames on your graphics card. It is an \
 unofficial, independent project. It is not made, endorsed or supported by the game's publisher, and it contains none of \
 the game: you build it from a copy you own, and nothing goes online."""
@@ -2040,10 +3942,31 @@ STATE_TEXTS = ("Ready", "Starting", "Running", "Preparing shaders", "Building th
                "Rebuilding the runtime", "Could not start")
 
 
+def help_steps() -> list[tuple[str, str]]:
+    """The Help page's steps (docs/launcher.md, "Troubleshooting"), translated, each with the name of the window's
+    method its button runs ("" for none). The launcher's own labels go in by name, so a step says exactly what the
+    window shows, in every language."""
+    return [
+        (t("Press {update} in the launcher, then update your graphics card's driver.", update=t("Update Mandy")),
+         "update"),
+        (t("The first start is slow and stutters: tick {option} in {page} and let it finish once.",
+           option=t("Precompile every pipeline"), page=t("Settings")), ""),
+        (t("NVIDIA: set Shader Cache Size to Unlimited in the NVIDIA Control Panel (Manage 3D settings)."), ""),
+        (t("A card with 8 GB: use the Series S profile. Series X with ray tracing or frame generation fills 8 GB."),
+         ""),
+        (t("Stutter or broken pictures after an update: {clear} in {page}, then start once to rebuild it.",
+           clear=t("Clear shader cache"), page=t("Tools")), "clear_cache"),
+        (t("A crash or \"device removed\": close overlays and recorders, lower the settings, try again."), ""),
+        (t("Still broken? {copy} and paste it in the help channel.", copy=t("Copy info for a bug report")),
+         "copy_report"),
+    ]
+
+
 def run_gui() -> int:
     try:
         import tkinter as tk
-        from tkinter import filedialog, messagebox, ttk
+        from tkinter import filedialog, ttk
+        from tkinter import messagebox as tk_messagebox
     except ImportError:
         print("Tkinter is not installed; on Windows install Python from python.org with Tcl/Tk, "
               "on Linux the python3-tk package.", file=sys.stderr)
@@ -2118,6 +4041,56 @@ def run_gui() -> int:
             pad = max(3, h // 7)
             x = w - h + pad if on else pad
             self.create_oval(x, pad, x + h - 2 * pad, h - pad, fill="#ffffff" if on else "#c9c7d6", outline="")
+
+    class Slider(tk.Canvas):
+        """A value between two bounds as a rounded track, violet up to the knob, and a white knob: a click or a drag
+        moves it, the arrow keys step it by 0.05, a double-click sets 1. `command(value)` runs at each change."""
+
+        def __init__(self, parent, value, bounds, command, k, bg=PANEL, length=220):
+            self.w, self.h = int(length * k), int(22 * k)
+            super().__init__(parent, width=self.w, height=self.h, bg=bg, highlightthickness=0, cursor="hand2",
+                             takefocus=1)
+            self.lo, self.hi = bounds
+            self.value = min(self.hi, max(self.lo, value))
+            self.command, self.k = command, k
+            for sequence in ("<Button-1>", "<B1-Motion>"):
+                self.bind(sequence, self.drag)
+            self.bind("<Double-Button-1>", lambda _e: self.set(1.0))
+            self.bind("<Left>", lambda _e: self.set(self.value - 0.05))
+            self.bind("<Right>", lambda _e: self.set(self.value + 0.05))
+            self.bind("<Configure>", lambda _e: self.draw())
+            self.draw()
+
+        def ends(self):
+            r = self.h // 2
+            return r, self.w - r
+
+        def drag(self, event):
+            self.focus_set()
+            left, right = self.ends()
+            share = (min(max(event.x, left), right) - left) / max(1, right - left)
+            self.set(self.lo + share * (self.hi - self.lo))
+
+        def set(self, value):
+            value = round(min(self.hi, max(self.lo, value)) * 20) / 20
+            if abs(value - self.value) < 1e-9:
+                return
+            self.value = value
+            self.draw()
+            self.command(value)
+
+        def draw(self):
+            self.delete("all")
+            left, right = self.ends()
+            mid = self.h // 2
+            track = max(4, int(5 * self.k))
+            x = left + (self.value - self.lo) / (self.hi - self.lo) * (right - left)
+            self.create_line(left, mid, right, mid, fill="#34314a", width=track, capstyle="round")
+            self.create_line(left, mid, x, mid, fill=VIOLET, width=track, capstyle="round")
+            one = left + (1.0 - self.lo) / (self.hi - self.lo) * (right - left)
+            self.create_line(one, mid - track, one, mid + track, fill=FAINT, width=1)
+            knob = self.h // 2 - 2
+            self.create_oval(x - knob, mid - knob, x + knob, mid + knob, fill="#ffffff", outline=PINK, width=2)
 
     class Segmented(tk.Frame):
         """One choice among a few, as a row of buttons bound to a StringVar; `options` are (value, label)."""
@@ -2216,6 +4189,161 @@ def run_gui() -> int:
                 self.window.destroy()
                 self.window = None
 
+    def window_scale(window) -> float:
+        """The screen's scale for `window` (1.0 at 96 dpi), as the launcher's px() uses."""
+        try:
+            return max(1.0, window.winfo_fpixels("1i") / 96.0)
+        except tk.TclError:
+            return 1.0
+
+    def gradient_pill(canvas, w, h, text, size=14):
+        """The PLAY pill's look on `canvas` (violet to pink, round ends, white bold capitals): one vertical line per
+        column cut to the rounded ends. Returns its lines, to recolour on hover (colour_pill)."""
+        r = h / 2
+        lines = []
+        for i in range(w):
+            cx = i + 0.5
+            if cx < r:
+                dy = r - (r * r - (r - cx) ** 2) ** 0.5
+            elif cx > w - r:
+                dy = r - (r * r - (cx - (w - r)) ** 2) ** 0.5
+            else:
+                dy = 0
+            lines.append(canvas.create_line(i, dy, i, h - dy))
+        canvas.create_text(w // 2, h // 2, text=text.upper(), fill=ON_ACCENT, font=("Segoe UI", size, "bold"))
+        colour_pill(canvas, lines, False)
+        return lines
+
+    def colour_pill(canvas, lines, hover, enabled=True):
+        left, right = (VIOLET, PINK) if enabled else (RAISED, RAISED)
+        if hover and enabled:
+            left, right = blend(left, "#ffffff", 0.15), blend(right, "#ffffff", 0.15)
+        last = max(1, len(lines) - 1)
+        for i, item in enumerate(lines):
+            canvas.itemconfigure(item, fill=blend(left, right, i / last))
+
+    class QuietButton(tk.Label):
+        """A secondary action in the launcher's look: a raised surface, text in TEXT, a lighter face on hover."""
+
+        def __init__(self, parent, text, command, k, bg=RAISED):
+            super().__init__(parent, text=text, bg=bg, fg=TEXT, font=("Segoe UI", 10), cursor="hand2",
+                             padx=int(16 * k), pady=int(8 * k))
+            self.command, self.base, self.enabled = command, bg, True
+            self.bind("<Button-1>", lambda _e: self.enabled and self.command())
+            self.bind("<Enter>", lambda _e: self.enabled and self.configure(bg=blend(self.base, "#ffffff", 0.08)))
+            self.bind("<Leave>", lambda _e: self.configure(bg=self.base))
+
+        def set_enabled(self, on: bool):
+            self.enabled = on
+            self.configure(fg=TEXT if on else DISABLED, cursor="hand2" if on else "arrow", bg=self.base)
+
+    class DarkDialog:
+        """A modal dialog in the launcher's dark look (dialog_plan): a dark title bar, a coloured mark, the message,
+        the buttons; Enter gives the first button's value, Escape or closing the window the cancel value."""
+
+        def __init__(self, parent, kind, title, message):
+            buttons, self.enter_value, self.cancel_value = dialog_plan(kind)
+            self.value = self.cancel_value
+            k = window_scale(parent)
+            px = lambda n: int(n * k)   # noqa: E731
+            win = self.win = tk.Toplevel(parent)
+            win.withdraw()
+            win.title(title or "Mandy")
+            win.configure(bg=BG)
+            win.resizable(False, False)
+            if parent.winfo_viewable():
+                win.transient(parent)   # a withdrawn parent would keep its transient dialog hidden
+            dark_window(win)
+            body = tk.Frame(win, bg=BG, padx=px(24), pady=px(20))
+            body.pack(fill="both", expand=True)
+            head = tk.Frame(body, bg=BG)
+            head.pack(anchor="w", fill="x")
+            mark = tk.Canvas(head, width=px(10), height=px(10), bg=BG, highlightthickness=0)
+            mark.create_oval(0, 0, px(10), px(10), fill=dialog_mark(kind), outline="")
+            mark.pack(side="left", padx=(0, px(10)))
+            tk.Label(head, text=title or "Mandy", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 12)).pack(side="left")
+            tk.Label(body, text=message, bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left", anchor="w",
+                     wraplength=px(440)).pack(anchor="w", pady=(px(12), px(20)))
+            row = tk.Frame(body, bg=BG)
+            row.pack(anchor="e")
+            labels = {"OK": t("OK"), "Yes": t("Yes"), "No": t("No"), "Cancel": t("Cancel")}
+            for i, (label, value) in enumerate(buttons):
+                command = (lambda v=value: self.close(v))
+                if i == 0:
+                    PrimaryButton(row, labels.get(label, label), command, k).pack(side="left")
+                else:
+                    QuietButton(row, labels.get(label, label), command, k).pack(side="left", padx=(px(8), 0))
+            win.bind("<Return>", lambda _e: self.close(self.enter_value))
+            win.bind("<KP_Enter>", lambda _e: self.close(self.enter_value))
+            win.bind("<Escape>", lambda _e: self.close(self.cancel_value))
+            win.protocol("WM_DELETE_WINDOW", lambda: self.close(self.cancel_value))
+            win.update_idletasks()
+            try:
+                pw, ph = parent.winfo_width(), parent.winfo_height()
+                x = parent.winfo_rootx() + max(0, (pw - win.winfo_reqwidth()) // 2)
+                y = parent.winfo_rooty() + max(0, (ph - win.winfo_reqheight()) // 3)
+                if pw > 1 and parent.winfo_viewable():
+                    win.geometry(f"+{x}+{y}")
+            except tk.TclError:
+                pass
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            self.grab(10)
+
+        def grab(self, tries):
+            """Modal: the dialog takes every click of the app's windows, once it is mapped (Tk refuses before)."""
+            try:
+                if self.win.winfo_exists():
+                    self.win.grab_set()
+            except tk.TclError:
+                if tries > 1:
+                    self.win.after(50, lambda: self.grab(tries - 1))
+
+        def close(self, value):
+            self.value = value
+            try:
+                self.win.grab_release()
+            except tk.TclError:
+                pass
+            self.win.destroy()
+
+        def run(self):
+            self.win.wait_window()
+            return self.value
+
+    class DarkMessages:
+        """tkinter.messagebox's calls the launcher makes, answered by DarkDialog (the native box if Tk cannot make
+        one). parent= is the window the dialog belongs to; without it, the launcher's root."""
+        root = None
+
+        def ask(self, kind, title, message, parent=None, **_kw):
+            parent = parent or self.root or tk._default_root   # noqa: SLF001 (the app's only root)
+            try:
+                return DarkDialog(parent, kind, title, message).run()
+            except tk.TclError:
+                native = {"info": tk_messagebox.showinfo, "warning": tk_messagebox.showwarning,
+                          "error": tk_messagebox.showerror, "yesno": tk_messagebox.askyesno,
+                          "okcancel": tk_messagebox.askokcancel}[kind]
+                return native(title, message, parent=parent) if parent is not None else native(title, message)
+
+        def showinfo(self, title=None, message=None, **kw):
+            return self.ask("info", title, message, **kw)
+
+        def showwarning(self, title=None, message=None, **kw):
+            return self.ask("warning", title, message, **kw)
+
+        def showerror(self, title=None, message=None, **kw):
+            return self.ask("error", title, message, **kw)
+
+        def askyesno(self, title=None, message=None, **kw):
+            return bool(self.ask("yesno", title, message, **kw))
+
+        def askokcancel(self, title=None, message=None, **kw):
+            return bool(self.ask("okcancel", title, message, **kw))
+
+    messagebox = DarkMessages()
+
     class PrimaryButton(tk.Canvas):
         """The page's main button (Save, Update Mandy): off-white with dark text, no gradient (that is PLAY's)."""
 
@@ -2230,6 +4358,196 @@ def run_gui() -> int:
             self.bind("<Button-1>", lambda _e: self.command())
             self.bind("<Enter>", lambda _e: self.itemconfigure(self.face, fill="#ffffff"))
             self.bind("<Leave>", lambda _e: self.itemconfigure(self.face, fill=TEXT))
+
+    def round_rect(canvas, x0, y0, x1, y1, r, **kw):
+        """A rectangle with round corners of radius `r` on `canvas` (a smoothed polygon)."""
+        r = max(1, min(r, (x1 - x0) // 2, (y1 - y0) // 2))
+        points = (x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1, x0, y1,
+                  x0, y1 - r, x0, y0 + r, x0, y0)
+        return canvas.create_polygon(points, smooth=True, **kw)
+
+    BETA_TEXT = blend(VIOLET, "#ffffff", 0.45)   # the beta accent for text on the dark surfaces
+
+    def branch_dot(value):
+        """The dot before a branch's name: green main, violet beta, grey a custom branch."""
+        return VIOLET if value == BETA_BRANCH else (OK if value == REPO_BRANCH else MUTED)
+
+    class BranchPill(tk.Canvas):
+        """The rail's branch choice, closed: a dark pill (the launcher's surface, a thin border) with a dot, the
+        branch's name and a chevron, all drawn here; on beta its border, dot and name take the beta accent.
+        A click, Enter, Space or Down opens `open_popup()` (BranchPopup)."""
+
+        def __init__(self, parent, var, k, open_popup):
+            self.k = k
+            super().__init__(parent, height=int(30 * k), bg=parent["bg"], highlightthickness=0, cursor="hand2",
+                             takefocus=1)
+            self.var, self.open_popup, self.hot, self.popup = var, open_popup, False, None
+            self.bind("<Configure>", lambda _e: self.draw())
+            self.bind("<Enter>", lambda _e: self.set_hot(True))
+            self.bind("<Leave>", lambda _e: self.set_hot(False))
+            for key in ("<Button-1>", "<Return>", "<space>", "<Down>"):
+                self.bind(key, lambda _e: self.toggle())
+            var.trace_add("write", lambda *_: self.draw())
+
+        def set_hot(self, on):
+            self.hot = on
+            self.draw()
+
+        def toggle(self):
+            if self.popup is not None:
+                self.popup.close()
+            else:
+                self.popup = self.open_popup()
+                self.draw()
+
+        def popup_closed(self):
+            self.popup = None
+            self.draw()
+
+        def draw(self):
+            k = self.k
+            w, h = max(self.winfo_width(), int(60 * k)), int(30 * k)
+            self.delete("all")
+            value = self.var.get()
+            beta = value == BETA_BRANCH
+            fill = blend(PANEL2, VIOLET, 0.10) if beta else PANEL2
+            if self.hot or self.popup is not None:
+                fill = blend(fill, "#ffffff", 0.04)
+            outline = blend(LINE, VIOLET, 0.6) if beta else (EDGE if self.hot or self.popup is not None else LINE)
+            round_rect(self, 1, 1, w - 2, h - 2, (h - 3) // 2, fill=fill, outline=outline)
+            cx, cy, r = int(14 * k), h // 2, max(2, int(3.5 * k))
+            self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=branch_dot(value), outline="")
+            self.create_text(int(25 * k), cy, text=value, anchor="w", fill=BETA_TEXT if beta else TEXT,
+                             font=("Segoe UI Semibold" if beta else "Segoe UI", 9))
+            x, d = w - int(15 * k), max(2, int(3.5 * k))
+            up = self.popup is not None   # the popup opens above: the chevron points at it
+            ys = (cy + d // 2, cy - d // 2, cy + d // 2) if up else (cy - d // 2, cy + d // 2, cy - d // 2)
+            self.create_line(x - d, ys[0], x, ys[1], x + d, ys[2], fill=MUTED, width=max(1, int(1.4 * k)),
+                             capstyle="round", joinstyle="round")
+
+    class BranchPopup:
+        """The branch choice, open: a borderless dark panel with round corners above the pill (below when there is
+        no room), one line per branch_menu_rows entry with a hover highlight and a check mark on the one in use,
+        a grey help line under beta. Up/Down/Enter choose by keyboard; Escape or a click outside closes it.
+        `choose(value)` runs after it closed."""
+
+        KEY = "#010203"   # the window's transparent colour (Windows): what lies outside the round corners
+
+        def __init__(self, anchor, rows, k, choose):
+            self.anchor, self.rows, self.k, self.choose = anchor, rows, k, choose
+            self.hover = next((i for i, row in enumerate(rows) if row["active"]), -1)
+            px = lambda n: int(n * k)   # noqa: E731
+            win = self.win = tk.Toplevel(anchor)
+            win.withdraw()
+            win.wm_overrideredirect(True)   # borderless: no title bar to darken
+            bg = NAV
+            try:
+                win.attributes("-transparentcolor", self.KEY)
+                bg = self.KEY
+            except tk.TclError:
+                pass
+            self.w = max(anchor.winfo_width(), px(120))
+            self.pad, self.line, self.help = px(6), px(32), px(16)
+            self.spans, y = [], self.pad
+            for row in rows:
+                height = self.line + (self.help if row["help"] else 0)
+                self.spans.append((y, y + height))
+                y += height
+            self.h = y + self.pad
+            self.canvas = tk.Canvas(win, width=self.w, height=self.h, bg=bg, highlightthickness=0, cursor="hand2")
+            self.canvas.pack()
+            self.draw()
+            x = anchor.winfo_rootx()
+            top = anchor.winfo_rooty() - self.h - px(6)
+            if top < 0:
+                top = anchor.winfo_rooty() + anchor.winfo_height() + px(6)
+            win.geometry(f"{self.w}x{self.h}+{x}+{top}")
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            self.canvas.bind("<Motion>", lambda e: self.set_hover(self.row_at(e.y)))
+            win.bind("<Button-1>", self.click)
+            win.bind("<Escape>", lambda _e: self.close())
+            win.bind("<Up>", lambda _e: self.set_hover(menu_step(self.hover, -1, len(self.rows))))
+            win.bind("<Down>", lambda _e: self.set_hover(menu_step(self.hover, 1, len(self.rows))))
+            for key in ("<Return>", "<KP_Enter>", "<space>"):
+                win.bind(key, lambda _e: self.pick(self.hover))
+            win.bind("<FocusOut>", lambda _e: win.after(50, self.focus_gone))
+            self.grab(10)
+
+        def grab(self, tries):
+            """Every click of the app's windows comes here while it is open (a click outside closes it)."""
+            try:
+                if self.win.winfo_exists():
+                    self.win.grab_set()
+            except tk.TclError:
+                if tries > 1:
+                    self.win.after(50, lambda: self.grab(tries - 1))
+
+        def focus_gone(self):
+            """Another program took the focus: closed, as a click outside."""
+            try:
+                if self.win.winfo_exists() and self.win.focus_get() is None:
+                    self.close()
+            except (tk.TclError, KeyError):
+                self.close()
+
+        def row_at(self, y):
+            return next((i for i, (top, bottom) in enumerate(self.spans) if top <= y < bottom), -1)
+
+        def set_hover(self, index):
+            if index != self.hover:
+                self.hover = index
+                self.draw()
+
+        def click(self, event):
+            x = event.x_root - self.win.winfo_rootx()
+            y = event.y_root - self.win.winfo_rooty()
+            if 0 <= x < self.w and 0 <= y < self.h:
+                index = self.row_at(y)
+                if index >= 0:
+                    self.pick(index)
+            else:
+                self.close()
+
+        def pick(self, index):
+            if not 0 <= index < len(self.rows):
+                return
+            value = self.rows[index]["value"]
+            self.close()
+            self.anchor.after(0, lambda: self.choose(value))
+
+        def close(self):
+            try:
+                self.win.grab_release()
+                self.win.destroy()
+            except tk.TclError:
+                pass
+            closed = getattr(self.anchor, "popup_closed", None)
+            if closed is not None:
+                closed()
+
+        def draw(self):
+            k, c, w = self.k, self.canvas, self.w
+            px = lambda n: int(n * k)   # noqa: E731
+            c.delete("all")
+            round_rect(c, 0, 0, w - 1, self.h - 1, px(10), fill=PANEL2, outline=EDGE)
+            for index, (row, (top, bottom)) in enumerate(zip(self.rows, self.spans)):
+                if index == self.hover:
+                    round_rect(c, px(4), top, w - px(5), bottom, px(7), fill=RAISED, outline="")
+                mid = top + self.line // 2
+                r = max(2, int(3.5 * k))
+                c.create_oval(px(14) - r, mid - r, px(14) + r, mid + r, fill=branch_dot(row["value"]), outline="")
+                c.create_text(px(25), mid, text=row["value"], anchor="w", font=("Segoe UI", 9),
+                              fill=BETA_TEXT if row["beta"] else TEXT)
+                if row["help"]:
+                    c.create_text(px(25), mid + px(15), text=row["help"], anchor="w", font=("Segoe UI", 8),
+                                  fill=MUTED)
+                if row["active"]:
+                    x = w - px(20)
+                    c.create_line(x - px(4), mid, x - px(1), mid + px(3), x + px(5), mid - px(4),
+                                  fill=BETA_TEXT if row["beta"] else TEXT, width=max(1, int(1.6 * k)),
+                                  capstyle="round", joinstyle="round")
 
     class AdvancedWindow:
         """Advanced mode: every LEONIDA_* variable of d3d12/docs/switches.md in a second window, edited into the same
@@ -2268,6 +4586,7 @@ def run_gui() -> int:
             self.hint_font = tkfont.Font(family="Consolas", size=9)
 
             win = self.win = tk.Toplevel(app.root)
+            dark_window(win)
             win.title(t("Advanced mode") + " · Mandy")
             win.configure(bg=BG)
             width = min(px(1000), int(win.winfo_screenwidth() * 0.9))
@@ -2822,7 +5141,7 @@ def run_gui() -> int:
                 self.tip_window = None
 
     class Launcher:
-        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "About")
+        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "Help", "About")
 
         def __init__(self, root, settings):
             self.root = root
@@ -2848,6 +5167,7 @@ def run_gui() -> int:
             root.minsize(min(self.px(900), width), min(self.px(600), height))
             root.protocol("WM_DELETE_WINDOW", self.close)
             root.report_callback_exception = self.callback_failed
+            self.auto_shown = None   # the first start's Auto preset (auto_first_start), shown on the Play card
             root.columnconfigure(1, weight=1)
             root.rowconfigure(0, weight=1)
             self.build_all("Play")
@@ -2855,12 +5175,20 @@ def run_gui() -> int:
             # comes back to the front (and when a run ends, in finished()).
             root.bind("<FocusIn>", lambda _e: self.render_menu_settings(), add="+")
             self.read_rail()
+            self.deps_missing, self.deps_prompted = [], False
+            self.check_deps()   # from source too: Launcher.bat players and old zip copies never ran Mandy Setup
+            self.root.after(1500, self.offer_shortcut)
             self.pump()
             # At every start, whatever an older launcher saved: players with the old "Check for updates at start"
             # unticked never saw an update. The check runs off the window's thread; without git or network the
             # Updates card says so.
             self.check_updates()
             self.tick_updates()
+            # Then every 30 minutes while the window is open, and when it comes back to the front 10 minutes or
+            # more after the last check (auto_check_due): an update shows in the Updates card and the rail, never
+            # installed without the player's Update Mandy.
+            root.bind("<FocusIn>", lambda _e: self.auto_check(focus=True), add="+")
+            self.root.after(AUTO_CHECK_TICK_MS, self.auto_check_tick)
 
         def px(self, n):
             return int(n * self.k)
@@ -2887,7 +5215,7 @@ def run_gui() -> int:
             # Windows' commit limit and RAM (commit_limit_bytes, physical_memory_bytes: one quick call each), read
             # again at every build; refresh_memory warns from them.
             self.memory = (commit_limit_bytes(), physical_memory_bytes())
-            self.memory_line = self.profile_memory = None
+            self.memory_line = self.profile_memory = self.fg_memory_play = None
             self.nav_buttons: dict = {}
             self.current = ""
             self.style()
@@ -2905,6 +5233,7 @@ def run_gui() -> int:
             self.build_mods()
             self.build_saves()
             self.build_tools()
+            self.build_help()
             self.build_about()
             self.render_updates()
             self.show(page)
@@ -2959,7 +5288,7 @@ def run_gui() -> int:
             tk.Label(nav, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
                      anchor="w").pack(fill="x", padx=px(16), pady=(0, px(16)))
             names = {"Play": t("Play"), "Settings": t("Settings"), "Controls": t("Controls"), "Mods": t("Mods"),
-                     "Saves": t("Saves"), "Tools": t("Tools"), "About": t("About")}
+                     "Saves": t("Saves"), "Tools": t("Tools"), "Help": t("Help"), "About": t("About")}
             for name in self.PAGES:
                 row = tk.Frame(nav, bg=NAV, cursor="hand2")
                 row.pack(fill="x", pady=(0, px(2)))
@@ -2976,6 +5305,7 @@ def run_gui() -> int:
             # At the bottom of the rail, as in the mockup: up to date or not, the commit, the card and its driver.
             foot = tk.Frame(nav, bg=NAV)
             foot.pack(side="bottom", fill="x", padx=px(16), pady=(0, px(16)))
+            self.build_branch_menu(foot)
             state = tk.Frame(foot, bg=NAV)
             state.pack(fill="x")
             self.rail_dot = self.status_dot(state, NAV)
@@ -3000,13 +5330,97 @@ def run_gui() -> int:
                     cards = graphics_cards()
                 except Exception:
                     version, cards = "", []
-                lines = [version]
+                card = ""
                 for name, driver in cards[:1]:
                     short = name.replace("NVIDIA GeForce ", "").replace("Laptop GPU", "Laptop")
                     number = nvidia_driver(driver) if "nvidia" in name.lower() else ""
-                    lines.append(short + (f" \u00b7 {number}" if number else ""))
-                self.lines.put(("rail", None, "\n".join(x for x in lines if x)))
+                    card = short + (f" \u00b7 {number}" if number else "")
+                self.lines.put(("rail", None, (version, card)))
             threading.Thread(target=work, daemon=True).start()
+
+        def read_rail_version(self):
+            """The rail's branch and commit read again (git only, not the card): after every update check and every
+            update, so the corner names the commit the copy is at now, not the one it was at when the window
+            opened."""
+            def work():
+                try:
+                    version = rail_version()
+                except Exception:
+                    return
+                self.lines.put(("rail_version", None, version))
+            threading.Thread(target=work, daemon=True).start()
+
+        # ---- main or beta (branch_menu): the copy the launcher runs, picked in the rail's corner
+        def build_branch_menu(self, foot):
+            current = branch_menu(self.settings, CHANNEL)[0]
+            self.branch_var = tk.StringVar(value=current)
+            pill = BranchPill(foot, self.branch_var, self.k,
+                              lambda: BranchPopup(pill, branch_menu_rows(self.settings, CHANNEL), self.k,
+                                                  self.pick_branch))
+            pill.pack(fill="x", pady=(0, self.px(10)))
+            self.branch_box = pill
+            Tip([pill], t("main: the tested version. beta: main plus changes under test, in a second copy of its own; "
+                          "your saves are shared."), self.k)
+
+        def pick_branch(self, choice):
+            current = branch_menu(self.settings, CHANNEL)[0]
+            folder = beta_folder(self.settings, HOME_REPO)
+            plan = branch_menu_plan(self.settings, CHANNEL, choice, is_mandy_repo(folder))
+            if plan["action"] == "none":
+                return
+            if self.process is not None:
+                messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
+                self.branch_var.set(current)
+                return
+            if plan["confirm"] and not messagebox.askokcancel(t("Switch to beta"),
+                                                              beta_confirm_text(plan["action"], folder)):
+                self.branch_var.set(current)
+                return
+            apply_branch_plan(plan, self.write_channel, self.update, self.restart_launcher,
+                              lambda: self.clone_beta(folder, current))
+
+        def write_channel(self, changes):
+            """The branch menu's choice into the saved settings (only these keys: an unsaved edit on the Settings page
+            stays unsaved) and into the Settings page's own fields."""
+            saved = load_settings()
+            saved.update(changes)
+            self.settings.update(changes)
+            try:
+                save_settings(saved)
+            except OSError as exc:
+                self.append(t("Could not save: {error}", error=exc) + "\n")
+            if "repo_branch" in changes and "repo_branch" in getattr(self, "vars", {}):
+                self.vars["repo_branch"].set(changes["repo_branch"] or REPO_BRANCH)
+
+        def clone_beta(self, folder, current):
+            """beta's first pick: git clone --branch beta into its own folder, then a restart on it."""
+            missing = self.missing_now()
+            git = find_git()
+            if update_gate(missing) == "locked" or git is None:
+                self.branch_var.set(current)
+                self.locked(missing or [deps.GIT])
+                return
+            if os.path.exists(folder) and os.listdir(folder):
+                self.branch_var.set(current)
+                messagebox.showwarning(t("Switch to beta"), t(
+                    "{folder} already exists and is not a Mandy copy: move or delete it, then pick beta again.",
+                    folder=folder))
+                return
+            self.beta_target, self.branch_shown = folder, current
+            self.show("Play")
+            self.run(clone_command(git, folder, source_url(self.settings), BETA_BRANCH), "beta_clone",
+                     t("the beta download"), "Updating")
+
+        def finish_beta_clone(self, code):
+            folder = getattr(self, "beta_target", "")
+            if code == 0 and is_mandy_repo(folder):
+                seed_beta_copy(HOME_REPO, folder)
+                self.write_channel({"channel": BETA_BRANCH, "beta_dir": folder})
+                self.append(t("Beta downloaded to {folder}: the launcher restarts on it.", folder=folder) + "\n")
+                self.restart_pending = True
+            else:
+                self.branch_var.set(getattr(self, "branch_shown", REPO_BRANCH))
+                self.append(t("Beta could not be downloaded: you stay on main.") + "\n")
 
         def nav_hover(self, name, inside):
             if name != self.current:
@@ -3046,8 +5460,18 @@ def run_gui() -> int:
             page.columnconfigure(1, weight=1, uniform="play")
             page.rowconfigure(2, weight=1)
             tk.Frame(page, bg=BG, height=px(24)).grid(row=0, column=0, columnspan=2)
+            # What Mandy needs on this PC and lacks (check_deps): "Missing: Git, Rust [Install] [Not now]", over the
+            # page's top margin, hidden while nothing is missing.
+            self.deps_banner = tk.Frame(page, bg=PANEL2, highlightthickness=1, highlightbackground=EDGE)
+            self.deps_text = tk.StringVar(value="")
+            # One action: the tools are required, so there is no "Not now" (play_gate, update_gate).
+            ttk.Button(self.deps_banner, text=t("Install"), command=self.install_deps).pack(
+                side="right", padx=(px(4), px(8)), pady=px(4))
+            tk.Label(self.deps_banner, textvariable=self.deps_text, bg=PANEL2, fg=TEXT, font=("Segoe UI Semibold", 10),
+                     anchor="w", justify="left", wraplength=px(640)).pack(side="left", fill="x", expand=True,
+                                                                         padx=px(12), pady=px(6))
 
-            play = self.card(page, 1, 0, t("Play"), t("Runs your own copy of GTA VI \u00b7 Unofficial"))
+            play = self.card(page, 1, 0, t("Play"), t("Starts the game from your own copy \u00b7 Unofficial"))
             self.play_canvas = tk.Canvas(play, bg=PANEL, highlightthickness=0, width=px(260), height=px(64))
             self.play_canvas.grid(row=play.next_row, column=0, columnspan=2, sticky="w", padx=px(16),
                                   pady=(px(8), px(10)))
@@ -3099,6 +5523,31 @@ def run_gui() -> int:
                                   pady=(px(4), 0))
             self.memory_line.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
             Tip([self.memory_line], page_file_steps(self.memory[1]), self.k)
+            play.next_row += 1
+            # After the first start applied the Auto preset (auto_first_start): what it picked, in one line, and
+            # Change, which opens Settings. Hidden otherwise (render_auto).
+            self.auto_box = tk.Frame(play, bg=PANEL)
+            self.auto_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(4), 0))
+            self.auto_box.columnconfigure(0, weight=1)
+            self.auto_label = tk.Label(self.auto_box, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 8), anchor="w",
+                                       justify="left", wraplength=px(360), padx=0)
+            self.auto_label.grid(row=0, column=0, sticky="ew")
+            self.auto_label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(140), e.width - 4)))
+            change = tk.Label(self.auto_box, text=t("Change"), bg=PANEL, fg=TEXT, font=("Segoe UI", 8, "underline"),
+                              cursor="hand2", padx=0)
+            change.grid(row=0, column=1, sticky="ne", padx=(px(8), 0))
+            change.bind("<Button-1>", lambda _e: self.show("Settings"))
+            play.next_row += 1
+            self.render_auto()
+            # One line while the saved frame generation is DLSS at 4x or more on a card of 8 GB or less
+            # (fg_memory_note); refresh_memory shows or hides it. A warning only.
+            self.fg_memory_play = tk.Label(play, text="", bg=PANEL, fg=WARN, font=("Segoe UI", 8), anchor="w",
+                                           justify="left", wraplength=px(420))
+            self.fg_memory_play.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16),
+                                     pady=(px(2), 0))
+            self.fg_memory_play.bind("<Configure>",
+                                     lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
+            self.fg_memory_play.grid_remove()
             play.next_row += 1
             # What PLAY passes, so a player sees the options before starting (Settings changes them).
             self.options_var = tk.StringVar()
@@ -3245,6 +5694,12 @@ def run_gui() -> int:
                 head = t("Up to date")
             elif kind == "noupstream":
                 head = t("No branch to follow")
+            elif kind == "gone":
+                head = t("Update source unavailable")
+            elif kind == "busy":
+                head = t("Update server busy")
+            elif kind == "offline":
+                head = t("No connection")
             elif kind:
                 head = update_note(status) or t("Could not check for updates")
             else:
@@ -3259,7 +5714,7 @@ def run_gui() -> int:
             self.last_check_var = tk.StringVar(value=self.last_check_text())
             tk.Label(line, textvariable=self.last_check_var, bg=PANEL, fg=MUTED, font=("Segoe UI", 8),
                      anchor="w").pack(side="left")
-            check = ttk.Button(line, text=t("Check now"), command=lambda: self.check_updates(fetch=True))
+            check = ttk.Button(line, text=t("Check now"), command=lambda: self.check_updates(fetch=True, manual=True))
             check.pack(side="right")
             if self.checking:
                 check.state(["disabled"])
@@ -3292,6 +5747,16 @@ def run_gui() -> int:
                     tk.Label(body, text=t("+ {n} more", n=more), bg=PANEL, fg=FAINT, font=("Segoe UI", 8),
                              anchor="w").grid(row=row, column=0, sticky="ew", pady=(px(4), 0))
                     row += 1
+            if kind in ("gone", "busy", "offline"):
+                tk.Label(body, text=update_note(status), bg=PANEL, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                         justify="left", wraplength=px(300)).grid(row=row, column=0, sticky="ew", pady=(0, px(4)))
+                row += 1
+            if kind == "gone":
+                holder = tk.Frame(body, bg=PANEL)
+                holder.grid(row=row, column=0, sticky="w", pady=(px(8), 0))
+                ttk.Button(holder, text=t("Open the repository setting"), command=self.open_repo_setting).pack(
+                    side="left")
+                row += 1
             if kind in ("behind", "zip"):
                 holder = tk.Frame(body, bg=PANEL)
                 holder.grid(row=row, column=0, sticky="w", pady=(px(12), 0))
@@ -3304,7 +5769,8 @@ def run_gui() -> int:
             kind = (self.update_seen or {}).get("kind")
             if self.checking:
                 return FAINT
-            return {"current": OK, "behind": WARN, "zip": WARN, "error": DANGER}.get(kind, FAINT)
+            return {"current": OK, "behind": WARN, "zip": WARN, "error": DANGER, "gone": WARN, "busy": WARN}.get(
+                kind, FAINT)
 
         def status_dot(self, parent, bg):
             return tk.Label(parent, text="\u25cf", bg=bg, fg=self.dot_colour(), font=("Segoe UI", 9), padx=0, pady=0)
@@ -3325,6 +5791,12 @@ def run_gui() -> int:
                 text = t("Git not installed")
             elif kind == "noupstream":
                 text = t("No branch to follow")
+            elif kind == "gone":
+                text = t("Update source unavailable")
+            elif kind == "busy":
+                text = t("Update server busy")
+            elif kind == "offline":
+                text = t("No connection")
             elif kind == "error":
                 text = t("Update check failed")
             else:
@@ -3404,7 +5876,7 @@ def run_gui() -> int:
             canvas, px = self.play_canvas, self.px
             canvas.delete("button")
             running = self.process is not None
-            text = ("\u25a0  " + t("Stop")) if running else ("\u25b6  " + t("PLAY"))
+            text = ("\u25a0  " + t("Stop")) if running else t("PLAY")
             w, h = px(250), px(60)
             x0, y0 = 0, px(2)
             r = h / 2
@@ -3431,6 +5903,22 @@ def run_gui() -> int:
             except (AttributeError, tk.TclError):
                 pass
 
+        def show_auto(self, pick):
+            """The Play card's line for the Auto preset the first start applied (`pick`: auto_pick)."""
+            self.auto_shown = pick
+            self.render_auto()
+
+        def render_auto(self):
+            box = getattr(self, "auto_box", None)
+            if box is None:
+                return
+            pick = getattr(self, "auto_shown", None)
+            if pick:
+                self.auto_label.configure(text=t("Settings picked for this PC: {what}", what=auto_summary(pick)))
+                box.grid()
+            else:
+                box.grid_remove()
+
         def refresh_memory(self):
             """The commit-limit warnings: Play's line from the profile the next PLAY runs (effective_console: the saved
             one, or the F1 menu's when the launcher's has not changed since the last PLAY), Settings' note from the
@@ -3442,6 +5930,15 @@ def run_gui() -> int:
             line = getattr(self, "memory_line", None)
             if line is not None:
                 text = memory_note(runs_x, limit, phys, short=True)
+                line.configure(text=text or "")
+                if text:
+                    line.grid()
+                else:
+                    line.grid_remove()
+            line = getattr(self, "fg_memory_play", None)
+            if line is not None:
+                text = fg_memory_note(self.settings.get("frame_gen", 0), self.card_vram(saved=True),
+                                      saved_fg_mode(self.settings))
                 line.configure(text=text or "")
                 if text:
                     line.grid()
@@ -3517,8 +6014,11 @@ def run_gui() -> int:
                     "closes or stops, the logs folder opens: send the newest file with your report.")):
                 self.play(diagnostic=True)
 
-        def play(self, diagnostic=False):
+        def play(self, diagnostic=False, checked=False):
             if self.process is not None:
+                return
+            if not checked:   # the build tools first (with_build_tools), then this start
+                self.with_build_tools(lambda: self.play(diagnostic, checked=True))
                 return
             self.collect_settings()
             if not game_exe_present(self.settings["game_dir"]) and not self.choose_game_folder():
@@ -3538,13 +6038,169 @@ def run_gui() -> int:
                 messagebox.showwarning(t("Play"), str(exc))
                 return
             snapshot = launch_snapshot(dict(self.settings))   # the player's switches at this start, recorded once it runs
-            fetches = needed_files(card, settings=settings) if self.settings.get("fetch_needed", True) else []
+            # The files the card needs and lacks are always fetched first (no switch: needed_files is empty once
+            # they are there); fetch_chain names the step in the Output panel.
+            fetches = needed_files(card, settings=settings)
             if fetches:
                 # The files the card needs first, one after another in the Output panel, then the game, whatever the
                 # fetches did: without the files the script starts without DLSS or FSR 3 (fetch_chain).
                 self.fetch_chain(fetches, lambda: self.start_game(command, card, diagnostic, snapshot, clear=False))
                 return
             self.start_game(command, card, diagnostic, snapshot)
+
+        def offer_shortcut(self):
+            """From source, once: "Add a Mandy shortcut to your desktop?" (never made without asking)."""
+            try:
+                exists = os.path.lexists(desktop_shortcut())
+            except OSError:
+                return
+            if not shortcut_offer_due(self.settings, exists):
+                return
+            yes, _remember = self.ask_remember(t("Add a Mandy shortcut to your desktop?"),
+                                               t("It starts this launcher (Launcher.bat) with Mandy's icon. Tools > "
+                                                 "Create desktop shortcut adds it later."),
+                                               t("Add"), t("No thanks"), offer_remember=False)
+            self.remember_answer("shortcut_offered", True)
+            if yes:
+                self.create_shortcut()
+
+        def create_shortcut(self):
+            """Tools > Create desktop shortcut, and the offer's Add."""
+            try:
+                lnk = make_desktop_shortcut()
+            except FileExistsError:
+                messagebox.showinfo("Mandy", t("A Mandy shortcut is already on the desktop: it is left as it is."))
+                return
+            except OSError as exc:
+                messagebox.showwarning("Mandy", t("The shortcut could not be made: {error}", error=exc))
+                return
+            self.status_var.set(t("Shortcut added: {path}", path=lnk))
+
+        def check_deps(self):
+            """Git, Rust and the C++ Build Tools, probed off the window's thread (vswhere takes a moment): the
+            Play page's banner (show_deps) names what is missing. Windows only: the installs are winget's."""
+            if not WINDOWS:
+                return
+
+            def work():
+                try:
+                    found = deps.missing()
+                except Exception:   # a broken probe must not take the launcher down: no banner
+                    found = []
+                self.lines.put(("deps", None, found))
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_deps(self, names):
+            self.deps_missing = list(names)
+            text = deps_banner(self.deps_missing)
+            if text is None:
+                self.deps_banner.grid_remove()
+                return
+            self.deps_text.set(text)
+            self.deps_banner.grid(row=0, column=0, columnspan=2, sticky="ew", padx=self.px(20),
+                                  pady=(self.px(8), 0))
+            # The first time this session that something is missing, the install is offered at once (one question
+            # before anything is downloaded or asks Windows for rights), not only when PLAY is pressed.
+            if deps_prompt_due(self.deps_missing, self.deps_prompted, self.process is not None):
+                self.deps_prompted = True
+                self.root.after(300, self.install_deps)
+
+        def install_deps(self):
+            """The banner's Install: winget installs what is missing, in the Output panel; then the probes again."""
+            names = list(self.deps_missing)
+            if not names:
+                return
+            winget = find_winget()
+            if not messagebox.askokcancel(t("Install"), deps_install_note(names, winget) + "\n\n" + t("Continue?")):
+                return
+            self.show("Play")
+            self.run(deps_install_command(names, winget), "deps", t("the install"), "Starting")
+
+        def missing_now(self):
+            """Git, Rust and the C++ Build Tools missing on this PC now (Windows; [] elsewhere or on a broken probe),
+            with cargo's folder on PATH first, as the start scripts get it."""
+            if not WINDOWS:
+                return []
+            add_cargo_to_path()
+            try:
+                return deps.missing()
+            except Exception:
+                return []
+
+        def locked(self, missing):
+            """PLAY or Update Mandy cannot run: the banner names what is missing, the Output panel and the status say
+            why, and the install is offered (one question first)."""
+            self.show_deps(missing)
+            self.append(t(DEPS_REASON) + "\n")
+            self.status_var.set(t(DEPS_REASON))
+            self.install_deps()
+
+        def with_build_tools(self, then):
+            """Git, Rust and the C++ Build Tools are required (play_gate): with them `then`; with only Git missing
+            and a runtime built, `then` too, saying Update Mandy waits for Git; otherwise PLAY is locked and the
+            install offered. A failed install leaves it locked until it succeeds."""
+            missing = self.missing_now()
+            if play_gate(missing, runtime_built(REPO)) == "locked":
+                self.locked(missing)
+                return
+            if missing:
+                self.append(t(GIT_ONLY_NOTE) + "\n")
+            then()
+
+        def install_build_tools(self, winget=None):
+            """Tools > Install build tools: the installer's winget packages, in the Output panel."""
+            winget = winget or find_winget()   # None: the official installers (deps_install_command)
+            self.show("Play")
+            self.run(build_tools_command(winget), "tool", t("the build tools' install"), "Starting")
+
+        def remember_answer(self, key, value):
+            self.settings[key] = value
+            try:
+                save_settings(self.settings)
+            except OSError:
+                pass
+
+        def ask_remember(self, text, detail, yes_label, no_label, offer_remember=True):
+            """A question with Yes/No buttons named `yes_label`/`no_label` and "Remember my choice": (yes, remember)."""
+            px = self.px
+            win = tk.Toplevel(self.root)
+            win.configure(bg=BG)   # the whole body on the launcher's background: no light window behind the labels
+            win.resizable(False, False)
+            dark_window(win)
+            win.title("Mandy")
+            if self.root.winfo_viewable():
+                win.transient(self.root)
+            body = tk.Frame(win, bg=BG, padx=px(24), pady=px(20))
+            body.pack(fill="both", expand=True)
+            tk.Label(body, text=text, bg=BG, fg=TEXT, font=("Segoe UI Semibold", 12), wraplength=px(460),
+                     justify="left").pack(anchor="w")
+            tk.Label(body, text=detail, bg=BG, fg=MUTED, font=("Segoe UI", 10), wraplength=px(460),
+                     justify="left").pack(anchor="w", pady=(px(8), 0))
+            remember = tk.BooleanVar(value=False)
+            if offer_remember:
+                tk.Checkbutton(body, text=t("Remember my choice"), variable=remember, bg=BG, fg=MUTED,
+                               activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
+                               font=("Segoe UI", 10), highlightthickness=0, bd=0, cursor="hand2").pack(
+                    anchor="w", pady=(px(12), 0))
+            answer = {"yes": False}
+            row = tk.Frame(body, bg=BG)
+            row.pack(anchor="e", pady=(px(20), 0))
+
+            def choose(yes):
+                answer["yes"] = yes
+                win.destroy()
+            PrimaryButton(row, yes_label, lambda: choose(True), self.k).pack(side="left")
+            QuietButton(row, no_label, lambda: choose(False), self.k).pack(side="left", padx=(px(8), 0))
+            win.bind("<Return>", lambda _e: choose(True))
+            win.bind("<Escape>", lambda _e: choose(False))
+            win.protocol("WM_DELETE_WINDOW", lambda: choose(False))
+            win.focus_force()
+            try:
+                win.grab_set()
+            except tk.TclError:
+                pass
+            self.root.wait_window(win)
+            return answer["yes"], remember.get()
 
         def start_game(self, command, card, diagnostic, snapshot, clear=True):
             self.run(command, "game", t("the game"), "Starting", clear=clear)
@@ -3603,6 +6259,15 @@ def run_gui() -> int:
                 self.log.delete("1.0", "end")
                 self.log.configure(state="disabled")
             self.append("> " + " ".join(f'"{c}"' if " " in c else c for c in command) + "\n")
+            # Update Mandy: HEAD and the launcher's files noted first, so finished sees a launcher change even when
+            # the update's own line (LAUNCHER_UPDATED) never arrives.
+            self.update_before = None
+            self.launcher_updated = False
+            if kind == "update":
+                try:
+                    self.update_before = launcher_fingerprint(REPO)
+                except Exception:   # a broken git must not stop the update: the printed line still counts
+                    self.update_before = None
             try:
                 self.process = spawn(command, REPO)
             except OSError as exc:
@@ -3640,13 +6305,24 @@ def run_gui() -> int:
                 if kind == "report":
                     self.show_report(value)
                     continue
-                if kind == "rail":
-                    self.rail_seen = value
-                    self.rail_info.set(value)
+                if kind == "deps":
+                    self.show_deps(value)
+                    continue
+                if kind in ("rail", "rail_version"):
+                    # read_rail: (version, card); read_rail_version: the version alone, the card kept.
+                    version, card = value if kind == "rail" else (value, getattr(self, "rail_card", ""))
+                    self.rail_card = card
+                    self.rail_seen = rail_text(version, card)
+                    self.rail_info.set(self.rail_seen)
                     continue
                 if process is not self.process:
                     continue
                 if kind == "lines":
+                    if self.kind == "update":
+                        kept = [line for line in value if line.strip() != LAUNCHER_UPDATED]
+                        if len(kept) != len(value):
+                            self.launcher_updated = True
+                        value = kept
                     self.append("".join(value))
                     if self.kind == "game":
                         state = self.state
@@ -3670,8 +6346,14 @@ def run_gui() -> int:
             self.append("\n" + text + "\n")
             self.state = "Ready"
             self.status_var.set(text)
-            if self.kind == "update":
-                self.check_updates(fetch=False)
+            restart_ask = self.after_update(code) == "ask" if self.kind == "update" else False
+            if self.kind == "beta_clone":
+                self.finish_beta_clone(code)
+            if self.kind == "deps":
+                # A new git or cargo is found without starting again: PATH as Windows now has it, then the probes.
+                deps.refresh_path()
+                add_cargo_to_path()
+                self.check_deps()
             if self.diagnostic:
                 self.append(t("Diagnostic run over: the logs folder is {folder}", folder=logs_dir()) + "\n")
                 self.open(logs_dir())
@@ -3682,12 +6364,71 @@ def run_gui() -> int:
             self.draw_button()
             self.refresh_hint()
             self.render_menu_settings()
+            if getattr(self, "restart_pending", False):
+                self.root.after(1500, self.restart_launcher)
+            elif restart_ask:
+                self.root.after(0, self.ask_restart)
             chain = getattr(self, "chain", None)
             if kind == "fetch" and chain is not None:
                 if code != 0:
                     chain["failed"].append(getattr(self, "fetching", ""))
                 self.apply_rules()   # the FSR 3 note follows what is there now
                 self.root.after(0, self.next_fetch)
+
+        def after_update(self, code):
+            """The end of Update Mandy: the check and the rail's commit read again, then whether the launcher starts
+            again ("restart": restart_pending set), asks first ("ask") or stays (""). The printed line, or HEAD and
+            the launcher's files compared with what run() noted: the installed app's update child may print nothing
+            the window reads, and a failed build after git moved the copy still leaves this window on old code over
+            new files."""
+            self.check_updates(fetch=False)
+            self.read_rail_version()   # the corner's commit: the one the update moved the copy to
+            updated = getattr(self, "launcher_updated", False)
+            try:
+                updated = launcher_changed(REPO, getattr(self, "update_before", None)) or updated
+            except Exception:   # a broken git must not take the launcher down: the printed line still counts
+                pass
+            self.launcher_updated = False
+            self.update_before = None
+            if not updated:
+                return ""
+            need = needed_bootstrap(os.path.join(REPO, "tools", "leonida_launcher.py"))
+            if FROZEN and need > host_bootstrap():
+                self.append(t("Mandy Setup {version} or newer is needed for this update: download it from {url}",
+                              version=need, url=releases_url(self.settings)) + "\n")
+                return ""
+            action = update_restart(True, code, game_running=False)
+            if action == "restart":
+                self.append(t("Launcher updated: restarting…") + "\n")
+                self.restart_pending = True
+            return action
+
+        def restart_launcher(self):
+            """Starts this launcher again (after an update changed its files) and closes this window: Python with this
+            file from source, Mandy.exe in the installed app, which then hands over to the repository's new launcher.
+            Never under a running game: then once it closes (finished)."""
+            if self.process is not None:
+                return
+            self.restart_pending = False
+            try:
+                subprocess.Popen(launcher_command(), cwd=REPO, close_fds=True)
+            except OSError as exc:
+                self.append(t("Could not restart the launcher: {error}. Close it and start it again.",
+                              error=exc) + "\n")
+                return
+            self.root.destroy()
+
+        def ask_restart(self):
+            """The update changed the launcher's files, then stopped with an error (a failed runtime build): the
+            output stays on screen, and the player chooses when this window, still on the old code, starts again."""
+            if self.process is not None:
+                return
+            if messagebox.askyesno("Mandy", t("The update changed the launcher, then stopped with an error (see the "
+                                              "output). Restart the launcher now, on its new version?")):
+                self.append(t("Launcher updated: restarting…") + "\n")
+                self.restart_launcher()
+            else:
+                self.append(t("The launcher's files are new: close it and start it again to use them.") + "\n")
 
         # ---- what to send when asking for help
         def copy_info(self):
@@ -3700,7 +6441,8 @@ def run_gui() -> int:
                     text = info_text(settings, leonida_version(), graphics_cards(),
                                      f"{platform.python_version()} ({platform.architecture()[0]})", tk_version,
                                      f"{platform.system()} {platform.release()} ({platform.version()})",
-                                     (commit_limit_bytes(), physical_memory_bytes()))
+                                     (commit_limit_bytes(), physical_memory_bytes()),
+                                     channel_lines(CHANNEL, head_branch(), beta_built_line(REPO)))
                 except Exception as exc:
                     text = f"Mandy launcher info\n(could not be read: {exc})\n"
                 self.lines.put(("info", None, text))
@@ -3710,10 +6452,11 @@ def run_gui() -> int:
         def copy_report(self):
             self.collect_settings()
             settings = dict(self.settings)
+            card = self.card_now()   # the Graphics card list is read here, on the window's thread
 
             def work():
                 try:
-                    text = bug_report_text(settings)
+                    text = bug_report_text(settings, card=card)
                 except Exception as exc:   # a broken git or an unreadable log must not take the launcher down
                     text = "Leonida bug report info\n(could not be read: " + info.scrub_line(str(exc)) + ")\n"
                 self.lines.put(("report", None, text))
@@ -3737,36 +6480,92 @@ def run_gui() -> int:
             messagebox.showinfo(t("Copy my info"), t("Copied. Paste it with your report:") + "\n\n" + text)
 
         # ---- updates
-        def check_updates(self, fetch=True):
+        def check_updates(self, fetch=True, manual=False):
             if self.checking:
                 return
+            if not check_due(self.update_seen, manual):
+                return   # the source is gone: no automatic retry; Check now still asks again
             self.checking = True
             self.render_updates()
 
             def work():
                 try:
-                    status = update_status(REPO, fetch=fetch)
+                    moved = migrate_origin(REPO, self.settings.get("repo_url") or "")
+                    if moved:
+                        self.lines.put(("lines", None, [t("Update source moved to git.leonida.now") + "\n"]))
+                    status = update_status(REPO, fetch=fetch, branch=followed_branch(self.settings, CHANNEL))
                 except Exception as exc:   # a broken git must not take the launcher down
                     status = {"kind": "error", "behind": 0, "detail": str(exc)[:300]}
                 self.lines.put(("update", None, status))
             threading.Thread(target=work, daemon=True).start()
 
+        def auto_check(self, focus=False):
+            """An automatic update check when auto_check_due says it is time (the timer, or the window back to the
+            front): off with the check_updates setting, never while a game or an update runs."""
+            if auto_check_due(time.time(), self.last_check, self.update_seen, self.process is not None,
+                              self.checking, bool(self.settings.get("check_updates", True)), focus=focus):
+                self.check_updates(fetch=True)
+
+        def auto_check_tick(self):
+            try:
+                self.auto_check()
+            finally:
+                self.root.after(AUTO_CHECK_TICK_MS, self.auto_check_tick)
+
+        def open_repo_setting(self):
+            """Settings, scrolled to Mandy repository (update source), its field focused."""
+            self.show("Settings")
+            field = getattr(self, "repo_field", None)
+            canvas = getattr(self, "scroll_canvases", {}).get("Settings")
+            if field is None or canvas is None:
+                return
+
+            def reach():
+                try:
+                    region = canvas.bbox("all")
+                    total = (region[3] - region[1]) if region else 0
+                    y = field.winfo_rooty() - canvas.winfo_rooty() + canvas.canvasy(0)
+                    if total > 0:
+                        canvas.yview_moveto(max(0.0, (y - self.px(80)) / total))
+                    field.focus_set()
+                    field.icursor("end")
+                except tk.TclError:
+                    pass
+            self.root.after_idle(reach)
+
         def show_update(self, status):
+            if status.get("kind") in ("gone", "busy", "offline", "error") and status.get("detail"):
+                self.append("\n[update check] " + status["detail"] + "\n")   # the raw git output, for a bug report
             self.update_seen = status
             self.checking = False
             self.last_check = time.time()
             self.render_updates()
+            self.read_rail_version()   # every check: the corner follows the copy (moved by an update, git, a branch)
 
         def update(self):
+            missing = self.missing_now()
+            if update_gate(missing) == "locked":   # every tool is required, Git first of all
+                self.locked(missing)
+                return
             if not os.path.exists(os.path.join(REPO, ".git")):
                 self.update_zip()
                 return
-            if not messagebox.askokcancel(t("Update Mandy"), t(
+            missing = find_git() is None
+            if missing:
+                if not WINDOWS or find_winget() is None:
+                    messagebox.showinfo(t("Update Mandy"), no_winget_text([deps.GIT]) if WINDOWS else t(
+                        "Git is not installed: install it with your package manager, then press Update Mandy again."))
+                    return
+                if not messagebox.askokcancel(t("Update Mandy"), t(
+                        "Updating Mandy needs Git, which is not installed. It is installed first with winget, then "
+                        "the update runs (git pull, then a rebuild of the runtime if it changed).\n\nContinue?")):
+                    return
+            elif not messagebox.askokcancel(t("Update Mandy"), t(
                     "This runs git pull in the launcher's folder, then rebuilds the runtime if it changed (a few "
                     "minutes).\n\nContinue?")):
                 return
             self.show("Play")
-            self.run(update_command(), "update", t("the update"), "Updating")
+            self.run(update_command(install_git=missing), "update", t("the update"), "Updating")
 
         def update_zip(self):
             """Update on a zip copy: one question (Git's install included when it is missing), then --update makes
@@ -3807,11 +6606,22 @@ def run_gui() -> int:
             self.root.destroy()
 
         # ---- Settings
-        def scrolled(self, page):
-            """A frame in `page` that scrolls with the wheel when it is taller than the window."""
+        def scrolled(self, page, name="Settings", hide_bar=False):
+            """A frame in `page` that scrolls with the wheel when it is taller than the window. `name` is the page's
+            key: one wheel handler serves every scrolled page and scrolls the one shown (a second page binding its own
+            handler for the whole window used to replace the first, so Settings' wheel moved the hidden Controls).
+            With `hide_bar`, the scroll bar shows only while the page is taller than the window (Controls fits)."""
             canvas = tk.Canvas(page, bg=BG, highlightthickness=0)
             bar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
-            canvas.configure(yscrollcommand=bar.set)
+
+            def moved(first, last):
+                bar.set(first, last)
+                if hide_bar:
+                    if float(first) <= 0.0 and float(last) >= 1.0:
+                        bar.grid_remove()
+                    else:
+                        bar.grid()
+            canvas.configure(yscrollcommand=moved)
             canvas.grid(row=0, column=0, sticky="nsew")
             bar.grid(row=0, column=1, sticky="ns")
             inner = tk.Frame(canvas, bg=BG)
@@ -3821,15 +6631,19 @@ def run_gui() -> int:
 
             # The wheel scrolls the page wherever the pointer is on it (over a card too): bound for the whole
             # window, it acts only while this page is shown.
+            canvases = self.__dict__.setdefault("scroll_canvases", {})
+            canvases[name] = canvas
+
             def wheel(event):
-                if self.current != "Settings" or canvas.yview() == (0.0, 1.0):
+                shown = canvases.get(self.current)
+                if shown is None or shown.yview() == (0.0, 1.0):
                     return
                 if isinstance(event.widget, tk.Misc) and event.widget.winfo_toplevel() is not self.root:
                     return   # another window's (Advanced mode scrolls its own list)
                 if getattr(event, "num", 0) in (4, 5):
-                    canvas.yview_scroll(-1 if event.num == 4 else 1, "units")
+                    shown.yview_scroll(-1 if event.num == 4 else 1, "units")
                 elif event.delta:
-                    canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+                    shown.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
             for name in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
                 self.root.bind_all(name, wheel)
                 # Tk's own Combobox binding steps a read-only list's value on the wheel: a player scrolling the page
@@ -3934,6 +6748,57 @@ def run_gui() -> int:
                 self.menu_notes[key] = tk.Label(self.controls[key].text_frame, text="", bg=PANEL, fg=MUTED,
                                                 font=("Segoe UI", 8), anchor="w", justify="left", padx=0)
 
+        def repo_row(self, card):
+            """Mandy repository (update source): where Update Mandy and the update check go. Empty or the default
+            address leave origin alone; Reset to default brings git.leonida.now/leonida/mandy back."""
+            px = self.px
+            line = tk.Frame(card, bg=PANEL)
+            line.grid(row=card.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))
+            card.next_row += 1
+            tk.Label(line, text=t("Mandy repository (update source)"), bg=PANEL, fg=TEXT, font=("Segoe UI", 10),
+                     padx=0).pack(side="left")
+            var = self.vars["repo_url"] = tk.StringVar(value=self.settings.get("repo_url") or DEFAULT_REPO)
+            branch = self.vars["repo_branch"] = tk.StringVar(value=self.settings.get("repo_branch") or REPO_BRANCH)
+
+            def reset():
+                var.set(DEFAULT_REPO)
+                branch.set(REPO_BRANCH)
+            ttk.Button(line, text=t("Reset to default"), command=reset).pack(side="right")
+            row = tk.Frame(card, bg=PANEL)
+            row.grid(row=card.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(8), px(4)))
+            row.columnconfigure(0, weight=1)
+            card.next_row += 1
+            field = tk.Entry(row, textvariable=var, bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
+                             font=("Consolas", 9), highlightthickness=1, highlightbackground=LINE,
+                             highlightcolor=EDGE)
+            field.grid(row=0, column=0, sticky="ew", ipady=px(6))
+            self.repo_field = field
+            tk.Label(row, text=t("Branch"), bg=PANEL, fg=MUTED, font=("Segoe UI", 9), padx=0).grid(
+                row=0, column=1, padx=(px(12), px(6)))
+            branch_field = tk.Entry(row, textvariable=branch, width=16, bg=FIELD, fg=TEXT, insertbackground=TEXT,
+                                    relief="flat", font=("Consolas", 9), highlightthickness=1,
+                                    highlightbackground=LINE, highlightcolor=EDGE)
+            branch_field.grid(row=0, column=2, sticky="e", ipady=px(6))
+            Tip([field, branch_field, line], t("Change it only if Mandy moves to a new address: GitHub, GitLab, "
+                                               "Codeberg or any git server, and its branch. Saved with Save."), self.k)
+            if CHANNEL == "beta":   # the branch menu's choice, said where the branch is set
+                tk.Label(card, text=t("In use: the beta copy in {folder} (branch beta). The branch above is the main "
+                                      "copy's; switch in the window's bottom-left corner.", folder=REPO),
+                         bg=PANEL, fg=MUTED, anchor="w", justify="left", wraplength=px(700), font=("Segoe UI", 8),
+                         padx=0).grid(row=card.next_row, column=0, columnspan=2, sticky="w", padx=px(16),
+                                      pady=(0, px(4)))
+                card.next_row += 1
+            check = tk.StringVar()
+            tk.Label(card, textvariable=check, bg=PANEL, fg=DANGER, anchor="w", justify="left", wraplength=px(700),
+                     font=("Segoe UI", 8), padx=0).grid(row=card.next_row, column=0, columnspan=2, sticky="w",
+                                                        padx=px(16), pady=(0, px(8)))
+            card.next_row += 1
+            def recheck(*_):
+                problem = repo_url_problem(var.get()) or branch_problem(branch.get())
+                check.set(shown_problem(problem) if problem else "")
+            var.trace_add("write", recheck)
+            branch.trace_add("write", recheck)
+
         def folder(self, card, key, label, tip):
             var = tk.StringVar(value=self.settings[key])
             self.vars[key] = var
@@ -3966,6 +6831,15 @@ def run_gui() -> int:
             picture = self.card(inner, 1, 0, t("Picture"), t("How the game is drawn and scaled"))
             # Windows: Series X is the script's default and -SeriesS the choice; Linux: play-linux.sh is Series S
             # unless --series-x.
+            # The Auto preset (auto_pick): fills Picture's and Frame generation's controls for this PC's card and
+            # RAM; Save keeps them, as any other change.
+            self.option(picture, t("Preset"), t("This PC: {what}", what=auto_summary(self.auto_now())),
+                        lambda parent: QuietButton(parent, t("Auto (recommended)"), self.apply_auto_preset, self.k),
+                        tip=t("Picks the profile, DLSS and frame generation from the card's memory and the PC's "
+                              "RAM: Series S under 14 GB of video memory, with 16 GB of RAM or less or on a laptop "
+                              "card; Series X from 14 GB; DLSS Quality from 20 GB. Press Save to keep it. Tiers "
+                              "after Darner's, set from Mandy's own runs."))
+            self.auto_note = self.rule_note(picture)
             profile = ("s" if s["series_s"] else "x") if WINDOWS else ("x" if s["series_x"] else "s")
             self.segmented(picture, "profile", profile, t("Profile"),
                            [("s", "Series S"), ("x", "Series X")],
@@ -3987,11 +6861,6 @@ def run_gui() -> int:
                         t("NVIDIA's upscaler (its files come from Tools). Off: the picture is stretched instead."))
             # Without an NVIDIA card (the one chosen in Graphics card, or none on this PC): DLSS and its mode greyed.
             self.nvidia_note = self.rule_note(picture)
-            self.toggle(picture, "fetch_needed", t("Download the files my card needs"),
-                        t("DLSS or FSR 3, before PLAY, once"),
-                        t("Before the game starts, PLAY fetches what the card needs and is missing: NVIDIA's DLSS "
-                          "files on an RTX card, AMD's FSR 3 frame generation files on other cards (Tools has both "
-                          "buttons too). Off: nothing is downloaded by itself."))
             # The DLSS mode (-Dlss): on the Series X profile DLSS makes the picture only with one; Auto passes none.
             self.select(picture, "dlss_mode", s["dlss_mode"], t("DLSS mode"),
                         [("", t("Auto")), ("quality", t("Quality")), ("balanced", t("Balanced")),
@@ -4046,6 +6915,8 @@ def run_gui() -> int:
             self.fg_note = self.rule_note(frames)
             # FSR 3 chosen and AMD's DLLs not here: what PLAY does about it (fsr3_note).
             self.fsr_note = self.rule_note(frames)
+            # DLSS frame generation at 4x or more on a card of 8 GB or less (fg_memory_note): a warning, nothing greyed.
+            self.fg_memory_line = self.rule_note(frames)
             self.card_end(frames)
 
             rays = self.card(inner, 2, 0, t("Ray tracing"), t("Off by default"))
@@ -4144,6 +7015,7 @@ def run_gui() -> int:
             self.folder(game, "data_dir", t("Data folder"),
                         t("Shader caches and saves. Empty: the default (%LOCALAPPDATA%\\Leonida\\d3d12)."))
             self.folder(game, "mods_dir", t("Mods folder"), t("Empty: the mods folder of this repository."))
+            self.repo_row(game)
             self.card_end(game)
 
             if not WINDOWS:
@@ -4191,6 +7063,37 @@ def run_gui() -> int:
             card.next_row += 1
             return note
 
+        def auto_now(self):
+            """auto_pick for the card chosen in the Graphics card list (Default: this PC's card with the most memory)
+            and this PC's RAM, from the registry read once per window."""
+            if getattr(self, "card_read", None) is None:
+                self.card_read = read_entries()
+            adapter = self.settings.get("adapter", "")
+            if "adapter" in self.vars:
+                adapter = self.choices.get("adapter", {}).get(self.vars["adapter"].get(), "")
+            name, vram = auto_card(self.card_read, adapter)
+            return auto_pick(vram, self.memory[1], name)
+
+        def set_choice(self, key, value):
+            """A drop-down's or a row of buttons' control set to the entry of `value` (its label in the variable)."""
+            labels = {v: text for text, v in self.choices.get(key, {}).items()}
+            if key in self.vars and value in labels:
+                self.vars[key].set(labels[value])
+
+        def apply_auto_preset(self):
+            """Settings' Auto (recommended): the controls set to auto_pick's choices; nothing is saved before Save."""
+            pick = self.auto_now()
+            self.vars["profile"].set("s" if pick["series_s"] else "x")
+            self.vars["dlss"].set(pick["dlss"])
+            self.set_choice("dlss_mode", pick["dlss_mode"])
+            self.set_choice("resolution", pick["resolution"])
+            self.vars["fg_mode"].set("off" if pick["no_frame_gen"] else "dlss")
+            self.set_choice("frame_gen", "0")
+            note = getattr(self, "auto_note", None)
+            if note is not None:
+                note.configure(text=t("Auto set: {what}. Press Save to keep it.", what=auto_summary(pick)), fg=OK)
+                note.grid()
+
         def card_now(self):
             """card_facts of the card chosen in the Graphics card list (Default: this PC's cards; "vram" is always the
             largest of the registry, as play-nvidia.ps1 reads it), from the registry read once per window
@@ -4201,6 +7104,20 @@ def run_gui() -> int:
             if "adapter" in self.vars:
                 adapter = self.choices.get("adapter", {}).get(self.vars["adapter"].get(), "")
             return card_facts(self.card_read, adapter)
+
+        def card_vram(self, saved: bool = False) -> int:
+            """The memory in bytes of the card the game runs on, as the Auto preset judges it (auto_card: the
+            Graphics card list's card, the one with the most memory among those it names; 0 when none is read).
+            `saved`: the saved Graphics card rather than the list's value now (the Play page)."""
+            try:
+                if getattr(self, "card_read", None) is None:
+                    self.card_read = read_entries()
+                adapter = self.settings.get("adapter", "")
+                if not saved and "adapter" in self.vars:
+                    adapter = self.choices.get("adapter", {}).get(self.vars["adapter"].get(), "")
+                return auto_card(self.card_read, adapter)[1]
+            except (AttributeError, tk.TclError, OSError):
+                return 0
 
         def apply_rules(self):
             """Greys what the other choices or the card make pointless (settings_rules), from the controls' values:
@@ -4239,7 +7156,7 @@ def run_gui() -> int:
             note = getattr(self, "fsr_note", None)
             if note is not None:
                 # The same decision as PLAY's (needed_files): FSR 3 chosen makes PLAY fetch AMD's files first.
-                fetch = bool(v["fetch_needed"].get()) if "fetch_needed" in v else True
+                fetch = True   # PLAY always fetches the files the card needs and lacks
                 if fetch and WINDOWS:
                     plan = needed_files(self.card_now(), settings=for_card(self.settings_now(), self.card_now()))
                     fetch = "get_fidelityfx" in plan
@@ -4255,6 +7172,16 @@ def run_gui() -> int:
                 if control is not None and hasattr(control, "show_off"):
                     control.show_off(not card.get("nvidia", True))
             self.refresh_options()
+            line = getattr(self, "fg_memory_line", None)
+            if line is not None and "frame_gen" in v:
+                chosen = self.choices.get("frame_gen", {}).get(v["frame_gen"].get(), "")
+                text = fg_memory_note(int(chosen) if str(chosen).isdigit() else 0, self.card_vram(),
+                                      v["fg_mode"].get())
+                if text:
+                    line.configure(text=text, fg=WARN)
+                    line.grid()
+                else:
+                    line.grid_remove()
             fg = notes["fg"]
             shown = [(getattr(self, "fg_note", None), fg[0] if fg else None, WARN if fg and fg[1] else MUTED),
                      (getattr(self, "nvidia_note", None), notes["nvidia"], MUTED),
@@ -4336,7 +7263,27 @@ def run_gui() -> int:
             self.settings = self.settings_now()
 
         def save(self):
+            old_url = self.settings.get("repo_url", "")
+            old_branch = self.settings.get("repo_branch", "")
             self.collect_settings()
+            name = self.settings.get("repo_branch", "").strip()
+            if branch_problem(name):
+                self.settings["repo_branch"] = old_branch
+                messagebox.showwarning(t("Branch"), shown_problem(branch_problem(name)))
+            else:
+                self.settings["repo_branch"] = stored_branch(old_branch, name)
+            url = self.settings.get("repo_url", "").strip()
+            problem = repo_url_problem(url)
+            if problem:
+                self.settings["repo_url"] = old_url
+                messagebox.showwarning(t("Mandy repository (update source)"), shown_problem(problem))
+            else:
+                self.settings["repo_url"] = "" if is_default_repo(url) else url
+                if origin_change_due(old_url, self.settings["repo_url"]):
+                    target = self.settings["repo_url"] or REPO_URL
+                    done, message = set_origin(REPO, target)
+                    self.append((t("Update source set to {url}.", url=target) if done else
+                                 t("Could not change the update source: {error}", error=shown_problem(message))) + "\n")
             try:
                 save_settings(self.settings)
                 self.saved_var.set(t("Saved to {path}", path="%APPDATA%\\Leonida\\launcher.json" if WINDOWS
@@ -4410,8 +7357,19 @@ def run_gui() -> int:
             self.refresh_mods()
 
         def open_mod_manager(self):
-            command = [sys.executable, "-I", os.path.join(REPO, "tools", "leonida_mods.py"),
-                       "--dir", mods_dir_of(self.settings), "gui"]
+            python = python_command()
+            if python is None:   # from source and in the installed app there is always one; the last resort
+                winget = find_winget() if WINDOWS else None
+                if winget is None:
+                    messagebox.showerror(t("Mods"), t("The mod manager needs Python: install it from python.org, "
+                                                      "then try again."))
+                elif messagebox.askyesno(t("Mods"), t("The mod manager needs Python, which is not installed. "
+                                                      "Install it now with winget (Windows may ask for permission)?")):
+                    self.show("Play")
+                    self.run([winget, *PYTHON_WINGET], "tool", t("Python's install"), "Starting")
+                return
+            command = python + [os.path.join(REPO, "tools", "leonida_mods.py"),
+                                "--dir", mods_dir_of(self.settings), "gui"]
             try:
                 subprocess.Popen(command, cwd=REPO)
             except OSError as exc:
@@ -4572,6 +7530,7 @@ def run_gui() -> int:
         def save_dialog(self, title):
             """A small modal window over the launcher, in its colours."""
             win = self.import_dialog = tk.Toplevel(self.root)
+            dark_window(win)
             win.title(title)
             win.configure(bg=BG)
             win.transient(self.root)
@@ -4748,6 +7707,7 @@ def run_gui() -> int:
                 messagebox.showerror(t("Saves"), str(exc))
                 return
             window = tk.Toplevel(self.root)
+            dark_window(window)
             window.title(t("{name} / {blob} (read only)", name=got[0].name, blob=got[1].name))
             window.configure(bg=BG)
             window.geometry(f"{self.px(820)}x{self.px(560)}")
@@ -4765,204 +7725,701 @@ def run_gui() -> int:
             self.open(self.saves_paths()[2])
 
         # ---- Controls
-        KBM_DEFAULTS = (("W A S D", "Move (left stick); in a vehicle W and S are RT and LT"),
-                        ("Mouse, left / right button", "Camera; shoot (RT) / aim (LT)"),
-                        ("Space / Left Ctrl / R / F", "Cross (jump) / Circle (crouch) / Square (reload, melee) / "
-                                                      "Triangle (enter and leave a vehicle)"),
-                        ("E", "Triangle (interact); horn in a vehicle"),
-                        ("Q / Tab", "RB (cover) / LB (loadout wheel)"),
-                        ("Left Shift / C", "Run (L3) / look behind (R3)"),
-                        ("M / Esc", "Map (View) / pause (Menu)"),
-                        ("Arrows, Enter, Backspace", "Phone and menus (d-pad, Cross, Circle)"))
+        # The drawn keyboard, in key units: (the runtime's key name or None for a key it cannot read, its caption,
+        # x, y, width, height). QWERTY captions: kbm.rs reads Windows virtual keys, so a letter is the key that types
+        # it on the player's layout (on AZERTY, A is the key QWERTY calls Q); the page says so.
+        KBM_BOARD = (
+            [("Esc", "Esc", 0, 0, 1, 1)]
+            + [(f"F{n}", f"F{n}", 2 + (n - 1) + 0.5 * ((n - 1) // 4), 0, 1, 1) for n in range(1, 13)]
+            + [(None, "`", 0, 1.25, 1, 1)] + [(str(d % 10), str(d % 10), d, 1.25, 1, 1) for d in range(1, 11)]
+            + [(None, "-", 11, 1.25, 1, 1), (None, "=", 12, 1.25, 1, 1), ("Backspace", "Backspace", 13, 1.25, 2, 1),
+               ("Tab", "Tab", 0, 2.25, 1.5, 1)]
+            + [(c, c, 1.5 + i, 2.25, 1, 1) for i, c in enumerate("QWERTYUIOP")]
+            + [(None, "[", 11.5, 2.25, 1, 1), (None, "]", 12.5, 2.25, 1, 1), (None, "\\", 13.5, 2.25, 1.5, 1),
+               ("CapsLock", "Caps", 0, 3.25, 1.75, 1)]
+            + [(c, c, 1.75 + i, 3.25, 1, 1) for i, c in enumerate("ASDFGHJKL")]
+            + [(None, ";", 10.75, 3.25, 1, 1), (None, "'", 11.75, 3.25, 1, 1),
+               ("Enter", "Enter", 12.75, 3.25, 2.25, 1), ("LShift", "Shift", 0, 4.25, 2.25, 1)]
+            + [(c, c, 2.25 + i, 4.25, 1, 1) for i, c in enumerate("ZXCVBNM")]
+            + [(None, ",", 9.25, 4.25, 1, 1), (None, ".", 10.25, 4.25, 1, 1), (None, "/", 11.25, 4.25, 1, 1),
+               ("RShift", "Shift", 12.25, 4.25, 2.75, 1),
+               ("LCtrl", "Ctrl", 0, 5.25, 1.25, 1), (None, "Win", 1.25, 5.25, 1.25, 1),
+               ("LAlt", "Alt", 2.5, 5.25, 1.25, 1), ("Space", "Space", 3.75, 5.25, 6.25, 1),
+               ("RAlt", "Alt", 10, 5.25, 1.25, 1), (None, "Win", 11.25, 5.25, 1.25, 1),
+               (None, "\u2261", 12.5, 5.25, 1.25, 1), ("RCtrl", "Ctrl", 13.75, 5.25, 1.25, 1),
+               (None, "PrtSc", 15.5, 0, 1, 1), (None, "ScrLk", 16.5, 0, 1, 1), (None, "Pause", 17.5, 0, 1, 1),
+               ("Insert", "Ins", 15.5, 1.25, 1, 1), ("Home", "Home", 16.5, 1.25, 1, 1),
+               ("PageUp", "PgUp", 17.5, 1.25, 1, 1), ("Delete", "Del", 15.5, 2.25, 1, 1),
+               ("End", "End", 16.5, 2.25, 1, 1), ("PageDown", "PgDn", 17.5, 2.25, 1, 1),
+               ("Up", "\u2191", 16.5, 4.25, 1, 1), ("Left", "\u2190", 15.5, 5.25, 1, 1),
+               ("Down", "\u2193", 16.5, 5.25, 1, 1), ("Right", "\u2192", 17.5, 5.25, 1, 1),
+               (None, "Num", 18.75, 1.25, 1, 1), (None, "/", 19.75, 1.25, 1, 1), (None, "*", 20.75, 1.25, 1, 1),
+               (None, "-", 21.75, 1.25, 1, 1), (None, "+", 21.75, 2.25, 1, 2),
+               ("Enter", "Enter", 21.75, 4.25, 1, 2), ("Numpad0", "0", 18.75, 5.25, 2, 1),
+               (None, ".", 20.75, 5.25, 1, 1)]
+            + [(f"Numpad{n}", str(n), 18.75 + (n - 1) % 3, 4.25 - (n - 1) // 3, 1, 1) for n in range(1, 10)])
+        KBM_BOARD_W, KBM_BOARD_H = 26.6, 6.3        # the keyboard and the mouse beside it, in key units
+        KBM_MOUSE = (23.35, 0.55, 3.2, 5.7)         # x, y, width, height
+        # One muted colour per group, from the launcher's palette: violet, pink, green, amber.
+        KBM_COLOURS = {"move": VIOLET, "fight": PINK, "around": OK, "phone": WARN}
 
         def build_controls(self):
-            """The Controls page: the default keys in short, then the player's own binds as rows (scope, the key, the
-            pad input), written to settings["kbm_binds"] as LEONIDA_KBM_BINDS at every change and saved at once."""
+            """The Controls page: a drawn keyboard and mouse showing what each key does on foot or in a vehicle (the
+            two tables of kbm.rs), the actions listed by group with their keys, Undo and Default layout, and the
+            mouse's look speed. Clicking an action's key (or + to add one, or a key on the keyboard) and pressing the
+            new key binds it; Esc cancels. Every change is written to settings["kbm_binds"] as LEONIDA_KBM_BINDS
+            (only what differs from kbm.rs's defaults) and saved at once."""
             px = self.px
             page = self.pages["Controls"]
             page.columnconfigure(0, weight=1)
             page.rowconfigure(0, weight=1)
-            inner = self.scrolled(page)
+            inner = self.scrolled(page, "Controls", hide_bar=True)
             inner.columnconfigure(0, weight=1)
             head = tk.Frame(inner, bg=BG)
-            head.grid(row=0, column=0, sticky="ew", padx=px(24), pady=(px(24), px(16)))
+            head.grid(row=0, column=0, sticky="ew", padx=px(24), pady=(px(14), px(8)))
             tk.Label(head, text=t("Controls"), bg=BG, fg=TEXT, font=("Segoe UI Semibold", 16), anchor="w",
                      padx=0).pack(fill="x")
-            tk.Label(head, text=t("Your own keyboard and mouse binds, on top of the default keys; they apply at the "
-                                  "next PLAY"), bg=BG, fg=MUTED, font=("Segoe UI", 9), anchor="w",
-                     padx=0).pack(fill="x")
-            defaults = self.card(inner, 1, 0, t("Default keys"),
-                                 t("The main ones; the full list is in docs/gameinput.md"), wide=True)
-            for keys, does in self.KBM_DEFAULTS:
-                row = tk.Frame(defaults, bg=PANEL)
-                row.grid(row=defaults.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(0, px(4)))
-                defaults.next_row += 1
-                tk.Label(row, text=keys, bg=PANEL, fg=TEXT, font=("Segoe UI", 9), width=26, anchor="w",
-                         padx=0).pack(side="left")
-                tk.Label(row, text=t(does), bg=PANEL, fg=MUTED, font=("Segoe UI", 9), anchor="w",
-                         padx=0).pack(side="left", fill="x", expand=True)
-            self.card_end(defaults)
-
-            mine = self.card(inner, 2, 0, t("Your binds"),
-                             t("A bind replaces every default of its key there: R set to Nothing frees R. "
-                               "F1, F3, F4, F8, F9, Alt and Caps Lock are the runtime's own."), wide=True)
-            self.kbm_note = tk.Label(mine, text="", bg=PANEL, fg=MUTED, anchor="w", justify="left",
-                                     font=("Segoe UI", 8), padx=0)
-            self.kbm_note.grid(row=mine.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(0, px(6)))
-            mine.next_row += 1
-            self.kbm_rows_frame = tk.Frame(mine, bg=PANEL)
-            self.kbm_rows_frame.grid(row=mine.next_row, column=0, columnspan=2, sticky="ew", padx=px(16))
-            self.kbm_rows_frame.columnconfigure(3, weight=1)
-            mine.next_row += 1
-            self.kbm_error = tk.Label(mine, text="", bg=PANEL, fg=DANGER, anchor="w", font=("Segoe UI", 8), padx=0)
-            self.kbm_error.grid(row=mine.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(4), 0))
-            mine.next_row += 1
-            buttons = tk.Frame(mine, bg=PANEL)
-            buttons.grid(row=mine.next_row, column=0, columnspan=2, sticky="w", padx=px(16), pady=(px(10), 0))
-            mine.next_row += 1
-            PrimaryButton(buttons, t("Add bind"), self.kbm_add, self.k, bg=PANEL).pack(side="left")
-            ttk.Button(buttons, text=t("Reset to defaults"), command=self.kbm_reset).pack(side="left",
-                                                                                      padx=(px(8), 0))
-            self.card_end(mine)
+            tk.Label(head, text=t("Keyboard and mouse keys of the DX12 runtime, on foot and in a vehicle. Saved at "
+                                  "once; they apply at the next PLAY."), bg=BG, fg=MUTED, font=("Segoe UI", 9),
+                     anchor="w", padx=0).pack(fill="x")
             if "kbm_binds" not in self.vars:
                 self.vars["kbm_binds"] = tk.StringVar(value=self.settings.get("kbm_binds", ""))
-            rows, kept = split_kbm_binds(self.vars["kbm_binds"].get())
-            # Entries the page cannot read (typed by hand, or by a newer launcher) are kept as they are and shown;
-            # the rows around them stay editable, and saving writes them back after the rows.
-            self.kbm_raw = ";".join(kept) or None
-            self.kbm_rows = [list(r) for r in rows]
-            self.kbm_capturing = None
-            self.render_kbm()
+            self.kbm = KbmEditor(self.vars["kbm_binds"].get())
+            self.kbm_table = tk.StringVar(value="foot")
+            self.kbm_listening = None    # (action, the key it replaces or None) while waiting for a key
+            self.kbm_pick = None         # a free key clicked on the keyboard, waiting for its action
+            self.kbm_hover = None
+            self.kbm_pulse = False
+            self.kbm_saved_tab = None
 
-        def render_kbm(self):
+            board = tk.Frame(inner, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
+            board.grid(row=1, column=0, sticky="ew", padx=px(24), pady=(0, px(8)))
+            board.columnconfigure(0, weight=1)
+            strip = tk.Frame(board, bg=PANEL2)
+            strip.grid(row=0, column=0, sticky="ew")
+            strip.columnconfigure(1, weight=1)
+            Segmented(strip, self.kbm_table, [("foot", t("On foot")), ("vehicle", t("In a vehicle"))],
+                      self.k).grid(row=0, column=0, sticky="w", padx=px(12), pady=px(6))
+            self.kbm_hint = tk.Label(strip, text="", bg=PANEL2, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                                     padx=px(12))
+            self.kbm_hint.grid(row=0, column=1, sticky="ew")
+            self.kbm_undo = QuietButton(strip, t("Undo"), self.kbm_do_undo, self.k)
+            self.kbm_undo.grid(row=0, column=2, sticky="e", padx=(0, px(8)))
+            self.kbm_reset_button = QuietButton(strip, t("Default layout"), self.kbm_do_reset, self.k)
+            self.kbm_reset_button.grid(row=0, column=3, sticky="e", padx=(0, px(12)))
+            Tip([self.kbm_reset_button], t("Back to the runtime's own layout (GTA V's PC keys). Undo brings yours "
+                                           "back."), self.k)
+            self.kbm_canvas = tk.Canvas(board, bg=PANEL, highlightthickness=0, height=px(KBM_BOARD_MAX_H))
+            self.kbm_canvas.grid(row=1, column=0, sticky="ew", padx=px(16), pady=(px(8), px(2)))
+            self.kbm_canvas.bind("<Configure>", lambda _e: self.kbm_draw())
+            self.kbm_canvas.tag_bind("key", "<Enter>", self.kbm_key_enter)
+            self.kbm_canvas.tag_bind("key", "<Leave>", self.kbm_key_leave)
+            self.kbm_canvas.tag_bind("key", "<ButtonPress-1>", self.kbm_key_click)
+            self.kbm_canvas.tag_bind("key", "<ButtonPress-3>", self.kbm_key_click)
+            self.kbm_canvas.tag_bind("wheel", "<Enter>", lambda _e: self.kbm_status.configure(
+                text=t("The wheel and the middle button cannot be bound: the runtime reads the left and right "
+                       "buttons only."), fg=MUTED))
+            self.kbm_canvas.tag_bind("wheel", "<Leave>", lambda _e: self.kbm_status.configure(text=""))
+            # Under the drawing, on one line: what the pointer is on (or the last change) and the mouse's look
+            # speed and inversion. The groups' colours are the lists' own titles: no legend.
+            foot = tk.Frame(board, bg=PANEL)
+            foot.grid(row=2, column=0, sticky="ew", padx=px(16), pady=(0, px(6)))
+            foot.columnconfigure(0, weight=1)
+            self.kbm_status = tk.Label(foot, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                                       justify="left", padx=0, wraplength=px(420))
+            self.kbm_status.grid(row=0, column=0, sticky="ew")
+            tk.Label(foot, text=t("Mouse look speed"), bg=PANEL, fg=TEXT, font=("Segoe UI", 9), anchor="e",
+                     padx=0).grid(row=0, column=1, sticky="e", padx=(px(12), px(8)))
+            self.vars["mouse_speed"] = tk.StringVar(value=self.settings.get("mouse_speed", ""))
+            self.kbm_speed = Slider(foot, mouse_speed_value(self.vars["mouse_speed"].get()), MOUSE_SPEED_RANGE,
+                                    self.kbm_speed_changed, self.k, length=150)
+            self.kbm_speed.grid(row=0, column=2, sticky="e")
+            self.kbm_speed_label = tk.Label(foot, text="", bg=PANEL, fg=TEXT, font=("Consolas", 9), width=6,
+                                            anchor="w", padx=px(6))
+            self.kbm_speed_label.grid(row=0, column=3, sticky="e")
+            Tip([self.kbm_speed], t("How fast the mouse turns the camera (LEONIDA_MOUSE_SENSITIVITY; 1 is the "
+                                    "runtime's own). Double-click: back to 1."), self.k)
+            tk.Label(foot, text=t("Invert up and down"), bg=PANEL, fg=TEXT, font=("Segoe UI", 9), anchor="e",
+                     padx=0).grid(row=0, column=4, sticky="e", padx=(px(12), px(8)))
+            self.vars["mouse_invert_y"] = tk.BooleanVar(value=bool(self.settings.get("mouse_invert_y")))
+            Toggle(foot, self.vars["mouse_invert_y"], self.k).grid(row=0, column=5, sticky="e")
+            self.vars["mouse_invert_y"].trace_add("write", lambda *_: self.kbm_store())
+            self.kbm_speed_shown()
+
+            lists = tk.Frame(inner, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
+            lists.grid(row=2, column=0, sticky="ew", padx=px(24), pady=(0, px(6)))
+            self.kbm_columns = []
+            for _group in KBM_GROUPS:
+                column = tk.Frame(lists, bg=PANEL)
+                column.columnconfigure(0, weight=1)
+                self.kbm_columns.append(column)
+            self.kbm_across = 0
+            self.kbm_arrange(lists, 0)
+            lists.bind("<Configure>", lambda e: self.kbm_arrange(lists, e.width))
+
+            notes = tk.Frame(inner, bg=BG)
+            notes.grid(row=3, column=0, sticky="ew", padx=px(24), pady=(0, px(8)))
+            self.kbm_note = tk.Label(notes, text="", bg=BG, fg=WARN, anchor="w", justify="left",
+                                     font=("Segoe UI", 9), padx=0)
+            self.kbm_kept = tk.Label(notes, text="", bg=BG, fg=WARN, anchor="w", justify="left",
+                                     font=("Segoe UI", 9), padx=0)
+            caption = tk.Label(notes, text=t("Keys are Windows' virtual keys: a letter is the key that types it on "
+                                             "your layout (drawn here as QWERTY). F1, F3, F4, F8, F9, Alt and Caps "
+                                             "Lock are the runtime's own; dimmed keys cannot be read. Right-click a "
+                                             "key to free it."),
+                               bg=BG, fg=FAINT, anchor="w", justify="left", font=("Segoe UI", 8), padx=0,
+                               wraplength=px(820))
+            caption.pack(fill="x")
+            self.kbm_caption_line = caption
+            caption.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(200), e.width - 4)))
+            self.kbm_table.trace_add("write", lambda *_: self.kbm_changed_table())
+            self.kbm_render()
+
+        # ---- the page's state, drawn
+
+        def kbm_render(self):
+            """Everything that shows the layout: the keyboard, the lists, the hint, Undo."""
+            self.kbm_draw()
+            self.kbm_lists()
+            self.kbm_show_hint()
+            self.kbm_undo.set_enabled(bool(self.kbm.history))
+            kept = ";".join(self.kbm.kept)
+            self.kbm_line(self.kbm_kept, t("Kept as saved (the page cannot read it): {entries}", entries=kept)
+                          if kept else "")
+
+        def kbm_line(self, label, text):
+            """A warning line above the page's note, shown only while it has a text."""
+            label.configure(text=text)
+            if text and not label.winfo_ismapped():
+                label.pack(fill="x", before=self.kbm_caption_line)
+            elif not text:
+                label.pack_forget()
+
+        def kbm_show_hint(self):
+            if self.kbm_listening:
+                action, replace = self.kbm_listening
+                name = self.kbm_name(action)
+                text = (t("Press the new key for {action} (in place of {key}). Esc cancels.", action=name,
+                          key=self.kbm_caption(replace)) if replace
+                        else t("Press a key for {action}, or click one on the keyboard. Esc cancels.", action=name))
+                self.kbm_hint.configure(text=text, fg=TEXT)
+            elif self.kbm_pick:
+                self.kbm_hint.configure(text=t("Now click the action {key} should do. Esc cancels.",
+                                               key=self.kbm_caption(self.kbm_pick)), fg=TEXT)
+            else:
+                self.kbm_hint.configure(text=t("Click an action or a key, then press its new key."), fg=MUTED)
+
+        def kbm_name(self, action):
+            meaning = kbm_meaning(self.kbm_table.get(), action)
+            return t(meaning[1]) if meaning else action
+
+        def kbm_caption(self, key):
+            names = {"MouseLeft": t("Left button"), "MouseRight": t("Right button"), "LShift": t("Left Shift"),
+                     "RShift": t("Right Shift"), "LCtrl": t("Left Ctrl"), "RCtrl": t("Right Ctrl"),
+                     "Up": "\u2191", "Down": "\u2193", "Left": "\u2190", "Right": "\u2192"}
+            if key in names:
+                return names[key]
+            if key and key.startswith("Numpad"):
+                return t("Num {n}", n=key[6:])
+            return key or ""
+
+        def kbm_chip_caption(self, key):
+            """A key's caption on a chip of the lists: short, the full name being on the keyboard and its hover."""
+            short = {"MouseLeft": t("L click"), "MouseRight": t("R click"), "LShift": "Shift", "RShift": "R Shift",
+                     "LCtrl": "Ctrl", "RCtrl": "R Ctrl", "Backspace": "\u232b", "PageUp": "PgUp",
+                     "PageDown": "PgDn", "Insert": "Ins", "Delete": "Del"}
+            if key in short:
+                return short[key]
+            if key.startswith("Numpad"):
+                return t("Num {n}", n=key[6:])
+            return self.kbm_caption(key)
+
+        def kbm_face(self, meaning, key):
+            """(face, edge, ink, accent) of a key: tinted by its action's group, plain when free, dark when the
+            runtime keeps it or cannot read it; lighter under the pointer."""
+            if meaning:
+                colour = self.KBM_COLOURS[meaning[2]]
+                face, edge, ink, accent = (blend(colour, PANEL2, 0.74), blend(colour, PANEL2, 0.35), TEXT,
+                                           blend(colour, "#ffffff", 0.35))
+            elif key and key not in KBM_RESERVED:
+                face, edge, ink, accent = "#232036", "#34304a", MUTED, MUTED
+            else:
+                face, edge, ink, accent = "#18161f", "#221f2e", "#4f4b63", "#4f4b63"
+            if key and key == self.kbm_hover and key not in KBM_RESERVED:
+                face, edge = blend(face, "#ffffff", 0.08), blend(edge, "#ffffff", 0.25)
+            return face, edge, ink, accent
+
+        def kbm_draw(self):
+            canvas = getattr(self, "kbm_canvas", None)
+            if canvas is None:
+                return
+            canvas.delete("all")
+            width = canvas.winfo_width()
+            if width < 50:
+                return
+            u = kbm_key_unit(width, self.px(KBM_BOARD_MAX_H), self.KBM_BOARD_W, self.KBM_BOARD_H)
+            height = int(u * self.KBM_BOARD_H) + 4
+            if abs(int(canvas.cget("height")) - height) > 2:
+                canvas.configure(height=height)
+            # Narrower than the canvas when the height limits it: centred.
+            left = max(0.0, (width - u * self.KBM_BOARD_W) / 2)
+            table = self.kbm_table.get()
+            layout = self.kbm.layout
+            marked = (self.kbm_listening[1] if self.kbm_listening else None) or self.kbm_pick
+            gap = max(2, u * 0.08)
+            radius = max(3, int(u * 0.16))
+            small = ("Segoe UI", -max(10, int(u * 0.3)))
+            label_font = ("Segoe UI Semibold", -max(10, int(u * 0.28)))
+            icon_font = ("Segoe UI Symbol", -max(12, int(u * 0.44)))
+            import tkinter.font as tkfont
+            measure = tkfont.Font(root=canvas, font=label_font).measure
+            seen = set()
+            for key, caption, x, y, w, h in self.KBM_BOARD:
+                x0, y0 = left + x * u + gap / 2, y * u + gap / 2 + 2
+                x1, y1 = left + (x + w) * u - gap / 2, (y + h) * u - gap / 2
+                tags = ("key", f"id={key}") if key else ()
+                actions = kbm_actions(layout, table, key) if key else []
+                meaning = kbm_meaning(table, actions[0]) if actions else None
+                face, edge, ink, accent = self.kbm_face(meaning, key)
+                # A keycap: a darker base under a face lifted by two pixels.
+                round_rect(canvas, x0, y0, x1, y1 + 2, radius, fill=blend(face, "#000000", 0.35), outline="",
+                           tags=tags)
+                round_rect(canvas, x0, y0, x1, y1, radius, fill=face, outline=edge, width=1, tags=tags)
+                if meaning:
+                    canvas.create_line(x0 + radius, y1 - 2, x1 - radius, y1 - 2, fill=self.KBM_COLOURS[meaning[2]],
+                                       width=2, capstyle="round", tags=tags)
+                if key and key == marked:
+                    round_rect(canvas, x0 - 1, y0 - 1, x1 + 1, y1 + 1, radius + 1, fill="",
+                               outline=PINK if self.kbm_pulse else VIOLET, width=2, tags=tags + ("pulse",))
+                canvas.create_text(x0 + u * 0.12, y0 + u * 0.08, text=caption, anchor="nw", fill=ink, font=small,
+                                   tags=tags)
+                if key in KBM_RESERVED:
+                    canvas.create_text(x1 - u * 0.12, y1 - u * 0.1, text="\u2298", anchor="se", fill="#5c5873",
+                                       font=small, tags=tags)
+                if meaning:
+                    room = (x1 - x0) - measure(caption) - u * 0.5
+                    if w >= 2.2 and key not in seen and measure(t(meaning[1])) <= room:
+                        canvas.create_text(x1 - u * 0.14, y1 - u * 0.12, text=t(meaning[1]), anchor="se",
+                                           fill=accent, font=label_font, tags=tags)
+                        canvas.create_text(x0 + u * 0.14, y1 - u * 0.06, text=meaning[3], anchor="sw", fill=accent,
+                                           font=icon_font, tags=tags)
+                    else:
+                        canvas.create_text((x0 + x1) / 2 + u * 0.1, y1 - u * 0.06, text=meaning[3], anchor="s",
+                                           fill=accent, font=icon_font, tags=tags)
+                if key:
+                    seen.add(key)
+            self.kbm_draw_mouse(canvas, u, left, table, layout, marked, small, label_font, icon_font)
+
+        def kbm_draw_mouse(self, canvas, u, left, table, layout, marked, small, label_font, icon_font):
+            mx, my, mw, mh = self.KBM_MOUSE
+            x0, y0, x1, y1 = left + mx * u, my * u + 2, left + (mx + mw) * u, (my + mh) * u
+            split = y0 + (y1 - y0) * 0.44
+            middle = (x0 + x1) / 2
+            r = int(mw * u * 0.47)
+            round_rect(canvas, x0, y0 + 3, x1, y1 + 3, r, fill="#0f0d17", outline="")
+            round_rect(canvas, x0, y0, x1, y1, r, fill="#1d1a2b", outline="#34304a", width=1)
+            for key, side in (("MouseLeft", -1), ("MouseRight", 1)):
+                actions = kbm_actions(layout, table, key)
+                meaning = kbm_meaning(table, actions[0]) if actions else None
+                face, edge, _ink, accent = self.kbm_face(meaning, key)
+                inner_x = middle + side * u * 0.05
+                outer_x = x0 + u * 0.1 if side < 0 else x1 - u * 0.1
+                top = y0 + u * 0.1
+                bend = (x1 - x0) * 0.36
+                # A button: square at the middle and at the split, round at its outer top corner.
+                points = (inner_x, split, inner_x, split, inner_x, top, inner_x, top, outer_x - side * bend, top,
+                          outer_x, top + bend, outer_x, split, outer_x, split)
+                tags = ("key", f"id={key}")
+                canvas.create_polygon(points, smooth=True, fill=face, outline=edge, tags=tags)
+                if key == marked:
+                    canvas.create_polygon(points, smooth=True, fill="", width=2,
+                                          outline=PINK if self.kbm_pulse else VIOLET, tags=tags + ("pulse",))
+                cx, cy = (inner_x + outer_x) / 2, (top + split) / 2 + u * 0.15
+                span = abs(outer_x - inner_x) - 6
+                if meaning:
+                    canvas.create_text(cx, cy - u * 0.25, text=meaning[3], fill=accent, font=icon_font, tags=tags)
+                    canvas.create_text(cx, cy + u * 0.3, text=t(meaning[1]), fill=accent, font=label_font,
+                                       width=span, justify="center", tags=tags)
+                else:
+                    canvas.create_text(cx, cy, text=self.kbm_caption(key), fill=MUTED, font=small, width=span,
+                                       justify="center", tags=tags)
+            # The wheel and the middle button: drawn, not bound (kbm.rs reads the left and right buttons only).
+            round_rect(canvas, middle - u * 0.15, y0 + u * 0.5, middle + u * 0.15, y0 + u * 1.3, int(u * 0.14),
+                       fill="#2b2740", outline="#3d3856", tags=("wheel",))
+            canvas.create_text(middle, (split + y1) / 2, text="\u25ce\n" + t("Moving the mouse turns the camera"),
+                               fill=FAINT, font=small, width=(x1 - x0) - u * 0.5, justify="center")
+
+        def kbm_arrange(self, lists, width):
+            """The four groups side by side in a wide window, two by two otherwise (each row keeps its keys on
+            its line)."""
             px = self.px
-            frame = self.kbm_rows_frame
-            for child in frame.winfo_children():
-                child.destroy()
-            if self.kbm_raw is not None:
-                tk.Label(frame, text=t("Kept as saved (the page cannot read it): {entries}", entries=self.kbm_raw),
-                         bg=PANEL, fg=WARN, font=("Segoe UI", 9), anchor="w", justify="left",
-                         wraplength=px(560), padx=0).grid(row=0, column=0, columnspan=5, sticky="ew")
-            if self.kbm_raw is None and not self.kbm_rows:
-                tk.Label(frame, text=t("No binds of your own: the default keys."), bg=PANEL, fg=FAINT,
-                         font=("Segoe UI", 9), anchor="w", padx=0).grid(row=0, column=0, columnspan=5, sticky="ew")
-            labels = [t(label) for _name, label in KBM_ACTIONS]
-            scopes = [("both", t("Both")), ("foot", t("On foot")), ("vehicle", t("In a vehicle"))]
-            for index, row in enumerate(self.kbm_rows):
-                scope = tk.StringVar(value=row[0])
-                scope.trace_add("write", lambda *_a, i=index, v=scope: self.kbm_set(i, 0, v.get()))
-                Segmented(frame, scope, scopes, self.k).grid(row=index + 1, column=0, sticky="w", pady=px(4))
-                key = ttk.Button(frame, text=row[1] or t("Choose a key"), width=14,
-                                 command=lambda i=index: self.kbm_capture(i))
-                key.grid(row=index + 1, column=1, sticky="w", padx=(px(12), 0), pady=px(4))
-                action = ttk.Combobox(frame, values=labels, state="readonly", width=24)
-                names = [n for n, _label in KBM_ACTIONS]
-                action.current(names.index(row[2]) if row[2] in names else 0)
-                action.bind("<<ComboboxSelected>>",
-                            lambda _e, i=index, c=action: self.kbm_set(i, 2, KBM_ACTIONS[c.current()][0]))
-                action.grid(row=index + 1, column=2, sticky="w", padx=(px(12), 0), pady=px(4))
-                remove = tk.Label(frame, text="\u2715", bg=PANEL, fg=MUTED, font=("Segoe UI", 10), cursor="hand2",
-                                  padx=px(6))
-                remove.bind("<Button-1>", lambda _e, i=index: self.kbm_remove(i))
-                remove.bind("<Enter>", lambda e: e.widget.configure(fg=DANGER))
-                remove.bind("<Leave>", lambda e: e.widget.configure(fg=MUTED))
-                remove.grid(row=index + 1, column=3, sticky="w", padx=(px(8), 0))
-                Tip([remove], t("Remove this bind"), self.k)
-                row.append(key)   # the key's button, for the capture
-            self.refresh_controls_note()
+            across = 4 if width >= px(800) else 2
+            if across == self.kbm_across:
+                return
+            self.kbm_across = across
+            for index in range(4):
+                lists.columnconfigure(index, weight=1 if index < across else 0, uniform="kbm" if index < across else "")
+            for index, column in enumerate(self.kbm_columns):
+                spot = index % across
+                column.grid(row=index // across, column=spot, sticky="nsew",
+                            padx=(px(14) if spot == 0 else px(10), px(14) if spot == across - 1 else px(10)),
+                            pady=(px(8), px(6)))
+            if width:
+                self.root.after(1, self.kbm_lists)
+
+        def kbm_lists(self):
+            """The actions of the table by group, each with its keys as chips, + to add one."""
+            if getattr(self, "kbm_listing", False):
+                # Asked again while a row measures itself (update_idletasks runs the window's idle work).
+                self.root.after(20, self.kbm_lists)
+                return
+            self.kbm_listing = True
+            try:
+                self.kbm_fill_lists()
+            finally:
+                self.kbm_listing = False
+
+        def kbm_fill_lists(self):
+            px = self.px
+            table = self.kbm_table.get()
+            for column in self.kbm_columns:
+                for child in column.winfo_children():
+                    child.destroy()
+            for column, group in zip(self.kbm_columns, KBM_GROUPS):
+                colour = self.KBM_COLOURS[group]
+                tk.Label(column, text=t(KBM_GROUP_NAMES[group]), bg=PANEL, fg=blend(colour, "#ffffff", 0.25),
+                         font=("Segoe UI Semibold", 10), anchor="w", padx=px(4)).grid(row=0, column=0, sticky="ew",
+                                                                                      pady=(0, px(2)))
+                rows = [m for m in KBM_MEANINGS[table] if m[2] == group]
+                for index, (action, short, _group, icon) in enumerate(rows):
+                    self.kbm_row(column, index + 1, table, action, t(short), icon, colour)
+
+        def kbm_row(self, column, row, table, action, name, icon, colour):
+            px = self.px
+            chosen = bool(self.kbm_listening and self.kbm_listening[0] == action)
+            adding = chosen and not self.kbm_listening[1]
+            base = blend(VIOLET, PANEL, 0.82) if chosen else PANEL
+            line = tk.Frame(column, bg=base, cursor="hand2")
+            line.grid(row=row, column=0, sticky="ew", pady=(0, px(1)))
+            line.columnconfigure(2, weight=1)
+            mark = tk.Label(line, text=icon, bg=base, fg=blend(colour, "#ffffff", 0.2), font=("Segoe UI Symbol", 10),
+                            width=2, padx=0)
+            mark.grid(row=0, column=0, sticky="w", padx=(px(4), px(2)), pady=px(1))
+            label = tk.Label(line, text=name, bg=base, fg=TEXT, font=("Segoe UI", 9), anchor="w", padx=0)
+            label.grid(row=0, column=1, sticky="w")
+            pad = tk.Frame(line, bg=base, width=px(4))
+            pad.grid(row=0, column=2, sticky="ew")
+            Tip([label], t("The pad input it gives the game: {input}. Click to change its key.", input=action), self.k)
+            chips = tk.Frame(line, bg=base)
+            chips.grid(row=0, column=3, sticky="e", padx=(px(4), 0))
+            parts = [line, mark, label, pad, chips]
+            keys = kbm_keys(self.kbm.layout, table, action)
+            for key in keys:
+                chip = self.kbm_chip(chips, key, base, colour, chosen and self.kbm_listening[1] == key)
+                chip.pack(side="left", padx=(px(2), 0))
+                chip.bind("<Button-1>", lambda _e, k=key: self.kbm_on_row(action, 1, lambda: self.kbm_start(action, k)))
+                chip.bind("<Button-3>", lambda _e, k=key: self.kbm_on_row(action, 3, lambda: self.kbm_free(action, k)))
+                parts.append(chip)
+            plus = tk.Label(line, text="\u2026" if adding else "+", bg=base, fg=PINK if adding else FAINT,
+                            font=("Segoe UI Semibold", 10), padx=px(6), cursor="hand2")
+            plus.grid(row=0, column=4, sticky="e")
+            plus.bind("<Button-1>", lambda _e: self.kbm_on_row(action, 1, lambda: self.kbm_start(action, None)))
+            parts.append(plus)
+            # A long name (or a language's) with several keys: the keys go on a line of their own under it.
+            line.update_idletasks()
+            if not line.winfo_exists():
+                return
+            room = column.winfo_width() if column.winfo_width() > 1 else px(220)
+            if line.winfo_reqwidth() > room:
+                chips.grid_configure(row=1, column=1, columnspan=3, sticky="w", padx=0, pady=(0, px(2)))
+
+            def hover(inside):
+                if chosen:
+                    return
+                shade = blend(PANEL2, "#ffffff", 0.03) if inside else PANEL
+                for part in parts:
+                    part.configure(bg=shade)
+            for part in parts:
+                part.bind("<Enter>", lambda _e: hover(True), add="+")
+                part.bind("<Leave>", lambda _e: hover(False), add="+")
+            for part in (line, mark, label, pad, chips):
+                part.bind("<Button-1>", lambda _e: self.kbm_on_row(action, 1, lambda: self.kbm_row_click(action)))
+                part.bind("<Button-3>", lambda _e: self.kbm_on_row(action, 3, lambda: None))
+
+        def kbm_chip(self, parent, key, bg, colour, listening):
+            """A key as a small rounded cap: its caption on the group's tint."""
+            import tkinter.font as tkfont
+            font = tkfont.Font(family="Segoe UI Semibold", size=8)
+            text = self.kbm_chip_caption(key)
+            w = max(int(19 * self.k), font.measure(text) + int(9 * self.k))
+            h = int(17 * self.k)
+            chip = tk.Canvas(parent, width=w + 2, height=h + 3, bg=bg, highlightthickness=0, cursor="hand2")
+            face = blend(colour, PANEL2, 0.72)
+            round_rect(chip, 1, 3, w, h + 2, int(4 * self.k), fill=blend(face, "#000000", 0.35), outline="")
+            round_rect(chip, 1, 1, w, h, int(4 * self.k), fill=face,
+                       outline=(PINK if self.kbm_pulse else VIOLET) if listening else blend(colour, PANEL2, 0.4),
+                       width=2 if listening else 1, tags=("pulse",) if listening else ())
+            chip.create_text(w // 2 + 1, h // 2 + 1, text=text, fill=TEXT, font=font)
+            return chip
+
+        # ---- clicks and keys
+
+        def kbm_on_row(self, action, button, otherwise):
+            """A mouse button on an action's row: while that action waits for its key, the button is the key (left
+            or right); otherwise `otherwise` runs."""
+            if self.kbm_listening and self.kbm_listening[0] == action:
+                _action, replace = self.kbm_stop()
+                self.kbm_apply_bind(action, "MouseLeft" if button == 1 else "MouseRight", replace)
+            else:
+                otherwise()
+            return "break"
+
+        def kbm_row_click(self, action):
+            """An action clicked: with a free key picked on the keyboard, that key is bound to it; otherwise its
+            first key is replaced (or one added when it has none)."""
+            if self.kbm_pick:
+                key, self.kbm_pick = self.kbm_pick, None
+                self.kbm_apply_bind(action, key, None)
+                return
+            keys = kbm_keys(self.kbm.layout, self.kbm_table.get(), action)
+            self.kbm_start(action, keys[0] if keys else None)
+
+        def kbm_key_click(self, event):
+            key = self.kbm_event_key()
+            if key is None:
+                return "break"
+            table = self.kbm_table.get()
+            if key in KBM_RESERVED:
+                self.kbm_status.configure(text=t("{key} is the runtime's own key: it cannot be bound.",
+                                                 key=self.kbm_caption(key)), fg=WARN)
+                return "break"
+            if self.kbm_listening:
+                action, replace = self.kbm_stop()
+                self.kbm_apply_bind(action, key, replace)
+                return "break"
+            actions = kbm_actions(self.kbm.layout, table, key)
+            if getattr(event, "num", 1) == 3:
+                if actions:
+                    self.kbm_free(actions[0], key)
+                return "break"
+            if actions:
+                self.kbm_start(actions[0], key)
+            else:
+                self.kbm_pick = None if self.kbm_pick == key else key
+                self.kbm_render()
+                self.kbm_pulse_step()
+                if self.kbm_pick:
+                    self.root.after(150, self.kbm_listen)
+            return "break"
+
+        def kbm_event_key(self):
+            for tag in self.kbm_canvas.gettags("current"):
+                if tag.startswith("id="):
+                    return tag[3:]
+            return None
+
+        def kbm_key_enter(self, _event):
+            key = self.kbm_event_key()
+            if key == self.kbm_hover:
+                return
+            self.kbm_hover = key
+            self.kbm_draw()
+            if key in KBM_RESERVED:
+                self.kbm_status.configure(text=t("{key} is the runtime's own key: it cannot be bound.",
+                                                 key=self.kbm_caption(key)), fg=MUTED)
+                return
+            actions = kbm_actions(self.kbm.layout, self.kbm_table.get(), key) if key else []
+            if actions:
+                names = ", ".join(f"{self.kbm_name(a)} ({a})" for a in actions)
+                self.kbm_status.configure(text=f"{self.kbm_caption(key)}: {names}", fg=TEXT)
+            elif key:
+                self.kbm_status.configure(text=t("{key}: free", key=self.kbm_caption(key)), fg=MUTED)
+
+        def kbm_key_leave(self, _event):
+            if self.kbm_hover is not None:
+                self.kbm_hover = None
+                self.kbm_draw()
+            self.kbm_status.configure(text="")
+
+        def kbm_start(self, action, replace):
+            """Waits for the key `action` gets (in place of `replace`, or added): the next key pressed, a mouse
+            button clicked on the action's row, or a key clicked on the drawn keyboard or mouse."""
+            self.kbm_stop()
+            self.kbm_pick = None
+            self.kbm_listening = (action, replace)
+            self.kbm_status.configure(text="")
+            self.kbm_render()
+            self.kbm_pulse_step()
+            # After this click's own release, so the click that started it is not taken as a key.
+            self.root.after(150, self.kbm_listen)
+
+        def kbm_listen(self):
+            if not (self.kbm_listening or self.kbm_pick):
+                return
+            self.root.bind_all("<KeyPress>", self.kbm_caught)
+            # Tab moves the focus through the window's own binding: held back while a key is awaited.
+            if self.kbm_saved_tab is None:
+                self.kbm_saved_tab = self.root.bind_all("<Tab>") or ""
+            self.root.bind_all("<Tab>", self.kbm_caught)
+            self.root.bind_all("<ButtonPress-1>", self.kbm_click_elsewhere)
+            self.root.bind_all("<ButtonPress-3>", self.kbm_click_elsewhere)
+
+        def kbm_stop(self):
+            was = self.kbm_listening
+            self.kbm_listening = None
+            for sequence in ("<KeyPress>", "<ButtonPress-1>", "<ButtonPress-3>"):
+                self.root.unbind_all(sequence)
+            if self.kbm_saved_tab is not None:
+                self.root.unbind_all("<Tab>")
+                if self.kbm_saved_tab:
+                    self.root.bind_all("<Tab>", self.kbm_saved_tab)
+                self.kbm_saved_tab = None
+            return was
+
+        def kbm_pulse_step(self):
+            """The key being changed blinks between violet and pink while the page waits for its new key."""
+            if not (self.kbm_listening or self.kbm_pick):
+                self.kbm_pulse = False
+                return
+            if getattr(self, "kbm_pulsing", False):
+                return
+            self.kbm_pulsing = True
+
+            def step():
+                if not (self.kbm_listening or self.kbm_pick):
+                    self.kbm_pulsing = self.kbm_pulse = False
+                    return
+                self.kbm_pulse = not self.kbm_pulse
+                colour = PINK if self.kbm_pulse else VIOLET
+                try:
+                    self.kbm_canvas.itemconfigure("pulse", outline=colour)
+                    for column in self.kbm_columns:
+                        self.kbm_pulse_chips(column, colour)
+                except tk.TclError:
+                    self.kbm_pulsing = False
+                    return
+                self.root.after(420, step)
+            self.root.after(420, step)
+
+        def kbm_pulse_chips(self, widget, colour):
+            if isinstance(widget, tk.Canvas):
+                widget.itemconfigure("pulse", outline=colour)
+            for child in widget.winfo_children():
+                self.kbm_pulse_chips(child, colour)
+
+        def kbm_click_elsewhere(self, event):
+            """A mouse button while a key is awaited: the drawn keyboard and mouse and the action's own row take it
+            themselves (kbm_key_click, kbm_on_row); anywhere else, the wait ends."""
+            widget = event.widget
+            if widget is self.kbm_canvas:
+                return None
+            self.kbm_cancel()
+            return None
+
+        def kbm_caught(self, event):
+            if not (self.kbm_listening or self.kbm_pick):
+                return "break"
+            if event.keysym == "Escape":
+                self.kbm_cancel()
+                return "break"
+            if not self.kbm_listening:
+                return "break"
+            name = kbm_key_of_event(event.keysym)
+            if name is None or name in KBM_RESERVED:
+                self.kbm_status.configure(text=t("{key} cannot be bound: it is the runtime's own key or one it "
+                                                 "cannot read. Press another.", key=name or event.keysym or "?"),
+                                          fg=WARN)
+                return "break"
+            action, replace = self.kbm_stop()
+            self.kbm_apply_bind(action, name, replace)
+            return "break"
+
+        def kbm_cancel(self):
+            self.kbm_stop()
+            self.kbm_pick = None
+            self.kbm_render()
+
+        def kbm_apply_bind(self, action, key, replace):
+            table = self.kbm_table.get()
+            try:
+                done = self.kbm.bind(table, action, key, replace)
+            except ValueError:
+                self.kbm_status.configure(text=t("{key} cannot be bound: it is the runtime's own key or one it "
+                                                 "cannot read. Press another.", key=key), fg=WARN)
+                self.kbm_render()
+                return
+            name = self.kbm_caption(kbm_key_name(key) or key)
+            notes = []
+            for other in done["swapped"]:
+                notes.append(t("{key} was on {action}: swapped, {action} now has {old}.", key=name,
+                               action=self.kbm_name(other), old=self.kbm_caption(replace)))
+            for other in done["taken"]:
+                if kbm_keys(self.kbm.layout, table, other):
+                    notes.append(t("{key} was on {action}: moved here.", key=name, action=self.kbm_name(other)))
+                else:
+                    notes.append(t("{key} was on {action}: moved here, {action} has no key now.", key=name,
+                                   action=self.kbm_name(other)))
+            self.kbm_status.configure(text=" ".join(notes), fg=WARN if notes else MUTED)
+            if done["changed"]:
+                self.kbm_store()
+            self.kbm_render()
+
+        def kbm_free(self, action, key):
+            self.kbm_stop()
+            if self.kbm.unbind(self.kbm_table.get(), action, key):
+                self.kbm_status.configure(text=t("{key} is free now.", key=self.kbm_caption(key)), fg=MUTED)
+                self.kbm_store()
+            self.kbm_render()
+
+        def kbm_do_undo(self):
+            self.kbm_cancel()
+            if self.kbm.undo():
+                self.kbm_status.configure(text=t("Last change undone."), fg=MUTED)
+                self.kbm_store()
+            self.kbm_render()
+
+        def kbm_do_reset(self):
+            self.kbm_cancel()
+            if self.kbm.reset():
+                self.kbm_status.configure(text=t("Default layout back. Undo brings yours back."), fg=MUTED)
+                self.kbm_store()
+            self.kbm_render()
+
+        def kbm_changed_table(self):
+            self.kbm_stop()
+            self.kbm_pick = None
+            self.kbm_hover = None
+            self.kbm_status.configure(text="")
+            self.kbm_render()
+
+        def kbm_speed_changed(self, value):
+            self.vars["mouse_speed"].set(mouse_speed_text(value))
+            self.kbm_speed_shown()
+            self.kbm_store()
+
+        def kbm_speed_shown(self):
+            value = mouse_speed_value(self.vars["mouse_speed"].get())
+            self.kbm_speed_label.configure(text=f"{value:.2f}\u00d7")
 
         def kbm_store(self):
-            """Writes the rows to kbm_binds and saves the settings (the page has no Save button)."""
-            self.vars["kbm_binds"].set(";".join(p for p in (kbm_binds_text(r[:3] for r in self.kbm_rows),
-                                                             self.kbm_raw or "") if p))
+            """Writes the layout to kbm_binds (only what differs from kbm.rs's defaults) and saves the settings: the
+            page has no Save button."""
+            self.vars["kbm_binds"].set(self.kbm.text())
             self.collect_settings()
             try:
                 save_settings(self.settings)
             except OSError as exc:
-                self.kbm_error.configure(text=t("Could not save: {error}", error=exc))
+                self.kbm_status.configure(text=t("Could not save: {error}", error=exc), fg=DANGER)
             self.refresh_hint()
             self.refresh_controls_note()
-
-        def kbm_set(self, index, field, value):
-            self.kbm_rows[index][field] = value
-            self.kbm_store()
-
-        def kbm_add(self):
-            self.kbm_rows = [r[:3] for r in self.kbm_rows] + [["both", "", "Square"]]
-            self.render_kbm()
-            self.kbm_capture(len(self.kbm_rows) - 1)
-
-        def kbm_remove(self, index):
-            del self.kbm_rows[index]
-            self.kbm_rows = [r[:3] for r in self.kbm_rows]
-            self.render_kbm()
-            self.kbm_store()
-
-        def kbm_reset(self):
-            if (self.kbm_rows or self.kbm_raw) and not messagebox.askokcancel(
-                    t("Reset to defaults"), t("Remove all your binds? The default keys stay.")):
-                return
-            self.kbm_raw, self.kbm_rows = None, []
-            self.render_kbm()
-            self.kbm_store()
-
-        def kbm_capture(self, index):
-            """The key's button reads "Press a key…" and the next key or mouse button (left, right) pressed in the
-            window becomes the row's key; Esc cancels, a key of the runtime's own or one it cannot bind is refused."""
-            self.kbm_stop_capture()
-            button = self.kbm_rows[index][3] if len(self.kbm_rows[index]) > 3 else None
-            if button is None:
-                return
-            button.configure(text=t("Press a key\u2026"))
-            self.kbm_error.configure(text="")
-            self.kbm_capturing = index
-            # After this click's own release, so the click that started it is not taken as the left button.
-            self.root.after(150, lambda: self.kbm_listen(index))
-
-        def kbm_listen(self, index):
-            if self.kbm_capturing != index:
-                return
-            self.root.bind_all("<KeyPress>", lambda e: self.kbm_caught(e.keysym, 0), add=False)
-            self.root.bind_all("<ButtonPress-1>", lambda e: self.kbm_caught("", 1), add=False)
-            self.root.bind_all("<ButtonPress-3>", lambda e: self.kbm_caught("", 3), add=False)
-
-        def kbm_stop_capture(self):
-            self.kbm_capturing = None
-            for sequence in ("<KeyPress>", "<ButtonPress-1>", "<ButtonPress-3>"):
-                self.root.unbind_all(sequence)
-
-        def kbm_caught(self, keysym, button):
-            index = self.kbm_capturing
-            if index is None or index >= len(self.kbm_rows):
-                self.kbm_stop_capture()
-                return "break"
-            if keysym == "Escape" and not button and self.kbm_rows[index][1]:
-                self.kbm_stop_capture()
-                self.render_kbm()
-                return "break"
-            name = kbm_key_of_event(keysym, button)
-            if name is None or name in KBM_RESERVED:
-                self.kbm_error.configure(text=t("{key} cannot be bound: it is the runtime's own key or one it "
-                                                "cannot read. Press another.", key=name or keysym or "?"))
-                return "break"
-            self.kbm_stop_capture()
-            self.kbm_rows[index][1] = name
-            self.kbm_rows = [r[:3] for r in self.kbm_rows]
-            self.render_kbm()
-            self.kbm_store()
-            return "break"
 
         def refresh_controls_note(self):
             note = getattr(self, "kbm_note", None)
             if note is None:
                 return
             typed = "LEONIDA_KBM_BINDS" in parse_advanced(self.settings.get("advanced", ""))[0]
-            note.configure(text=t("LEONIDA_KBM_BINDS is also in Settings' advanced options: that one wins at PLAY.")
-                           if typed else "", fg=WARN if typed else MUTED)
-            if typed:
-                note.grid()
-            else:
-                note.grid_remove()
+            self.kbm_line(note, t("LEONIDA_KBM_BINDS is also in Settings' advanced options: that one wins at PLAY.")
+                          if typed else "")
 
         # ---- Tools
         def build_tools(self):
@@ -4978,6 +8435,11 @@ def run_gui() -> int:
                      (t("Fetch AMD FidelityFX files"), t("Downloads about 29 MB from AMD's GitHub, once (FSR 3)"),
                       self.fetch_fidelityfx),
                      (t("Rebuild the runtime"), t("d3d12\\scripts\\build-nvidia.ps1 (a few minutes)"), self.rebuild),
+                     (t("Install build tools"),
+                      t("Rust and the C++ Build Tools the runtime is built with, with winget (about 5 GB)"),
+                      self.install_build_tools),
+                     (t("Create desktop shortcut"), t("A \"Mandy\" shortcut that starts this launcher"),
+                      self.create_shortcut),
                      (t("Run in diagnostic mode"), t("PLAY with a log file and crash tracing, then the logs folder"),
                       self.play_diagnostic),
                      (t("Copy my info"), t("Your card, driver, Mandy version and options, to paste in a report"),
@@ -5025,13 +8487,20 @@ def run_gui() -> int:
             if problem:
                 messagebox.showwarning(t("Clear shader cache"), problem)
                 return
-            if not os.path.isdir(path):
+            try:
+                entries = shader_cache_entries(path) if os.path.isdir(path) else []
+            except OSError as exc:   # not read: nothing asked, nothing deleted
+                messagebox.showwarning(t("Clear shader cache"),
+                                       t("The shader cache could not be deleted: {error}", error=exc))
+                return
+            if not entries:
                 messagebox.showinfo(t("Clear shader cache"), t("The shader cache is already empty."))
                 return
             if not messagebox.askokcancel(t("Clear shader cache"), t(
-                    "This deletes {path} ({size}): the shaders and pipelines made so far. The next start makes them "
-                    "again, which takes a while (longer with Precompile every pipeline).\n\nYour saves are not "
-                    "touched.\n\nContinue?", path=path, size=size_text(folder_size(path))), icon="warning"):
+                    "This deletes the content of {path} ({size}): the shaders and pipelines made so far. The list of "
+                    "pipelines earlier runs created is kept, so the next start makes them again, which takes a while "
+                    "(longer with Precompile every pipeline).\n\nYour saves are not touched.\n\nContinue?",
+                    path=path, size=size_text(entries_size(entries))), icon="warning"):
                 return
             # The game may have been started (here or elsewhere) while the dialog was open: asked again now.
             done, message = clear_shader_cache(self.settings,
@@ -5058,6 +8527,28 @@ def run_gui() -> int:
             self.open(shots[0] if shots else screenshot_dirs()[-1])
 
         # ---- About
+        def build_help(self):
+            """Help: the troubleshooting steps (help_steps), each with its button where the launcher does it."""
+            px = self.px
+            page = self.pages["Help"]
+            inner = ttk.Frame(page, padding=(px(28), px(22)))
+            inner.grid(row=0, column=0, sticky="nsew")
+            ttk.Label(inner, text=t("Help"), font=("Segoe UI Semibold", 20)).pack(anchor="w")
+            ttk.Label(inner, text=t("Most stutters and crashes go away with these steps, in this order."),
+                      style="Muted.TLabel", wraplength=px(700), justify="left").pack(anchor="w", pady=(px(8), px(14)))
+            labels = {"update": t("Update Mandy"), "clear_cache": t("Clear shader cache"),
+                      "copy_report": t("Copy info for a bug report")}
+            self.help_buttons = {}
+            for number, (text, action) in enumerate(help_steps(), 1):
+                row = ttk.Frame(inner)
+                row.pack(fill="x", anchor="w", pady=(0, px(10)))
+                ttk.Label(row, text=f"{number}.", font=("Segoe UI Semibold", 11), width=3).pack(side="left", anchor="n")
+                ttk.Label(row, text=text, wraplength=px(560), justify="left").pack(side="left", anchor="n")
+                if action:
+                    button = ttk.Button(row, text=labels[action], command=getattr(self, action))
+                    button.pack(side="right", anchor="n", padx=(px(12), 0))
+                    self.help_buttons[action] = button
+
         def build_about(self):
             px = self.px
             page = self.pages["About"]
@@ -5065,6 +8556,10 @@ def run_gui() -> int:
             inner.grid(row=0, column=0, sticky="nsew")
             ttk.Label(inner, text=t("About"), font=("Segoe UI Semibold", 20)).pack(anchor="w")
             ttk.Label(inner, text=t(ABOUT), wraplength=px(700), justify="left").pack(anchor="w", pady=(px(16), 0))
+            source = origin_url() or source_url(self.settings)
+            ttk.Label(inner, text=t("Update source: {url} (branch {branch})", url=plain_repo(source),
+                                    branch=BETA_BRANCH if CHANNEL == "beta" else source_branch(self.settings)),
+                      style="Muted.TLabel", wraplength=px(700), justify="left").pack(anchor="w", pady=(px(8), 0))
             # The credits as secondary text; each "  - " line is a list item whose wrapped lines keep its indent.
             credits = ttk.Frame(inner)
             credits.pack(anchor="w", pady=(px(16), 0))
@@ -5084,19 +8579,250 @@ def run_gui() -> int:
                         row=row, column=0, columnspan=2, sticky="w", pady=(top, 0))
                 row, gap = row + 1, False
 
+    def apply_icon(root):
+        """Mandy's icon on the window and the taskbar (icon_files): the .ico where Windows takes one, the PNG too."""
+        png, ico = icon_files()
+        try:
+            if ico and WINDOWS:
+                root.iconbitmap(default=ico)
+            if png:
+                root.icon_image = tk.PhotoImage(file=png)   # kept: Tk drops an image nothing refers to
+                root.iconphoto(True, root.icon_image)
+        except tk.TclError:
+            pass
+
+    def first_run(root, preview: bool = False) -> bool:
+        """The installed app's first start (no repository yet): the player picks a Mandy folder they have, or the
+        launcher downloads it (git clone; without Git, the repository's zip). True once one is saved. Drawn in the
+        launcher's dark look with plain Tk widgets: the Launcher's ttk styles do not exist yet. A preview
+        (--preview-first-run) saves and downloads nothing."""
+        done = {"ok": False}
+        results: queue.Queue = queue.Queue()
+        k = window_scale(root)
+        px = lambda n: int(n * k)   # noqa: E731
+        root.title("Mandy")
+        root.configure(bg=BG)
+        root.resizable(False, False)
+        frame = tk.Frame(root, bg=BG, padx=px(32), pady=px(28))
+        frame.pack(fill="both", expand=True)
+        # The brand, as the launcher's nav shows it: the icon (when the app has one) beside "Mandy" / "Launcher".
+        brand = tk.Frame(frame, bg=BG)
+        brand.pack(anchor="w")
+        png, _ico = icon_files()
+        if png:
+            try:
+                image = tk.PhotoImage(file=png)
+                step = max(1, image.width() // px(40))
+                root.brand_image = image.subsample(step, step)   # kept: Tk drops an image nothing refers to
+                tk.Label(brand, image=root.brand_image, bg=BG).pack(side="left", padx=(0, px(12)))
+            except tk.TclError:
+                pass
+        names = tk.Frame(brand, bg=BG)
+        names.pack(side="left")
+        tk.Label(names, text="Mandy", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 15)).pack(anchor="w")
+        tk.Label(names, text=t("Launcher"), bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        tk.Label(frame, text=t("Welcome to Mandy"), bg=BG, fg=TEXT, font=("Segoe UI Semibold", 20)).pack(
+            anchor="w", pady=(px(24), 0))
+        tk.Label(frame, text=t("Mandy needs its folder: the scripts and the runtime's source (no game files). Pick "
+                               "a Mandy folder you already have, or download it."), bg=BG, fg=MUTED,
+                 font=("Segoe UI", 10), wraplength=px(480), justify="left").pack(anchor="w", pady=(px(8), px(24)))
+        status = tk.StringVar(value="")
+        buttons = tk.Frame(frame, bg=BG)
+        buttons.pack(anchor="w")
+        tk.Label(frame, textvariable=status, bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=px(480),
+                 justify="left").pack(anchor="w", pady=(px(16), 0))
+
+        def finish(folder):
+            if not preview:
+                remember_repo(folder)
+            done["ok"] = True
+            root.quit()
+
+        def pick():
+            folder = filedialog.askdirectory(parent=root, title=t("Your Mandy folder"))
+            if not folder:
+                return
+            if not is_mandy_repo(folder):
+                messagebox.showwarning("Mandy", t("This is not a Mandy folder: it has no scripts/play-d3d12.ps1 and "
+                                                  "d3d12/scripts/play-nvidia.ps1."), parent=root)
+                return
+            finish(folder)
+
+        state = {"git_failed": False, "busy": False}
+        zip_link = QuietButton(frame, t("Download a zip instead"), lambda: download(use_zip=True), k)
+
+        def download(use_zip=False):
+            if state["busy"]:
+                return
+            folder = default_repo_dir()
+            if is_mandy_repo(folder):
+                finish(folder)
+                return
+            if os.path.isdir(folder) and os.listdir(folder):
+                messagebox.showwarning("Mandy", t("{folder} is not empty: empty it or pick your Mandy folder.",
+                                                  folder=folder), parent=root)
+                return
+            git = find_git()
+            saved = load_settings()
+            url, branch = source_url(saved), source_branch(saved)
+            # Git is required: it is installed first; the zip is the last resort, only once its install failed.
+            failed = state["git_failed"] or use_zip
+            zip_url = archive_url(url, branch, probe=gitea_probe) if not git and failed else None
+            plan = first_download_plan(bool(git), failed, zip_url)
+            if plan == "need_git" or (plan == "install_git" and not WINDOWS):
+                messagebox.showwarning("Mandy", shown_problem(ZIP_NEEDS_GIT), parent=root)
+                return
+            if plan == "install_git":
+                text = t("Mandy's folder is downloaded with Git from {url} into {folder}. Git is not installed: it is "
+                         "installed first (Windows may ask for permission).\n\nContinue?", url=plain_repo(url),
+                         folder=folder)
+            elif plan == "zip":
+                text = t("Mandy's folder is downloaded as a zip from {url} into {folder}. Update Mandy needs Git: "
+                         "the launcher asks for it again at start.\n\nContinue?", url=plain_repo(url), folder=folder)
+            else:
+                text = t("Mandy's folder is downloaded with Git from {url} into {folder}.\n\nContinue?",
+                         url=plain_repo(url), folder=folder)
+            if not messagebox.askokcancel("Mandy", text, parent=root) or preview:
+                return
+            zip_link.pack_forget()
+            set_busy(True)
+            status.set(t("Installing Git first ... (a few minutes)") if plan == "install_git" else
+                       t("Downloading Mandy ... (a few minutes)"))
+
+            def work():
+                try:
+                    git_now = git
+                    if plan == "install_git":
+                        kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+                        installed = subprocess.run(deps_install_command([deps.GIT], find_winget()),
+                                                   capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                                   check=False, **kwargs)
+                        deps.refresh_path()
+                        git_now = find_git()
+                        if not git_now:
+                            tail = (installed.stderr or installed.stdout or "").strip()[-300:]
+                            results.put(GitInstallFailed(tail or t("Git is still not found after its install.")))
+                            return
+                    if git_now:
+                        os.makedirs(os.path.dirname(folder), exist_ok=True)
+                        kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+                        command = clone_command(git_now, folder, url, branch)
+
+                        def clone(args):
+                            return subprocess.run([command[0], *args], capture_output=True, text=True,
+                                                  stdin=subprocess.DEVNULL, check=False, **kwargs)
+
+                        def retried(line):
+                            print(line, flush=True)
+                            # A half-made folder from the first try would stop the second clone.
+                            if os.path.isdir(folder) and not is_mandy_repo(folder):
+                                shutil.rmtree(folder, ignore_errors=True)
+                        cloned = tls_retry(clone, command[1:], log=retried)
+                        if cloned.returncode != 0:
+                            raise GitCloneFailed((cloned.stderr or cloned.stdout or "git clone failed").strip()[-300:])
+                    else:
+                        archive = os.path.join(os.path.dirname(folder), "mandy-source.zip")
+                        os.makedirs(folder, exist_ok=True)
+                        http_download(zip_url, archive)
+                        try:
+                            unpack_source_zip(archive, folder)
+                        finally:
+                            os.remove(archive)
+                    results.put(None if is_mandy_repo(folder) else
+                                OSError(t("the download has no Mandy start scripts")))
+                except Exception as exc:
+                    results.put(exc)
+
+            def wait():
+                try:
+                    error = results.get_nowait()
+                except queue.Empty:
+                    root.after(200, wait)
+                    return
+                if error is None:
+                    finish(folder)
+                    return
+                set_busy(False)
+                if isinstance(error, GitInstallFailed):
+                    # The last resort, offered only now: the zip (Update Mandy waits for Git until it is there).
+                    state["git_failed"] = True
+                    status.set(t("Git could not be installed: {error}", error=error) + " " +
+                               t("Try again, or download a zip instead."))
+                    zip_link.pack(anchor="w", pady=(px(8), 0))
+                    return
+                status.set(download_error_text(error))
+            threading.Thread(target=work, daemon=True).start()
+            root.after(200, wait)
+
+        # The main action is the PLAY pill's look (capitals, no play mark); the other, a quiet raised button under
+        # it. Each as wide as its text, at least the pill's width: a long translation is never cut.
+        import tkinter.font as tkfont
+        label = t("Download Mandy").upper()
+        pill_font = tkfont.Font(family="Segoe UI", size=13, weight="bold")
+        pill_w, pill_h = max(px(260), pill_font.measure(label) + px(64)), px(52)
+        pill = tk.Canvas(buttons, width=pill_w, height=pill_h, bg=BG, highlightthickness=0, cursor="hand2")
+        pill_lines = gradient_pill(pill, pill_w, pill_h, label, size=13)
+        pill.pack(anchor="w")
+        pill.bind("<Button-1>", lambda _e: download())
+        pill.bind("<Enter>", lambda _e: colour_pill(pill, pill_lines, True, not state["busy"]))
+        pill.bind("<Leave>", lambda _e: colour_pill(pill, pill_lines, False, not state["busy"]))
+        have = QuietButton(buttons, t("Use a Mandy folder I have"), lambda: state["busy"] or pick(), k)
+        have.pack(anchor="w", fill="x", pady=(px(12), 0))
+
+        def set_busy(on: bool):
+            state["busy"] = on
+            colour_pill(pill, pill_lines, False, not on)
+            pill.configure(cursor="arrow" if on else "hand2")
+            have.set_enabled(not on)
+
+        root.bind("<Return>", lambda _e: download())
+        root.protocol("WM_DELETE_WINDOW", root.quit)
+        root.update_idletasks()
+        x = max(0, (root.winfo_screenwidth() - root.winfo_reqwidth()) // 2)
+        y = max(0, (root.winfo_screenheight() - root.winfo_reqheight()) // 3)
+        root.geometry(f"+{x}+{y}")
+        root.mainloop()
+        return done["ok"]
+
     enable_dpi_awareness()
+    set_app_id()
+    os.environ.update(tool_python_env())   # the start scripts' Python tools run on the installed app's Python
     settings = load_settings()
     STRINGS.clear()
     STRINGS.update(load_strings(pick_language(settings["language"], system_language())))
     root = tk.Tk()
+    messagebox.root = root
+    apply_icon(root)
+    dark_window(root)   # the first start's window and the launcher's: the same root
+    preview = PREVIEW_FIRST_RUN in sys.argv[1:]
+    if preview or (FROZEN and not is_mandy_repo(REPO)):
+        chosen = first_run(root, preview)
+        root.destroy()
+        if chosen and not preview:
+            # Started again: every default of this module takes the repository from the settings at its start.
+            subprocess.Popen(launcher_command())
+        return 0
+    if not settings["game_dir"].strip():
+        # A repository made with make_game.py names the game in game_path.txt: the installed app starts from it.
+        settings["game_dir"] = game_dir_from_repo(REPO)
+    # The first start (no settings saved yet): the Auto preset once, said on the Play card. Never over saved ones.
+    settings, auto = auto_first_start(settings, read_entries(), physical_memory_bytes())
     try:
-        Launcher(root, settings)
+        app = Launcher(root, settings)
+        if auto:
+            app.show_auto(auto)
+        if BOOTSTRAP_NOTE.get("setup"):
+            app.append(t("Mandy Setup {version} or newer is needed for this update: download it from {url}",
+                         version=BOOTSTRAP_NOTE["setup"], url=releases_url(settings)) + "\n")
+        elif BOOTSTRAP_NOTE.get("fallback"):
+            app.append(t("The repository's launcher could not start, so the installed one runs. Copy info for a bug "
+                         "report says why.") + "\n")
     except Exception:
         # The window could not be built: say why in a dialog too, since Launcher.bat's console may be hidden.
         text = traceback.format_exc()
         print(text, file=sys.stderr)
         try:
-            messagebox.showerror("Mandy Launcher", "The launcher could not open its window:\n\n" + text[-1500:])
+            tk_messagebox.showerror("Mandy Launcher", "The launcher could not open its window:\n\n" + text[-1500:])
         except tk.TclError:
             pass
         return 1
@@ -5105,6 +8831,19 @@ def run_gui() -> int:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == RUN_PYTHON:
+        return run_python(sys.argv[2:])
+    launcher = repo_launcher()
+    if launcher:
+        need = needed_bootstrap(launcher)
+        if need > BOOTSTRAP_VERSION:
+            BOOTSTRAP_NOTE["setup"] = need
+        else:
+            code = hand_over(launcher, sys.argv)
+            if code is not None:
+                return code
+            print("Mandy: the repository's launcher could not start; using the installed one.", file=sys.stderr)
+            BOOTSTRAP_NOTE["fallback"] = True
     if len(sys.argv) >= 2 and sys.argv[1] == "--update":
         rest = sys.argv[2:]
         paths = [a for a in rest if a != "--install-git"]
@@ -5118,10 +8857,30 @@ def main() -> int:
             except EOFError:
                 return False
             return answer.strip().lower() in ("y", "yes", "o", "oui")
-        return run_update(paths[0] if paths else REPO, install="--install-git" in rest, ask=ask)
+        saved = load_settings()
+        return run_update(paths[0] if paths else REPO, install="--install-git" in rest, ask=ask,
+                          url=source_url(saved), branch=followed_branch(saved, CHANNEL))
     return run_gui()
 
 
+def console_streams() -> None:
+    """The installed app is a window without a console, so PyInstaller gives it no sys.stdout; started as --update
+    by the launcher, its output pipe is there all the same: it is opened, so the update's lines reach the window."""
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        if getattr(sys, name) is None:
+            try:
+                setattr(sys, name, open(fd, "w", encoding="utf-8", errors="replace", newline="\n",
+                                        closefd=False))
+            except OSError:
+                pass
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(errors="replace")
+
+
 if __name__ == "__main__":
-    sys.stdout.reconfigure(errors="replace")
+    console_streams()
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     raise SystemExit(main())

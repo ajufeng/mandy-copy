@@ -1,0 +1,134 @@
+# Release v1: on a tag v*, builds Mandy Setup (the installer a player runs) and attaches it to a DRAFT release. A
+# maintainer reads the draft and publishes it; this workflow never publishes. Nothing of the game and none of the
+# third-party SDK libraries the start scripts fetch on the player's machine (DLSS, Streamline, FidelityFX, Agility
+# SDK) is built or attached: packaging/windows/check_release_assets.py fails the run if one shows up.
+#
+# The one asset: Mandy-Setup-<tag>.exe, our own installer (tools/mandy_setup.py, in the launcher's look) frozen with
+# PyInstaller around the frozen launcher. It installs the launcher for the current user, its shortcuts and its
+# uninstall entry, then the tools Mandy needs on the PC through winget: Git, Rust and the C++ Build Tools. No runtime
+# is released: the launcher builds leonida.exe on the player's PC (d3d12/scripts/build-nvidia.ps1), with DLSS on
+# NVIDIA cards (NVIDIA's DLSS library may not be passed on), so the runtime always matches the code the PC has.
+#
+# PyInstaller is a build tool used only here, pinned: the repository's Python tools stay standard library only
+# (the icon comes from tools/mandy_deps.py's png_to_ico).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build (v...)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: release (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      PYINSTALLER_VERSION: "6.22.3"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check the tag name
+        run: |
+          case "$TAG" in
+            v[0-9]*) ;;
+            *) echo "not a release tag: $TAG"; exit 1 ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Commit of the tag
+        run: echo "COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build tool (PyInstaller)
+        run: python -m pip install "pyinstaller==${PYINSTALLER_VERSION}"
+      # Mandy's icon from its picture, standard library only (tools/mandy_deps.py, shared with the launcher).
+      - name: Icon
+        run: |
+          mkdir -p build
+          python -I -c "import sys; sys.path.insert(0, 'tools'); import mandy_deps as d; open('build/mandy.ico', 'wb').write(d.png_to_ico(open('assets/mandy.png', 'rb').read()))"
+      # --onedir: fewer antivirus false positives than --onefile. The launcher reads its translations, three helper
+      # modules and Mandy's picture from the bundle (_internal/, its root). Paths are relative to the checkout: the
+      # spec file stays there (no --specpath), so PyInstaller resolves them from it. The repository's tools the
+      # installed app runs with its own Python (Mandy.exe --run-python: the mod manager, the button prompts' tool),
+      # and the repository's own launcher it hands over to once a repository is set, are data PyInstaller does not
+      # analyse: the standard library modules they import beyond the launcher's are named as hidden imports, so a
+      # launcher update from the repository still runs on the installed app's Python.
+      - name: Freeze the launcher
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name Mandy \
+            --icon build/mandy.ico \
+            --distpath dist --workpath build/pyinstaller \
+            --add-data "tools/launcher_i18n;launcher_i18n" \
+            --add-data "tools/bug_report_info.py;." \
+            --add-data "tools/leonida_mods.py;." \
+            --add-data "tools/leonida_saves.py;." \
+            --add-data "tools/mandy_deps.py;." \
+            --add-data "assets/mandy.png;." \
+            --hidden-import argparse \
+            --hidden-import collections \
+            --hidden-import dataclasses \
+            --hidden-import hashlib \
+            --hidden-import locale \
+            --hidden-import math \
+            --hidden-import pathlib \
+            --hidden-import runpy \
+            --hidden-import secrets \
+            --hidden-import shlex \
+            --hidden-import struct \
+            --hidden-import tempfile \
+            --hidden-import traceback \
+            --hidden-import types \
+            --hidden-import zlib \
+            tools/leonida_launcher.py
+          test -f dist/Mandy/Mandy.exe
+      # The installer: tools/mandy_setup.py frozen into one exe (--onefile: one file to download), carrying the
+      # launcher's folder as mandy-app.zip, Mandy's icon, its translations and the tag it was built from.
+      - name: Installer
+        run: |
+          cp build/mandy.ico dist/Mandy/mandy.ico
+          python -I -c "import shutil; shutil.make_archive('build/mandy-app', 'zip', 'dist/Mandy')"
+          printf '%s' "$TAG" > build/setup_version.txt
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name Mandy-Setup \
+            --icon build/mandy.ico \
+            --distpath build/setup --workpath build/pyinstaller-setup \
+            --add-data "build/mandy-app.zip;." \
+            --add-data "build/mandy.ico;." \
+            --add-data "assets/mandy.png;." \
+            --add-data "build/setup_version.txt;." \
+            --add-data "tools/mandy_setup_i18n;mandy_setup_i18n" \
+            --add-data "tools/mandy_deps.py;." \
+            tools/mandy_setup.py
+          mkdir -p release
+          cp build/setup/Mandy-Setup.exe "release/Mandy-Setup-${TAG}.exe"
+          ls -l release
+      # The installer and every file of the frozen launcher: no game data, no SDK library.
+      - name: Check the assets
+        run: python -I packaging/windows/check_release_assets.py release dist/Mandy
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" --draft --verify-tag \
+            --title "Mandy $TAG" \
+            --notes "Draft built from ${COMMIT}. Read packaging/windows/README.md before publishing: the installer is unsigned (SmartScreen: More info, Run anyway); it installs Git, Rust and the C++ Build Tools when missing, and Mandy builds its runtime on the PC (DLSS on NVIDIA cards)." \
+            "release/Mandy-Setup-${TAG}.exe"

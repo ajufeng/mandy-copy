@@ -9,6 +9,8 @@ use leonida_hle::{HleResolver, HostPolicy};
 use leonida_loader::Provenance;
 use leonida_pe::{ImageInfo, ImportSymbol};
 
+use crate::out::say;
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum FunctionKey {
     Name(String),
@@ -83,17 +85,17 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
         }
     }
 
-    println!("{images} images scanned, {} unreadable", failed.len());
+    say!("{images} images scanned, {} unreadable", failed.len());
     for error in &failed {
-        println!("  skipped {error}");
+        say!("  skipped {error}");
     }
-    println!(
+    say!(
         "\n{:<56} {:>6} {:>6} {:>6} {:>8} {:>7}",
         "dll", "funcs", "hle", "host", "missing", "images"
     );
     let (mut f, mut h, mut o, mut m) = (0, 0, 0, 0);
     for (dll, s) in &dlls {
-        println!(
+        say!(
             "{dll:<56} {:>6} {:>6} {:>6} {:>8} {:>7}",
             s.functions.len(),
             s.hle,
@@ -106,14 +108,14 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
         o += s.host;
         m += s.missing;
     }
-    println!("{:<56} {f:>6} {h:>6} {o:>6} {m:>8}", "TOTAL");
+    say!("{:<56} {f:>6} {h:>6} {o:>6} {m:>8}", "TOTAL");
 
     if list_missing {
         let mut rows: Vec<_> = missing.into_iter().collect();
         rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-        println!("\nmissing (by number of images using it)");
+        say!("\nmissing (by number of images using it)");
         for ((dll, sym), users) in rows {
-            println!("  {:>4}  {dll}!{sym}", users.len());
+            say!("  {:>4}  {dll}!{sym}", users.len());
         }
     }
     Ok(())

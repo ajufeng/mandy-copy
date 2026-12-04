@@ -46,6 +46,9 @@ KNOWN = re.compile(r"^(\d+) pipelines known, (\d+) made before \([^)]*\), (\d+) 
 MADE = re.compile(r"^(\d+) made in (\d+) s .*ms each: median ([\d.]+)")
 PANIC = re.compile(r"(?:^thread '[^']*'(?: \(\d+\))? panicked at|^Leonida: panic on thread)")
 FAULT = re.compile(r"^Leonida: unhandled exception (0x[0-9a-fA-F]+) at (\S+)(.*)$")
+# The header the runtime writes before each crashes.log entry (d3d12/crates/leonida-loader/src/crash.rs).
+CRASH_HEADER = re.compile(r"^unix time (\d+), process \d+")
+CRASH_SLACK_S = 5.0     # the clock of the run's start and the runtime's are the same; a little margin
 ACCESS = re.compile(r"\((read|write|execute)\w* (0x[0-9a-fA-F]+)")
 # The memory line and the video memory line (diagnostics builds, every 5 s with the frame line).
 MEMORY = re.compile(r"^memory: (\d+) MB private \((\d+) MB of it in memory; the PC has (\d+) MB free and (\d+) MB "
@@ -207,9 +210,18 @@ class Run:
                 })
 
     def read_crashes(self, lines):
-        # crashes.log entries carry no time this parser trusts: they count from the end of the log.
+        # crashes.log entries carry no time this parser trusts: they count from the end of the log. The file is
+        # copied from the template with the rest of the data folder, so an entry of an earlier run ("unix time N,
+        # process P" before it, N before this run started) is not this run's: 8 old faults once failed a run that
+        # was closed 4 s after it started. A line before any header (a hand-written test file) still counts.
+        skipping = False
         for line in lines:
-            self.read_crash_line(line.strip(), self.last_at)
+            m = CRASH_HEADER.match(line)
+            if m:
+                skipping = int(m.group(1)) < self.start - CRASH_SLACK_S
+                continue
+            if not skipping:
+                self.read_crash_line(line.strip(), self.last_at)
 
     def event(self, name):
         return next((e for e in self.events if e.get("event") == name), None)
@@ -475,7 +487,8 @@ def summary(run):
     world = run.world_at()
     stop = run.stop_at()
     end = stop if stop is not None else run.last_at
-    exited = run.event("game_exited")
+    game_exit = run.event("game_exited")
+    exited = game_exit or run.event("launcher_exited")
     killed = run.event("killed") is not None
     min_world = float(run.meta.get("world_seconds", 300))
     reason = (run.event("stop_requested") or {}).get("reason")
@@ -493,7 +506,7 @@ def summary(run):
     kinds = [c["kind"] for c in run.crashes]
     crash_kind = next((k for k in ("device_lost", "panic", "fault") if k in kinds), "none")
     first = next((c for c in run.crashes if c["kind"] == crash_kind), None)
-    exited_before_stop = exited is not None and (stop is None or exited["t_s"] < stop) and not run.relaunched
+    exited_before_stop = game_exit is not None and (stop is None or game_exit["t_s"] < stop) and not run.relaunched
     last_frame = max((t for t, *_ in run.frames if stop is None or t <= stop), default=None)
     alive = stop is not None and not exited_before_stop and last_frame is not None and stop - last_frame <= ALIVE_S
 

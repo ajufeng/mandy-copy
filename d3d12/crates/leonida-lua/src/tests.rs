@@ -957,6 +957,56 @@ fn files_are_the_mods_own() {
 }
 
 #[test]
+fn write_file_replaces_hard_link_without_changing_outside_file() {
+    let dir = folder(&[(
+        "a",
+        JSON,
+        r#"
+        local l = leonida.log
+        l("w1", leonida.write_file("h.txt", "MOD"))
+        l("w2", leonida.write_file("h.txt", "MOD2"))
+        l("w3", leonida.write_file("sub/h2.txt", "NESTED"))
+        l("dir", leonida.write_file("occupied", "nope"))
+    "#,
+    )]);
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "KEEP").unwrap();
+    let at = dir.path().join("a");
+    std::fs::hard_link(&outside, at.join("h.txt")).unwrap();
+    std::fs::create_dir_all(at.join("sub")).unwrap();
+    std::fs::hard_link(&outside, at.join("sub/h2.txt")).unwrap();
+    std::fs::create_dir_all(at.join("occupied")).unwrap();
+
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+
+    let log = fake.of("a");
+    assert_eq!(log[0], "w1 true", "{log:?}");
+    assert_eq!(log[1], "w2 true", "{log:?}");
+    assert_eq!(log[2], "w3 true", "{log:?}");
+    assert!(log[3].starts_with("dir false "), "{log:?}");
+
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "KEEP");
+    assert_eq!(std::fs::read_to_string(at.join("h.txt")).unwrap(), "MOD2");
+    assert_eq!(
+        std::fs::read_to_string(at.join("sub/h2.txt")).unwrap(),
+        "NESTED"
+    );
+
+    for folder in [&at, &at.join("sub")] {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".leonida-write-"),
+                "leftover temp file in {}: {name}",
+                folder.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn require_loads_the_mods_own_modules_once() {
     let dir = folder(&[(
         "a",
@@ -1536,4 +1586,87 @@ fn the_gate_driver_ships_disabled_and_loads_when_enabled() {
     pass(&mut rt, 1);
     pass(&mut rt, 2);
     assert_eq!(status(&rt, "Gate driver"), Status::Running);
+}
+
+/// The 8.3 short name Windows keeps for the file at `path`, when it has one
+/// apart from its own (`None` on a volume that makes none).
+#[cfg(windows)]
+fn short_name(path: &std::path::Path) -> Option<String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = vec![0u16; 1024];
+    let len = u32::try_from(buf.len()).unwrap();
+    let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), len) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let short = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+    let leaf = short.file_name()?.to_str()?.to_owned();
+    (leaf != path.file_name()?.to_str()?).then_some(leaf)
+}
+
+/// Runs a mod whose `main.lua` writes `x` through the short name of each of
+/// `files` (made in its folder first) and logs the result; `None` when the
+/// volume makes no 8.3 names.
+#[cfg(windows)]
+fn write_by_short_names(files: &[&str]) -> Option<(tempfile::TempDir, Vec<String>)> {
+    let dir = folder(&[("a", JSON, "")]);
+    let at = dir.path().join("a");
+    let mut code = String::new();
+    for file in files {
+        if !at.join(file).exists() {
+            std::fs::write(at.join(file), "orig").unwrap();
+        }
+        let Some(alias) = short_name(&at.join(file)) else {
+            eprintln!("skipped: no 8.3 short names on this volume");
+            return None;
+        };
+        code += &format!("leonida.log(\"{file}\", leonida.write_file(\"{alias}\", \"x\"))\n");
+    }
+    std::fs::write(at.join("main.lua"), code).unwrap();
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    let log = fake.of("a");
+    Some((dir, log))
+}
+
+/// On a volume that keeps 8.3 short names, `mod.json` is also `MOD~1.JSO`:
+/// a plain name that is neither `mod.json` nor of a blocked extension, which
+/// Windows opens as the manifest.
+#[cfg(windows)]
+#[test]
+fn the_manifest_is_not_written_by_its_short_name() {
+    let Some((dir, log)) = write_by_short_names(&["mod.json", "long-notes.txt"]) else {
+        return;
+    };
+    assert!(
+        log[0].starts_with("mod.json nil ") || log[0].starts_with("mod.json false "),
+        "{log:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a/mod.json")).unwrap(),
+        JSON
+    );
+    // The short name of an ordinary file is still written.
+    assert_eq!(log[1], "long-notes.txt true", "{log:?}");
+}
+
+/// The short name of a file of a blocked extension keeps the extension's
+/// first three letters, so it is refused too.
+#[cfg(windows)]
+#[test]
+fn a_blocked_file_is_not_written_by_its_short_name() {
+    let Some((dir, log)) = write_by_short_names(&["helper-tool.exe"]) else {
+        return;
+    };
+    assert!(
+        log[0].starts_with("helper-tool.exe nil ") || log[0].starts_with("helper-tool.exe false "),
+        "{log:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a/helper-tool.exe")).unwrap(),
+        "orig"
+    );
 }

@@ -68,6 +68,8 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    /// A mesh program lowered as compute: where its outputs went.
+    pub mesh_out: Option<super::shader::MeshOut>,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -87,6 +89,9 @@ pub(crate) struct Lowered {
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
+    /// Dedicated size-query handles counted before dead-code removal.
+    #[cfg(test)]
+    pub size_query_handles: u32,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -113,6 +118,10 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Mesh: lower the program as compute, its outputs going to
+    /// [`super::SLOT_MESH_OUT`] ([`super::shader::MeshOut`]): for a host
+    /// without mesh shaders.
+    pub mesh_compute: bool,
 }
 
 enum Stop {
@@ -542,6 +551,9 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh as compute: the byte offset of this group's
+    /// [`super::SLOT_MESH_OUT`] slot (made in the entry block).
+    mesh_base: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// Mesh (`LEONIDA_MESH_COUNTS=1`): where the program's own output counts are set
@@ -1876,14 +1888,16 @@ fn own_bits_on() -> bool {
 
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 5] {
+/// what it writes for the console's own hardware, whether it runs inline ray
+/// tracing and whether mesh programs are lowered as compute.
+pub fn host_settings() -> [u32; 6] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
         u32::from(host_inline_rt()),
+        u32::from(host_mesh_compute()),
     ]
 }
 
@@ -1899,6 +1913,46 @@ pub fn set_host_inline_rt(on: bool) {
 /// See [`set_host_inline_rt`].
 pub(crate) fn host_inline_rt() -> bool {
     HOST_INLINE_RT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static HOST_MESH_COMPUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host runs mesh shaders. Without them a
+/// mesh program is lowered as compute, its outputs going to
+/// [`super::SLOT_MESH_OUT`] for the pass-through vertex shader
+/// ([`super::mesh_vs`]) to draw.
+pub fn set_host_mesh_shaders(on: bool) {
+    HOST_MESH_COMPUTE.store(!on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`host_mesh_compute`], for its thread only.
+    pub(super) static TEST_MESH_COMPUTE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether mesh programs are translated as compute (the host has no mesh
+/// shaders, or `LEONIDA_MESH_COMPUTE=1` asked for it): the pipeline side
+/// draws them through `mesh_vs`.
+pub fn mesh_as_compute() -> bool {
+    host_mesh_compute()
+}
+
+/// Whether mesh programs are lowered as compute ([`set_host_mesh_shaders`]).
+pub(super) fn host_mesh_compute() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MESH_COMPUTE.get() {
+        return on;
+    }
+    HOST_MESH_COMPUTE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether buffer size queries use dedicated, conservatively non-uniform handles.
+pub(super) fn separate_size_handles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LEONIDA_SEPARATE_SIZE_HANDLES").is_some_and(|v| v == "1")
+    })
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2860,7 +2914,10 @@ impl<'a> Lower<'a> {
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.program_lds_dwords = Some(s.lds_dwords);
-            if super::mesh_counts::on() {
+            // As compute the program's own counts are not taken: `setMeshOutputCounts` and
+            // `emitIndices` are mesh-only operations, and the compute layout keeps the
+            // declared maxima.
+            if super::mesh_counts::on() && !x.mesh_compute {
                 let found = all_lane_blocks(x.st)
                     .ok_or("an indirect exit")
                     .and_then(|all| super::mesh_counts::plan(p, &all, &in_cycle(p)))
@@ -2889,6 +2946,14 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            if x.mesh_compute {
+                s.mesh_compute = Some(super::shader::MeshOut::new(
+                    ms.max_vertices,
+                    ms.max_primitives,
+                    &s.outputs,
+                    &s.prims,
+                ));
+            }
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -3023,6 +3088,7 @@ impl<'a> Lower<'a> {
             wave_base: None,
             wave_rank: None,
             flat: None,
+            mesh_base: None,
             no_barrier,
             mesh_counts,
             counted: None,
@@ -3945,7 +4011,16 @@ impl<'a> Lower<'a> {
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // Mesh as compute: the container is a compute shader's, with no
+        // output signatures (what they held is in the layout).
+        let mesh_out = self.s.mesh_compute.take();
+        if mesh_out.is_some() {
+            self.s.mesh = None;
+            self.s.outputs.clear();
+            self.s.prims.clear();
+        }
         Ok(Lowered {
+            mesh_out,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -3954,6 +4029,8 @@ impl<'a> Lower<'a> {
             half_views,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
+            #[cfg(test)]
+            size_query_handles: self.s.size_query_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
@@ -6864,7 +6941,10 @@ impl<'a> Lower<'a> {
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
-        if !fits(mesh) {
+        let compute = self.s.mesh_compute.is_some();
+        // As compute there is no output limit: the maxima stay the
+        // program's, as the layout has them.
+        if !compute && !fits(mesh) {
             mesh.max_vertices = mesh.max_vertices.min(threads);
             mesh.max_primitives = mesh.max_primitives.min(threads);
             // shortcut: outputs past the cap even at the lane count are
@@ -6886,9 +6966,29 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if !compute {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         let flat = self.mesh_thread();
+        if compute {
+            // Made here, in the entry block, before any guarded block ends
+            // it: every store below uses them.
+            self.mesh_base();
+            let out = self.s.root_uav_handle(super::SLOT_MESH_OUT);
+            // Lane 0 raises the header's instance count to the group's id + 1:
+            // after the dispatch it holds the groups to draw.
+            let i32t = self.s.t.i32;
+            let zero = self.s.m.i32(0);
+            let group = self.s.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+            let one = self.s.m.i32(1);
+            let count = self.s.m.bin(e, Bin::Add, group, one);
+            let first = self.s.m.cmp(e, pred::EQ, flat, zero);
+            let at = self.begin_guarded(Some(first));
+            let (code, byte, iu) = (self.s.m.i32(7), self.s.m.i32(4), self.s.m.undef(i32t));
+            self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[out, code, byte, iu, iu, count]);
+            self.end_guarded(at, &[]);
+        }
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
         // past the lanes (a count of 256 with 128 lanes): lane n culls
@@ -6906,14 +7006,18 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            if compute {
+                self.mesh_out_indices(index, [z, z, z]);
+            } else {
+                self.s.op(
+                    self.cur,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    void,
+                    169,
+                    &[index, z, z, z],
+                );
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
@@ -7032,6 +7136,71 @@ impl<'a> Lower<'a> {
         );
         self.flat = Some(f);
         f
+    }
+
+    /// Mesh as compute: the byte offset of this group's slot in
+    /// [`super::SLOT_MESH_OUT`] (the host group's x id times the slot size).
+    fn mesh_base(&mut self) -> V {
+        if let Some(b) = self.mesh_base {
+            return b;
+        }
+        let m = self.s.mesh_compute.as_ref().expect("mesh as compute");
+        let (bytes, cap) = (m.group_bytes(), m.groups_cap());
+        let e = self.s.entry;
+        let zero = self.s.m.i32(0);
+        let i32t = self.s.t.i32;
+        let group = self.s.op(e, "groupId.i32", Attr::ReadNone, i32t, 94, &[zero]);
+        // A group past the cap writes to the slot after the last one.
+        let cap = self.s.m.i32(cap);
+        let slot = self.s.op(e, "binary.i32", Attr::ReadNone, i32t, 40, &[group, cap]);
+        self.s.m.tag(slot, super::bitcode::Tag::Clamp);
+        let k = self.s.m.i32(bytes);
+        let b = self.s.m.bin(e, Bin::Mul, slot, k);
+        let header = self.s.m.i32(super::shader::MESH_OUT_HEADER);
+        let b = self.s.m.bin(e, Bin::Add, b, header);
+        self.mesh_base = Some(b);
+        b
+    }
+
+    /// Mesh as compute: one dword, `value`, at byte `at` of this group's
+    /// slot in the current block.
+    fn mesh_out_store(&mut self, at: V, value: V) {
+        let base = self.mesh_base();
+        let out = self.s.root_uav_handle(super::SLOT_MESH_OUT);
+        let c = self.cur;
+        let place = self.s.m.bin(c, Bin::Add, base, at);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[out, place, iu, value, iu, iu, iu, mask, align],
+        );
+    }
+
+    /// Mesh as compute: the byte offset of primitive `index` in the slot.
+    fn mesh_primitive_at(&mut self, index: V) -> V {
+        let m = self.s.mesh_compute.as_ref().expect("mesh as compute");
+        let (first, stride) = (m.primitives_at(), m.primitive_stride);
+        let c = self.cur;
+        let (first, stride) = (self.s.m.i32(first), self.s.m.i32(stride));
+        let at = self.s.m.bin(c, Bin::Mul, index, stride);
+        self.s.m.bin(c, Bin::Add, at, first)
+    }
+
+    /// Mesh as compute: the three indices of primitive `index`.
+    fn mesh_out_indices(&mut self, index: V, corners: [V; 3]) {
+        let at = self.mesh_primitive_at(index);
+        for (k, v) in corners.into_iter().enumerate() {
+            let c = self.cur;
+            let off = self.s.m.i32(4 * k as u32);
+            let place = self.s.m.bin(c, Bin::Add, at, off);
+            self.mesh_out_store(place, v);
+        }
     }
 
     /// The console wave size.
@@ -9050,7 +9219,19 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
+        // On the affected AMD driver, sharing a buffer handle between
+        // getDimensions and a memory access can crash the DXIL compiler.
+        let h = if image.is_none() && separate_size_handles() {
+            let index = self.heap_index(site, first, false)?;
+            let (index, bias) = self.raw_twin(&src, index, false, props);
+            let h = self.s.heap_handle_at(self.cur, (index, bias.is_some()), false, true, props, true);
+            if let Some(bias) = bias {
+                self.twin_bias.insert(h, bias);
+            }
+            h
+        } else {
+            self.handle(site, &src, false, props)?
+        };
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -9958,7 +10139,7 @@ impl<'a> Lower<'a> {
     /// for [`Lower::buffer_op`].
     fn twin_handle(&mut self, src: &Source, index: V, sampler: bool, nonuniform: bool, props: (u32, u32)) -> V {
         let (index, bias) = self.raw_twin(src, index, sampler, props);
-        let h = self.s.heap_handle_at(self.cur, index, sampler, nonuniform, props, bias.is_some());
+        let h = self.s.heap_handle_at(self.cur, (index, bias.is_some()), sampler, nonuniform, props, false);
         if let Some(bias) = bias {
             self.twin_bias.insert(h, bias);
         }
@@ -15308,6 +15489,30 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            let placed = self.s.mesh_compute.as_ref().filter(|_| mesh).map(|layout| {
+                let element = if primitive { layout.primitive_at[id] } else { layout.vertex_at[id] };
+                (element + 4 * u32::from(col), layout.vertex_stride)
+            });
+            if let Some((column, vertex_stride)) = placed {
+                // As compute: the value's bits at the element's column of
+                // this lane's vertex or primitive (`x` is the float the
+                // output takes for `.f32`).
+                let bits = if suffix == ".f32" { self.as_int(x) } else { x };
+                let flat = self.mesh_thread();
+                let c = self.cur;
+                let at = if primitive {
+                    let at = self.mesh_primitive_at(flat);
+                    let off = self.s.m.i32(column);
+                    self.s.m.bin(c, Bin::Add, at, off)
+                } else {
+                    let stride = self.s.m.i32(vertex_stride);
+                    let at = self.s.m.bin(c, Bin::Mul, flat, stride);
+                    let off = self.s.m.i32(column);
+                    self.s.m.bin(c, Bin::Add, at, off)
+                };
+                self.mesh_out_store(at, bits);
+                continue;
+            }
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -15379,13 +15584,16 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
+        let corners = indices.map(|i| self.s.m.select(c, culled, z, i));
+        if self.s.mesh_compute.is_some() {
+            self.mesh_out_indices(flat, corners);
+        } else {
+            let mut args = vec![flat];
+            args.extend(corners);
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -16103,6 +16311,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_compute: false,
         })
         .map(|_| ())
     }
@@ -16153,6 +16362,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_compute: false,
         })
     }
 
@@ -16323,6 +16533,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_compute: false,
         }).unwrap();
 
         let container =
@@ -16448,8 +16659,9 @@ mod tests {
         for words in [WATERFALL_JOINED_WAVE32, WATERFALL_JOINED_MIXED_WAVE32] {
             let (layout, used) = texture_and_uav_tables();
             let l = lower_wave(words, layout, used, false).unwrap();
-            // One image handle, from the join's per-lane heap index.
-            assert_eq!(l.nonuniform_handles, 1);
+            // One per-lane image handle, plus the optional size-query handle.
+            // This counter is collected before unused queries are removed.
+            assert_eq!(l.nonuniform_handles - l.size_query_handles, 1);
             assert!(!l.wave_ops);
         }
     }
@@ -16556,6 +16768,7 @@ mod tests {
                 outputs: vec![],
                 prims: vec![],
                 mesh_stride: 0,
+                mesh_compute: false,
             };
             let bad = HashMap::new();
             let l = super::Lower::new(&parts, &bad, false);
@@ -16697,6 +16910,7 @@ mod tests {
                 outputs: vec![],
                 prims: vec![],
                 mesh_stride: 0,
+                mesh_compute: false,
             };
             let bad = HashMap::new();
             let l = super::Lower::new(&parts, &bad, false);
@@ -16977,6 +17191,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 32,
+            mesh_compute: false,
         });
         super::TEST_MESH_LOOP_EXITS.set(was);
         l
@@ -17084,6 +17299,7 @@ mod tests {
             outputs: vec![position],
             prims: vec![],
             mesh_stride: 0,
+            mesh_compute: false,
         })
     }
 
@@ -17171,6 +17387,7 @@ mod tests {
                 outputs: vec![],
                 prims: vec![],
                 mesh_stride: 0,
+                mesh_compute: false,
             };
             let (idx, inst) = p.blocks[0]
                 .insts

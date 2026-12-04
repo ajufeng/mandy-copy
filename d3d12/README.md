@@ -64,6 +64,7 @@ measurements and what is still wrong in the picture are in the [top-level README
 | Textures wait for room that render targets never use | `LEONIDA_CARD_ROOM_FOR_TARGETS_SETTLE_MS` (0, off: the reserve of `LEONIDA_CARD_ROOM_FOR_TARGETS_MB` is kept for the run, as before; 20000 is the value measured upstream): once the world's render targets hold half of the reserve and have not grown by 64 MiB for that many ms, nothing is kept for targets any more, and the texture queue gets the rest back; 64 MiB of growth brings the reserve back. Where the targets level off at 2.1-2.9 GB, 160-990 MB stayed reserved for targets that never came while thousands of textures waited (test `room_for_targets_is_given_up_once_they_settle`; upstream's 5-second log line of the room test is not part of this change) | `crates/leonida-gpu/src/resource.rs` | readmet3xt-lab, trustno1-coder/VIctory-NVIDIA `21b040da` |
 | No trainer menu | `LEONIDA_MENU` (on; 0 off): F4 (or RB + d-pad Left) opens an in-game menu beside the F1 settings and the F3 panel; arrows or numpad 8/2/4/6 move, Enter or 5 selects, Backspace or 0 goes back; `LEONIDA_MENU_OPEN=1` starts it open. DLSS sharpness, the frame-rate cap and the FPS panel (the renderer's own settings, shared with the F1 menu), screenshots, frame recording and the title's clock rate work; script features (god mode, vehicles, weather, ...) wait for the title's natives. Built and unit-tested, not yet tried in the running title (`docs/mod-menu.md`) | `crates/leonida-menu`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; the classic single-player trainer layout, no code or art from one |
 | No Lua mods | `LEONIDA_LUA` (on; 0 off, no thread): Lua 5.4 mods in `mods\<name>\` (`mod.json` with `"script": "main.lua"`, `LEONIDA_MODS` names the folder) run in a sandbox on a thread of their own, with the `leonida` API (version 1): frame, key and menu events, an overlay, the live settings (frame cap, DLSS sharpness, panel), pages in the F4 menu under Mods (and Reload Lua mods), keys held for the title, and checked reads, writes and pattern scans of the title's memory; a failing mod is switched off alone. `mods\example_lua` ships disabled. Not the title's own script functions (god mode, vehicles, weather: none can be called). Built and unit-tested, not yet tried in the running title (`docs/lua-modding.md`) | `crates/leonida-lua`, `crates/leonida-menu/src/{overlay,mods}.rs`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; Lua 5.4 through the `mlua` crate (MIT) |
+| A pipeline the NVIDIA driver refuses as out of memory | Each pipeline worker has a 64 MB stack (on Windows: reserved address space, committed only as used; under Wine the default stack, since Wine commits the whole of it): the driver compiles pipelines on the worker, and NVIDIA's compiler (`nvgpucomp64.dll`) recursed past the default 2 MB on a world compute program ("thread has overflowed its stack", `0xc00000fd`), after which the pipeline was refused and its dispatches dropped (test `pipeline_workers_reserve_a_64_mb_stack`) | `crates/leonida-gpu/src/pipeline/make.rs` | Peppacodes, edsuuu/VI-BR-PORT `d09c31b4` (the original, seen on an RTX 5080) and `72903b29` ("Port of d09c31b4") |
 | No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, or FSR 3 FRAME GEN in the F1 menu from the next start, off and on again while it runs) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
 | Exits while loading or entering the world when Windows committed memory hits its limit (32 GB RAM without paging, or 48 GB RAM on Series X with Windows' ~5 GB automatic page file), or black cutscenes under 8 GB VRAM pressure | [docs/windows-memory.md](docs/windows-memory.md): checking Windows' committed-memory counter and Event Viewer event 2004 (`Resource-Exhaustion-Detector`), enabling paging (`Win32_PageFileUsage`) or setting a fixed 32 GB page file on 48 GB hosts so the `residency.rs` commit throttle stays in charge above the ~58.8 GB Series X commit, and a measured Series S starting profile for 8 GB GPUs (`LEONIDA_FPS_CAP`, `LEONIDA_PIPELINE_WORKERS`, `LEONIDA_CARD_ROOM_FOR_TARGETS_MB`, `LEONIDA_THIN`, `LEONIDA_JOIN_PARTS`) | [docs/windows-memory.md](docs/windows-memory.md), `crates/leonida-gpu/src/residency.rs` | mattiolocoding, trustno1-coder/VIctory-NVIDIA `f8eab8b0`, `19cc6f0c`, `7448ece3`, `1db4ceac`; Series X page-file measurements from [#3109](https://github.com/ProjectLeonida/mandy/issues/3109) (AquariusD0312) |
 
@@ -82,6 +83,26 @@ RAM. On NVIDIA, set Shader Cache Size to Unlimited.
    to be drawn go into the driver's disk cache only (`crates/leonida-gpu/src/pipeline/known.rs`). The launcher sets
    `LEONIDA_PIPELINE_BOOK=1` to record the title's pipelines, so the first session in a place still makes that
    place's pipelines as it meets them; from the next start on they are made ahead.
+
+On a Radeon RX 9070 XT with driver 32.0.32029.2010, some compute pipelines fault in
+`amdxc64.dll` while the driver compiles DXIL. Starting Leonida with
+`LEONIDA_SEPARATE_SIZE_HANDLES=1` gives buffer size queries their own heap handles.
+The shader cache distinguishes this setting and rebuilds translations on the next run.
+A prior warm run can leave failed keys in `pipelines/warm-bad.txt` under the cache directory.
+With Leonida closed, move that file aside to retry those pipelines with the new setting.
+
+## Game runs with the same input every time
+
+`LEONIDA_INPUT_RECORD=<file>` writes the pads the title is handed (the host pads, and the stand-in pad the keyboard
+and mouse drive) to a file, one line per change; `LEONIDA_INPUT_REPLAY=<file>` hands the title that file's readings
+at the same times in place of the live pads, so an A/B of two builds or a 300 s run for a pull request
+([#2464](https://github.com/ProjectLeonida/mandy/issues/2464)) gets the same play without anyone at the controls.
+`scripts/play-d3d12.ps1 -More @{ LEONIDA_INPUT_REPLAY = 'C:\runs\walk.tape' }` passes either one. A line `wait`
+put in the file holds the replay until `<file>.go` exists, so a script can start the taped play after a save has
+loaded, however long the load took. Only the pads are taped: the keyboard device and the mouse stay live,
+and the button prompts follow the live devices. Off unless set; the file format is in
+[docs/gameinput.md](../docs/gameinput.md#taped-pads-the-same-input-in-every-run-d3d12-runtime)
+(`crates/leonida-hle/src/modules/gameinput/tape.rs`, adapted from trustno1-coder/VIctory-NVIDIA `1082df39e`).
 
 ---
 
@@ -429,6 +450,12 @@ MB, from nuget.org, checked against its SHA-256 and Microsoft's signature) into
 of the `D3D12Core.dll` there, and `D3D12SDKPath`). Windows 11 needs nothing:
 where no such folder is there, the exe asks for Windows' own runtime.
 `scripts\play-nvidia.ps1` stops with this hint on Windows 10 without the folder.
+
+To try [Agility SDK 1.621.0](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0)
+on Windows 10 or 11, close Leonida and run `Get-D3D12.cmd -Version 1.621.0`.
+Use `-To <folder>` for a different build's `D3D12` folder beside `leonida.exe`.
+Run the same command with `-Version 1.614.1` to switch back. Windows uses its
+inbox runtime if it is at least as new as the requested SDK.
 
 **For DLSS and DLSS frame generation, run `Get-NVIDIA-DLSS.cmd` once** (double
 click it, or `Get-NVIDIA-DLSS.cmd -NoStreamline` for DLSS alone). It downloads

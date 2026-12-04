@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 use leonida_hle::modules::gameinput::{self, PlayerContext};
 use leonida_loader::game_actions::{self as places, Site, Sites};
 
+use crate::out::{say, say_err};
 use crate::player::mem;
 
 /// The thread's step.
@@ -295,8 +296,9 @@ impl Reader {
     }
 }
 
-fn say(line: &str) {
-    eprintln!("Leonida: player context: {line}");
+/// A line for the log (stderr), dropped if nothing reads it.
+fn note(line: &str) {
+    say_err!("Leonida: player context: {line}");
 }
 
 /// The local date and time: year, month, day, hour, minute, second, millisecond.
@@ -459,12 +461,12 @@ fn run(reader: Reader, tells: bool, dump: Option<PathBuf>) {
         }
         if shown != told {
             told = shown;
-            say(&format!("{shown:?} at {t:.2} s (speed {:.1} m/s)", speed.speed));
+            note(&format!("{shown:?} at {t:.2} s (speed {:.1} m/s)", speed.speed));
         }
         // The speed as a check of what is read: a ped this fast is not on foot.
         if shown == PlayerContext::OnFoot && speed.driving(t) && t - fast_on_foot > 30.0 {
             fast_on_foot = t;
-            say(&format!(
+            note(&format!(
                 "on foot by {}, but the ped has moved at {:.0} m/s for over a second: what is read may be wrong",
                 reader.source.describe(),
                 speed.speed
@@ -481,7 +483,7 @@ fn run(reader: Reader, tells: bool, dump: Option<PathBuf>) {
                 && away > 60.0
             {
                 far_vehicle = t;
-                say(&format!("in a vehicle by what is read, but that vehicle is {away:.0} m from the ped"));
+                note(&format!("in a vehicle by what is read, but that vehicle is {away:.0} m from the ped"));
             }
             if let Some(trigger) = trigger.as_mut()
                 && let Some(label) = trigger.asked()
@@ -500,11 +502,11 @@ fn run(reader: Reader, tells: bool, dump: Option<PathBuf>) {
                             source: reader.source,
                         };
                         match write_dump(&trigger.dir, &moment) {
-                            Ok(file) => say(&format!("the ped is dumped to {}", file.display())),
-                            Err(why) => say(&format!("the dump could not be written: {why}")),
+                            Ok(file) => note(&format!("the ped is dumped to {}", file.display())),
+                            Err(why) => note(&format!("the dump could not be written: {why}")),
                         }
                     }
-                    None => say("a dump was asked for, but there is no player ped now"),
+                    None => note("a dump was asked for, but there is no player ped now"),
                 }
             }
         }
@@ -523,7 +525,7 @@ pub unsafe fn install(base: usize, info: &leonida_pe::ImageInfo, found: Option<&
     let dump = settings.dump.clone().filter(|dir| match leonida_core::ensure_outside_repo(dir) {
         Ok(()) => true,
         Err(why) => {
-            println!("player context LEONIDA_PED_DUMP not used: {why}");
+            say!("player context LEONIDA_PED_DUMP not used: {why}");
             false
         }
     });
@@ -539,14 +541,14 @@ pub unsafe fn install(base: usize, info: &leonida_pe::ImageInfo, found: Option<&
     let looked = began.elapsed();
     if found.is_none() {
         for line in &sites.missing {
-            println!("player context not found: {line}");
+            say!("player context not found: {line}");
         }
     }
     let found_global = sites.get(Site::PlayerVehicle);
     let source = match Source::pick(&settings, found_global) {
         _ if !tells => Source::Nothing,
         Source::Global(at) if at + 8 > info.size_of_image as usize => {
-            println!("player context LEONIDA_PLAYER_VEHICLE_AT={at:#x} is not in the image: not used");
+            say!("player context LEONIDA_PLAYER_VEHICLE_AT={at:#x} is not in the image: not used");
             Source::Nothing
         }
         source => source,
@@ -562,23 +564,23 @@ pub unsafe fn install(base: usize, info: &leonida_pe::ImageInfo, found: Option<&
         source,
     };
     if tells && source == Source::Nothing {
-        println!("player context not read: the on-foot keys, and Caps Lock switches to the driving keys by hand");
+        say!("player context not read: the on-foot keys, and Caps Lock switches to the driving keys by hand");
     } else if tells {
-        println!(
+        say!(
             "player context read from {} ({} ms to find it): W accelerates and the mouse shoots in a vehicle",
             source.describe(),
             looked.as_millis()
         );
     }
     if let Some(dir) = &dump {
-        println!("player context F8, or a file named dump in {}, dumps the player's ped there", dir.display());
+        say!("player context F8, or a file named dump in {}, dumps the player's ped there", dir.display());
     }
     if source == Source::Nothing && dump.is_none() {
         return;
     }
     let thread = std::thread::Builder::new().name("leonida-player-context".into());
     if thread.spawn(move || run(reader, tells, dump)).is_err() {
-        println!("player context the reading thread could not be started");
+        say!("player context the reading thread could not be started");
     }
 }
 

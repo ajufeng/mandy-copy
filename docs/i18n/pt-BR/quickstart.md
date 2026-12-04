@@ -54,7 +54,7 @@ Se o objetivo é **jogar no Windows com o runtime Direct3D 12 (`d3d12/`)**:
 2. Clone o repositório **com o submódulo**:
 
    ```powershell
-   git clone --recursive https://github.com/ProjectLeonida/mandy
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    cd mandy
    ```
 
@@ -122,10 +122,10 @@ compara sua máquina com perfis de referência (estimativa aproximada, não é u
 2. Baixe o projeto **com o submódulo**:
 
    ```powershell
-   git clone --recursive https://github.com/ProjectLeonida/mandy
+   git clone --recursive https://git.leonida.now/leonida/mandy.git
    ```
 
-   O botão *"Download ZIP"* do GitHub omite `third_party/rpf9-explorer` (o build tenta buscá-lo automaticamente se
+   O ZIP baixado da página do repositório omite `third_party/rpf9-explorer` (o build tenta buscá-lo automaticamente se
    `git` estiver instalado; caso contrário, informa o que fazer).
 3. No Windows, abra a pasta clonada e dê duplo clique em **`Build.bat`**. No Linux ou macOS, execute **`./Build.sh`**
    no terminal (veja [docs/linux.md](../../linux.md)).

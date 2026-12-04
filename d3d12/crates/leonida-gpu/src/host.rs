@@ -1432,6 +1432,86 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// PCI vendor ID of NVIDIA's cards.
+const NVIDIA: u32 = 0x10DE;
+
+/// What becomes of the host's background shader work, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundWork {
+    /// Left as the runtime has it.
+    Keep,
+    /// Left on although the default would switch it off: an NVIDIA card on a
+    /// PC without Windows Developer Mode, where the runtime refuses the call.
+    KeptWithoutDeveloperMode,
+    /// Switched off because the variable is `0`.
+    DisableAsked,
+    /// Switched off by default: an NVIDIA card with Developer Mode on.
+    DisableByDefault,
+}
+
+/// `LEONIDA_D3D12_BACKGROUND`: the driver's background shader work is off by default on NVIDIA cards when Windows
+/// Developer Mode is already on, `0` switches it off on any card, `1` keeps it (another value counts as unset).
+///
+/// Decides [`BackgroundWork`] from that variable, the host adapter's vendor
+/// and whether Developer Mode is on (read only when the answer depends on it).
+fn background_work(
+    setting: Option<&std::ffi::OsStr>,
+    vendor: Option<u32>,
+    developer_mode: impl FnOnce() -> bool,
+) -> BackgroundWork {
+    if setting.is_some_and(|v| v == "0") {
+        BackgroundWork::DisableAsked
+    } else if setting.is_some_and(|v| v == "1") || vendor != Some(NVIDIA) {
+        BackgroundWork::Keep
+    } else if developer_mode() {
+        BackgroundWork::DisableByDefault
+    } else {
+        BackgroundWork::KeptWithoutDeveloperMode
+    }
+}
+
+/// Whether Windows Developer Mode is on (Settings > System > For developers),
+/// read from the value that switch writes; nothing is changed.
+/// Windows Developer Mode, read only: the Settings switch, or the same
+/// setting forced by a group policy (`...\Policies\...\Appx`).
+fn developer_mode() -> bool {
+    [
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
+        r"SOFTWARE\Policies\Microsoft\Windows\Appx",
+    ]
+    .iter()
+    .any(|key| crate::tdr::machine_dword(key, "AllowDevelopmentWithoutDevLicense") == Some(1))
+}
+
+fn apply_background_processing(
+    work: BackgroundWork,
+    disable: impl FnOnce() -> windows::core::Result<()>,
+) {
+    let why = match work {
+        BackgroundWork::Keep => return,
+        BackgroundWork::KeptWithoutDeveloperMode => {
+            tracing::info!(
+                "the host's background shader work stays on: on NVIDIA cards Mandy switches it off \
+                 (it stopped the 0x887A0005 device losses of #2821), which Windows allows only with \
+                 Developer Mode on; turning on Settings > System > For developers > Developer Mode \
+                 lets Mandy do it, and also lets this PC install apps from any source, not only the \
+                 Store and signed packages (LEONIDA_D3D12_BACKGROUND=1 silences this)"
+            );
+            return;
+        }
+        BackgroundWork::DisableAsked => "LEONIDA_D3D12_BACKGROUND=0",
+        BackgroundWork::DisableByDefault => "default on NVIDIA with Developer Mode on",
+    };
+    match disable() {
+        Ok(()) => tracing::info!(ok = true, "the host's background shader work is switched off ({why})"),
+        Err(error) => tracing::warn!(
+            ok = false,
+            hresult = %error.code(),
+            "the host's background shader work could not be disabled ({why})"
+        ),
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -1504,25 +1584,28 @@ fn create() -> windows::core::Result<Host> {
         // The listed static samplers, before anything else makes one: their
         // places in the driver's table are then the same in every run.
         crate::pipeline::places::start(&device);
-        // `LEONIDA_D3D12_BACKGROUND=0`: the runtime's background work (the
-        // driver compiling shaders again on the "D3D Background Thread"s,
-        // for minutes after pipelines were made or loaded) is switched off.
-        // An experiment: while those threads ran, the same shot took
-        // 1,000-1,200 ms a frame, and 830-950 ms from the moment they
-        // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
-        // whether the card is slower with the shaders it then keeps is not
-        // known.
-        if std::env::var_os("LEONIDA_D3D12_BACKGROUND").is_some_and(|v| v == "0")
-            && let Ok(device6) = device.cast::<ID3D12Device6>()
-        {
-            let set = device6.SetBackgroundProcessingMode(
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok();
+        // `LEONIDA_D3D12_BACKGROUND`: off by default on NVIDIA cards when Windows Developer Mode is on, `0` switches
+        // the runtime's background work (the driver compiling shaders again on the "D3D Background Thread"s, for
+        // minutes after pipelines were made or loaded) off on any card, `1` keeps it.
+        // On NVIDIA it stopped the DXGI_ERROR_DEVICE_REMOVED (0x887A0005) losses of #2821 (none in about 14 runs on
+        // 5 PCs), at no frame-time cost on an RTX 3090 (d3d12/docs/findings.md). The runtime accepts the call only
+        // with Developer Mode on, a system setting Mandy reads (`developer_mode`) and never changes; without it the
+        // log says how to turn it on. Other vendors keep the work by default: no losses were tied to it there.
+        // First seen as a frame-time experiment: while those threads ran, the same shot took 1,000-1,200 ms a
+        // frame, and 830-950 ms from the moment they stopped (run 54, 08:32:01 to 08:32:06).
+        let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|desc| desc.VendorId);
+        let work = background_work(std::env::var_os("LEONIDA_D3D12_BACKGROUND").as_deref(), vendor, developer_mode);
+        apply_background_processing(work, || {
+            device.cast::<ID3D12Device6>()?.SetBackgroundProcessingMode(
                 D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
                 D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
                 None,
                 None,
-            );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (LEONIDA_D3D12_BACKGROUND=0)");
-        }
+            )
+        });
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1539,6 +1622,24 @@ fn create() -> windows::core::Result<Host> {
             // after KyleS98/VIctory-Neo e23accf from readmet3xt-lab/foxhound 9b11fac5).
             leonida_shader::emit::set_host_nvidia(crate::pipeline::places::nvidia(&device));
         }
+        // `D3D12-MESH-COMPUTE-FALLBACK`: without mesh shaders at shader model 6.6 (Pascal and older) the
+        // translator writes mesh programs as compute, drawn through a vertex shader of ours
+        // (`pipeline::host::MeshCompute`). `LEONIDA_MESH_COMPUTE=1` runs mesh programs as compute on any card.
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        let mesh = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32)
+            .is_ok()
+            && device
+                .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+                .is_ok()
+            && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+        let forced = std::env::var_os("LEONIDA_MESH_COMPUTE").is_some_and(|v| v == "1");
+        leonida_shader::emit::set_host_mesh_shaders(mesh && !forced);
+        tracing::info!(mesh, forced, "mesh programs run as compute: {}", !mesh || forced);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1562,9 +1663,6 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             relay_copying: OnceLock::new(),
@@ -1666,6 +1764,82 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// `LEONIDA_D3D12_BACKGROUND` × vendor × Developer Mode: off by default on
+    /// NVIDIA with Developer Mode on, `0` off on any card, `1` kept everywhere.
+    #[test]
+    fn background_work_is_off_by_default_on_nvidia_with_developer_mode() {
+        use super::{BackgroundWork::*, NVIDIA, background_work};
+        use std::ffi::OsStr;
+
+        const AMD: u32 = 0x1002;
+        const INTEL: u32 = 0x8086;
+        const WARP: u32 = 0x1414;
+        let unset = None;
+        let zero = Some(OsStr::new("0"));
+        let one = Some(OsStr::new("1"));
+        let other = Some(OsStr::new("yes"));
+        for dev in [false, true] {
+            // `0` and `1` decide without reading Developer Mode.
+            for vendor in [Some(NVIDIA), Some(AMD), Some(INTEL), Some(WARP), None] {
+                assert_eq!(background_work(zero, vendor, || panic!("0 must not read Developer Mode")), DisableAsked);
+                assert_eq!(background_work(one, vendor, || panic!("1 must not read Developer Mode")), Keep);
+            }
+            // Other vendors (and an adapter that could not be read) keep it.
+            for vendor in [Some(AMD), Some(INTEL), Some(WARP), None] {
+                assert_eq!(background_work(unset, vendor, || panic!("only NVIDIA reads Developer Mode")), Keep);
+                assert_eq!(background_work(other, vendor, || dev), Keep);
+            }
+            let nvidia = if dev { DisableByDefault } else { KeptWithoutDeveloperMode };
+            assert_eq!(background_work(unset, Some(NVIDIA), || dev), nvidia, "developer mode {dev}");
+            assert_eq!(background_work(other, Some(NVIDIA), || dev), nvidia, "developer mode {dev}");
+        }
+    }
+
+    #[test]
+    fn background_processing_reports_the_outcome_of_a_requested_change() {
+        use super::{BackgroundWork::*, apply_background_processing};
+        use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.reopen().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            apply_background_processing(Keep, || panic!("kept must leave background work alone"));
+            apply_background_processing(KeptWithoutDeveloperMode, || {
+                panic!("without Developer Mode the call is not made")
+            });
+
+            apply_background_processing(DisableAsked, || Ok(()));
+            apply_background_processing(DisableByDefault, || Ok(()));
+            for hresult in [E_NOINTERFACE, E_NOTIMPL] {
+                apply_background_processing(DisableAsked, || Err(windows::core::Error::from_hresult(hresult)));
+            }
+        });
+
+        let log = std::fs::read_to_string(output.path()).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 5, "{log}");
+        assert!(lines[0].trim_start().starts_with("INFO "), "{log}");
+        assert!(lines[0].contains("background shader work stays on"), "{log}");
+        assert!(lines[0].contains("Developer Mode"), "{log}");
+        assert!(lines[0].contains("Settings > System > For developers"), "{log}");
+        for (line, why) in lines[1..3].iter().zip(["LEONIDA_D3D12_BACKGROUND=0", "default on NVIDIA"]) {
+            assert!(line.trim_start().starts_with("INFO "), "{log}");
+            assert!(line.contains("background shader work is switched off"), "{log}");
+            assert!(line.contains("ok=true"), "{log}");
+            assert!(line.contains(why), "{log}");
+        }
+        for (line, hresult) in lines[3..].iter().zip([E_NOINTERFACE, E_NOTIMPL]) {
+            assert!(line.trim_start().starts_with("WARN "), "{log}");
+            assert!(line.contains("background shader work could not be disabled"), "{log}");
+            assert!(line.contains("ok=false"), "{log}");
+            assert!(line.contains(&format!("hresult={hresult}")), "{log}");
+        }
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -5122,6 +5296,17 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
         }
         let mut unsure = touches(&line.written, address, address + bytes);
         // (With the relay: first the writes of flights being landed.)
+        // A fence's value lives at its GPU address: a signal of it behind the flights meets a wait there as a
+        // write of the value would (`LEONIDA_LIST_VALUE_PRODUCERS`).
+        if crate::list::values::extended()
+            && line.line.iter().any(|item| {
+                matches!(item, Late::Signal(fence, value)
+                    if crate::list::values::signal_meets(wait, crate::fence::address(*fence as crate::object::This), *value))
+            })
+        {
+            LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+            return Some(true);
+        }
         let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
             Late::Write(at, what, n) => Some((at, what, n)),
             _ => None,
@@ -13412,6 +13597,8 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        // Leonida: the argument clamps a frame records, one line every 300 (`LEONIDA_INDIRECT_CENSUS=1`).
+        crate::indirect::census::frame();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "leonida_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -13719,11 +13906,12 @@ impl Meter {
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect, of both per frame: {drop_reasons}; heap buffers {picked:.1} passes {picked_ms:.1} ms;                 texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; {rawcuts}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped, {frame_spent} passes cut by LEONIDA_TEXTURE_FRAME_MS; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; {rawcuts}",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
                 picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
+                frame_spent = crate::draw::HEAP_TEXTURES_FRAME_SPENT.load(Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
@@ -15136,8 +15324,7 @@ mod refresh_tests {
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
         // One at a time, as submissions are.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = crate::watch::TEST_STANDING_ASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
         let mut batch = Batch::default();
@@ -15581,6 +15768,7 @@ mod refresh_tests {
             // Ends in the middle of pages.
             let (at, len) = (region + 500, 5 * PAGE);
             let look = |expected: bool, what: &str| {
+                let _one = crate::watch::TEST_STANDING_ASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 // The submission's one asking, which takes two ranges. (Again
                 // if a submission of another test ended it.)
                 let mut known = false;

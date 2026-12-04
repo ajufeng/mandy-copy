@@ -28,7 +28,17 @@ const FIRST: u32 = 16;
 /// of a spilled user-data table rewritten ([`user_data`]).
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
     let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
-    user_data(&mut p, native);
+    if native.stage == HwStage::Cs {
+        user_data(&mut p, native);
+    } else {
+        let overflow = graphics_overflow(native);
+        if !overflow.is_empty() {
+            note_graphics_overflow(native, &overflow);
+            if let Some(pointer) = graphics_pointer() {
+                graphics_user_data(&mut p, native, pointer);
+            }
+        }
+    }
     Ok(p)
 }
 
@@ -71,8 +81,96 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
     let Some(spilled) = spilled(native) else {
         return 0;
     };
+    rewrite(p, &spilled, FIRST, 0)
+}
+
+/// User registers of a graphics stage (32 per stage, the compiler keeping 8:
+/// `docs/d3d12_vulkan.md`, from Mandy's census of the s8 base): a layout
+/// entry at this user-data index or above has no register. The threshold is
+/// the same for every non-compute stage, but a mesh program may receive its
+/// registers shifted by 8 (undecided), so its true threshold may differ: the
+/// log line names the stage so mesh can be filtered out.
+pub const GRAPHICS_USER_REGISTERS: u32 = 32;
+
+/// `LEONIDA_GFX_SPILL_PTR=<sgpr>`: arms the graphics rewrite
+/// ([`graphics_user_data`]); the SGPR number (`s<n>`, `s<n+1>`) where a
+/// graphics program finds the address of its overflow memory. Unset: off.
+/// The register is not known yet, so the code names none.
+pub const GRAPHICS_POINTER_SWITCH: &str = "LEONIDA_GFX_SPILL_PTR";
+
+/// The entries of a graphics (non-compute) program's layout that no user
+/// register holds, as (user-data index, dwords): they went to the overflow
+/// memory the console shares with the vertex buffers.
+pub fn graphics_overflow(native: &NativeProgram) -> Vec<(u32, u32)> {
+    if native.stage == HwStage::Cs {
+        return Vec::new();
+    }
+    native
+        .layout
+        .iter()
+        .filter(|e| e.sgprs > 0 && u32::from(e.user_data) >= GRAPHICS_USER_REGISTERS)
+        .map(|e| (u32::from(e.user_data), e.sgprs))
+        .collect()
+}
+
+/// The pointer register the switch names, if set and valid.
+fn graphics_pointer() -> Option<u8> {
+    static PTR: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *PTR.get_or_init(|| {
+        let v = std::env::var(GRAPHICS_POINTER_SWITCH).ok()?;
+        v.trim().parse::<u8>().ok().filter(|&n| n < 105)
+    })
+}
+
+/// A hash of the code, to name a program in the log.
+fn code_hash(native: &NativeProgram) -> u64 {
+    native
+        .code
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// Logs, once per program, that a graphics stage has parameters in overflow
+/// memory (program hash, stage, parameter and dword counts).
+fn note_graphics_overflow(native: &NativeProgram, overflow: &[(u32, u32)]) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    let hash = code_hash(native);
+    let fresh = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .is_ok_and(|mut s| s.insert(hash));
+    if fresh {
+        eprintln!(
+            "graphics overflow: program {hash:016x} stage={:?} has {} parameters ({} dwords) in overflow memory",
+            native.stage,
+            overflow.len(),
+            overflow.iter().map(|e| e.1).sum::<u32>()
+        );
+    }
+}
+
+/// Rewrites, in a graphics program, the scalar loads through the overflow
+/// pointer in SGPR `pointer` into entry values of the user-data index the
+/// layout names (as [`user_data`] does for compute). The table is taken to
+/// start at the lowest overflowing index and to be laid out like the
+/// compute one (hypothesis, unmeasured). Returns the loads replaced; 0 when
+/// the program does not overflow.
+pub fn graphics_user_data(p: &mut Program, native: &NativeProgram, pointer: u8) -> usize {
+    let overflow = graphics_overflow(native);
+    let Some(first) = overflow.iter().map(|e| e.0).min() else {
+        return 0;
+    };
+    rewrite(p, &overflow, first, pointer)
+}
+
+/// The rewrite itself: loads through the pointer in `s[pointer]` and
+/// `s[pointer + 1]` (low and 40-bit high) read user-data index
+/// `first + offset / 4`; `spilled` are the declared (index, dwords).
+fn rewrite(p: &mut Program, spilled: &[(u32, u32)], first_index: u32, pointer: u8) -> usize {
     let entry = |reg: Reg, p: &Program| p.inputs.iter().find(|i| i.0 == reg).map(|i| i.1);
-    let (Some(low), Some(high)) = (entry(Reg::S(0), p), entry(Reg::S(1), p)) else {
+    let (Some(low), Some(high)) = (entry(Reg::S(pointer), p), entry(Reg::S(pointer + 1), p)) else {
         return 0;
     };
 
@@ -186,7 +284,7 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
                 let Some(k) = code.checked_sub(first) else {
                     continue 'insts;
                 };
-                let index = FIRST + offset as u32 / 4 + u32::from(k);
+                let index = first_index + offset as u32 / 4 + u32::from(k);
                 let declared = spilled.iter().any(|&(at, n)| index >= at && index < at + n);
                 if !declared {
                     if read_somewhere.contains(&v) {
@@ -276,7 +374,7 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
         read.extend(block.insts.iter().flat_map(|i| i.reads.iter().map(|r| r.1)));
     }
     p.inputs
-        .retain(|&(reg, v)| !matches!(reg, Reg::S(0 | 1)) || read.contains(&v));
+        .retain(|&(reg, v)| reg != Reg::S(pointer) && reg != Reg::S(pointer + 1) || read.contains(&v));
     gone.len()
 }
 
@@ -376,5 +474,66 @@ mod tests {
         assert_eq!(loads, 1);
         // The pointer is still read, by the load that stays.
         assert!(p.inputs.iter().any(|i| i.0 == Reg::S(0)));
+    }
+
+    fn graphics(words: &[u32], layout: Vec<RootParam>) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 256,
+            layout,
+            used: vec![],
+            io: StageIo::None,
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    // TABLE with the overflow pointer in s10/s11 instead of s0/s1.
+    const TABLE_AT_10: [u32; 8] = [
+        0x8703_FF0B,
+        0x0000_00FF,
+        0xBE82_030A,
+        0xF400_0141,
+        0xFA00_0010,
+        0xF404_0001,
+        0xFA00_0000,
+        0xBF81_0000,
+    ];
+
+    #[test]
+    fn a_graphics_stage_past_its_registers_is_counted_and_rewritten() {
+        let n = graphics(
+            &TABLE_AT_10,
+            vec![
+                param(RootType::Descriptor, 8, 2, 0),
+                param(RootType::Descriptor, 32, 2, 1),
+                param(RootType::Descriptor, 34, 2, 2),
+                param(RootType::Constants, 36, 16, 3),
+            ],
+        );
+        assert_eq!(graphics_overflow(&n), [(32, 2), (34, 2), (36, 16)]);
+        let mut p = ir::build(&n.code, false, 256).unwrap();
+        assert_eq!(graphics_user_data(&mut p, &n, 10), 2);
+        let mut regs: Vec<Reg> = p.inputs.iter().map(|i| i.0).collect();
+        regs.sort();
+        // Bytes 0-7 are index 32 and 33; byte 0x10 is index 36.
+        assert_eq!(regs, [Reg::S(32), Reg::S(33), Reg::S(36)]);
+        assert!(!p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name().starts_with("s_load_")));
+    }
+
+    #[test]
+    fn a_graphics_stage_that_fits_is_intact() {
+        let n = graphics(&TABLE_AT_10, vec![param(RootType::Descriptor, 8, 2, 0)]);
+        assert!(graphics_overflow(&n).is_empty());
+        let mut p = ir::build(&n.code, false, 256).unwrap();
+        let before = p.clone();
+        assert_eq!(graphics_user_data(&mut p, &n, 10), 0);
+        assert_eq!(p, before);
+    }
+
+    #[test]
+    fn a_compute_stage_is_no_graphics_overflow() {
+        let n = native(&TABLE, 4, vec![param(RootType::Descriptor, 40, 2, 0)]);
+        assert!(graphics_overflow(&n).is_empty());
     }
 }

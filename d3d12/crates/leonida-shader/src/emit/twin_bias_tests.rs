@@ -73,6 +73,7 @@ fn lowered() -> lower::Lowered {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        mesh_compute: false,
     });
     super::shader::RAW_VIEWS_HERE.set(None);
     l.unwrap()
@@ -106,6 +107,7 @@ fn accesses_through_twins_begin_where_the_view_does() {
         root_uavs: l.root_uavs.clone(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        mesh_out: None,
     };
     let data: Vec<u32> = (0..32u32).map(|i| 0x5100_0000 | (i * 0x0101)).collect();
     let title: Vec<u32> = vec![0xdead_beef; 32];
@@ -278,6 +280,7 @@ fn sentinel_and_wrapped_offsets_stay_out_of_bounds_on_biased_twins() {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        mesh_compute: false,
     });
     super::shader::RAW_VIEWS_HERE.set(None);
     let l = l.unwrap();
@@ -297,6 +300,7 @@ fn sentinel_and_wrapped_offsets_stay_out_of_bounds_on_biased_twins() {
         root_uavs: l.root_uavs.clone(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        mesh_out: None,
     };
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for (backend, warp) in [("hardware", false), ("warp", true)] {
@@ -399,6 +403,7 @@ fn resource_heap_structured_twins_validate_and_guard_wrapped_elements() {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        mesh_compute: false,
     });
     super::shader::RAW_VIEWS_HERE.set(None);
     let l = l.unwrap();
@@ -424,6 +429,7 @@ fn resource_heap_structured_twins_validate_and_guard_wrapped_elements() {
         root_uavs: l.root_uavs.clone(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
+        mesh_out: None,
     };
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     for (backend, warp) in [("hardware", false), ("warp", true)] {

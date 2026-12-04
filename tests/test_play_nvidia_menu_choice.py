@@ -308,6 +308,47 @@ class MenuRestartArgsTests(unittest.TestCase):
             self.assertNotIn("there is no cargo", res.stdout)
             self.assertNotIn("builds the layer again with DLSS", res.stdout)
 
+    def test_a_saved_dlss_choice_that_cannot_run_is_said_not_dropped_in_silence(self):
+        """Players reported "DLSS reverts to the game's upscaler / the stretch at the next start" with nothing on
+        screen to say why (#2762, #2885, #3149): the F1 menu's saved choice was replaced here without a word."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            script = scripts / SCRIPT.name
+            script.write_bytes(SCRIPT.read_bytes())
+            exe = root / "placeholder.exe"
+            exe.touch()
+            (root / "nvngx_dlss.dll").touch()
+            for build in ("diag", "release"):
+                (root / "target" / build).mkdir(parents=True)
+                (root / "target" / build / "leonida.exe").touch()
+                (root / "target" / build / "built-with.txt").write_text("diagnostics,dlss,mimalloc", encoding="ascii")
+            (root / "leonida-settings.txt").write_text("LEONIDA_UPSCALE=dlss\n", encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if not k.startswith("LEONIDA_")}
+            env.update(TEST_SCRIPT=str(script), TEST_EXE=str(exe), TEST_DLSS_DIR=str(root))
+            command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command"]
+            launch = "& $env:TEST_SCRIPT -Exe $env:TEST_EXE -NoFrameGen -DryRun"
+            # (switches, a DLSS directory is given, what the start says, the settings' LEONIDA_UPSCALE)
+            cases = (
+                ("-Resolution 720 -MenuRestart", False, "DLSS files are not here", "stretch"),
+                ("-SeriesX -MenuRestart", False, "DLSS files are not here", None),
+                ("-Resolution 720 -MenuRestart", True, None, "dlss"),
+            )
+            for args, with_files, said, upscaler in cases:
+                with self.subTest(args=args, with_files=with_files):
+                    dlss_dir = " -DlssDir $env:TEST_DLSS_DIR" if with_files else ""
+                    res = subprocess.run([*command, f"{launch}{dlss_dir} {args}"], env=env, capture_output=True,
+                                         text=True, encoding="utf-8", errors="replace", timeout=60)
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    if said:
+                        self.assertIn(said, res.stdout)
+                    else:
+                        self.assertNotIn("DLSS is chosen but cannot run", res.stdout)
+                    settings = dict(line.split("=", 1) for line in res.stdout.splitlines()
+                                    if line.startswith("LEONIDA_") and "=" in line)
+                    self.assertEqual(settings.get("LEONIDA_UPSCALE"), upscaler)
+
     def test_the_restart_replays_every_frame_generation_switch(self):
         """The menu's SAVE AND RESTART starts the launcher again with LEONIDA_MENU_ARGS: a switch left out of it is
         lost on that start (-NoFrameGen was, and the restart turned frame generation on)."""
