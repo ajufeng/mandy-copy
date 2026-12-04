@@ -831,11 +831,6 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
-    if kind == DMA_LIST {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!("a copy (DMA) list is created: only its Close and Reset are modelled"));
-        return object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out);
-    }
     #[cfg(windows)]
     if thin::on() {
         let mut list = boxed(kind, pipeline, true);
@@ -845,18 +840,12 @@ fn new_list(
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
 }
 
-/// The console's list type of the copy (DMA) lists. They have methods of their own (copies, writes, waits
-/// of 64 bits, LZ coding, markers), so they must not get the graphics list's table.
-pub(crate) const DMA_LIST: u32 = 16;
-
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
-    let dma = kind == DMA_LIST;
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
-            _ if dma => Object::new(if crate::device::newer() { &NEWER_DMA_FUNCTIONS } else { &DMA_FUNCTIONS }),
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
             (false, false) => Object::new(&LIST_FUNCTIONS),
             #[cfg(windows)]
@@ -875,7 +864,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin && !dma).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -3604,37 +3593,6 @@ const fn list_table(newer: bool) -> [*const (); 160] {
     f
 }
 
-/// A copy list's methods that do nothing (markers, the kick), by their slot in the console's layout.
-const DMA_NOTHING: [usize; 6] = [19, 20, 21, 22, 23, 33];
-
-/// A copy list's marker or kick: nothing to do.
-extern "system" fn dma_nothing(_: This) -> HRESULT {
-    S_OK
-}
-
-/// The table of a copy (DMA) list: the methods it shares with the graphics list (0-10), and in the console's
-/// layout its markers and kick as no-ops; the copies, writes and waits (11-18, 24-32) log once and fail.
-const fn dma_table(newer: bool) -> [*const (); 160] {
-    let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
-    let mut i = 0;
-    while i < METHODS.len() {
-        let (slot, method) = METHODS[i];
-        if slot <= 10 {
-            f[slot] = method;
-        }
-        i += 1;
-    }
-    let mut i = 0;
-    while newer && i < DMA_NOTHING.len() {
-        f[DMA_NOTHING[i]] = dma_nothing as *const ();
-        i += 1;
-    }
-    f
-}
-
-static DMA_FUNCTIONS: Table<160> = Table(dma_table(false));
-static NEWER_DMA_FUNCTIONS: Table<160> = Table(dma_table(true));
-
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
@@ -3649,33 +3607,6 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
-
-    /// A copy (DMA) list is type 16 and gets its own table: Close and Reset as the graphics list's, its
-    /// copy methods the logged failure, never the graphics list's draw or copy that sits at the same slot.
-    /// Red before: type 16 got the graphics table (slot 12 drew, 14 dispatched).
-    #[test]
-    fn a_copy_list_is_type_16_and_has_its_own_table() {
-        let null = std::ptr::null();
-        let mut out = null;
-        let allocator = std::ptr::NonNull::<u8>::dangling().as_ptr().cast_const().cast();
-        assert_eq!(new_list(DMA_LIST, allocator, null, &LIST_IIDS[0], &mut out), S_OK);
-        let table = unsafe { *out.cast::<*const *const ()>() };
-        // SAFETY: one of our lists; its first field is the table of 160 slots.
-        let slots = unsafe { std::slice::from_raw_parts(table, 160) };
-        assert_eq!(slots[9], close as *const ());
-        assert_eq!(slots[8], list_type as *const ());
-        for graphics in [12, 13, 14, 15, 16] {
-            assert_ne!(slots[graphics], METHODS.iter().find(|m| m.0 == graphics).unwrap().1);
-        }
-        assert_eq!(slots[24], object::missing_table::<LIST, 160>()[24]);
-        assert_eq!(list_type(out), DMA_LIST);
-        // A graphics list keeps the graphics table.
-        let mut graphics = null;
-        assert_eq!(new_list(0, allocator, null, &LIST_IIDS[0], &mut graphics), S_OK);
-        let table = unsafe { *graphics.cast::<*const *const ()>() };
-        let slots = unsafe { std::slice::from_raw_parts(table, 160) };
-        assert_eq!(slots[12], state::draw as *const ());
-    }
 
     /// An unordered access barrier and an aliasing barrier with the console's flags (begin only, end only, bit 16)
     /// come out with none; an ordinary one is as it was; with the switch off nothing changes.

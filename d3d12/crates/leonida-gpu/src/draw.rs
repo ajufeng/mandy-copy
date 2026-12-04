@@ -5337,7 +5337,7 @@ impl State {
         // Counted in threads: whole groups of them, and the program is told
         // how many of the last one run, where it asks (its `bind` set that to
         // all of them).
-        let size = (counted_in_threads(flags) && thread_dimensions())
+        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
             .then(|| p.stages.first().and_then(|s| s.translated().threads))
             .flatten();
         let threads = [x, y, z];
@@ -7589,17 +7589,6 @@ impl State {
 /// and stored over the structures after its own (runs light-1 to light-9).
 const THREAD_DIMENSIONS: u32 = 0x20;
 
-/// `DispatchX`'s bit 15: the program runs in waves of 32 lanes. It changes no count (the host program
-/// has its wave size from its own translation), so it is neither a group count nor a thread count.
-#[allow(dead_code)]
-const WAVES_OF_32: u32 = 0x8000;
-
-/// Whether `DispatchX`'s flags make its three counts threads: the thread bit alone says so, whatever the
-/// others (the waves of 32 among them) are.
-const fn counted_in_threads(flags: u32) -> bool {
-    flags & THREAD_DIMENSIONS != 0
-}
-
 /// `LEONIDA_THREAD_DIMENSIONS=0`: such counts are taken for groups, as before.
 fn thread_dimensions() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -7816,18 +7805,6 @@ mod depth_companion_tests {
 #[cfg(test)]
 mod thread_tests {
     use super::*;
-
-    /// The two flags of `DispatchX` are told apart: waves of 32 (0x8000) leave the counts as groups,
-    /// threads (0x20) make them threads, and both together are threads in waves of 32.
-    #[test]
-    fn dispatch_flags_tell_waves_of_32_from_counts_in_threads() {
-        assert!(!counted_in_threads(0));
-        assert!(!counted_in_threads(WAVES_OF_32));
-        assert!(counted_in_threads(THREAD_DIMENSIONS));
-        assert!(counted_in_threads(WAVES_OF_32 | THREAD_DIMENSIONS));
-        assert_eq!(WAVES_OF_32, 1 << 15);
-        assert_eq!(THREAD_DIMENSIONS, 1 << 5);
-    }
 
     #[test]
     fn threads_are_counted_in_the_programs_groups() {
