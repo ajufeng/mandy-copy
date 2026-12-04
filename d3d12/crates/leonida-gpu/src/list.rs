@@ -1030,6 +1030,9 @@ pub struct Upscale {
     pub frame_ms: f32,
     /// DLSS where it can (`crate::dlss`, the `dlss` feature), else a stretch.
     pub dlss: bool,
+    /// Whether the motion vectors still contain camera jitter
+    /// (`FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION`).
+    pub mv_jittered: bool,
 }
 
 impl Upscale {
@@ -1048,7 +1051,7 @@ impl Upscale {
             pair(self.motion_scale[0], self.motion_scale[1]),
             pair(self.pre_exposure, self.frame_ms),
             pair(self.near, self.far),
-            u64::from(self.reset) | u64::from(self.dlss) << 1,
+            u64::from(self.reset) | u64::from(self.dlss) << 1 | u64::from(self.mv_jittered) << 2,
         ]
     }
 
@@ -1074,6 +1077,7 @@ impl Upscale {
             far,
             reset: w[10] & 1 != 0,
             dlss: w[10] & 2 != 0,
+            mv_jittered: w[10] & 4 != 0,
         })
     }
 }
@@ -1149,6 +1153,7 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
                 near: up.near,
                 far: up.far,
                 frame_ms: up.frame_ms,
+                mv_jittered: up.mv_jittered,
             };
             done = crate::dlss::record(&host.device, &list.list, &inputs);
             if done {
@@ -3138,9 +3143,12 @@ mod tests {
             far: 0.1,
             frame_ms: 91.0,
             dlss: true,
+            mv_jittered: true,
         };
         let back = Upscale::from_words(&up.to_words()).expect("eleven words");
         assert_eq!(format!("{back:?}"), format!("{up:?}"));
+        let unjittered = Upscale { mv_jittered: false, ..up };
+        assert!(!Upscale::from_words(&unjittered.to_words()).expect("eleven words").mv_jittered);
         assert!(Upscale::from_words(&up.to_words()[..10]).is_none());
     }
 

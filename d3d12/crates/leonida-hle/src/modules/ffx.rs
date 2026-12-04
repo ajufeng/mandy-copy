@@ -176,6 +176,7 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const Header) -> u
                     far: d.camera_far,
                     frame_ms: d.frame_time_delta,
                     dlss: std::env::var_os("LEONIDA_UPSCALE").is_some_and(|v| v == "dlss"),
+                    mv_jittered: context_mv_jittered(),
                 };
                 if leonida_gpu::list::upscale(d.list, &up) {
                     return 0;
@@ -226,6 +227,22 @@ struct CreateUpscale {
 
 /// `FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE`.
 const CREATE_UPSCALE: u64 = 0x0001_0000;
+/// `FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION` (`ffx_upscale.h`).
+const FLAG_MV_JITTER_CANCELLATION: u32 = 1 << 2;
+/// Whether the last upscale context asked FidelityFX to cancel jitter in motion vectors
+/// (`0`: none seen yet, `1`: unjittered, `2`: jittered).
+static CONTEXT_MV_JITTERED: AtomicU32 = AtomicU32::new(0);
+
+fn context_mv_jittered() -> bool {
+    CONTEXT_MV_JITTERED.load(Ordering::Relaxed) == 2
+}
+
+fn note_context_flags(flags: u32) {
+    CONTEXT_MV_JITTERED.store(
+        if flags & FLAG_MV_JITTER_CANCELLATION != 0 { 2 } else { 1 },
+        Ordering::Relaxed,
+    );
+}
 
 /// The fixed sizes (render, upscale) the console's upscaler makes a context for: it
 /// ships the tables of its fixed 1.5x mode only, and says so of any other ("Shipping FSR4
@@ -283,6 +300,7 @@ extern "system" fn create(
         // SAFETY: an upscale context's description, by its type; the title's own memory,
         // which nothing else reads during its call.
         let d = unsafe { std::ptr::read_unaligned(desc.cast::<CreateUpscale>()) };
+        note_context_flags(d.flags);
         let asked = (d.max_render, d.max_upscale);
         if let Some(stand_in) = sizes_to_stand_in(asked.0, asked.1) {
             write_sizes(desc, stand_in);
@@ -291,6 +309,7 @@ extern "system" fn create(
             // The title's own upscaler may have changed the flags while it
             // made the context.
             let flags = unsafe { std::ptr::read_unaligned(desc.cast::<CreateUpscale>()).flags };
+            note_context_flags(flags);
             tracing::info!(
                 render = ?asked.0,
                 upscale = ?asked.1,
@@ -503,6 +522,40 @@ mod tests {
         let d = unsafe { std::ptr::read_unaligned(odd) };
         assert_eq!((d.max_render, d.max_upscale), ([2560, 1440], [3840, 2160]));
 
+        REAL_CREATE.store(before, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn creation_flags_record_whether_motion_vectors_are_jittered() {
+        let _guard = REALS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = REAL_CREATE.swap(fake_create as *const () as usize, Ordering::Relaxed);
+        let mut buf = Aligned([0u8; 512]);
+        let at = buf.0.as_mut_ptr().cast::<CreateUpscale>();
+        // HDR | DEPTH_INVERTED | AUTO_EXPOSURE (0x29): bit 2 off -> unjittered motion vectors.
+        // SAFETY: the buffer holds the description.
+        unsafe {
+            at.write_unaligned(CreateUpscale {
+                header: Header { kind: CREATE_UPSCALE, next: std::ptr::null() },
+                flags: 0x29,
+                max_render: SHIPPED.0,
+                max_upscale: SHIPPED.1,
+            });
+        }
+        create(std::ptr::null_mut(), at.cast::<Header>(), std::ptr::null());
+        assert!(!context_mv_jittered());
+        // With FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION (0x04) set -> jittered.
+        // SAFETY: the buffer holds the description.
+        unsafe {
+            at.write_unaligned(CreateUpscale {
+                header: Header { kind: CREATE_UPSCALE, next: std::ptr::null() },
+                flags: 0x29 | FLAG_MV_JITTER_CANCELLATION,
+                max_render: SHIPPED.0,
+                max_upscale: SHIPPED.1,
+            });
+        }
+        create(std::ptr::null_mut(), at.cast::<Header>(), std::ptr::null());
+        assert!(context_mv_jittered());
+        CONTEXT_MV_JITTERED.store(0, Ordering::Relaxed);
         REAL_CREATE.store(before, Ordering::Relaxed);
     }
 }

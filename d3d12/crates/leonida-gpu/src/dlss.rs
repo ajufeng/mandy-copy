@@ -107,6 +107,7 @@ pub(crate) struct Inputs<'a> {
     pub near: f32,
     pub far: f32,
     pub frame_ms: f32,
+    pub mv_jittered: bool,
 }
 
 struct Feature {
@@ -132,6 +133,24 @@ fn env_f(name: &str, default: f32) -> f32 {
 
 fn env_flag(name: &str) -> Option<bool> {
     std::env::var(name).ok().map(|v| v.trim() == "1")
+}
+
+/// Builds the NGX `DLSS.Feature.Create.Flags` bitmask from the input properties.
+fn feature_flags(hdr: bool, inverted: bool, auto_exposure: bool, mv_jittered: bool) -> c_int {
+    let mut flags = FLAG_MV_LOW_RES;
+    if mv_jittered {
+        flags |= FLAG_MV_JITTERED;
+    }
+    if hdr {
+        flags |= FLAG_HDR;
+    }
+    if inverted {
+        flags |= FLAG_DEPTH_INVERTED;
+    }
+    if auto_exposure {
+        flags |= FLAG_AUTO_EXPOSURE;
+    }
+    flags
 }
 
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -232,16 +251,8 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
     let (in_w, in_h) = (colour.Width as u32, colour.Height);
     let hdr = env_flag("LEONIDA_DLSS_HDR").unwrap_or(matches!(colour.Format.0, 2 | 10 | 26 | 24 | 9));
     let inverted = env_flag("LEONIDA_DLSS_DEPTH_INVERTED").unwrap_or(inputs.near > inputs.far);
-    let mut flags = FLAG_MV_LOW_RES | FLAG_MV_JITTERED;
-    if hdr {
-        flags |= FLAG_HDR;
-    }
-    if inverted {
-        flags |= FLAG_DEPTH_INVERTED;
-    }
-    if inputs.exposure.is_none() {
-        flags |= FLAG_AUTO_EXPOSURE;
-    }
+    let mv_jittered = env_flag("LEONIDA_DLSS_MV_JITTERED").unwrap_or(inputs.mv_jittered);
+    let flags = feature_flags(hdr, inverted, inputs.exposure.is_none(), mv_jittered);
     let key = [in_w, in_h, out.Width as u32, out.Height, flags as u32];
     let p = dlss.params;
     if dlss.feature.as_ref().is_none_or(|f| f.key != key) {
@@ -299,6 +310,7 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
             output = ?(out.Width, out.Height),
             hdr,
             depth_inverted = inverted,
+            mv_jittered,
             auto_exposure = inputs.exposure.is_none(),
             quality,
             colour_format = colour.Format.0,
@@ -345,6 +357,7 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
             inputs.near,
             inputs.far,
             inputs.reset,
+            mv_jittered,
         );
     }
     true
@@ -353,6 +366,19 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feature_flags_honor_mv_jittered() {
+        let unjittered = feature_flags(true, true, true, false);
+        assert_eq!(unjittered & FLAG_MV_JITTERED, 0);
+        assert_ne!(unjittered & FLAG_MV_LOW_RES, 0);
+        assert_ne!(unjittered & FLAG_HDR, 0);
+        assert_ne!(unjittered & FLAG_DEPTH_INVERTED, 0);
+        assert_ne!(unjittered & FLAG_AUTO_EXPOSURE, 0);
+
+        let jittered = feature_flags(true, true, true, true);
+        assert_eq!(jittered, unjittered | FLAG_MV_JITTERED);
+    }
 
     /// Whether DLSS starts on this machine, alone or (with `LEONIDA_PROBE_STREAMLINE=1`,
     /// `LEONIDA_FRAME_GEN` and `LEONIDA_STREAMLINE_DIR`) after Streamline has started, as in the

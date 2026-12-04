@@ -1000,6 +1000,7 @@ struct Latest {
     near: f32,
     far: f32,
     reset: bool,
+    mv_jittered: bool,
 }
 
 static LATEST: Mutex<Option<Latest>> = Mutex::new(None);
@@ -1009,18 +1010,26 @@ static LATEST: Mutex<Option<Latest>> = Mutex::new(None);
 /// at submission), so everything is handed to Streamline at the next present, whose index is the
 /// one the constants and tags carry.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn tag(render: [u32; 2], jitter: [f32; 2], mv_pixels: [f32; 2], near: f32, far: f32, reset: bool) {
+pub(crate) fn tag(
+    render: [u32; 2],
+    jitter: [f32; 2],
+    mv_pixels: [f32; 2],
+    near: f32,
+    far: f32,
+    reset: bool,
+    mv_jittered: bool,
+) {
     if !collecting() {
         return;
     }
     let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
     if latest.is_none() {
-        tracing::info!(?render, ?jitter, ?mv_pixels, near, far, "frame generation: the first upscale's numbers (its depth and motion vectors are tagged from now on)");
+        tracing::info!(?render, ?jitter, ?mv_pixels, near, far, mv_jittered, "frame generation: the first upscale's numbers (its depth and motion vectors are tagged from now on)");
     }
     // The first upscale after the G-buffer's were taken: its own resources come with `note_titles`.
     let first = !UPSCALE_TAGS.swap(true, Ordering::Relaxed);
     let (depth, motion) = latest.as_ref().filter(|_| !first).map_or((0, 0), |l| (l.depth, l.motion));
-    *latest = Some(Latest { depth, motion, render, jitter, mv_pixels, near, far, reset });
+    *latest = Some(Latest { depth, motion, render, jitter, mv_pixels, near, far, reset, mv_jittered });
     TAGGED.store(true, Ordering::Relaxed);
 }
 
@@ -1036,6 +1045,7 @@ pub(crate) fn tag_plain(up: &crate::list::Upscale, colour: [u32; 2]) {
         up.near,
         up.far,
         up.reset,
+        up.mv_jittered,
     );
     note_titles(up.depth, up.motion);
 }
@@ -1174,6 +1184,7 @@ fn gbuffer_at_present() {
         near: 10000.0,
         far: 0.15,
         reset: false,
+        mv_jittered: false,
     });
     TAGGED.store(true, Ordering::Relaxed);
 }
@@ -1226,7 +1237,7 @@ fn constants(l: &Latest) -> sl::Constants {
         cameraMotionIncluded: sl::Boolean::eTrue,
         motionVectors3D: sl::Boolean::eFalse,
         reset: l.reset.into(),
-        motionVectorsJittered: sl::Boolean::eTrue,
+        motionVectorsJittered: l.mv_jittered.into(),
         ..Default::default()
     }
 }
@@ -2193,7 +2204,16 @@ mod defer_enable_tests {
             near: 10000.0,
             far: 0.15,
             reset: false,
+            mv_jittered: false,
         }
+    }
+
+    #[test]
+    fn constants_follow_mv_jittered() {
+        let unjittered = super::constants(&sample_latest(0, 0));
+        assert_eq!(unjittered.motionVectorsJittered, super::sl::Boolean::eFalse);
+        let jittered = super::constants(&Latest { mv_jittered: true, ..sample_latest(0, 0) });
+        assert_eq!(jittered.motionVectorsJittered, super::sl::Boolean::eTrue);
     }
 
     #[test]
