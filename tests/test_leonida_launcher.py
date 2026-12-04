@@ -3458,6 +3458,48 @@ class LauncherRestartTests(unittest.TestCase):
         self.assertEqual(launcher.launcher_command(frozen=True, executable="C:/P/Mandy/Mandy.exe"),
                          ["C:/P/Mandy/Mandy.exe"])
 
+    def test_what_the_window_does_after_the_update(self):
+        self.assertEqual(launcher.update_restart(True, 0, game_running=False), "restart")
+        self.assertEqual(launcher.update_restart(True, 1, game_running=False), "ask")   # the build failed after git
+        self.assertEqual(launcher.update_restart(False, 0, game_running=False), "")
+        self.assertEqual(launcher.update_restart(False, 1, game_running=False), "")
+        self.assertEqual(launcher.update_restart(True, 0, game_running=True), "")
+
+    def test_a_moved_head_counts_only_with_a_launcher_file(self):
+        # The window's own check, without the update's output: HEAD before and after, git's names between them.
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            before = launcher.launcher_fingerprint(tmp, FakeGit({"rev-parse": (0, "aaa\n")}))
+            self.assertEqual(before["head"], "aaa")
+            for names, changed in (("tools/leonida_launcher.py\n", True), ("tools/launcher_i18n/fr.json\n", True),
+                                   ("d3d12/crates/a.rs\nd3d12/docs/switches.md\n", False)):
+                git = FakeGit({"rev-parse": (0, "bbb\n"), "diff": (0, names)})
+                self.assertEqual(launcher.launcher_changed(tmp, before, git), changed, names)
+                self.assertIn(("diff", "--name-only", "aaa", "bbb"), git.calls)
+            same = FakeGit({"rev-parse": (0, "aaa\n"), "diff": (0, "tools/leonida_launcher.py\n")})
+            self.assertFalse(launcher.launcher_changed(tmp, before, same))   # HEAD did not move
+            self.assertFalse(launcher.launcher_changed(tmp, None, same))     # nothing noted before
+
+    def test_the_files_on_disk_count_without_git(self):
+        # A zip copy has no HEAD: the hash of the launcher's files tells the change.
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "tools", "launcher_i18n").mkdir(parents=True)
+            Path(tmp, "tools", "launcher_i18n", "fr.json").write_text("{}\n", encoding="utf-8")
+            Path(tmp, "d3d12").mkdir()
+            Path(tmp, "d3d12", "a.rs").write_text("a\n", encoding="utf-8")
+            before = launcher.launcher_fingerprint(tmp)
+            self.assertEqual(before["head"], "")
+            Path(tmp, "d3d12", "a.rs").write_text("b\n", encoding="utf-8")
+            self.assertFalse(launcher.launcher_changed(tmp, before))
+            Path(tmp, "tools", "launcher_i18n", "fr.json").write_text('{"Play": "Jouer"}\n', encoding="utf-8")
+            self.assertTrue(launcher.launcher_changed(tmp, before))
+
+    def test_the_rail_corner(self):
+        self.assertEqual(launcher.rail_text("main e1a13ab25", "RTX 4070 · 591.44"),
+                         "main e1a13ab25\nRTX 4070 · 591.44")
+        self.assertEqual(launcher.rail_text("", "RTX 4070"), "RTX 4070")
+        self.assertEqual(launcher.rail_text("main e1a13ab25", ""), "main e1a13ab25")
+
 
 class BootstrapperTests(unittest.TestCase):
     """The installed Mandy.exe runs the repository's launcher, so Update Mandy updates the launcher without a new
@@ -3597,6 +3639,165 @@ class BootstrapperTests(unittest.TestCase):
         self.assertIn("if self.process is not None:", body)   # never under a running game
         self.assertIn("launcher_command()", body)
         self.assertIn('t("Launcher updated: restarting…")', source)
+
+
+@unittest.skipIf(shutil.which("git") is None, "git is not installed")
+class UpdateRestartWindowTests(unittest.TestCase):
+    """The window after Update Mandy, with a real git repository as the copy and a fake update child that prints
+    nothing (the installed app's --update, whose output may never reach the window) and moves the copy itself."""
+
+    run_git = staticmethod(ZipToCloneTests.run_git)
+
+    def make_repo(self, tmp):
+        repo = os.path.join(tmp, "repo")
+        files = {"tools/leonida_launcher.py": "MIN_BOOTSTRAP = 1\n", "tools/launcher_i18n/fr.json": "{}\n",
+                 "d3d12/crates/a.rs": "fn a() {}\n"}
+        ZipToCloneTests.write(repo, files)
+        self.run_git(repo, "init", "-q", "-b", "main")
+        self.run_git(repo, "add", "-A")
+        self.run_git(repo, "commit", "-q", "-m", "first")
+        return repo
+
+    def commit(self, repo, rel, text):
+        ZipToCloneTests.write(repo, {rel: text})
+        self.run_git(repo, "commit", "-q", "-am", "next")
+
+    class SilentChild:
+        """A finished update process whose stdout carried nothing."""
+
+        def __init__(self, code):
+            self.stdout = io.BytesIO(b"")
+            self.code = code
+            self.pid = 0
+
+        def wait(self, timeout=None):
+            return self.code
+
+        def poll(self):
+            return self.code
+
+    def window(self, repo, body, versions=("main aaa",)):
+        """Runs run_gui with Tk withdrawn and calls body(app, root) as its main loop; returns body's result."""
+        try:
+            import tkinter as tk
+        except ImportError:
+            self.skipTest("Tkinter is unavailable")
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(self.close, root)
+        root.withdraw()
+        result = {}
+        rail = list(versions)
+
+        def loop():
+            app = root.report_callback_exception.__self__
+            app.restart_launcher = lambda: result.setdefault("restarted", True)   # never a real process here
+            app.ask_restart = lambda: result.setdefault("asked", True)
+            with patch.object(launcher, "REPO", repo):
+                result["body"] = body(app, root)
+
+        def version():
+            return rail.pop(0) if len(rail) > 1 else rail[0]
+
+        with tempfile.TemporaryDirectory() as data:
+            with (patch.object(tk, "Tk", return_value=root), patch.object(root, "mainloop", loop),
+                  patch.object(launcher, "load_settings", return_value=settings(data_dir=data, game_dir="",
+                                                                                 language="en")),
+                  patch.dict(launcher.STRINGS, {}, clear=True),
+                  patch.object(launcher, "update_status", return_value={"kind": "current", "behind": 0}),
+                  patch.object(launcher, "rail_version", side_effect=version),
+                  patch.object(launcher, "graphics_cards", return_value=[]),
+                  patch("tkinter.messagebox.showerror") as showerror):
+                self.assertEqual(launcher.run_gui(), 0, showerror.call_args)
+        return result
+
+    @staticmethod
+    def close(root):
+        """The window's pending after() calls cancelled first: the next test's Tk would run them otherwise."""
+        try:
+            for pending in root.tk.splitlist(root.tk.call("after", "info")):
+                root.after_cancel(pending)
+            root.destroy()
+        except Exception:
+            pass
+
+    @staticmethod
+    def until(root, done, seconds=10.0):
+        import time
+        end = time.monotonic() + seconds
+        while not done() and time.monotonic() < end:
+            root.update()
+            time.sleep(0.01)
+        return done()
+
+    def update_moving(self, repo, rel, code=0):
+        """The update as the window runs it, the child committing `rel` and printing nothing."""
+        def body(app, root):
+            def spawn(command, cwd):
+                self.commit(repo, rel, "changed\n")
+                return self.SilentChild(code)
+            with patch.object(launcher, "spawn", side_effect=spawn):
+                app.run(["Mandy.exe", "--update", repo], "update", "the update", "Updating")
+            self.assertTrue(self.until(root, lambda: app.process is None))
+            return {"pending": bool(getattr(app, "restart_pending", False)),
+                    "log": app.log.get("1.0", "end")}
+        return self.window(repo, body)
+
+    def test_a_silent_update_that_changed_the_launcher_restarts_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(tmp)
+            result = self.update_moving(repo, "tools/leonida_launcher.py")
+        self.assertTrue(result["body"]["pending"], result["body"]["log"])
+        self.assertIn("Launcher updated: restarting…", result["body"]["log"])
+
+    def test_a_silent_update_of_the_translations_restarts_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(tmp)
+            result = self.update_moving(repo, "tools/launcher_i18n/fr.json")
+        self.assertTrue(result["body"]["pending"])
+
+    def test_an_update_of_the_runtime_alone_does_not_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(tmp)
+            result = self.update_moving(repo, "d3d12/crates/a.rs")
+        self.assertFalse(result["body"]["pending"])
+        self.assertNotIn("restarting", result["body"]["log"])
+        self.assertNotIn("asked", result)
+
+    def test_a_failed_build_after_git_moved_the_launcher_offers_the_restart(self):
+        # Tonight's case: git moved the copy (launcher files new), then the runtime build stopped with an error.
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(tmp)
+            result = self.update_moving(repo, "tools/leonida_launcher.py", code=1)
+            self.assertFalse(result["body"]["pending"])
+            self.assertTrue(result.get("asked"))
+
+    def test_the_corner_shows_the_new_commit_after_a_check(self):
+        def body(app, root):
+            self.assertTrue(self.until(root, lambda: app.rail_info.get() == "main 312d88d1d"))
+            app.show_update({"kind": "current", "behind": 0})
+            self.until(root, lambda: app.rail_info.get() != "main 312d88d1d", seconds=3)
+            return app.rail_info.get()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(tmp)
+            result = self.window(repo, body, versions=("main 312d88d1d", "main e1a13ab25"))
+        self.assertEqual(result["body"], "main e1a13ab25")
+
+    def test_the_corner_shows_the_new_commit_after_an_update(self):
+        def body(app, root):
+            self.assertTrue(self.until(root, lambda: app.rail_info.get() == "main 312d88d1d"))
+            with patch.object(launcher, "spawn", return_value=self.SilentChild(0)), \
+                    patch.object(app, "check_updates"):   # the update's own path, not the check's
+                app.run(["Mandy.exe", "--update", repo], "update", "the update", "Updating")
+                self.assertTrue(self.until(root, lambda: app.process is None))
+            self.until(root, lambda: app.rail_info.get() != "main 312d88d1d", seconds=3)
+            return app.rail_info.get()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self.make_repo(tmp)
+            result = self.window(repo, body, versions=("main 312d88d1d", "main e1a13ab25"))
+        self.assertEqual(result["body"], "main e1a13ab25")
 
 
 class RepoBranchTests(unittest.TestCase):

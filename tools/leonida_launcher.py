@@ -1516,6 +1516,63 @@ def restart_due(updated: bool, code: int, game_running: bool) -> bool:
     return updated and code == 0 and not game_running
 
 
+def launcher_fingerprint(repo: str, git=_git) -> dict:
+    """What the window notes before Update Mandy starts, to see afterwards whether the update changed the launcher
+    without counting on the update's output (launcher_changed): HEAD, and a hash of the launcher's own files as they
+    are on disk (a zip copy has no HEAD)."""
+    import hashlib
+    head = ""
+    if os.path.exists(os.path.join(repo, ".git")):
+        try:
+            done = git(repo, "rev-parse", "HEAD")
+            head = done.stdout.strip() if done.returncode == 0 else ""
+        except (OSError, subprocess.SubprocessError):
+            head = ""
+    digest = hashlib.sha256()
+    for name in LAUNCHER_FILES:
+        path = os.path.join(repo, *name.rstrip("/").split("/"))
+        files = [os.path.join(path, f) for f in sorted(os.listdir(path))] if os.path.isdir(path) else [path]
+        for file in files:
+            try:
+                with open(file, "rb") as f:
+                    data = f.read()
+            except OSError:
+                continue
+            digest.update(os.path.relpath(file, repo).replace("\\", "/").encode("utf-8") + b"\0")
+            digest.update(hashlib.sha256(data).digest())
+    return {"head": head, "files": digest.hexdigest()}
+
+
+def launcher_changed(repo: str, before: dict | None, git=_git) -> bool:
+    """Whether the launcher's own files changed since `before` (launcher_fingerprint, taken when the update started):
+    their hash on disk differs, or HEAD moved and `git diff --name-only` names one of them. The window decides the
+    restart from this, so an update whose output never reached it (an installed app's child without a console) or
+    that stopped after git had moved the copy (a failed runtime build) still restarts the launcher."""
+    if not before:
+        return False
+    after = launcher_fingerprint(repo, git)
+    if after["files"] != before.get("files"):
+        return True
+    old, new = before.get("head") or "", after["head"]
+    if not old or not new or old == new:
+        return False
+    try:
+        names = git(repo, "diff", "--name-only", old, new)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return names.returncode == 0 and launcher_files_changed(names.stdout.splitlines())
+
+
+def update_restart(updated: bool, code: int, game_running: bool) -> str:
+    """What the window does once Update Mandy is over: "restart" (the launcher's files changed and the update
+    succeeded), "ask" (they changed, then the update stopped with an error, a failed runtime build for one: the window
+    runs old code over new files, so it offers the restart and keeps the output on screen until the player answers)
+    or "" (nothing of the launcher changed, or a game runs)."""
+    if restart_due(updated, code, game_running):
+        return "restart"
+    return "ask" if updated and not game_running else ""
+
+
 def repo_url_problem(url: str) -> str:
     """What is wrong with `url` as the repository Update Mandy follows ("" = nothing; empty = the default one). Any
     host: https://host/owner/name(.git), ssh://, git://, or git@host:owner/name; never a user name or password in an
@@ -3176,6 +3233,11 @@ def rail_version(repo: str = REPO, git=_git) -> str:
         return ""
     name = branch.stdout.strip() if branch.returncode == 0 else ""
     return f"{name} {commit.stdout.strip()}".strip()
+
+
+def rail_text(version: str, card: str) -> str:
+    """The rail's corner: the branch and commit (rail_version), then the graphics card, each when known."""
+    return "\n".join(x for x in (version, card) if x)
 
 
 # ---------------------------------------------------------------- Windows' commit limit (RAM + page file)
@@ -5268,12 +5330,24 @@ def run_gui() -> int:
                     cards = graphics_cards()
                 except Exception:
                     version, cards = "", []
-                lines = [version]
+                card = ""
                 for name, driver in cards[:1]:
                     short = name.replace("NVIDIA GeForce ", "").replace("Laptop GPU", "Laptop")
                     number = nvidia_driver(driver) if "nvidia" in name.lower() else ""
-                    lines.append(short + (f" \u00b7 {number}" if number else ""))
-                self.lines.put(("rail", None, "\n".join(x for x in lines if x)))
+                    card = short + (f" \u00b7 {number}" if number else "")
+                self.lines.put(("rail", None, (version, card)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def read_rail_version(self):
+            """The rail's branch and commit read again (git only, not the card): after every update check and every
+            update, so the corner names the commit the copy is at now, not the one it was at when the window
+            opened."""
+            def work():
+                try:
+                    version = rail_version()
+                except Exception:
+                    return
+                self.lines.put(("rail_version", None, version))
             threading.Thread(target=work, daemon=True).start()
 
         # ---- main or beta (branch_menu): the copy the launcher runs, picked in the rail's corner
@@ -6185,6 +6259,15 @@ def run_gui() -> int:
                 self.log.delete("1.0", "end")
                 self.log.configure(state="disabled")
             self.append("> " + " ".join(f'"{c}"' if " " in c else c for c in command) + "\n")
+            # Update Mandy: HEAD and the launcher's files noted first, so finished sees a launcher change even when
+            # the update's own line (LAUNCHER_UPDATED) never arrives.
+            self.update_before = None
+            self.launcher_updated = False
+            if kind == "update":
+                try:
+                    self.update_before = launcher_fingerprint(REPO)
+                except Exception:   # a broken git must not stop the update: the printed line still counts
+                    self.update_before = None
             try:
                 self.process = spawn(command, REPO)
             except OSError as exc:
@@ -6225,9 +6308,12 @@ def run_gui() -> int:
                 if kind == "deps":
                     self.show_deps(value)
                     continue
-                if kind == "rail":
-                    self.rail_seen = value
-                    self.rail_info.set(value)
+                if kind in ("rail", "rail_version"):
+                    # read_rail: (version, card); read_rail_version: the version alone, the card kept.
+                    version, card = value if kind == "rail" else (value, getattr(self, "rail_card", ""))
+                    self.rail_card = card
+                    self.rail_seen = rail_text(version, card)
+                    self.rail_info.set(self.rail_seen)
                     continue
                 if process is not self.process:
                     continue
@@ -6260,17 +6346,7 @@ def run_gui() -> int:
             self.append("\n" + text + "\n")
             self.state = "Ready"
             self.status_var.set(text)
-            if self.kind == "update":
-                self.check_updates(fetch=False)
-                if getattr(self, "launcher_updated", False):
-                    self.launcher_updated = False
-                    need = needed_bootstrap(os.path.join(REPO, "tools", "leonida_launcher.py"))
-                    if FROZEN and need > host_bootstrap():
-                        self.append(t("Mandy Setup {version} or newer is needed for this update: download it from "
-                                      "{url}", version=need, url=releases_url(self.settings)) + "\n")
-                    elif restart_due(True, code, game_running=False):
-                        self.append(t("Launcher updated: restarting…") + "\n")
-                        self.restart_pending = True
+            restart_ask = self.after_update(code) == "ask" if self.kind == "update" else False
             if self.kind == "beta_clone":
                 self.finish_beta_clone(code)
             if self.kind == "deps":
@@ -6290,6 +6366,8 @@ def run_gui() -> int:
             self.render_menu_settings()
             if getattr(self, "restart_pending", False):
                 self.root.after(1500, self.restart_launcher)
+            elif restart_ask:
+                self.root.after(0, self.ask_restart)
             chain = getattr(self, "chain", None)
             if kind == "fetch" and chain is not None:
                 if code != 0:
@@ -6297,9 +6375,38 @@ def run_gui() -> int:
                 self.apply_rules()   # the FSR 3 note follows what is there now
                 self.root.after(0, self.next_fetch)
 
+        def after_update(self, code):
+            """The end of Update Mandy: the check and the rail's commit read again, then whether the launcher starts
+            again ("restart": restart_pending set), asks first ("ask") or stays (""). The printed line, or HEAD and
+            the launcher's files compared with what run() noted: the installed app's update child may print nothing
+            the window reads, and a failed build after git moved the copy still leaves this window on old code over
+            new files."""
+            self.check_updates(fetch=False)
+            self.read_rail_version()   # the corner's commit: the one the update moved the copy to
+            updated = getattr(self, "launcher_updated", False)
+            try:
+                updated = launcher_changed(REPO, getattr(self, "update_before", None)) or updated
+            except Exception:   # a broken git must not take the launcher down: the printed line still counts
+                pass
+            self.launcher_updated = False
+            self.update_before = None
+            if not updated:
+                return ""
+            need = needed_bootstrap(os.path.join(REPO, "tools", "leonida_launcher.py"))
+            if FROZEN and need > host_bootstrap():
+                self.append(t("Mandy Setup {version} or newer is needed for this update: download it from {url}",
+                              version=need, url=releases_url(self.settings)) + "\n")
+                return ""
+            action = update_restart(True, code, game_running=False)
+            if action == "restart":
+                self.append(t("Launcher updated: restarting…") + "\n")
+                self.restart_pending = True
+            return action
+
         def restart_launcher(self):
-            """Starts this launcher again (source mode, after an update changed its files) and closes this window;
-            never under a running game: then once it closes (finished)."""
+            """Starts this launcher again (after an update changed its files) and closes this window: Python with this
+            file from source, Mandy.exe in the installed app, which then hands over to the repository's new launcher.
+            Never under a running game: then once it closes (finished)."""
             if self.process is not None:
                 return
             self.restart_pending = False
@@ -6310,6 +6417,18 @@ def run_gui() -> int:
                               error=exc) + "\n")
                 return
             self.root.destroy()
+
+        def ask_restart(self):
+            """The update changed the launcher's files, then stopped with an error (a failed runtime build): the
+            output stays on screen, and the player chooses when this window, still on the old code, starts again."""
+            if self.process is not None:
+                return
+            if messagebox.askyesno("Mandy", t("The update changed the launcher, then stopped with an error (see the "
+                                              "output). Restart the launcher now, on its new version?")):
+                self.append(t("Launcher updated: restarting…") + "\n")
+                self.restart_launcher()
+            else:
+                self.append(t("The launcher's files are new: close it and start it again to use them.") + "\n")
 
         # ---- what to send when asking for help
         def copy_info(self):
@@ -6421,6 +6540,7 @@ def run_gui() -> int:
             self.checking = False
             self.last_check = time.time()
             self.render_updates()
+            self.read_rail_version()   # every check: the corner follows the copy (moved by an update, git, a branch)
 
         def update(self):
             missing = self.missing_now()

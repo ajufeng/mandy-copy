@@ -442,7 +442,11 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   *Reset to default* brings both back. *About* shows the update source.
 - **The launcher restarts after an update that changes it**: when *Update Mandy* changes one of the launcher's own
   files, the launcher starts again once the update is over (never under a running game), from the repository and
-  in the installed Mandy app alike (it runs the repository's launcher, see above).
+  in the installed Mandy app alike (it runs the repository's launcher, see above). The window tells the change
+  itself, without the update's output: it notes HEAD and a hash of the launcher's files before the update and
+  compares them after (`launcher_changed`). When git moved the copy and the update then stopped with an error (a
+  failed runtime build), it asks before restarting, so the output stays readable. The rail's corner reads the branch
+  and commit again after every update and every check.
 - **About**: what the port is, that it runs your own copy, the credits (see `d3d12/README.md`) and the licence.
 
 ## The launcher and the F1 menu: which one wins

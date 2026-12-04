@@ -402,6 +402,8 @@
   "Mandy repository (update source)": "Repositorio de Mandy (fuente de actualizaciones)",
   "Could not restart the launcher: {error}. Close it and start it again.": "No se pudo reiniciar el lanzador: {error}. Ciérralo y ábrelo de nuevo.",
   "Launcher updated: restarting…": "Lanzador actualizado: reiniciando…",
+  "The update changed the launcher, then stopped with an error (see the output). Restart the launcher now, on its new version?": "La actualización cambió el lanzador y luego se detuvo con un error (ver la salida). ¿Reiniciar el lanzador ahora, en su nueva versión?",
+  "The launcher's files are new: close it and start it again to use them.": "Los archivos del lanzador son nuevos: ciérralo y vuelve a abrirlo para usarlos.",
   "Could not change the update source: {error}": "No se pudo cambiar la fuente de actualizaciones: {error}",
   "Reset to default": "Restablecer",
   "Give an https, ssh or git address, like https://host/owner/name.": "Indica una dirección https, ssh o git, como https://host/propietario/nombre.",
