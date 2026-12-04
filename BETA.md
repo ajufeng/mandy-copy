@@ -50,7 +50,7 @@ its commit), plus the build below.
 | #3420 | `6b3ad1688` | shader translation: programs that share work memory (LDS) take the exact path first (about 10 of 2,734 programs change; the two costliest drop from 417/427 barriers to 14/24). The shader cache is rebuilt once on the first start | yes (on by default in the PR itself) | `LEONIDA_LDS_EXACT_FIRST=0` |
 | #3461 | `f5cadd592` | AMD cards only: the breakable glass's alpha prepass (pixel shader `cad3ecfdcdcf2a7d`) is not compiled, since AMD's driver compiler crashes on it (Darner's finding) | yes, on AMD cards only; unchanged on NVIDIA and Intel | `LEONIDA_AMD_GLASS_PREPASS=1` compiles it again |
 | #3462 | `785efadf7` | HDR10 output: with Windows HDR on for the screen, the picture is sent in HDR10 (PQ), the interface at a paper white of 150 nits; Windows HDR off = one warning line and SDR as before | yes (beta default), but it only acts when Windows HDR is on for that screen | `LEONIDA_HDR=0` (`LEONIDA_HDR_PAPER_WHITE`, `LEONIDA_HDR_MAX_NITS` tune it) |
-| #3465 | `55009cb48` | FSR frame generation can use FSR 4's generator 4.0.2 where the card is offered it (RDNA 4), else FSR 3.1's; F3 shows which one answered. Builds on #3404 | **no**: only when FSR frame generation is asked for | `LEONIDA_FSR_FRAMEGEN=1` keeps FSR 3; `=4` or `=auto` asks for FSR 4 |
+| #3465 | `55009cb48` | FSR frame generation can use FSR 4's generator 4.0.2 where the card is offered it (RDNA 4), else FSR 3.1's; F3 shows which one answered. Builds on #3404 | yes on AMD cards (`auto`, see below; AMD's files fetched once); unchanged on NVIDIA and Intel | `LEONIDA_FSR_FRAMEGEN=0`; `=1` keeps FSR 3 |
 
 Switches are set in the launcher's Advanced mode (Settings) or with `-More @{NAME='value'}` on the play scripts.
 
@@ -80,6 +80,11 @@ not set before the start. `scripts/play-linux.sh` does not read the file.
   really runs on: relay off on AMD, stage 2 on any other card (the same as before). Expect fewer frames a second on AMD
   with it off (Darner's players measured about half) in exchange for fewer device losses; `LEONIDA_RELAY=2` brings the
   relay back. On NVIDIA and Intel nothing changes.
+- **#3465, FSR frame generation:** on this branch only, `play-nvidia.ps1` sets `LEONIDA_FSR_FRAMEGEN=auto` when the
+  cards the game may run on hold an AMD card and no NVIDIA card and you did not choose a frame generation yourself
+  (FSR's or DLSS's, in Advanced mode, with `-More`, in the F1 menu's file): FSR 4's generator on RDNA 4 (RX 9000), FSR
+  3.1's on other Radeon cards. AMD's frame generation files are fetched once when missing. It prints "Beta (#3465): FSR
+  frame generation (auto) on <card>". Not run in game yet; `LEONIDA_FSR_FRAMEGEN=0` turns it off.
 - **#3404, FSR 4:** on this branch only, `play-nvidia.ps1` sets `LEONIDA_UPSCALE=fsr4` when the card the game runs on
   is AMD's (the `-Adapter` one, else all the cards, with no NVIDIA card among them), the picture would otherwise be
   stretched and you did not choose `LEONIDA_UPSCALE` yourself; it prints "Beta (#3404): FSR 4 on <card>". Supported

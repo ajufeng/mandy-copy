@@ -796,6 +796,47 @@ if ($betaAmd.Count -and -not $betaNvidia.Count -and $betaStretch -and -not $upsc
     }
 }
 # End of the beta FSR 4 block.
+# Beta branch only (BETA.md, #3465): FSR frame generation by default on AMD cards, at OreoFR's request. When the cards
+# the title may run on (the relay block's list above) hold an AMD card and no NVIDIA card, and nobody chose a frame
+# generation (LEONIDA_FSR_FRAMEGEN or LEONIDA_FRAME_GEN through -FsrFrameGen, -More, the launcher's Advanced mode, the F1
+# menu's file or the environment), LEONIDA_FSR_FRAMEGEN=auto: FSR 4's generator where the card is offered it (RDNA 4),
+# else FSR 3.1's (fsr.rs). AMD's frame generation DLLs are fetched once by get-amd-fidelityfx.ps1 when they are
+# missing. LEONIDA_FSR_FRAMEGEN=0 turns it off. NVIDIA and Intel cards are unchanged. The ray-tracing rule below
+# applies to it as to a frame generation chosen by hand.
+$fsrFgChosen = $settings.ContainsKey('LEONIDA_FSR_FRAMEGEN') -or $settings.LEONIDA_FRAME_GEN -or
+    $menu.Contains('LEONIDA_FSR_FRAMEGEN') -or $menu.Contains('LEONIDA_FRAME_GEN') -or $env:LEONIDA_FSR_FRAMEGEN
+if ($betaAmd.Count -and -not $betaNvidia.Count -and -not $fsrFgChosen) {
+    $fgDir = if ($FidelityFxDir) { $FidelityFxDir } elseif ($env:LEONIDA_FIDELITYFX_DIR) { $env:LEONIDA_FIDELITYFX_DIR } else { Join-Path $root 'amd-sdk\FidelityFX\bin' }
+    $fgDlls = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll'
+    $fgReady = -not ($fgDlls | Where-Object { -not (Test-Path (Join-Path $fgDir $_)) })
+    if (-not $fgReady -and $DryRun) {
+        Write-Host "Beta (#3465): AMD's frame generation files are not in $fgDir; a real start fetches them once (get-amd-fidelityfx.ps1)."
+        $fgReady = $true
+    } elseif (-not $fgReady) {
+        Write-Host "Beta (#3465): FSR frame generation for $($betaAmd[0].Name): fetching AMD's files once (get-amd-fidelityfx.ps1)..."
+        if ($null -eq $betaFsrFgFetch) {
+            $betaFsrFgFetch = {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\get-amd-fidelityfx.ps1') | Out-Host
+                $LASTEXITCODE -eq 0
+            }
+        }
+        $fetched = try { [bool](& $betaFsrFgFetch | Select-Object -Last 1) } catch { Write-Host "  $($_.Exception.Message)"; $false }
+        $fetchedDir = Join-Path $root 'amd-sdk\FidelityFX\bin'
+        $here = { param($dir) -not ($fgDlls | Where-Object { -not (Test-Path (Join-Path $dir $_)) }) }
+        if ($fetched -and -not (& $here $fgDir) -and (& $here $fetchedDir)) { $fgDir = $fetchedDir }
+        $fgReady = $fetched -and (& $here $fgDir)
+        if (-not $fgReady) {
+            Write-Host "Beta (#3465): AMD's frame generation files could not be fetched (see above): frame generation stays off on this start."
+        }
+    }
+    if ($fgReady) {
+        $settings.LEONIDA_FSR_FRAMEGEN = 'auto'
+        $settings.LEONIDA_FIDELITYFX_DIR = $fgDir
+        $FidelityFxDir = $fgDir
+        Write-Host "Beta (#3465): FSR frame generation (auto) on $($betaAmd[0].Name); -More @{LEONIDA_FSR_FRAMEGEN='0'} turns it off."
+    }
+}
+# End of the beta FSR frame generation block.
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
