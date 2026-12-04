@@ -220,7 +220,11 @@ fn supported(list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandL
     *SUPPORTED.get_or_init(|| {
         // SAFETY: the list's own device; a feature structure of its size.
         unsafe {
-            let Ok(device) = list.GetDevice::<ID3D12Device>() else { return false };
+            let mut device: Option<ID3D12Device> = None;
+            if list.GetDevice(&mut device).is_err() {
+                return false;
+            }
+            let Some(device) = device else { return false };
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
             let known = device.CheckFeatureSupport(
                 D3D12_FEATURE_D3D12_OPTIONS12,
