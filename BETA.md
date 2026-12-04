@@ -29,7 +29,6 @@ its commit), plus the build below.
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
-| #3378 | `d72ecd346` | DLSS and frame generation follow the title's "motion vectors jittered" flag: fixes the whole picture shaking with DLSS | yes (it is the fix) | `LEONIDA_DLSS_MV_JITTERED=1` brings back the old behaviour |
 | #3399 | `4b9a9c1bd` | the title's graphics heap gets a write-only twin in the card's memory (needs resizable BAR) | **no** (turned off again on 2026-12-04: about 40 % fewer frames a second on an RTX 3090, the card reading the heap from upload memory) | it is off: `LEONIDA_HEAP_TWIN=1` turns it on to test it |
 | #3400 | `404daa462` | keeps 512 MB under Windows' video memory budget on cards under 7.5 GB | yes, on those cards only | `LEONIDA_VRAM_MARGIN_MB=0` |
 | #3415 | `6e80a61d1` | DLSS mip bias: the title's textures pick sharper mip levels to match the output size when DLSS upscales | yes (beta default), while DLSS upscales | `LEONIDA_MIP_BIAS=0` (`auto-soft` is milder); takes full effect from the next start |
@@ -86,6 +85,10 @@ not set before the start. `scripts/play-linux.sh` does not read the file.
 
 It has not run in game yet. If you see flickering, objects drawn a frame ahead, or stretched faces or bodies, turn it
 off with `LEONIDA_HEAP_TWIN=0` and report it (say you are on beta, with the launcher's "Copy info").
+
+## Now in main
+
+- #3378 (DLSS and frame generation follow the title's "motion vectors jittered" flag: the whole-picture shake with DLSS is gone) was merged into `main` in `22182e2f6`; it is no longer a beta-only change.
 
 ## How it is made
 
