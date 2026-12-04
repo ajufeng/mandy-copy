@@ -140,6 +140,11 @@ thread_local! {
     static FORCED: Cell<bool> = const { Cell::new(false) };
     /// A test turns a wait mode on for its own thread (0: as set by the environment).
     static FORCED_MODE: Cell<u8> = const { Cell::new(0) };
+    /// Sleeps of the stepped wait made by this thread: the counter of the report is shared by
+    /// the tests that run at the same time.
+    static SLEPT_HERE: Cell<u64> = const { Cell::new(0) };
+    /// The same for the waits that ended by their timeout.
+    static TIMEOUTS_HERE: Cell<u64> = const { Cell::new(0) };
 }
 
 thread_local! {
@@ -242,6 +247,8 @@ fn wait_monitor(ctx: &CONTEXT) {
             let woke = unsafe { WaitOnAddress(at as *const _, (&raw const value).cast(), size, ms) };
             if woke == 0 {
                 WAIT_TIMEOUTS.fetch_add(1, Relaxed);
+                #[cfg(test)]
+                TIMEOUTS_HERE.with(|n| n.set(n.get() + 1));
             }
         }
         None => {
@@ -263,10 +270,12 @@ fn changed(at: usize, value: u64, size: usize) -> bool {
 }
 
 /// Whether the word, after a wait of up to a millisecond, no longer holds what `monitorx` read:
-/// its page may have been freed meanwhile, so it is looked at again first (an unreadable word
-/// counts as changed, and the title's own read faults where it should).
+/// its page may have been freed meanwhile, so Windows is asked again first, without the
+/// remembered region (`monitorx` has just filled it): once for each sleep, so a thousand
+/// times a second at most (an unreadable word counts as changed, and the title's own read faults where
+/// it should).
 fn changed_after_wait(at: usize, value: u64, size: usize) -> bool {
-    !readable_cached(at, size) || changed(at, value, size)
+    !readable(at, size) || changed(at, value, size)
 }
 
 /// The microseconds of `pause` before a stepped wait yields or sleeps: [`BURST_US`], or less when
@@ -318,13 +327,19 @@ fn adaptive_wait(at: usize, value: u64, size: usize, plan: Option<u32>, burst_us
         }
     }
     let unchanged = UNCHANGED.with(Cell::get);
+    let mut slept = false;
     match plan {
         Some(ms) if unchanged >= YIELDS_BEFORE_SLEEP => {
+            slept = true;
             WAIT_SLEPT.fetch_add(1, Relaxed);
+            #[cfg(test)]
+            SLEPT_HERE.with(|n| n.set(n.get() + 1));
             // SAFETY: as in `wait_monitor`: `at` was readable when armed and `value` holds what was read.
             let woke = unsafe { WaitOnAddress(at as *const _, (&raw const value).cast(), size, ms) };
             if woke == 0 {
                 WAIT_TIMEOUTS.fetch_add(1, Relaxed);
+                #[cfg(test)]
+                TIMEOUTS_HERE.with(|n| n.set(n.get() + 1));
             }
         }
         _ => {
@@ -332,7 +347,8 @@ fn adaptive_wait(at: usize, value: u64, size: usize, plan: Option<u32>, burst_us
             unsafe { SwitchToThread() };
         }
     }
-    if changed_after_wait(at, value, size) {
+    // a yield is too short to free a page, a sleep is not
+    if if slept { changed_after_wait(at, value, size) } else { changed(at, value, size) } {
         WAIT_BURST_HITS.fetch_add(1, Relaxed);
     } else {
         UNCHANGED.with(|u| u.set(unchanged.saturating_add(1)));
@@ -911,10 +927,10 @@ mod tests {
         arm_monitor(&ctx, false);
         // SAFETY: our own word.
         unsafe { std::ptr::write_volatile(&raw mut *word, 7) };
-        let (calls, timeouts) = (WAIT_CALLS.load(Relaxed), WAIT_TIMEOUTS.load(Relaxed));
+        let (calls, timeouts) = (WAIT_CALLS.load(Relaxed), TIMEOUTS_HERE.with(Cell::get));
         wait_monitor(&ctx);
         assert!(WAIT_CALLS.load(Relaxed) > calls);
-        assert_eq!(WAIT_TIMEOUTS.load(Relaxed), timeouts, "no timeout: the change was seen");
+        assert_eq!(TIMEOUTS_HERE.with(Cell::get), timeouts, "no timeout: the change was seen");
         // nothing armed: a spin, counted as at once
         let once = WAIT_AT_ONCE.load(Relaxed);
         wait_monitor(&ctx);
@@ -973,20 +989,20 @@ mod tests {
         assert!(WAIT_CHANGED_AT_ONCE.load(Relaxed) > hits, "the change was seen at the first look");
         assert_eq!(UNCHANGED.with(Cell::get), 0);
         // unchanged: the first passes yield, the later sleep
-        let slept = WAIT_SLEPT.load(Relaxed);
+        let slept = SLEPT_HERE.with(Cell::get);
         for _ in 0..YIELDS_BEFORE_SLEEP {
             adaptive_wait(at, 5, 4, Some(1), BURST_US);
-            assert_eq!(WAIT_SLEPT.load(Relaxed), slept, "the first unchanged passes only yield");
+            assert_eq!(SLEPT_HERE.with(Cell::get), slept, "the first unchanged passes only yield");
         }
         assert_eq!(UNCHANGED.with(Cell::get), YIELDS_BEFORE_SLEEP);
         let t = std::time::Instant::now();
         adaptive_wait(at, 5, 4, Some(1), BURST_US);
         assert!(t.elapsed().as_millis() < 50, "bounded by the 1 ms timeout, plus a tick");
-        assert!(WAIT_SLEPT.load(Relaxed) > slept, "the fourth unchanged pass slept");
+        assert!(SLEPT_HERE.with(Cell::get) > slept, "the fourth unchanged pass slept");
         // a timer shorter than a millisecond only yields, however many passes came before
-        let slept = WAIT_SLEPT.load(Relaxed);
+        let slept = SLEPT_HERE.with(Cell::get);
         adaptive_wait(at, 5, 4, None, BURST_US);
-        assert_eq!(WAIT_SLEPT.load(Relaxed), slept);
+        assert_eq!(SLEPT_HERE.with(Cell::get), slept);
         UNCHANGED.with(|u| u.set(0));
     }
 
@@ -1004,9 +1020,9 @@ mod tests {
         // the value changed since monitorx: back at once, the place is kept
         adaptive_wait(at, 9, 4, Some(1), BURST_US);
         assert_eq!(UNCHANGED.with(Cell::get), kept);
-        let slept = WAIT_SLEPT.load(Relaxed);
+        let slept = SLEPT_HERE.with(Cell::get);
         adaptive_wait(at, 0, 4, Some(1), BURST_US);
-        assert!(WAIT_SLEPT.load(Relaxed) > slept, "still sleeping, not yielding again");
+        assert!(SLEPT_HERE.with(Cell::get) > slept, "still sleeping, not yielding again");
         // another address: another loop
         let other = Box::new(0u32);
         adaptive_wait(&raw const *other as usize, 0, 4, Some(1), BURST_US);
