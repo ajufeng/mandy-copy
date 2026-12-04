@@ -90,7 +90,20 @@ again, and probes once more). At the first start with something missing, the lau
 there.
 
 **The installed app's first start** downloads Mandy's folder with Git; without Git, it installs Git first. Only when
-that install fails does it offer **Download a zip instead** (Update Mandy then still waits for Git).
+that install fails does it offer **Download a zip instead** (Update Mandy then still waits for Git). When the clone
+fails, the window keeps its line on the kind of error (no connection, server busy, source unavailable) and adds
+**Git said: ...**, the last meaningful line of Git's own error (`Could not resolve host: ...`, `Failed to connect to
+... port 443`, `SSL certificate problem: ...`), without your user folder or any password in a URL and at most 120
+characters; a name that does not resolve also gets a hint: another DNS, or the VPN or proxy turned off.
+
+**Windows TLS (schannel) errors.** Git for Windows uses Windows' own TLS by default, which antivirus HTTPS scanning, a
+VPN or a proxy can break (`schannel: ... SEC_E_INVALID_TOKEN`, `failed to receive handshake`). When the first
+download's `git clone` or Update Mandy's `fetch`, `pull` or `ls-remote` fails that way, the launcher runs the same
+command once more with `-c http.sslBackend=openssl` (Git's own TLS) and says so in one line; for
+`CRYPT_E_NO_REVOCATION_CHECK` (the certificate's revocation list cannot be reached) the retry is
+`-c http.schannelCheckRevoke=false`. Only that one command gets the option: your global Git configuration is never
+changed. If the retry fails too, the error says what Git said and that the antivirus's HTTPS scanning, a VPN or a
+proxy may be blocking Git.
 
 **The desktop shortcut** (from the repository only; Mandy Setup makes the installed app's). Once, when the desktop
 has no `Mandy.lnk`, the launcher asks **Add a Mandy shortcut to your desktop?** (Add, or No thanks: kept as
@@ -200,7 +213,10 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
     (`-FrameGen n`, the range `play-nvidia.ps1` takes), passed with the DLSS mode only (Off wins over FSR 3, FSR 3 over
     the multiplier). 3x and up are marked RTX 50: the scripts pass any of them whatever the card, and the runtime
     makes no more than the card does (`fg.rs` asks Streamline for its most), so an RTX 40 makes 2x and logs that it
-    was asked for more; a card without DLSS frame generation starts none. On Series X a multiplier also brings DLSS
+    was asked for more; a card without DLSS frame generation starts none. A DLSS multiplier of 4x or more on a
+    card of 8 GB of video memory or less (the `qwMemorySize` of the chosen card, as the Auto preset reads it;
+    unknown memory gives nothing) gets a warning-coloured line under the multiplier and on the Play page: it can
+    freeze the game, 2x is safer. The choice is not blocked. On Series X a multiplier also brings DLSS
     in (`-Dlss quality` unless a mode is chosen), where Auto leaves the title's own path. A multiplier saved by the
     older launcher shows as chosen and can be set back to Auto. Then the frame limit, Auto (nothing passed: the
     runtime's followed limit), 30, 40, 60 or No limit (`LEONIDA_FG_LIMIT_FPS` through `-More`); `-SmoothMotion`.
@@ -281,18 +297,47 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   Leonida commit and its date, each graphics card with its driver (NVIDIA's own number, 621.47, from the Windows one,
   32.0.16.2147), Python, Tk and Windows versions, the RAM and Windows' commit limit, the switches and variables PLAY
   passes, and whether the game folder holds the game. No folder names: they can carry the user's name.
-- **Controls**: the keyboard and mouse binds of the D3D12 runtime's stand-in pad, `LEONIDA_KBM_BINDS`
-  ([gameinput.md](gameinput.md), "Your own binds"; the runtime reads it once #3276 is in). The
-  main default keys in short, then the player's binds as rows: where (Both, On foot, In a vehicle), the key
-  (its button reads "Press a key…" and takes the next key or the left or right mouse button; Esc cancels; F1,
-  F3, F4, F8, F9, Alt, Caps Lock and keys the runtime cannot read are refused with a red line) and the pad input
-  (Cross, Circle, Square, Triangle, the shoulders, triggers, stick clicks and pushes, the d-pad, View, Menu, or
-  Nothing, which frees the key). **Add bind**, a cross to remove a row, **Reset to defaults** after a
-  confirmation. Every change is saved at once as `kbm_binds`, in kbm.rs's syntax (`scope:key=action;...`), and
-  PLAY passes it to `-More` (`extra_variables`); a `LEONIDA_KBM_BINDS` in Settings' advanced options wins, and
-  the page says so. Entries of a saved value the page cannot read are kept as they are, shown, and written back after the
-  rows when it saves (adding a row keeps them). Copy my info lists it
-  with the other variables.
+- **Controls**: a key-binding page for the keyboard and mouse of the D3D12 runtime's stand-in pad
+  (`d3d12/crates/leonida-hle/src/modules/gameinput/kbm.rs`, written as `LEONIDA_KBM_BINDS`;
+  [gameinput.md](gameinput.md), "Your own binds").
+  - **The keyboard and mouse, drawn**: the main block, the arrows and the block above them, the numeric keypad
+    and a mouse, on a canvas that follows the window's width up to a height that keeps the whole page on one
+    screen (`KBM_BOARD_MAX_H`; narrower and centred when that limits it). Each bound key is tinted by its action's group
+    (Moving violet, Fighting pink, Around you green, Phone and menus amber), with the action's icon (and its
+    short name on a wide key); a free key is plain, and the keys the runtime keeps (F1, F3, F4, F8, F9, Alt, Caps
+    Lock: kbm.rs `RESERVED`) or cannot read (`` ` ``, `-`, `[`, Win, ...) are dark. The pointer on a key says what
+    it does. The mouse's left and right buttons are bindable; the wheel and the middle button are drawn but not
+    (kbm.rs `key_named` reads `MouseLeft` and `MouseRight` only).
+  - **On foot / In a vehicle**: kbm.rs's two tables (`SHARED` with `FOOT_ONLY` or `VEHICLE_ONLY`). The page edits
+    each on its own; an entry is written as `both:` when a key changed the same way in both.
+  - **The actions**, in four groups (two by two in a narrow window): what each pad input of `action_named` does
+    in that table, as kbm.rs's comments on its defaults say (on foot RT shoots, in a vehicle it accelerates), with
+    its keys as chips and **+** to add one. Click an action or one of its chips (or a bound key on the keyboard)
+    and press the new key, or click a mouse button on its row, or click a key on the drawn keyboard; Esc cancels
+    (Esc itself is bound by clicking it on the keyboard). Clicking a free key, then an action, binds it too.
+    Right-click a chip or a key to free it.
+  - **Conflicts**: a key does one action per table. A key another action holds is taken from it; when it
+    replaces one of this action's keys, the other action gets the replaced key (a swap), and the line under the
+    keyboard says which happened (and when an action is left with no key).
+  - **Undo** steps back one change at a time; **Default layout** is the runtime's own layout (GTA V's PC keys:
+    the page writes nothing then), and Undo brings the player's back.
+  - **Mouse look speed**, on the line under the drawing: a slider for `LEONIDA_MOUSE_SENSITIVITY` (the runtime takes 0.1 to 10, 1 by default;
+    the slider 0.25 to 3, a double-click sets 1), and **Invert up and down** (`LEONIDA_MOUSE_INVERT_Y=1`), both
+    read by `gameinput.rs` (`LookTune`). Neither is passed at its default.
+  - **Key captions**: kbm.rs reads Windows virtual keys, so a letter is the key that types it on the player's
+    layout; the keyboard is drawn as QWERTY and a note says so (on AZERTY, A is QWERTY's Q key).
+
+  The page fits the launcher's default window and the one a 1366x768 screen gets (1120x675) without scrolling:
+  the scroll bar shows only when a smaller window needs it.
+
+  Every change is saved at once as `kbm_binds`, only the keys that differ from kbm.rs's defaults, in kbm.rs's
+  syntax (`scope:key=action;...`, an action by its first name in `action_named`; PlayStation's names saved by an
+  older launcher are read too). PLAY passes it to `-More` (`extra_variables`) with the mouse speed and inverted
+  look; the same names in Settings' advanced options win, and the page says so for `LEONIDA_KBM_BINDS`. Entries
+  of a saved value the page cannot read are kept as they are, shown, and written back after its own. Copy my info
+  lists them with the other variables. Tests: `KeyBindingPageTests` (the default tables read from kbm.rs's text,
+  a round trip, conflicts, Undo, the default layout, unknown and reserved keys) and `ControlsTests` (every name
+  is kbm.rs's).
 - **Mods**: the `mods\*\mod.json` of the mods folder (this repository's `mods` unless changed), with the enabled flag
   written back as the mod manager does it (`tools/leonida_mods.py`); a button opens that manager.
 - **Saves**: the D3D12 runtime's saves under the data folder, `<data>\data\7952987A\saves\<user id>\<configuration>\<Name>~<FNV-1a 64
