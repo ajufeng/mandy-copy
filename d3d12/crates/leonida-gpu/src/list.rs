@@ -831,6 +831,11 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
+    if kind == DMA_LIST {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("a copy (DMA) list is created: only its Close and Reset are modelled"));
+        return object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out);
+    }
     #[cfg(windows)]
     if thin::on() {
         let mut list = boxed(kind, pipeline, true);
@@ -840,12 +845,18 @@ fn new_list(
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
 }
 
+/// The console's list type of the copy (DMA) lists. They have methods of their own (copies, writes, waits
+/// of 64 bits, LZ coding, markers), so they must not get the graphics list's table.
+pub(crate) const DMA_LIST: u32 = 16;
+
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
+    let dma = kind == DMA_LIST;
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
+            _ if dma => Object::new(if crate::device::newer() { &NEWER_DMA_FUNCTIONS } else { &DMA_FUNCTIONS }),
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
             (false, false) => Object::new(&LIST_FUNCTIONS),
             #[cfg(windows)]
@@ -864,7 +875,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host().filter(|_| !thin && !dma).and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
@@ -1025,6 +1036,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             } else {
                 host(b.second as This)? as u64
             },
+            flags: host_flags(b),
             ..*b
         }),
         2 => Some(Barrier {
@@ -1039,6 +1051,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                     None => host(b.first)?,
                 }
             },
+            flags: host_flags(b),
             ..*b
         }),
         _ => None,
@@ -1061,7 +1074,59 @@ fn plane_twin_barrier(b: &Barrier) -> Option<Barrier> {
         return None;
     }
     let plane = crate::resource::twin_plane_resource(b.first)?;
-    Some(Barrier { first: plane.as_raw().cast_const().cast(), ..*b })
+    Some(Barrier { first: plane.as_raw().cast_const().cast(), flags: host_flags(b), ..*b })
+}
+
+/// Leonida: the flags of an unordered access or aliasing barrier as the host's D3D12 takes them. The public API
+/// has no flag for these two kinds (a split barrier is for transitions; the flags value must be none), while
+/// the console's flags are bit 0 (begin only), bit 1 (end only) and bit 16 (do not flush the pipeline).
+/// Passed on as they were, they made the host's debug layer fail the call. The split is dropped, not
+/// translated: the host has no split form for these kinds, so bits 0 and 1 both become 0 and the begin half and
+/// the end half each go as a whole barrier, at least as strong as the split form (one more barrier for each pair).
+/// `LEONIDA_BARRIER_CONSOLE_FLAGS=0` passes the flags on again (the earlier behaviour).
+#[cfg(windows)]
+fn host_flags(b: &Barrier) -> u32 {
+    host_flags_with(b, crate::toggled!("LEONIDA_BARRIER_CONSOLE_FLAGS"))
+}
+
+/// [`host_flags`] with the switch given. Counts and notes (once for each kind and value, at most
+/// [`FLAGS_NOTED`] of them) a flag that is dropped, so that a run says whether the title sends any.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn host_flags_with(b: &Barrier, drop_console_flags: bool) -> u32 {
+    if !drop_console_flags || b.flags == 0 || !matches!(b.kind, 1 | 2) {
+        return b.flags;
+    }
+    note_dropped_flags(b.kind, b.flags);
+    0
+}
+
+/// How many different (kind, flags) pairs are written to the log.
+const FLAGS_NOTED: usize = 8;
+
+/// Barriers whose flags were dropped, and the pairs already noted.
+static DROPPED_FLAGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NOTED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NOTED_FLAGS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+fn note_dropped_flags(kind: u32, flags: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let total = DROPPED_FLAGS.fetch_add(1, Relaxed) + 1;
+    if NOTED_FULL.load(Relaxed) {
+        return;
+    }
+    let Ok(mut noted) = NOTED_FLAGS.lock() else { return };
+    if noted.len() < FLAGS_NOTED && !noted.contains(&(kind, flags)) {
+        noted.push((kind, flags));
+        if noted.len() == FLAGS_NOTED {
+            NOTED_FULL.store(true, Relaxed);
+        }
+        tracing::info!(
+            kind,
+            flags = format_args!("{flags:#x}"),
+            total,
+            "a console flag dropped from a barrier the host takes with none (LEONIDA_BARRIER_CONSOLE_FLAGS=0 keeps it)"
+        );
+    }
 }
 
 /// Whether a wait for every earlier shader write that the title asks for is
@@ -1084,8 +1149,8 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
-/// Returns the console's barrier "actions" (none).
-extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+/// Returns the console's barrier "actions" (none), as the 64 bits the method returns.
+extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u64 {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -3539,6 +3604,37 @@ const fn list_table(newer: bool) -> [*const (); 160] {
     f
 }
 
+/// A copy list's methods that do nothing (markers, the kick), by their slot in the console's layout.
+const DMA_NOTHING: [usize; 6] = [19, 20, 21, 22, 23, 33];
+
+/// A copy list's marker or kick: nothing to do.
+extern "system" fn dma_nothing(_: This) -> HRESULT {
+    S_OK
+}
+
+/// The table of a copy (DMA) list: the methods it shares with the graphics list (0-10), and in the console's
+/// layout its markers and kick as no-ops; the copies, writes and waits (11-18, 24-32) log once and fail.
+const fn dma_table(newer: bool) -> [*const (); 160] {
+    let mut f = object::d3d12_object(object::missing_table::<LIST, 160>());
+    let mut i = 0;
+    while i < METHODS.len() {
+        let (slot, method) = METHODS[i];
+        if slot <= 10 {
+            f[slot] = method;
+        }
+        i += 1;
+    }
+    let mut i = 0;
+    while newer && i < DMA_NOTHING.len() {
+        f[DMA_NOTHING[i]] = dma_nothing as *const ();
+        i += 1;
+    }
+    f
+}
+
+static DMA_FUNCTIONS: Table<160> = Table(dma_table(false));
+static NEWER_DMA_FUNCTIONS: Table<160> = Table(dma_table(true));
+
 /// Every slot up to the limit exists and logs, for the methods newer
 /// titles add.
 static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
@@ -3553,6 +3649,58 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// A copy (DMA) list is type 16 and gets its own table: Close and Reset as the graphics list's, its
+    /// copy methods the logged failure, never the graphics list's draw or copy that sits at the same slot.
+    /// Red before: type 16 got the graphics table (slot 12 drew, 14 dispatched).
+    #[test]
+    fn a_copy_list_is_type_16_and_has_its_own_table() {
+        let null = std::ptr::null();
+        let mut out = null;
+        let allocator = std::ptr::NonNull::<u8>::dangling().as_ptr().cast_const().cast();
+        assert_eq!(new_list(DMA_LIST, allocator, null, &LIST_IIDS[0], &mut out), S_OK);
+        let table = unsafe { *out.cast::<*const *const ()>() };
+        // SAFETY: one of our lists; its first field is the table of 160 slots.
+        let slots = unsafe { std::slice::from_raw_parts(table, 160) };
+        assert_eq!(slots[9], close as *const ());
+        assert_eq!(slots[8], list_type as *const ());
+        for graphics in [12, 13, 14, 15, 16] {
+            assert_ne!(slots[graphics], METHODS.iter().find(|m| m.0 == graphics).unwrap().1);
+        }
+        assert_eq!(slots[24], object::missing_table::<LIST, 160>()[24]);
+        assert_eq!(list_type(out), DMA_LIST);
+        // A graphics list keeps the graphics table.
+        let mut graphics = null;
+        assert_eq!(new_list(0, allocator, null, &LIST_IIDS[0], &mut graphics), S_OK);
+        let table = unsafe { *graphics.cast::<*const *const ()>() };
+        let slots = unsafe { std::slice::from_raw_parts(table, 160) };
+        assert_eq!(slots[12], state::draw as *const ());
+    }
+
+    /// An unordered access barrier and an aliasing barrier with the console's flags (begin only, end only, bit 16)
+    /// come out with none; an ordinary one is as it was; with the switch off nothing changes.
+    /// Red before: the flags went to the host as they were.
+    #[test]
+    fn console_flags_are_dropped_from_uav_and_aliasing_barriers() {
+        let barrier = |kind, flags| Barrier { kind, flags, first: std::ptr::null(), second: 0, last: 0 };
+        for kind in [1, 2] {
+            for flags in [1, 2, 0x1_0000, 0x1_0001, 0x1_0002] {
+                assert_eq!(host_flags_with(&barrier(kind, flags), true), 0, "kind {kind} flags {flags:#x}");
+                assert_eq!(host_flags_with(&barrier(kind, flags), false), flags);
+            }
+            assert_eq!(host_flags_with(&barrier(kind, 0), true), 0);
+        }
+        // A transition keeps what it had (the host form is built apart).
+        assert_eq!(host_flags_with(&barrier(0, 1), true), 1);
+        assert!(DROPPED_FLAGS.load(std::sync::atomic::Ordering::Relaxed) >= 10);
+    }
+
+    /// The classic barrier method returns 64 bits.
+    #[test]
+    fn the_barrier_method_returns_64_bits() {
+        let f: extern "system" fn(This, u32, *const Barrier) -> u64 = barrier;
+        assert_eq!(f(std::ptr::null(), 0, std::ptr::null()), 0);
+    }
 
     /// A 2D texture's [`Shape`].
     fn flat(format: u32, side: u32, levels: u32) -> Shape {
