@@ -11,6 +11,7 @@
 // Title code passes pointers the real library would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use leonida_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
@@ -71,17 +72,134 @@ fn suggested(desc: &ResourceDesc) -> Swizzle {
 /// result in the description's layout field.
 pub extern "system" fn XGSuggestSwizzleMode(
     desc: *const ResourceDesc,
-    _flags: u32,
+    wish: u32,
     out: *mut u32,
 ) -> HRESULT {
     // SAFETY: the title passes a description and room for the layout
     // (either may be null).
     match unsafe { (desc.as_ref(), out.as_mut()) } {
         (Some(desc), Some(out)) => {
-            *out = SWIZZLED | suggested(desc).0;
+            let mode = suggested(desc);
+            note(Note::new("suggest", desc, Some(mode), wish, 0));
+            *out = SWIZZLED | mode.0;
             S_OK
         }
         _ => E_INVALIDARG,
+    }
+}
+
+/// One diagnostic line per distinct combination, never per call, so a run
+/// shows which tiling modes the title asks for and whether the black
+/// textures come from the modes that are not addressed (`_T`, `_X`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Note {
+    what: &'static str,
+    layout: u32,
+    mode: u32,
+    format: u32,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mips: u16,
+    samples: u32,
+    usage: u32,
+    wish: u32,
+    rotation: u32,
+}
+
+impl Note {
+    fn new(
+        what: &'static str,
+        d: &ResourceDesc,
+        mode: Option<Swizzle>,
+        wish: u32,
+        rotation: u32,
+    ) -> Self {
+        Note {
+            what,
+            layout: d.layout,
+            mode: mode.map_or(u32::MAX, |m| m.0),
+            format: d.format,
+            width: d.width,
+            height: d.height,
+            depth_or_array: d.depth_or_array,
+            mips: d.mips,
+            samples: d.samples,
+            usage: d.flags,
+            wish,
+            rotation,
+        }
+    }
+}
+
+/// Combinations kept; later new ones are counted in one closing line.
+const NOTES: usize = 64;
+
+enum Seen {
+    New,
+    Known,
+    /// The table is full; true only for the first one that did not fit.
+    Full(bool),
+}
+
+struct Notes(Mutex<(Vec<Note>, bool)>);
+
+impl Notes {
+    const fn new() -> Self {
+        Notes(Mutex::new((Vec::new(), false)))
+    }
+
+    fn insert(&self, n: Note) -> Seen {
+        let mut t = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if t.0.contains(&n) {
+            Seen::Known
+        } else if t.0.len() < NOTES {
+            t.0.push(n);
+            Seen::New
+        } else {
+            Seen::Full(!std::mem::replace(&mut t.1, true))
+        }
+    }
+}
+
+static NOTED: Notes = Notes::new();
+
+fn note(n: Note) {
+    match NOTED.insert(n) {
+        Seen::New => tracing::info!(
+            what = n.what,
+            layout = format_args!("{:#x}", n.layout),
+            mode = n.mode as i32,
+            format = n.format,
+            width = n.width,
+            height = n.height,
+            depth_or_array = n.depth_or_array,
+            mips = n.mips,
+            samples = n.samples,
+            usage = n.usage,
+            wish = n.wish,
+            rotation = n.rotation,
+            "tiling request"
+        ),
+        Seen::Full(true) => {
+            tracing::info!(limit = NOTES, "tiling requests: table full, no more lines")
+        }
+        Seen::Full(false) | Seen::Known => {}
+    }
+}
+
+/// A copy refused for a mode that is not addressed (`_T` and `_X`, or
+/// several samples): the texture keeps what it had.
+fn note_refused(c: &Computer, r: &Result<(), Error>) {
+    if matches!(r, Err(Error::Unsupported)) {
+        let mode = c.texture.planes[0].layout.desc.swizzle;
+        note(Note::new(
+            "copy refused",
+            &c.desc,
+            Some(mode),
+            0,
+            c.rotation,
+        ));
     }
 }
 
@@ -92,6 +210,10 @@ pub struct Computer {
     desc: ResourceDesc,
     mips: u32,
     texture: Texture,
+    /// Bank rotation (bits 12 to 15 of the layout field), kept as given.
+    /// Addressing does not apply it yet: a rotated texture is laid out as
+    /// if the rotation were 0, and the first one of each kind is logged.
+    rotation: u32,
 }
 
 type This = *mut Computer;
@@ -109,10 +231,17 @@ pub extern "system" fn XGCreateTextureComputer(
     let (Some(&desc), false) = (unsafe { desc.as_ref() }, out.is_null()) else {
         return E_INVALIDARG;
     };
-    let Some(texture) = texture(&desc) else {
+    let Some((texture, rotation)) = texture(&desc) else {
         tracing::warn!(?desc, "no texture layout");
         return E_INVALIDARG;
     };
+    note(Note::new(
+        "create",
+        &desc,
+        Some(texture.planes[0].layout.desc.swizzle),
+        0,
+        rotation,
+    ));
     tracing::debug!(
         width = desc.width,
         height = desc.height,
@@ -128,24 +257,68 @@ pub extern "system" fn XGCreateTextureComputer(
         desc,
         mips,
         texture,
+        rotation,
     });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(computer)) };
     S_OK
 }
 
-fn texture(desc: &ResourceDesc) -> Option<Texture> {
+/// What the layout field asks for, and its bank rotation.
+#[derive(Debug, PartialEq, Eq)]
+enum Request {
+    /// 0: the library picks.
+    Pick,
+    /// 1.
+    Linear,
+    /// 2: "64 KiB undefined", a reserved resource, in 64 KiB tiles.
+    Tiles64K,
+    /// 3: "64 KiB standard", always the standard 64 KiB mode.
+    Standard64K,
+    /// `0x100 | mode`.
+    Mode(u32),
+}
+
+/// Splits the layout field: bits 0 to 11 are the request, bits 12 to 15
+/// the bank rotation (whatever the request), nothing above.
+fn request(layout: u32) -> Option<(Request, u32)> {
+    let rotation = (layout >> 12) & 0xf;
+    let request = match layout & 0xfff {
+        0 => Request::Pick,
+        ROW_MAJOR => Request::Linear,
+        2 => Request::Tiles64K,
+        3 => Request::Standard64K,
+        l if l & !0xff == SWIZZLED => Request::Mode(l & 0xff),
+        _ => return None,
+    };
+    (layout >> 16 == 0).then_some((request, rotation))
+}
+
+/// A reserved resource is tiled in 64 KiB blocks: the suggestion when it is
+/// one, else the standard 64 KiB mode.
+fn tiles_64k(desc: &ResourceDesc) -> Swizzle {
+    let s = suggested(desc);
+    if s.block_log2() == Some(16) {
+        s
+    } else {
+        Swizzle::SW_64KB_S
+    }
+}
+
+fn texture(desc: &ResourceDesc) -> Option<(Texture, u32)> {
     let dimension = match desc.dimension {
         TEXTURE_1D => Dimension::Tex1d,
         3 => Dimension::Tex2d,
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
-    let swizzle = match desc.layout {
-        0 => suggested(desc),
-        ROW_MAJOR => Swizzle::LINEAR,
-        l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
-        _ => return None,
+    let (request, rotation) = request(desc.layout)?;
+    let swizzle = match request {
+        Request::Pick => suggested(desc),
+        Request::Linear => Swizzle::LINEAR,
+        Request::Tiles64K => tiles_64k(desc),
+        Request::Standard64K => Swizzle::SW_64KB_S,
+        Request::Mode(m) => Swizzle(m),
     };
     let texture = Texture::new(&TextureDesc {
         dimension,
@@ -159,7 +332,7 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
     })
     .ok()?;
     // The layout struct has room for 15 mips.
-    (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
+    (texture.planes[0].layout.mips.len() <= MIPS).then_some((texture, rotation))
 }
 
 const MIPS: usize = 15;
@@ -401,6 +574,7 @@ extern "system" fn copy_into(
         .tile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy into a texture failed");
+        note_refused(c, &r);
     }
     result(r)
 }
@@ -438,6 +612,7 @@ extern "system" fn copy_from(
         .detile(tiled, a.mip, a.slice, linear, row as usize, depth as usize);
     if r.is_err() {
         tracing::warn!(?r, desc = ?c.desc, subresource, "copy out of a texture failed");
+        note_refused(c, &r);
     }
     result(r)
 }
@@ -582,19 +757,19 @@ struct Vtable([*const (); 13]);
 unsafe impl Sync for Vtable {}
 
 static VTABLE: Vtable = Vtable([
-    add_ref as *const (),   // 0x00
-    release as *const (),   // 0x08
-    layout as *const (),    // 0x10
-    unused as *const (),    // 0x18 size
-    unused as *const (),    // 0x20 alignment
-    unused as *const (),    // 0x28 mip offset
+    add_ref as *const (),        // 0x00
+    release as *const (),        // 0x08
+    layout as *const (),         // 0x10
+    unused as *const (),         // 0x18 size
+    unused as *const (),         // 0x20 alignment
+    unused as *const (),         // 0x28 mip offset
     element_offset as *const (), // 0x30
-    unused as *const (),    // 0x38 element coordinate
-    copy_into as *const (), // 0x40
-    copy_from as *const (), // 0x48
-    tiling as *const (),    // 0x50
-    unused as *const (),    // 0x58 view descriptor
-    unused as *const (),    // 0x60 tiled resource?
+    unused as *const (),         // 0x38 element coordinate
+    copy_into as *const (),      // 0x40
+    copy_from as *const (),      // 0x48
+    tiling as *const (),         // 0x50
+    unused as *const (),         // 0x58 view descriptor
+    unused as *const (),         // 0x60 tiled resource?
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -780,5 +955,67 @@ mod tests {
         let bad = desc(256, 256, 1, 28, 0x103);
         assert_eq!(XGCreateTextureComputer(&bad, &mut c), E_INVALIDARG);
         assert!(module().exports.len() == 2);
+    }
+
+    /// 2 and 3 are reserved-resource layouts; bits 12 to 15 are a bank
+    /// rotation, kept and not an error.
+    #[test]
+    fn reserved_layouts_and_rotation_are_accepted() {
+        let mut target = desc(256, 256, 1, 28, 3);
+        target.flags = ALLOW_RENDER_TARGET;
+        let c = create(&target);
+        assert_eq!(computer(c).texture.planes[0].layout.desc.swizzle, Swizzle::SW_64KB_S);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        target.flags = ALLOW_DEPTH_STENCIL;
+        target.layout = 0x3003;
+        let c = create(&target);
+        assert_eq!(computer(c).texture.planes[0].layout.desc.swizzle, Swizzle::SW_64KB_S);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        for layout in [2, 3, 0x2002, 0x3003] {
+            let c = create(&desc(256, 256, 1, 28, layout));
+            let l = &computer(c).texture.planes[0].layout;
+            assert_eq!(l.desc.swizzle.block_log2(), Some(16), "{layout:#x}");
+            slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        }
+        let c = create(&desc(256, 256, 1, 28, 0x5000 | 0x100 | 5));
+        assert_eq!(computer(c).rotation, 5);
+        assert_eq!(
+            computer(c).texture.planes[0].layout.desc.swizzle,
+            Swizzle::SW_4KB_S
+        );
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        assert_eq!(request(0xf001), Some((Request::Linear, 15)));
+        assert_eq!(request(0x1_0000), None);
+        assert_eq!(request(0x200), None);
+    }
+
+    #[test]
+    fn a_combination_is_logged_once() {
+        let notes = Notes::new();
+        let d = desc(256, 256, 1, 28, 0x105);
+        let n = Note::new("create", &d, Some(Swizzle::SW_4KB_S), 0, 0);
+        assert!(matches!(notes.insert(n), Seen::New));
+        assert!(matches!(notes.insert(n), Seen::Known));
+        let other = Note::new("create", &d, Some(Swizzle::SW_4KB_S), 0, 3);
+        assert!(matches!(notes.insert(other), Seen::New));
+        let refused = Note::new("copy refused", &d, Some(Swizzle::SW_64KB_S_X), 0, 0);
+        assert!(matches!(notes.insert(refused), Seen::New));
+    }
+
+    #[test]
+    fn the_log_is_bounded() {
+        let notes = Notes::new();
+        let mut d = desc(1, 1, 1, 28, 0);
+        for w in 0..NOTES as u64 {
+            d.width = w + 1;
+            assert!(matches!(
+                notes.insert(Note::new("create", &d, None, 0, 0)),
+                Seen::New
+            ));
+        }
+        d.width = 1000;
+        let n = Note::new("create", &d, None, 0, 0);
+        assert!(matches!(notes.insert(n), Seen::Full(true)));
+        assert!(matches!(notes.insert(n), Seen::Full(false)));
     }
 }
