@@ -851,10 +851,61 @@ pub unsafe extern "C" fn log_to_tracing(ty: LogType, msg: *const c_char) {
     let text = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
     let text = text.trim_end();
     match ty {
-        LogType::eError => tracing::error!(target: "streamline", "{text}"),
-        LogType::eWarn => tracing::warn!(target: "streamline", "{text}"),
+        LogType::eError => {
+            if let Some(times) = log_repeat(text) {
+                tracing::error!(target: "streamline", "{}", repeated(text, times));
+            }
+        }
+        LogType::eWarn => {
+            if let Some(times) = log_repeat(text) {
+                tracing::warn!(target: "streamline", "{}", repeated(text, times));
+            }
+        }
         _ => tracing::info!(target: "streamline", "{text}"),
     }
+}
+
+/// A warning or error Streamline repeats is logged the first time and then every this many times, with its count
+/// (from Darner, tyr0nsur/Darner `3e6c82f`, GPL-3.0-or-later: on Proton one message came every frame, 68,876 lines of a
+/// 73 MB log).
+const LOG_REPEAT_EVERY: u64 = 1000;
+/// Distinct messages kept for the count; past it new ones are logged without counting.
+const LOG_REPEAT_KEPT: usize = 4096;
+
+/// How many times this message has been said (`Some`) when it is to be logged, `None` when not. Messages are told
+/// apart without Streamline's own leading `[time][tid]...` marks, which change with every message.
+fn log_repeat(text: &str) -> Option<u64> {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    count_repeat(seen.get_or_insert_with(Default::default), text)
+}
+
+/// [`log_repeat`] over the counts `seen`.
+fn count_repeat(seen: &mut std::collections::HashMap<String, u64>, text: &str) -> Option<u64> {
+    let key = message_key(text);
+    if seen.len() >= LOG_REPEAT_KEPT && !seen.contains_key(key) {
+        return Some(1);
+    }
+    let times = seen.entry(key.to_owned()).or_insert(0);
+    *times += 1;
+    (*times == 1 || (*times).is_multiple_of(LOG_REPEAT_EVERY)).then_some(*times)
+}
+
+/// `text` without its leading bracketed marks.
+fn message_key(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    while let Some(after) = rest.strip_prefix('[') {
+        match after.find(']') {
+            Some(end) => rest = after[end + 1..].trim_start(),
+            None => break,
+        }
+    }
+    rest
+}
+
+/// The message, with its count once it has been said before.
+fn repeated(text: &str, times: u64) -> String {
+    if times == 1 { text.to_owned() } else { format!("{text} (said {times} times so far; logged every {LOG_REPEAT_EVERY}th)") }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2182,3 +2233,39 @@ const _: () = {
     assert!(size_of::<SlResult>() == 4 && align_of::<SlResult>() == 4);
     assert!(size_of::<Option<PFun_LogMessageCallback>>() == 8);
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_streamline_message_is_logged_first_then_every_thousandth() {
+        let line = |ms: u32| format!("[14-16-19][streamline][error][tid:1460][2s:{ms}ms:799us]rsync.cpp:660[test-only] RSYNC: failed with status 1");
+        assert_eq!(message_key(&line(714)), "rsync.cpp:660[test-only] RSYNC: failed with status 1");
+        assert_eq!(message_key("no marks here"), "no marks here");
+        assert_eq!(message_key("[unclosed mark"), "[unclosed mark");
+        let mut seen = Default::default();
+        let logged: Vec<u64> = (0..2500).filter_map(|i| count_repeat(&mut seen, &line(i))).collect();
+        assert_eq!(logged, [1, 1000, 2000]);
+        // Another message has its own count.
+        assert_eq!(count_repeat(&mut seen, "[x][y]another one"), Some(1));
+    }
+
+    #[test]
+    fn the_count_is_bounded_and_new_messages_past_it_are_still_logged() {
+        let mut seen = Default::default();
+        for i in 0..LOG_REPEAT_KEPT {
+            assert_eq!(count_repeat(&mut seen, &format!("message {i}")), Some(1));
+        }
+        assert_eq!(count_repeat(&mut seen, "one more"), Some(1));
+        assert_eq!(seen.len(), LOG_REPEAT_KEPT);
+        // A kept one goes on counting.
+        assert_eq!(count_repeat(&mut seen, "message 0"), None);
+    }
+
+    #[test]
+    fn the_logged_line_carries_the_count_after_the_first() {
+        assert_eq!(repeated("boom", 1), "boom");
+        assert_eq!(repeated("boom", 1000), "boom (said 1000 times so far; logged every 1000th)");
+    }
+}

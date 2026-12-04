@@ -514,6 +514,54 @@ unsafe fn instruction_bytes(at: usize) -> String {
     hex.join(" ")
 }
 
+/// `buf.len()` bytes of this process from `at`, read through the kernel, which refuses a page that cannot be read
+/// instead of faulting: whether all of them were read.
+fn read_memory(at: usize, buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0;
+    // SAFETY: our own process, and a buffer of the length given.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut read) };
+    ok != 0 && read == buf.len()
+}
+
+/// The 32 bytes before `at` and the 16 from it, as hex with `|` at `at`; each part read on its own, so a page that
+/// cannot be read leaves out only its part (`??`). `None` if neither reads.
+fn code_around(at: usize) -> Option<String> {
+    code_around_with(at, read_memory)
+}
+
+fn code_around_with(at: usize, read: impl Fn(usize, &mut [u8]) -> bool) -> Option<String> {
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+    let mut before = [0u8; 32];
+    let mut after = [0u8; 16];
+    let b = at.checked_sub(before.len()).is_some_and(|s| read(s, &mut before));
+    let a = read(at, &mut after);
+    if !a && !b {
+        return None;
+    }
+    let part = |ok: bool, bytes: &[u8]| if ok { hex(bytes) } else { "??".into() };
+    Some(format!("{} | {}", part(b, &before), part(a, &after)))
+}
+
+/// The report's line on the code around the fault, from Darner's crash report (tyr0nsur/Darner `b85fe68`, GPL-3.0-or-later):
+/// the bytes in memory, to hold against the file's at that offset (a code byte that differs, from a bad cached image,
+/// RAM or disk, shows here alone). Reports are posted in public, and nothing of the title goes into one: for the title's
+/// own code (or where that is not known) the line gives the offset in the image and no byte.
+fn code_around_line(at: usize) -> Option<String> {
+    line_for(at, crate::threads::in_title(at))
+}
+
+fn line_for(at: usize, whose: crate::threads::InTitle) -> Option<String> {
+    match whose {
+        crate::threads::InTitle::Offset(offset) => {
+            Some(format!("  code around the fault: the title's, bytes not shown (image offset {offset:#x})"))
+        }
+        crate::threads::InTitle::Unknown => Some("  code around the fault: bytes not shown (title images not known now)".into()),
+        crate::threads::InTitle::No => code_around(at).map(|code| format!("  code in memory around the fault: {code}")),
+    }
+}
+
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
@@ -616,6 +664,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    if let Some(code) = code_around_line(at) {
+        line(code);
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
@@ -771,6 +822,46 @@ fn memory_at(address: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_around_shows_both_sides_of_the_fault() {
+        let code: Vec<u8> = (0u8..64).collect();
+        let at = code.as_ptr() as usize + 32;
+        let text = code_around(at).unwrap();
+        let (before, after) = text.split_once(" | ").unwrap();
+        assert!(before.starts_with("00 01 02") && before.ends_with("1f"), "{text}");
+        assert!(after.starts_with("20 21") && after.ends_with("2f"), "{text}");
+        assert_eq!(code_around(0), None);
+    }
+
+    #[test]
+    fn code_around_leaves_out_only_the_part_it_cannot_read() {
+        let page = |lo: usize, hi: usize| move |at: usize, buf: &mut [u8]| at >= lo && at + buf.len() <= hi;
+        let text = code_around_with(0x1100, page(0x1000, 0x2000)).unwrap();
+        assert!(!text.contains("??"), "{text}");
+        let text = code_around_with(0x1005, page(0x1000, 0x2000)).unwrap();
+        assert!(text.starts_with("?? | "), "{text}");
+        let text = code_around_with(0x1fff, page(0x1000, 0x2000)).unwrap();
+        assert!(text.ends_with(" | ??"), "{text}");
+        assert_eq!(code_around_with(0x5000, page(0x1000, 0x2000)), None);
+        // An address under 32 has no 32 bytes before it.
+        assert_eq!(code_around_with(8, |_, _| true).unwrap().split_once(" | ").unwrap().0, "??");
+    }
+
+    #[test]
+    fn the_titles_bytes_are_not_in_the_line() {
+        let code: Vec<u8> = (0u8..64).collect();
+        use crate::threads::InTitle;
+        // Outside the title's images the bytes are shown (this test's own code).
+        let line = code_around_line(code_around_line as fn(usize) -> Option<String> as usize).unwrap();
+        assert!(line.starts_with("  code in memory around the fault: ") && line.contains(" | "), "{line}");
+        // The title's code, or where that is not known: the offset or nothing, never a byte.
+        let at = code.as_ptr() as usize;
+        let line = line_for(at, InTitle::Offset(0x1234)).unwrap();
+        assert!(line.contains("0x1234") && !line.contains(" | "), "{line}");
+        let line = line_for(at, InTitle::Unknown).unwrap();
+        assert!(!line.contains(" | "), "{line}");
+    }
     use windows_sys::Win32::System::Diagnostics::Debug::{
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
