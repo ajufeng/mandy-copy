@@ -246,7 +246,7 @@ fn book() -> &'static Mutex<Book> {
 pub(crate) fn wrote(who: Producer, address: u64, value: u64) {
     // The first two are written by every list, thousands of times a frame, from all recording threads: with the
     // switch off the book (one lock) leaves them out, and the ranks added later are what it is about.
-    if address != 0 && (who.modelled(false) == false || extended()) {
+    if address != 0 && (!who.modelled(false) || extended()) {
         book().lock().unwrap_or_else(|e| e.into_inner()).wrote(who, address, value);
     }
 }
@@ -365,9 +365,9 @@ mod tests {
 
     #[test]
     fn the_engine_is_kept_and_counted() {
-        assert_eq!(ValueWait::new(0x10, 7, 1, true, u32::MAX, 1).engine(), 1);
-        assert_eq!(ValueWait::new(0x10, 7, 1, false, u32::MAX, 2).engine(), 2);
-        assert_eq!(ValueWait::new(0x10, 7, 1, false, u32::MAX, 9).engine(), 3);
+        assert_eq!(ValueWait::new(0x10, 7, 1, true, u32::MAX, 1).engine, 1);
+        assert_eq!(ValueWait::new(0x10, 7, 1, false, u32::MAX, 2).engine, 2);
+        assert_eq!(ValueWait::new(0x10, 7, 1, false, u32::MAX, 9).engine, 3);
         let before = engine_seen(2);
         assert!(engine_seen(2) > before);
     }
