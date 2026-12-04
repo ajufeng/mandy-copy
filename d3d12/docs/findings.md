@@ -2189,3 +2189,35 @@ re-measured here (no AMD card on this side).
   on AMD cards. `LEONIDA_AMD_GLASS_PREPASS=1` builds it again (for a driver that no longer crashes on it). Other
   vendors are unchanged.
 - **Not known**: whether the glass looks wrong without its prepass, and which AMD driver, if any, builds it.
+
+## HDR10 output, off by default (2026-12-04, D3D12-HDR10-OUTPUT, LEONIDA_HDR)
+
+Ported from TrustNo1/Darner (GPL-3.0-or-later): its HDR10 output (CodeFloe PR #174 by Robbie Groenewoudt, merged as
+`0256f5786`) and the fix for a card without a display of its own (`45faf75ff`). Not measured on this tree: the PC that
+wrote it has a laptop panel Windows shows in SDR (DXGI: G22 P709, about 270 nits), so only the fallback can run here.
+
+- **What changes with `LEONIDA_HDR=1`** (`leonida-gpu/src/host/hdr.rs`): the display is asked once (`IDXGIOutput6::GetDesc1`:
+  our card's display first, else one in HDR of every card's, else the first). Only when Windows shows it in HDR (colour space
+  12, PQ and BT.2020) is the title told HDR is enabled (`XDisplayTryEnableHdrMode` answers 1, with min, peak and full-frame
+  luminance; peak from `LEONIDA_HDR_MAX_NITS`, 200 to 10000, when set). Else one warning line and SDR as before.
+- **What the title does then** (Darner's reading, to confirm here): it tone-maps itself and presents two planes, its
+  interface first (SDR, colour space 0) and the scene second (HDR10, colour space 12). The queue reads each plane's colour
+  space from the retail PresentX (offset 40 of the 72-byte plane, only with the switch on) and puts the HDR plane under the
+  interface. Two planes are then composed into R10G10B10A2 (scRGB scenes: half floats), the swap chain is tagged with
+  `SetColorSpace1` (G2084 P2020, or G10 P709), and the composer writes PQ: the SDR interface is put over the scene in linear
+  light at paper white (`LEONIDA_HDR_PAPER_WHITE`, 80 to 500 nits, default 150). The F1/F3 text and the trainer menu are
+  written in PQ at paper white too, not at a full code (10000 nits).
+- **Frame generation**: DLSS FG here is only given the picture without the interface (`kBufferTypeHUDLessColor`), never an
+  interface plane, so Darner's change for it (leave the SDR interface plane untagged) has nothing to change. FSR 3 frame
+  generation (`fsr.rs`) has no SDR-only format check like Darner's FSR 4 one (`838fb926f`, `d80420d43`): nothing ported.
+- **With the switch off** nothing is read or set: no DXGI query, no plane colour spaces read, the composer and the menu
+  shaders compiled from the same source as before, `XDisplayTryEnableHdrMode` answers 2 and leaves `info` as it was.
+- **Tests** (no card): the PQ curve against ST 2084's codes (80, 100, 203, 400, 1000, 10000 nits), the BT.709 to BT.2020
+  matrix derived from the primaries, the shaders carry the same digits, paper white and peak clamps, the fallback for a
+  display without Windows HDR, the display choice, the plane order, the composed format and the swap chain colour space by
+  format and plane, and the HDR shaders compile.
+- **In-game test to do** (not run): an HDR10 display with Windows HDR on, `LEONIDA_HDR=1`; the log must say "Windows HDR is on
+  for the display; the title renders HDR10", then "HDR mode: enabled", the plane colour spaces (expected `[Some(0), Some(12)]`)
+  and "swap chain colour space set" with 12. Look at highlights (sun, lamps at night), the interface's brightness at 150 nits
+  and with `LEONIDA_HDR_PAPER_WHITE` changed, the F1 menu and F3 panel, with and without frame generation. The same run with
+  Windows HDR off must give one warning line and the SDR picture.

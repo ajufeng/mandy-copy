@@ -6391,6 +6391,8 @@ mod ownstamps;
 pub(crate) mod indirects;
 // Leonida: the dot letters of the panel and the F1 settings menu.
 mod font;
+// Leonida: HDR10 output (`LEONIDA_HDR=1`, off by default), after TrustNo1/Darner's host/hdr.rs.
+pub(crate) mod hdr;
 #[cfg(feature = "diagnostics")]
 mod panel;
 // Frame-time percentiles and what stalls frames, with the frame-rate line.
@@ -13721,6 +13723,8 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     composer: Option<crate::compose::Composer>,
+    /// Leonida: the colour space last set with `SetColorSpace1` (`hdr`; only with `LEONIDA_HDR=1`).
+    color_space: DXGI_COLOR_SPACE_TYPE,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
     menu: menu::Menu,
@@ -14340,7 +14344,16 @@ impl Host {
                 crate::compose::view(&over_desc)?,
             ))
         });
-        let format = if planes.is_some() {
+        // Leonida: with `LEONIDA_HDR=1` on a display in HDR, an HDR scene plane is composed in its own range
+        // (`hdr::planes_format`); else as before.
+        let hdr_planes = if hdr::enabled() {
+            hdr::planes_format(hdr::display_info().is_some(), hdr::scene_color_space())
+        } else {
+            None
+        };
+        let format = if let (Some(_), Some(format)) = (&planes, hdr_planes) {
+            format
+        } else if planes.is_some() {
             planes_format(crate::fg::active(), present_tenbit(), TEN_REFUSED.load(Ordering::Relaxed))
         } else {
             let Some(format) = swap_format(desc.Format) else {
@@ -14395,6 +14408,9 @@ impl Host {
                 Ok(()) => {
                     if p.format != format {
                         p.composer = None;
+                        if hdr::enabled() {
+                            p.color_space = hdr::new_swap_chain();
+                        }
                     }
                     (p.width, p.height, p.format) = (placed.width, placed.height, format);
                     // Leonida: the trainer menu is painted for the height of what is shown.
@@ -14423,6 +14439,14 @@ impl Host {
                     tracing::warn!(error = %e, width, height, "swap chain not resized");
                     return None;
                 }
+            }
+        }
+        // Leonida: the swap chain's colour space for the scene plane (`hdr`), before the composer is chosen.
+        if hdr::enabled() {
+            hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, frame);
+            // The composer writes PQ while the swap chain shows HDR10; made again when that changes.
+            if p.composer.as_ref().is_some_and(|c| c.pq() != crate::compose::pq_for(format)) {
+                p.composer = None;
             }
         }
         if planes.is_some() && p.composer.is_none() {
@@ -14803,6 +14827,7 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                color_space: hdr::new_swap_chain(),
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
                 menu: menu::Menu::new(),
