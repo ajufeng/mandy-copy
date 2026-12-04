@@ -76,9 +76,42 @@ fn waits_wait() -> bool {
     if FORCED.with(Cell::get) {
         return true;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_MWAITX_WAIT").is_some_and(|v| v == "1"))
+    wait_mode() >= 1
 }
+
+/// `LEONIDA_MWAITX_WAIT=2`: as `1`, and the waits are not replaced by a `pause` either: each
+/// `monitorx` and `mwaitx` stays emulated, and `mwaitx` waits in steps ([`adaptive_wait`]): a
+/// burst of `pause` of [`BURST_US`] microseconds that sees a store at once, a few yields, then
+/// sleeps on the address. A replaced `mwaitx` is 3 bytes (`pause` and a no-op), too few for a
+/// jump or a call to code of ours and the neighbouring instructions are not ours to move, so
+/// the way to reach this code is to leave the instruction as it is and take its fault; that
+/// costs two trips into Windows a pass, which the wait makes rare (a few thousand a second at
+/// most) instead of the ~214 000 of the spin. Off by default (`0`, or unset: replaced, as
+/// before).
+fn wait_mode() -> u8 {
+    #[cfg(test)]
+    {
+        let forced = FORCED_MODE.with(Cell::get);
+        if forced != 0 {
+            return forced;
+        }
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LEONIDA_MWAITX_WAIT").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// How long [`adaptive_wait`] spins on `pause` first, in microseconds: about what the host's own
+/// wake-up of a sleeper costs between two cores, so a store that comes sooner is seen without a
+/// sleep and a later one is not spun for.
+const BURST_US: u64 = 15;
+
+/// Passes of one thread that ended unchanged, one after the other: the first few only yield,
+/// the later ones sleep. Plain data, no destructor.
+const YIELDS_BEFORE_SLEEP: u32 = 3;
 
 /// The longest one `mwaitx` sleeps, in milliseconds. The loader asks Windows for 1 ms timers
 /// (`timeBeginPeriod(1)`), so a sleep of N ms ends after N to N+1 ms.
@@ -93,6 +126,8 @@ const MAX_CYCLES_PER_MS: u64 = 5_000_000;
 thread_local! {
     /// A test turns the wait on for its own thread.
     static FORCED: Cell<bool> = const { Cell::new(false) };
+    /// A test turns a wait mode on for its own thread (0: as set by the environment).
+    static FORCED_MODE: Cell<u8> = const { Cell::new(0) };
 }
 
 thread_local! {
@@ -102,6 +137,8 @@ thread_local! {
     /// The region Windows last said is committed and readable (start, end), and the answers
     /// it gave since: a query walks the pages of the region it answers for.
     static READABLE: Cell<(usize, usize, u32)> = const { Cell::new((0, 0, 0)) };
+    /// Waits of this thread that ended with the value unchanged, one after the other.
+    static UNCHANGED: Cell<u32> = const { Cell::new(0) };
 }
 
 /// `mwaitx` calls that waited, the time they spent in `WaitOnAddress` or yielding (ns), the
@@ -111,6 +148,10 @@ static WAIT_CALLS: AtomicU64 = AtomicU64::new(0);
 static WAIT_NS: AtomicU64 = AtomicU64::new(0);
 static WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 static WAIT_AT_ONCE: AtomicU64 = AtomicU64::new(0);
+/// Stepped waits ([`adaptive_wait`]) that saw the store during the `pause` burst or a yield, and
+/// the ones that had to sleep.
+static WAIT_BURST_HITS: AtomicU64 = AtomicU64::new(0);
+static WAIT_SLEPT: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `bytes` at `va` are readable, asking Windows once for a region and remembering it
 /// per thread (as [`writable_to`] does) for [`ANSWERS`] answers.
@@ -172,6 +213,12 @@ fn wait_monitor(ctx: &CONTEXT) {
         return;
     }
     let start = std::time::Instant::now();
+    if wait_mode() == 2 {
+        adaptive_wait(at, value, size, wait_plan(ctx.Rcx, ctx.Rbx));
+        WAIT_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+        wait_report();
+        return;
+    }
     match wait_plan(ctx.Rcx, ctx.Rbx) {
         Some(ms) => {
             // SAFETY: `at` was readable when armed and holds `size` bytes; `value` is a local
@@ -190,12 +237,70 @@ fn wait_monitor(ctx: &CONTEXT) {
     wait_report();
 }
 
+/// Whether the armed word no longer holds what `monitorx` read.
+fn changed(at: usize, value: u64, size: usize) -> bool {
+    // SAFETY: `at` was readable when armed, with `size` bytes at an address aligned to `size`.
+    let now = unsafe {
+        if size == 8 { std::ptr::read_volatile(at as *const u64) } else { u64::from(std::ptr::read_volatile(at as *const u32)) }
+    };
+    now != value
+}
+
+/// A `mwaitx` that waits in steps, so that a loop around it stops burning a core: a burst of `pause`
+/// for [`BURST_US`] (a store that comes within it ends the wait at once), then, for the first
+/// [`YIELDS_BEFORE_SLEEP`] unchanged passes of the thread, a yield to a ready thread, and after
+/// those a sleep on the address (`plan` is `wait_plan`: `None` when the instruction's own timer is
+/// shorter than a millisecond, which only yields). A store does not wake the sleeper (nobody calls
+/// the wake function), so a sleep ends at its timeout, 1 ms at most: that is the most a
+/// hand-over of a lock can be late by, after the burst missed it.
+fn adaptive_wait(at: usize, value: u64, size: usize, plan: Option<u32>) {
+    use windows_sys::Win32::System::Threading::{SwitchToThread, WaitOnAddress};
+    let burst = std::time::Duration::from_micros(BURST_US);
+    let start = std::time::Instant::now();
+    let mut spins = 0u32;
+    loop {
+        if changed(at, value, size) {
+            UNCHANGED.with(|u| u.set(0));
+            WAIT_BURST_HITS.fetch_add(1, Relaxed);
+            return;
+        }
+        std::hint::spin_loop();
+        spins += 1;
+        // the clock is read every 16th pass: it costs more than a `pause`
+        if spins % 16 == 0 && start.elapsed() >= burst {
+            break;
+        }
+    }
+    let unchanged = UNCHANGED.with(Cell::get);
+    match plan {
+        Some(ms) if unchanged >= YIELDS_BEFORE_SLEEP => {
+            WAIT_SLEPT.fetch_add(1, Relaxed);
+            // SAFETY: as in `wait_monitor`: `at` was readable when armed and `value` holds what was read.
+            let woke = unsafe { WaitOnAddress(at as *const _, (&raw const value).cast(), size, ms) };
+            if woke == 0 {
+                WAIT_TIMEOUTS.fetch_add(1, Relaxed);
+            }
+        }
+        _ => {
+            // SAFETY: no preconditions.
+            unsafe { SwitchToThread() };
+        }
+    }
+    if changed(at, value, size) {
+        UNCHANGED.with(|u| u.set(0));
+        WAIT_BURST_HITS.fetch_add(1, Relaxed);
+    } else {
+        UNCHANGED.with(|u| u.set(unchanged.saturating_add(1)));
+    }
+}
+
 /// `monitorx` / `mwaitx` at `rip`: replaced in the title's code when they can be (3 bytes, no
 /// prefix, inside 16 aligned bytes: the next pass does not fault); when they cannot be and
 /// `wait` is on, a real wait; otherwise a pause, as before.
 fn wait_insn(ctx: &CONTEXT, what: ConsoleOnly, code: &[u8], len: usize, rip: usize, wait: bool) {
     if len == 3
         && patches_waits()
+        && wait_mode() != 2
         && let Some(new) = wait_patch(what)
         // SAFETY: the title's code, where the instruction just faulted; both replacements
         // are waits that wait for nothing, as the emulation is.
@@ -216,21 +321,30 @@ fn wait_insn(ctx: &CONTEXT, what: ConsoleOnly, code: &[u8], len: usize, rip: usi
 
 /// A line every five seconds: calls a second, time waited a second, timeouts and returns at once.
 fn wait_report() {
-    static LAST: std::sync::Mutex<Option<(std::time::Instant, [u64; 4])>> = std::sync::Mutex::new(None);
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, [u64; 6])>> = std::sync::Mutex::new(None);
     let Ok(mut last) = LAST.try_lock() else { return };
-    let now = [WAIT_CALLS.load(Relaxed), WAIT_NS.load(Relaxed), WAIT_TIMEOUTS.load(Relaxed), WAIT_AT_ONCE.load(Relaxed)];
-    let (since, before) = last.get_or_insert_with(|| (std::time::Instant::now(), [0; 4]));
+    let now = [
+        WAIT_CALLS.load(Relaxed),
+        WAIT_NS.load(Relaxed),
+        WAIT_TIMEOUTS.load(Relaxed),
+        WAIT_AT_ONCE.load(Relaxed),
+        WAIT_BURST_HITS.load(Relaxed),
+        WAIT_SLEPT.load(Relaxed),
+    ];
+    let (since, before) = last.get_or_insert_with(|| (std::time::Instant::now(), [0; 6]));
     let s = since.elapsed().as_secs_f64();
     if s < 5.0 {
         return;
     }
     let d = |i: usize| (now[i] - before[i]) as f64 / s;
     tracing::info!(
-        "mwaitx waits, a second: {:.0} calls, {:.1} ms waited, {:.0} ended by timeout, {:.0} returned at once",
+        "mwaitx waits, a second: {:.0} calls, {:.1} ms waited, {:.0} ended by timeout, {:.0} returned at once, {:.0} saw the store in the burst or a yield, {:.0} slept",
         d(0),
         d(1) / 1e6,
         d(2),
-        d(3)
+        d(3),
+        d(4),
+        d(5)
     );
     *last = Some((std::time::Instant::now(), now));
 }
@@ -795,6 +909,60 @@ mod tests {
             let mut c: CONTEXT = unsafe { std::mem::zeroed() };
             c.Rax = at as u64;
             c
+        }
+    }
+
+    /// Mode 2: the burst sees a store made before it, unchanged passes yield first and then
+    /// sleep (bounded by the 1 ms timeout), and the counters move.
+    #[test]
+    fn stepped_wait_returns_on_a_change_then_yields_then_sleeps() {
+        let mut word = Box::new(0u32);
+        let at = &raw mut *word as usize;
+        let hits = WAIT_BURST_HITS.load(Relaxed);
+        // SAFETY: our own word.
+        unsafe { std::ptr::write_volatile(&raw mut *word, 5) };
+        adaptive_wait(at, 0, 4, Some(1));
+        assert!(WAIT_BURST_HITS.load(Relaxed) > hits, "the change was seen in the burst");
+        assert_eq!(UNCHANGED.with(Cell::get), 0);
+        // unchanged: the first passes yield, the later sleep
+        let slept = WAIT_SLEPT.load(Relaxed);
+        for _ in 0..YIELDS_BEFORE_SLEEP {
+            adaptive_wait(at, 5, 4, Some(1));
+        }
+        assert_eq!(UNCHANGED.with(Cell::get), YIELDS_BEFORE_SLEEP);
+        let t = std::time::Instant::now();
+        adaptive_wait(at, 5, 4, Some(1));
+        assert!(t.elapsed().as_millis() < 50, "bounded by the 1 ms timeout, plus a tick");
+        assert!(WAIT_SLEPT.load(Relaxed) > slept, "the fourth unchanged pass slept");
+        // a timer shorter than a millisecond only yields, however many passes came before
+        let slept = WAIT_SLEPT.load(Relaxed);
+        adaptive_wait(at, 5, 4, None);
+        assert_eq!(WAIT_SLEPT.load(Relaxed), slept);
+        UNCHANGED.with(|u| u.set(0));
+    }
+
+    /// Mode 2 leaves a wait that could have been replaced as it is: no `pause` is written in.
+    #[test]
+    fn mode_two_does_not_replace_the_waits() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: memory of our own.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping([0x0f, 0x01, 0xfa].as_ptr(), page, 3);
+            std::ptr::copy_nonoverlapping([0x0f, 0x01, 0xfb].as_ptr(), page.add(16), 3);
+            let word = Box::new(0u64);
+            let mut ctx: CONTEXT = std::mem::zeroed();
+            ctx.Rax = &raw const *word as u64;
+            FORCED_MODE.with(|f| f.set(2));
+            for (rip, what) in [(page as usize, ConsoleOnly::Monitorx), (page as usize + 16, ConsoleOnly::Mwaitx)] {
+                let code = std::slice::from_raw_parts(rip as *const u8, 3);
+                wait_insn(&ctx, what, code, 3, rip, true);
+            }
+            FORCED_MODE.with(|f| f.set(0));
+            assert_eq!(std::slice::from_raw_parts(page, 3), [0x0f, 0x01, 0xfa]);
+            assert_eq!(std::slice::from_raw_parts(page.add(16), 3), [0x0f, 0x01, 0xfb]);
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }
 
