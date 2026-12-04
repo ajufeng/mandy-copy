@@ -41,6 +41,28 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 1 << 7;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 1 << 9;
 pub(crate) const ACCESS_COPY_DEST: u32 = 1 << 10;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 1 << 11;
+/// Accesses that belong to textures and need a layout: a global barrier cannot express them. The public
+/// specification of enhanced barriers says that "global barriers have no effect on texture layout" and "may not
+/// be used in transitions that otherwise would require a layout change", for example render target to shader
+/// resource (microsoft.github.io/DirectX-Specs/d3d/D3D12EnhancedBarriers.html, "Global Barriers"; the page
+/// of `D3D12_BARRIER_TYPE` adds that they "DO NOT transition texture layouts or force any data
+/// decompression"). It gives no list of the accesses, so the list is the accesses of `d3d12.h` that only a
+/// texture has a layout for: render target, depth stencil write and read, resolve destination and source,
+/// shading rate source and the video ones. The debug layer refuses a global barrier that has one on each side
+/// with different layouts ("This would require a layout transition, which global barriers do not express").
+/// Any of them in the words keeps the null barrier.
+pub(crate) const ACCESS_TEXTURE_ONLY: u32 = (1 << 3)   // render target
+    | (1 << 5)  // depth stencil write
+    | (1 << 6)  // depth stencil read
+    | (1 << 12) // resolve destination
+    | (1 << 13) // resolve source
+    | (1 << 16) // shading rate source
+    | (1 << 17) // video decode read
+    | (1 << 18) // video decode write
+    | (1 << 19) // video process read
+    | (1 << 20) // video process write
+    | (1 << 21) // video encode read
+    | (1 << 22); // video encode write
 /// "No access": only valid alone, so it adds nothing to a merged word.
 pub(crate) const ACCESS_NO_ACCESS: u32 = 1 << 31;
 
@@ -116,7 +138,7 @@ pub(crate) struct Census {
 }
 
 /// The groups of a call as words, or `None` if they cannot be read as such: no pointer, a kind or a size that is
-/// not the public one, no barrier at all. The caller keeps the null barrier then.
+/// not the public one, no barrier at all, an access that is a texture's alone ([`ACCESS_TEXTURE_ONLY`]). The caller keeps the null barrier then.
 ///
 /// # Safety
 /// `groups` is null, or points at `count` groups of the title's, each with its pointer to as many barriers as it
@@ -166,6 +188,9 @@ pub(crate) unsafe fn read(groups: *const u8, count: u32) -> Option<Census> {
         census.groups += 1;
         census.barriers += number;
         census.compute_to_compute += u32::from(group.compute_to_compute());
+    }
+    if census.words.access_before & ACCESS_TEXTURE_ONLY != 0 || census.words.access_after & ACCESS_TEXTURE_ONLY != 0 {
+        return None;
     }
     (census.groups > 0).then_some(census)
 }
@@ -449,14 +474,14 @@ mod tests {
         // Two barriers of each: a wrong stride reads the padding (0xAA) of the first as the second's words.
         let c = read_groups(&[
             (KIND_BUFFER, vec![[0x80, 0x80, 0x10, 0x10], [0x200, 0x80, 0x400, 0x80]]),
-            (KIND_TEXTURE, vec![[0x10, 0x10, 0x8, 0x80], [0x40, 0x10, 0x8, 0x80]]),
+            (KIND_TEXTURE, vec![[0x10, 0x10, 0x1, 0x80], [0x40, 0x10, 0x1, 0x80]]),
         ])
         .unwrap();
         assert_eq!(c.groups, 2);
         assert_eq!(c.barriers, 4);
         assert_eq!(
             c.words,
-            Words { sync_before: 0x80 | 0x200 | 0x10 | 0x40, sync_after: 0x80 | 0x10, access_before: 0x10 | 0x400 | 0x8, access_after: 0x10 | 0x80 }
+            Words { sync_before: 0x80 | 0x200 | 0x10 | 0x40, sync_after: 0x80 | 0x10, access_before: 0x10 | 0x400 | 0x1, access_after: 0x10 | 0x80 }
         );
         // The buffer group has a copy stage, so it is not compute to compute; the texture group is not either.
         assert_eq!(c.compute_to_compute, 0);
@@ -519,11 +544,31 @@ mod tests {
     fn the_words_go_through_a_stream_and_come_back() {
         let c = read_groups(&[
             (KIND_GLOBAL, vec![[SYNC_COMPUTE_SHADING | SYNC_SPLIT, SYNC_COMPUTE_SHADING, 0x10, 0x80]]),
-            (KIND_BUFFER, vec![[PIXEL, ALL, 0x8, 0x2], [0x200, 0x80, 0x400, 0x80]]),
+            (KIND_BUFFER, vec![[PIXEL, ALL, 0x1, 0x2], [0x200, 0x80, 0x400, 0x80]]),
         ])
         .unwrap();
         assert_eq!(unpack(&pack(Some(c))), Some(c));
         assert_eq!(unpack(&pack(None)), None);
         assert_eq!(unpack(&[]), None);
+    }
+
+    #[test]
+    fn a_texture_access_keeps_the_null_barrier() {
+        // Each of them, before and after, in any kind, alone among accesses that are fine.
+        for bit in (0..32).filter(|b| ACCESS_TEXTURE_ONLY >> b & 1 != 0) {
+            for kind in [KIND_GLOBAL, KIND_BUFFER, KIND_TEXTURE] {
+                assert!(read_groups(&[(kind, vec![[0x80, 0x80, 0x10 | 1 << bit, 0x10]])]).is_none(), "before, bit {bit}");
+                assert!(read_groups(&[(kind, vec![[0x80, 0x80, 0x10, 0x80 | 1 << bit]])]).is_none(), "after, bit {bit}");
+            }
+        }
+        // What the debug layer refused in the game run: render target, depth write and copy destination before,
+        // and shader resource, indirect argument and copy source after.
+        let refused = [0x80, 0x80, 0x8 | 0x10 | 0x20 | 0x400, 0x8 | 0x10 | 0x80 | 0x200 | 0x400 | 0x800];
+        assert!(read_groups(&[(KIND_GLOBAL, vec![refused])]).is_none());
+        // Buffer accesses only: still read.
+        assert!(read_groups(&[(KIND_GLOBAL, vec![[0x80, 0x80, 0x10 | 0x400, 0x80 | 0x200 | 0x800]])]).is_some());
+        // The accesses the host adds are not among them.
+        assert_eq!(Words::default().with_host_passes().access_before & ACCESS_TEXTURE_ONLY, 0);
+        assert_eq!(Words::default().with_host_passes().access_after & ACCESS_TEXTURE_ONLY, 0);
     }
 }
