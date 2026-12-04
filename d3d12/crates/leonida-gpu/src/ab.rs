@@ -39,6 +39,45 @@ pub(crate) fn bit(switch: &str) -> Option<u32> {
     Some(asked()?.switches.iter().position(|s| s == switch)? as u32)
 }
 
+/// Whether `LEONIDA_AB` is on (the CPU counters only add up then).
+pub(crate) fn active() -> bool {
+    asked().is_some()
+}
+
+/// The CPU counters a phase reports, as they are now: list calls (ns), tables asked, searching
+/// (ns), submitting threads' user and kernel time (us). Reuses `copystat`'s counters.
+fn cpu_totals() -> [u64; 5] {
+    use crate::copystat::{C, submit_cpu_us, total};
+    let [user, kernel] = submit_cpu_us();
+    [total(C::RecordNs), total(C::DynamicAsked), total(C::DynamicNs), user, kernel]
+}
+
+/// The phase's CPU block per frame of `frames`: `cpu: list_calls=..ms tables=.. search=..ms
+/// submit_user=..ms submit_kernel=..ms` (`scripts/ab_cpu.py` reads it).
+fn cpu_line(from: &[u64; 5], to: &[u64; 5], frames: usize) -> String {
+    let n = frames.max(1) as f64;
+    let d = |i: usize| to[i].saturating_sub(from[i]) as f64 / n;
+    format!(
+        "cpu: list_calls={:.3}ms tables={:.2} search={:.3}ms submit_user={:.3}ms submit_kernel={:.3}ms",
+        d(0) / 1e6,
+        d(1),
+        d(2) / 1e6,
+        d(3) / 1e3,
+        d(4) / 1e3
+    )
+}
+
+/// The phase's tail, `frames` sorted: `tail: p99=..ms max=..ms over100=N` (the frames over 100 ms),
+/// for the spikes the mean hides (`scripts/ab_cpu.py` reads it).
+fn tail_line(frames: &[f32]) -> String {
+    let Some(&max) = frames.last() else {
+        return "tail: p99=0.0ms max=0.0ms over100=0".to_owned();
+    };
+    let p99 = frames[(frames.len() * 99 / 100).min(frames.len() - 1)];
+    let over = frames.iter().filter(|f| **f > 100.0).count();
+    format!("tail: p99={p99:.1}ms max={max:.1}ms over100={over}")
+}
+
 /// Whether the switch of that number is on now.
 pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
@@ -64,6 +103,8 @@ struct Phase {
     worked_from: Option<u64>,
     /// The frame lines' counters ([`snapshot`]) when the phase's frames began to count.
     counters_from: Option<Vec<u64>>,
+    /// [`cpu_totals`] then.
+    cpu_from: Option<[u64; 5]>,
 }
 
 static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
@@ -180,6 +221,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         idle_from: None,
         worked_from: None,
         counters_from: None,
+        cpu_from: None,
     });
     if (now - p.began).as_secs_f64() > 1.0 {
         p.frames.push((now - p.last).as_secs_f32() * 1000.0);
@@ -188,6 +230,7 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
         p.idle_from.get_or_insert(crate::host::CARD_IDLE_TOTAL_US.load(Relaxed));
         p.worked_from.get_or_insert_with(crate::host::worked);
         p.counters_from.get_or_insert_with(snapshot);
+        p.cpu_from.get_or_insert_with(cpu_totals);
     }
     (p.last, p.drawn) = (now, drawn);
     let number = ((now - p.started).as_secs_f64() / asked.seconds) as u64;
@@ -207,11 +250,13 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let worked = p.worked_from.map_or(0.0, |from| {
         crate::host::worked().saturating_sub(from) as f32 / 1e3 / p.frames.len().max(1) as f32
     });
+    let cpu = p.cpu_from.take().map_or_else(String::new, |from| format!("; {}", cpu_line(&from, &cpu_totals(), p.frames.len())));
+    let tail = tail_line(&p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
         "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; \
          title presents jitter {title_jitter:.1} ms spread {title_spread:.1}; host presents {} mean {shown_mean:.1} ms jitter {shown_jitter:.1} spread {shown_spread:.1}; \
-         card idle {idle:.1} ms a frame, busy {:.1}; submitting thread worked {worked:.1}",
+         card idle {idle:.1} ms a frame, busy {:.1}; submitting thread worked {worked:.1}; {tail}{cpu}",
         p.number,
         on.join(" "),
         p.frames.len(),
@@ -258,6 +303,29 @@ mod tests {
         assert_eq!(jitter(&[70.0]), (0.0, 0.0));
         assert_eq!(jitter(&[60.0, 80.0, 60.0, 80.0]), (20.0, 10.0));
         assert_eq!(pick("LEONIDA_NONE_SUCH"), None);
+    }
+
+    #[test]
+    fn the_cpu_block_has_one_exact_format_per_frame() {
+        let from = [1_000_000, 10, 500_000, 2_000, 100];
+        let to = [9_000_000, 50, 2_500_000, 10_000, 1_700];
+        assert_eq!(
+            cpu_line(&from, &to, 4),
+            "cpu: list_calls=2.000ms tables=10.00 search=0.500ms submit_user=2.000ms submit_kernel=0.400ms"
+        );
+        assert_eq!(
+            cpu_line(&to, &from, 0),
+            "cpu: list_calls=0.000ms tables=0.00 search=0.000ms submit_user=0.000ms submit_kernel=0.000ms"
+        );
+    }
+
+    #[test]
+    fn the_tail_block_has_p99_max_and_the_frames_over_100_ms() {
+        let mut frames: Vec<f32> = (1..=100).map(|n| n as f32).collect();
+        assert_eq!(tail_line(&frames), "tail: p99=100.0ms max=100.0ms over100=0");
+        frames.extend([130.5, 250.0]);
+        assert_eq!(tail_line(&frames), "tail: p99=130.5ms max=250.0ms over100=2");
+        assert_eq!(tail_line(&[]), "tail: p99=0.0ms max=0.0ms over100=0");
     }
 
     #[test]

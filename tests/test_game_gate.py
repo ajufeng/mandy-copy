@@ -132,6 +132,20 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(s["exit"]["kind"], "device_lost")
         self.assertEqual(s["crash"]["kind"], "device_lost")
 
+    def test_a_crash_of_an_earlier_run_in_the_copied_template_is_not_this_runs(self):
+        f = passing()
+        start = int(START.replace(tzinfo=dt.timezone.utc).timestamp()) if START.tzinfo is None else int(START.timestamp())
+        fault = "Leonida: unhandled exception 0xc0000005 at leonida-image-0.dll+0x10 (write 0x0: nothing mapped there)"
+        f.crashes += [f"unix time {start - 86400}, process 1", fault, "  rax 0x0", ""]
+        s = f.summarize()
+        self.assertEqual(s["crash"]["kind"], "none", s["crash"])
+        self.assertEqual(s["verdict"]["result"], "PASS", s["verdict"])
+        g = passing()
+        g.crashes += [f"unix time {start + 30}, process 2", fault, "  rax 0x0", ""]
+        s = g.summarize()
+        self.assertEqual((s["crash"]["kind"], s["crash"]["count"]), ("fault", 1))
+        self.assertIn("fault_after_stop", s["verdict"]["warnings"])
+
     def test_an_out_of_memory_list_close_counts_as_a_lost_device(self):
         f = passing()
         f.log.append(f"{stamp(200)}  ERROR leonida_gpu::host: a host command list did not close (0x8007000E): "

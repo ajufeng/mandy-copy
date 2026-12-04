@@ -44,6 +44,19 @@ fn constrained() -> MutexGuard<'static, Vec<Registration>> {
 /// How long the console lets suspend routines run before it ends the title.
 const SUSPEND_DEADLINE: Duration = Duration::from_secs(1);
 
+/// `LEONIDA_SUSPEND_DEADLINE_MS=n`: the time the suspend routines get before the title is ended anyway (default
+/// 1000, kept between 100 and 60000). A title still starting up can take longer than a second to answer a
+/// suspend; a longer time shows whether it ever does, as the log line "did not finish suspending in time" does not.
+fn suspend_deadline() -> Duration {
+    parse_deadline(std::env::var("LEONIDA_SUSPEND_DEADLINE_MS").ok().as_deref())
+}
+
+fn parse_deadline(value: Option<&str>) -> Duration {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(SUSPEND_DEADLINE, |ms| Duration::from_millis(ms.clamp(100, 60_000)))
+}
+
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
 /// Adds `routine` to `list` and writes its registration id.
@@ -445,6 +458,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         end();
     };
     let late = finish.clone();
+    let deadline = suspend_deadline();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
@@ -452,7 +466,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         finish("title suspended");
     });
     std::thread::spawn(move || {
-        std::thread::sleep(SUSPEND_DEADLINE);
+        std::thread::sleep(deadline);
         late("title did not finish suspending in time");
     });
 }
@@ -557,6 +571,15 @@ mod tests {
     use super::*;
 
     extern "system" fn noop(_: u8, _: *mut c_void) {}
+
+    #[test]
+    fn the_suspend_deadline_is_one_second_unless_asked_and_kept_in_bounds() {
+        assert_eq!(parse_deadline(None), Duration::from_secs(1));
+        assert_eq!(parse_deadline(Some("soon")), Duration::from_secs(1));
+        assert_eq!(parse_deadline(Some(" 5000 ")), Duration::from_secs(5));
+        assert_eq!(parse_deadline(Some("0")), Duration::from_millis(100));
+        assert_eq!(parse_deadline(Some("999999")), Duration::from_secs(60));
+    }
 
     #[test]
     fn registrations_come_and_go() {
