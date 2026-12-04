@@ -14465,6 +14465,102 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
         .fold(state, |s, &(_, _, bits)| s & !bits)
 }
 
+/// Cards whose system budget for their own memory is under this (7.5 GiB)
+/// get [`vram_margin`] taken off it: 8 GB cards and smaller, whose budget
+/// DXGI gives at some 7.2-7.4 GB.
+const SMALL_CARD_BUDGET: u64 = 7680 << 20;
+
+/// The card memory taken off a card's budget under 7,680 MB before the planners use it, in bytes (`LEONIDA_VRAM_MARGIN_MB`: 512 when not given, 0 turns it off, at most 2048; larger cards as before).
+///
+/// On by default under [`SMALL_CARD_BUDGET`] only: the players it is for
+/// (8 GB cards near their budget) set no variable.
+///
+/// The planners that weigh the card's use against its budget (the texture
+/// copies' room, `crate::resource::room`; the card copies of title buffers,
+/// `crate::shadow`; the room kept for render targets) count only what they
+/// make, while the upscaler, the driver and the swap chain take card memory
+/// after them. Ported from Darner (GPL-3.0-or-later,
+/// `crates/darner-gpu/src/host.rs`, `small_card_headroom` and
+/// `planned_budget`, itself from a community patch): there an RTX 4050
+/// Laptop 6 GB sat over its budget for the rest of a run with 419-436 MB
+/// its planners did not count, Windows moved card memory into the PC's and
+/// frames fell to about 12 a second; with 512 MB off, 10-18 instead of
+/// 3-13 fps (their numbers, one card; not measured here).
+fn vram_margin() -> u64 {
+    static MB: OnceLock<u64> = OnceLock::new();
+    *MB.get_or_init(|| vram_margin_mb(std::env::var("LEONIDA_VRAM_MARGIN_MB").ok().as_deref())) << 20
+}
+
+/// [`vram_margin`]'s value in MB for the variable's text `given`: 512 when
+/// unset or not a number, at most 2048.
+fn vram_margin_mb(given: Option<&str>) -> u64 {
+    given.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(512).min(2048)
+}
+
+/// Whether a card whose first budget read is `first` bytes is small (under
+/// [`SMALL_CARD_BUDGET`]).
+fn small_card(first: u64) -> bool {
+    first != 0 && first < SMALL_CARD_BUDGET
+}
+
+/// The budget planned with for a system budget of `system` bytes, on a
+/// card found `small` ([`small_card`]), with a margin of `margin` bytes:
+/// `system` less `margin`, never under 2 GiB nor over `system`; on other
+/// cards (or with no budget known, or no margin) `system`.
+fn planned_budget(system: u64, small: bool, margin: u64) -> u64 {
+    if !small || system == 0 || margin == 0 {
+        return system;
+    }
+    system.saturating_sub(margin).max(2048 << 20).min(system)
+}
+
+#[cfg(test)]
+mod vram_margin_tests {
+    use super::{planned_budget, small_card, vram_margin_mb};
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn small_cards_are_planned_under_their_budget() {
+        // RTX 4050 Laptop 6 GB (Darner's reading): 5,116 MB less 512.
+        assert_eq!(planned_budget(5116 * MB, true, 512 * MB), 4604 * MB);
+        // An 8 GB card's budget, some 7,300 MB.
+        assert_eq!(planned_budget(7300 * MB, true, 512 * MB), 6788 * MB);
+        // A small card whose budget later rises over the line keeps its margin.
+        assert_eq!(planned_budget(7800 * MB, true, 512 * MB), 7288 * MB);
+    }
+
+    #[test]
+    fn the_line_is_7680_mb_read_once() {
+        assert!(small_card(7679 * MB));
+        assert!(!small_card(7680 * MB));
+        assert!(!small_card(11_242 * MB));
+        assert!(!small_card(0));
+        // A 10 GB card found large keeps the system's budget even under the line.
+        assert_eq!(planned_budget(7000 * MB, false, 512 * MB), 7000 * MB);
+        assert_eq!(planned_budget(11_000 * MB, false, 512 * MB), 11_000 * MB);
+        assert_eq!(planned_budget(0, true, 512 * MB), 0);
+    }
+
+    #[test]
+    fn zero_turns_it_off_and_the_floor_holds() {
+        assert_eq!(planned_budget(5116 * MB, true, 0), 5116 * MB);
+        // Never under 2 GiB, never over the system's budget.
+        assert_eq!(planned_budget(2300 * MB, true, 512 * MB), 2048 * MB);
+        assert_eq!(planned_budget(1500 * MB, true, 512 * MB), 1500 * MB);
+        assert_eq!(planned_budget(5116 * MB, true, 2048 * MB), 3068 * MB);
+    }
+
+    #[test]
+    fn the_variable_reads_as_said() {
+        assert_eq!(vram_margin_mb(None), 512);
+        assert_eq!(vram_margin_mb(Some("0")), 0);
+        assert_eq!(vram_margin_mb(Some(" 768 ")), 768);
+        assert_eq!(vram_margin_mb(Some("9000")), 2048);
+        assert_eq!(vram_margin_mb(Some("off")), 512);
+        assert_eq!(vram_margin_mb(Some("-1")), 512);
+    }
+}
+
 impl Host {
     /// PCI vendor ID of the adapter running the host device.
     pub(crate) fn adapter_vendor_id(&self) -> Option<u32> {
@@ -14509,7 +14605,29 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        // A small card is planned under its budget ([`vram_margin`]); the
+        // lines above and `video_memory_groups` keep the system's numbers.
+        // Whether the card is small is decided once, at the first budget
+        // read: a 10 GB card whose budget later falls under the line (from
+        // 11,242 MB to some 10,300 MB in runs 179 to 185) keeps no margin,
+        // and a budget that moves around the line does not make the
+        // planned one jump by the margin.
+        static SMALL: OnceLock<bool> = OnceLock::new();
+        let small = own.Budget != 0 && *SMALL.get_or_init(|| small_card(own.Budget));
+        let budget = planned_budget(own.Budget, small, vram_margin());
+        static SAID: std::sync::Once = std::sync::Once::new();
+        if own.Budget != 0 {
+            SAID.call_once(|| {
+                tracing::info!(
+                    "card memory margin: {} MB off a budget of {} MB, planned with {} MB (LEONIDA_VRAM_MARGIN_MB, 512 by default under {} MB, 0 turns it off)",
+                    (own.Budget - budget) >> 20,
+                    own.Budget >> 20,
+                    budget >> 20,
+                    SMALL_CARD_BUDGET >> 20
+                );
+            });
+        }
+        Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
     /// Both of the system's memory groups for this process, in bytes: for
