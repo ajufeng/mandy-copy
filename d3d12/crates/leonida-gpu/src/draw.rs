@@ -4354,14 +4354,40 @@ impl State {
             )
         };
 
+        // The frame's ceiling over the runs of this pass (`LEONIDA_TEXTURE_FRAME_MS`,
+        // off unless asked): a run is given what is left of it, and what it
+        // takes is added once it ends. Runs before a bake keep their own budget.
+        // Ported from Darner draw.rs (texspk_pass_ms, pass_span_left, texspk_cap_ms).
+        let mut span = span;
+        let mut ceiling_cut = false;
+        let mut ceiling_on = false;
+        if !required
+            && sync.is_none()
+            && let Some(base_ms) = texture_frame_ms()
+        {
+            let cap_ms = texture_frame_cap_ms(
+                base_ms,
+                memory.map(|[budget, ..]| budget),
+                room,
+                crate::residency::pressured(),
+                catchup && on_time >= 1024,
+            );
+            let left = pass_span_left(span, cap_ms, frame_ceiling_spent(frame));
+            ceiling_cut = left < span;
+            ceiling_on = true;
+            span = left;
+        }
         let began = std::time::Instant::now();
         if sync.is_none() {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
+        let mut deferred = false;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
+                // Cut by the ceiling and not by the bytes: the slots left wait for the next frame.
+                deferred = ceiling_cut && SPENT.load(Ordering::Relaxed) < bytes_at_most;
                 break;
             }
             // A placed texture whose memory is not mapped (not streamed in
@@ -4814,6 +4840,9 @@ impl State {
                 }
                 None => host.texture_slot_done(index, write, again),
             }
+        }
+        if ceiling_on {
+            frame_ceiling_add(began.elapsed(), deferred);
         }
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
@@ -8363,6 +8392,123 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// The frame [`FRAME_CEILING_NANOS`] counts for, the nanoseconds its runs of
+/// the pass over textures picked by index took, and how many of them the
+/// ceiling cut short ([`texture_frame_ms`]).
+static FRAME_CEILING_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static FRAME_CEILING_NANOS: AtomicU64 = AtomicU64::new(0);
+static FRAME_CEILING_DEFERRED: AtomicU64 = AtomicU64::new(0);
+/// Frames whose report was asked for ([`ceiling_report_due`]).
+static FRAME_CEILING_REPORTS: AtomicU64 = AtomicU64::new(0);
+
+/// Darner's value when the ceiling is turned on without one.
+const DEFAULT_FRAME_MS: u64 = 8;
+
+/// The milliseconds a frame's runs of the pass over textures picked by index
+/// take together at most. Off by default. `LEONIDA_TEXTURE_FRAME_MS=<n>` (2 to
+/// 1000; 1: 8 ms) turns it on; under `LEONIDA_AB` the switch
+/// `LEONIDA_TEXTURE_FRAME_MS` is on in half of the phases, at the variable's
+/// value or at 8 ms when it is not set. Each run is still within
+/// `LEONIDA_TEXTURE_STAGE_MS` alone; the slots left wait for the next frame,
+/// as those past a run's time do. Runs before a bake keep their own budget.
+///
+/// Ported from Darner crates/darner-gpu/src/draw.rs (`DARNER_TEXSPK_PASS_MS`,
+/// GPL-3.0-or-later): with 8 ms (RTX 4090, Ryzen 9 7950X3D, DLSS Quality, no
+/// frame cap, the walking route through the first boat mission) its mean went
+/// from 39.4 to 47.0 fps. What changes for the picture: a texture picked by
+/// index may show a frame or more later in a burst of runs.
+fn texture_frame_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let set = *MS.get_or_init(|| {
+        let ms = texture_frame_setting(std::env::var("LEONIDA_TEXTURE_FRAME_MS").ok().as_deref(), None);
+        if ms.is_some() {
+            tracing::info!(ms, "the frame's texture passes take this long together at most (LEONIDA_TEXTURE_FRAME_MS)");
+        }
+        ms
+    });
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = crate::ab::pick("LEONIDA_TEXTURE_FRAME_MS") {
+        return texture_frame_setting(std::env::var("LEONIDA_TEXTURE_FRAME_MS").ok().as_deref(), Some(on));
+    }
+    set
+}
+
+/// The ceiling of a frame's texture passes in ms for the variable's text and
+/// the A/B switch (`None`: not one that changes); `None` is off.
+fn texture_frame_setting(text: Option<&str>, ab: Option<bool>) -> Option<u64> {
+    let value = text.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0);
+    let value = value.map(|ms| if ms == 1 { DEFAULT_FRAME_MS } else { ms.min(1000) });
+    match ab {
+        Some(false) => None,
+        Some(true) => Some(value.unwrap_or(DEFAULT_FRAME_MS)),
+        None => value,
+    }
+}
+
+/// A run's time within the frame's cap of `cap_ms` milliseconds when the
+/// frame's runs took `spent_ns` nanoseconds already: no more than `span`.
+fn pass_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
+    let cap = std::time::Duration::from_millis(cap_ms);
+    span.min(cap.saturating_sub(std::time::Duration::from_nanos(spent_ns)))
+}
+
+/// Effective per-frame texture pass cap in milliseconds from the configured
+/// baseline: cards with more than 12 GiB of budget and room get twice it
+/// (so the larger staging budgets can drain), a catch-up burst with room and
+/// no pressure three times it, both at most 1000 ms; a full card or a
+/// pressured host keeps the baseline.
+fn texture_frame_cap_ms(
+    base_ms: u64,
+    vram_budget: Option<u64>,
+    room: bool,
+    pressured: bool,
+    catchup_active: bool,
+) -> u64 {
+    const GIB: u64 = 1 << 30;
+    if !room || pressured {
+        return base_ms;
+    }
+    let scaled = if catchup_active {
+        base_ms.saturating_mul(3)
+    } else if vram_budget.is_some_and(|b| b > 12 * GIB) {
+        base_ms.saturating_mul(2)
+    } else {
+        base_ms
+    };
+    scaled.min(1000)
+}
+
+/// What this frame's runs took so far, in nanoseconds. The first ask of a new
+/// frame closes the one before it: a line with the runs the ceiling cut
+/// (the first ten such frames, then one in 120).
+fn frame_ceiling_spent(frame: u64) -> u64 {
+    if FRAME_CEILING_FRAME.swap(frame, Ordering::Relaxed) != frame {
+        let nanos = FRAME_CEILING_NANOS.swap(0, Ordering::Relaxed);
+        let deferred = FRAME_CEILING_DEFERRED.swap(0, Ordering::Relaxed);
+        if deferred > 0 && ceiling_report_due(FRAME_CEILING_REPORTS.fetch_add(1, Ordering::Relaxed)) {
+            tracing::info!(
+                passes_deferred = deferred,
+                took_ms = nanos as f64 / 1e6,
+                "texture passes of a frame cut by its ceiling, the slots left wait for the next frame (LEONIDA_TEXTURE_FRAME_MS)"
+            );
+        }
+    }
+    FRAME_CEILING_NANOS.load(Ordering::Relaxed)
+}
+
+/// Adds a run's time, and whether the ceiling cut it, to the frame's.
+fn frame_ceiling_add(took: std::time::Duration, deferred: bool) {
+    FRAME_CEILING_NANOS.fetch_add(u64::try_from(took.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    if deferred {
+        FRAME_CEILING_DEFERRED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether the `n`th frame with deferred passes is reported.
+fn ceiling_report_due(n: u64) -> bool {
+    n < 10 || n.is_multiple_of(120)
+}
+
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
 /// budget (`None` keeps the 192 MiB 12 GiB baseline).
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
@@ -8378,7 +8524,59 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_of_frame, is_depth_srv, staging_budget_per_frame};
+    use super::{
+        ceiling_report_due, first_of_frame, is_depth_srv, pass_span_left, staging_budget_per_frame,
+        texture_frame_cap_ms, texture_frame_setting,
+    };
+    use std::time::Duration;
+
+    /// Off unless asked; 1 means Darner's 8 ms; the A/B switch decides when it is one that changes.
+    #[test]
+    fn the_frame_ceiling_is_off_unless_asked() {
+        assert_eq!(texture_frame_setting(None, None), None);
+        assert_eq!(texture_frame_setting(Some("0"), None), None);
+        assert_eq!(texture_frame_setting(Some("x"), None), None);
+        assert_eq!(texture_frame_setting(Some("1"), None), Some(8));
+        assert_eq!(texture_frame_setting(Some(" 12 "), None), Some(12));
+        assert_eq!(texture_frame_setting(Some("5000"), None), Some(1000));
+        assert_eq!(texture_frame_setting(Some("12"), Some(false)), None);
+        assert_eq!(texture_frame_setting(Some("12"), Some(true)), Some(12));
+        assert_eq!(texture_frame_setting(None, Some(true)), Some(8));
+        assert_eq!(texture_frame_setting(None, Some(false)), None);
+    }
+
+    /// A run gets its own span, or what is left of the frame's cap, whichever is less.
+    #[test]
+    fn a_run_gets_what_is_left_of_the_frames_cap() {
+        let span = Duration::from_millis(24);
+        assert_eq!(pass_span_left(span, 8, 0), Duration::from_millis(8));
+        assert_eq!(pass_span_left(span, 8, 3_000_000), Duration::from_millis(5));
+        assert_eq!(pass_span_left(span, 8, 8_000_000), Duration::ZERO);
+        assert_eq!(pass_span_left(span, 8, u64::MAX), Duration::ZERO);
+        assert_eq!(pass_span_left(Duration::from_millis(2), 8, 1_000_000), Duration::from_millis(2));
+        assert_eq!(pass_span_left(span, 1000, 0), span);
+    }
+
+    /// Big cards and catch-up bursts get more room under the cap; a full card or pressure none.
+    #[test]
+    fn the_frame_cap_scales_with_the_card_and_a_backlog() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(texture_frame_cap_ms(8, None, true, false, false), 8);
+        assert_eq!(texture_frame_cap_ms(8, Some(12 * GIB), true, false, false), 8);
+        assert_eq!(texture_frame_cap_ms(8, Some(16 * GIB), true, false, false), 16);
+        assert_eq!(texture_frame_cap_ms(8, Some(16 * GIB), true, false, true), 24);
+        assert_eq!(texture_frame_cap_ms(8, Some(16 * GIB), false, false, true), 8);
+        assert_eq!(texture_frame_cap_ms(8, Some(16 * GIB), true, true, true), 8);
+        assert_eq!(texture_frame_cap_ms(600, None, true, false, true), 1000);
+    }
+
+    #[test]
+    fn deferred_frames_are_reported_ten_times_then_one_in_120() {
+        assert!((0..10).all(ceiling_report_due));
+        assert!(!ceiling_report_due(10));
+        assert!(!ceiling_report_due(119));
+        assert!(ceiling_report_due(120));
+    }
 
     /// A frame is new once, with the look before the swap and without it; the look leaves
     /// the word as it is when the frame is the one it holds.
