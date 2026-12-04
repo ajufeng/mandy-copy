@@ -113,6 +113,11 @@ How maintainers review and merge pull requests.
 - Not ready: comment with each blocker, one line each.
 - A duplicate, or already in `main`: close it with a kind comment that links what landed.
 
+**The beta branch**
+
+- `beta` is `main` plus pull requests under test, for players to try. How it is filled, checked and kept in step
+  with `main`: [docs/beta.md](docs/beta.md).
+
 **Don't**
 
 - Push directly to `main`; every change lands through a branch and pull request.
