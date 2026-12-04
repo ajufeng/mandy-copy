@@ -2224,6 +2224,7 @@ fn lowered_wave(native: &NativeProgram, first: bool, early: bool) -> Result<Opti
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            mesh_compute: false,
         })
     };
     let lowered = if early {
