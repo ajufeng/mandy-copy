@@ -67,6 +67,9 @@ mod fg;
 /// Leonida: AMD FSR 3 frame generation where DLSS Frame Generation does not run (`LEONIDA_FSR_FRAMEGEN`).
 #[cfg(windows)]
 mod fsr;
+/// AMD's PC FSR 4 upscaler for the title's upscale on AMD cards (`LEONIDA_UPSCALE=fsr4`).
+#[cfg(windows)]
+mod fsr4;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod smooth;
 /// Hardware ray tracing (`LEONIDA_HW_RT=1`): DXR 1.1 structures for the

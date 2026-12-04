@@ -65,6 +65,7 @@ measurements and what is still wrong in the picture are in the [top-level README
 | No trainer menu | `LEONIDA_MENU` (on; 0 off): F4 (or RB + d-pad Left) opens an in-game menu beside the F1 settings and the F3 panel; arrows or numpad 8/2/4/6 move, Enter or 5 selects, Backspace or 0 goes back; `LEONIDA_MENU_OPEN=1` starts it open. DLSS sharpness, the frame-rate cap and the FPS panel (the renderer's own settings, shared with the F1 menu), screenshots, frame recording and the title's clock rate work; script features (god mode, vehicles, weather, ...) wait for the title's natives. Built and unit-tested, not yet tried in the running title (`docs/mod-menu.md`) | `crates/leonida-menu`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; the classic single-player trainer layout, no code or art from one |
 | No Lua mods | `LEONIDA_LUA` (on; 0 off, no thread): Lua 5.4 mods in `mods\<name>\` (`mod.json` with `"script": "main.lua"`, `LEONIDA_MODS` names the folder) run in a sandbox on a thread of their own, with the `leonida` API (version 1): frame, key and menu events, an overlay, the live settings (frame cap, DLSS sharpness, panel), pages in the F4 menu under Mods (and Reload Lua mods), keys held for the title, and checked reads, writes and pattern scans of the title's memory; a failing mod is switched off alone. `mods\example_lua` ships disabled. Not the title's own script functions (god mode, vehicles, weather: none can be called). Built and unit-tested, not yet tried in the running title (`docs/lua-modding.md`) | `crates/leonida-lua`, `crates/leonida-menu/src/{overlay,mods}.rs`, `crates/leonida-gpu/src/host/trainer.rs` | Leonida's own; Lua 5.4 through the `mlua` crate (MIT) |
 | No frame generation on RTX 20 and 30 cards (DLSS's runs on RTX 40 and 50 only) | `LEONIDA_FSR_FRAMEGEN=1` (off; `-FsrFrameGen`, or FSR 3 FRAME GEN in the F1 menu from the next start, off and on again while it runs) with AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` in `amd-sdk\FidelityFX\bin` (`LEONIDA_FIDELITYFX_DIR`): the swap chain is FidelityFX's frame interpolation swap chain, given the depth and motion vectors DLSS frame generation is given, and one frame is generated between each two rendered; on Series S the base plane is the colour without the interface. Never with DLSS frame generation or ray tracing | `crates/leonida-gpu/src/fsr.rs`, `crates/leonida-gpu/src/fg.rs`, `scripts/play-nvidia.ps1` | trustno1-coder/VIctory-NVIDIA `29d8dbf` (`crates/victory-gpu/src/streamline/fsr.rs`, GPL-3.0) |
+| The title's upscale on AMD cards is a plain stretch (its own FidelityFX passes are slow translated) | `LEONIDA_UPSCALE=fsr4` (off; AMD cards only, an experiment that needs AMD testers: [FSR 4 on AMD cards](#fsr-4-on-amd-cards-experimental)): AMD's signed PC `amd_fidelityfx_upscaler_dx12.dll` (FidelityFX SDK v2.4.0, `scripts\get-amd-fidelityfx.ps1 -Upscaler`) makes the output from the title's colour, depth, motion vectors and jitter, with the newest FSR 4 its DLL offers for the card (FP8 on RDNA 4, INT8 on RDNA 2 and 3), else FSR 3.1. On any other card, or without the DLL, its signature or a context, the upscale stays a stretch with one line in the log | `crates/leonida-gpu/src/fsr4.rs`, `crates/leonida-gpu/src/list.rs`, `crates/leonida-hle/src/modules/ffx.rs` | TrustNo1/Darner `5345be7` by ggwp (`crates/darner-hle/src/modules/fidelityfx/pc.rs`, GPL-3.0-or-later), itself adapted from Marvisak/VIctory PR #2751 |
 | Exits while loading or entering the world when Windows committed memory hits its limit (32 GB RAM without paging, or 48 GB RAM on Series X with Windows' ~5 GB automatic page file), or black cutscenes under 8 GB VRAM pressure | [docs/windows-memory.md](docs/windows-memory.md): checking Windows' committed-memory counter and Event Viewer event 2004 (`Resource-Exhaustion-Detector`), enabling paging (`Win32_PageFileUsage`) or setting a fixed 32 GB page file on 48 GB hosts so the `residency.rs` commit throttle stays in charge above the ~58.8 GB Series X commit, and a measured Series S starting profile for 8 GB GPUs (`LEONIDA_FPS_CAP`, `LEONIDA_PIPELINE_WORKERS`, `LEONIDA_CARD_ROOM_FOR_TARGETS_MB`, `LEONIDA_THIN`, `LEONIDA_JOIN_PARTS`) | [docs/windows-memory.md](docs/windows-memory.md), `crates/leonida-gpu/src/residency.rs` | mattiolocoding, trustno1-coder/VIctory-NVIDIA `f8eab8b0`, `19cc6f0c`, `7448ece3`, `1db4ceac`; Series X page-file measurements from [#3109](https://github.com/ProjectLeonida/mandy/issues/3109) (AquariusD0312) |
 
 
@@ -592,6 +593,32 @@ If the menu works but loading a scene or entering the world closes the game, see
 the [Windows memory troubleshooting guide](docs/windows-memory.md). It covers
 committed-memory and page-file sizing on 32 GB and 48 GB RAM systems (including
 the ~58.8 GB Series X commit target) as well as 8 GB VRAM GPUs.
+
+### FSR 4 on AMD cards (experimental)
+
+On an AMD card the title's upscale (Series S) can be made by AMD's own PC FSR 4
+upscaler instead of the plain stretch. It is off by default and has not been run
+in the game yet: it needs testers with an RDNA 2, 3 or 4 card (RX 6000, 7000 or
+9000, or a Radeon 680M/780M/890M/8060S).
+
+1. Fetch AMD's DLLs once, the upscaler included (about 85 MB, from AMD's GitHub,
+   checked by size, hash, SHA-256 and AMD's signature):
+   `Get-AMD-FidelityFX.cmd -Upscaler` (or `scripts\get-amd-fidelityfx.ps1 -Upscaler`).
+2. Start Series S as usual with the upscale asked of FSR 4:
+   `scripts\play-nvidia.ps1 -Log -More @{LEONIDA_UPSCALE='fsr4'}`.
+3. In the log (`-Log` prints where: `%LOCALAPPDATA%\Leonida\logs\play-*.log`), look for `FSR 4: AMD's upscaler loaded` (which card, which
+   providers the DLL offers and which was picked), `FSR 4: context made` and
+   `FSR 4: first upscale recorded`. A line starting `FSR 4:` with "stays a
+   stretch" says why it did not run; the game then goes on stretched.
+
+Report on the pull request, or in the coordination issue under
+`D3D12-FSR4-PC-UPSCALER`: the card and driver, those `FSR 4:` lines, the fps
+with and without `LEONIDA_UPSCALE='fsr4'` at the same place, and a screenshot of
+each. If the picture is wrong (ghosting, smearing, wrong brightness), a second
+run with the context's flags set by hand helps tell why:
+`-More @{LEONIDA_UPSCALE='fsr4'; LEONIDA_FSR4_FLAGS='0x68'}` (`ffx_upscale.h`'s
+flags: 0x68 is inverted depth, automatic exposure and dynamic resolution;
+unset: the title's own, which the log's `FSR 4: context made` line shows).
 
 ### More than one card, and other cards
 
