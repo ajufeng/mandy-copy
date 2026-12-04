@@ -1850,5 +1850,5 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
 - **Under `LEONIDA_AB`** (diagnostics build) the switch follows the phase: on is its own mode, `auto` where it was unset.
 - **Status.** Unit tests cover the parsing, the formula, the kept kinds and the histogram. Not played: nothing says yet
   what it does to the picture or to the frame time (a larger minus is sharper and can shimmer; a lower mip level costs
-  some memory bandwidth). The run to make is an A/B by `LEONIDA_AB` on Series S at 720 lines with DLSS, looking at fine
+  some memory bandwidth). The run to make is an A/B by `LEONIDA_AB` (it compares what it means to only if the title makes its samplers again in each phase: a descriptor is written once, so read the 256-sampler summary first, or start twice, with and without the switch) on Series S at 720 lines with DLSS, looking at fine
   texture detail (road markings, fences, text) and at shimmer in motion.

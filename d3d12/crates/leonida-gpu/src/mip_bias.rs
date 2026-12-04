@@ -222,9 +222,22 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     if mode == Mode::Off {
         return desc;
     }
-    let ratio = render_ratio();
+    adjust_with(mode, render_ratio(), desc, stats())
+}
+
+/// [`adjust`] for a mode that is on, with its ratio and its statistics. Once the summary is logged nothing more is
+/// counted (the 30 s are looked at when a sampler is made, not by a timer).
+fn adjust_with(
+    mode: Mode,
+    ratio: Option<f32>,
+    desc: D3D12_SAMPLER_DESC,
+    stats: &Mutex<Stats>,
+) -> D3D12_SAMPLER_DESC {
     let (out, verdict) = apply(desc, offset(mode, ratio));
-    let mut stats = stats().lock().unwrap_or_else(|e| e.into_inner());
+    let mut stats = stats.lock().unwrap_or_else(|e| e.into_inner());
+    if stats.summarised {
+        return out;
+    }
     let first = *stats.first.get_or_insert_with(Instant::now);
     if !stats.announced {
         stats.announced = true;
@@ -366,6 +379,33 @@ mod tests {
             assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
         }
         assert_eq!(stats().lock().unwrap_or_else(|e| e.into_inner()).total, 0);
+    }
+
+    /// A mode that is on: the offset is added, the first sampler announces, the summary comes once after 256
+    /// samplers and counting stops with it.
+    #[test]
+    fn a_mode_that_is_on_changes_counts_and_stops_counting() {
+        let stats = Mutex::default();
+        let own = desc(|w| w[11] = (-0.5f32).to_bits());
+        assert_eq!(
+            adjust_with(Mode::Auto, Some(0.5), own, &stats).MipLODBias,
+            -2.5
+        );
+        // No DLSS upscale yet: the title's bias, counted as unchanged by the sum.
+        assert_eq!(adjust_with(Mode::Auto, None, own, &stats).MipLODBias, -0.5);
+        for _ in 2..SUMMARY_SAMPLERS {
+            adjust_with(Mode::Offset(-1.0), None, own, &stats);
+        }
+        {
+            let s = stats.lock().unwrap();
+            assert!(s.announced && s.summarised);
+            assert_eq!(
+                (s.total, s.changed, s.same),
+                (SUMMARY_SAMPLERS, SUMMARY_SAMPLERS - 1, 1)
+            );
+        }
+        adjust_with(Mode::Offset(-1.0), None, own, &stats);
+        assert_eq!(stats.lock().unwrap().total, SUMMARY_SAMPLERS);
     }
 
     #[test]
