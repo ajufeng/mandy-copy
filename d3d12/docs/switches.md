@@ -220,7 +220,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_COPY_SCOPED` | see the code | yes | yes | yes | `leonida-gpu/host.rs` +1 | ...t its place and wherever else the title shows their pages (`LEONIDA_COPY_SCOPED=1`; off by default; `LEONIDA_AB` can name it).... |
 | `LEONIDA_CROSS_COPY` | see the code | yes |  | yes | `leonida-gpu/host/cross.rs` | Leonida: copies in the card's memory that a submission refreshes while a flight in the air writes the same title memory through another copy of it (`LEONIDA_CROSS_COPY`, on by default; `0` off; `LEONIDA_AB` can name it). |
 | `LEONIDA_CROSS_PC` | see the code |  |  |  | `leonida-gpu/host/cross.rs` | With `LEONIDA_CROSS_PC=0` only copies whose both sides are in the card's memory. |
-| `LEONIDA_CUT_WAITS` | see the code |  |  |  | `leonida-gpu/queue.rs` | `LEONIDA_CUT_WAITS=0` holds whole lists, as before. |
+| `LEONIDA_CUT_WAITS` | see the code |  |  |  | `leonida-gpu/list.rs` +1 | The parent runs `test` (its name in the harness) in a child test process with `settings` and `LEONIDA_CUT_WAITS=0` — a wait is kept in `VALUE_WAITS` only when lists are not cut at it — and fails with the child's output i... |
 | `LEONIDA_CUT_WRITES` | see the code |  |  |  | `leonida-gpu/list.rs` | The title wrote a value at the bottom of the pipe (not a timestamp, not a query result): listed (diagnostics), and with `LEONIDA_CUT_WRITES=1` the host list is cut right behind it, so that the value is stored when the ca... |
 | `LEONIDA_D3D12_BACKGROUND` | see the code |  |  | yes | `leonida-gpu/host.rs` | `LEONIDA_D3D12_BACKGROUND`: the driver's background shader work is off by default on NVIDIA cards when Windows Developer Mode is already on, `0` switches it off on any card, `1` keeps it (another value counts as unset). |
 | `LEONIDA_D3D12_DEBUG` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` +7 | With `LEONIDA_D3D12_DEBUG` set (diagnostics builds): the debug layer's messages. |
@@ -384,7 +384,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_LIST_LOCK_FAST` | on, `0` turns it off | yes |  |  | `leonida-gpu/descriptor.rs` +1 | `LEONIDA_LIST_LOCK_FAST=0` takes the locks as before; by turns under A/B (the table is published either way, so a reader finds all of it whenever this comes on). |
 | `LEONIDA_LIST_POOL` | see the code |  |  |  | `leonida-gpu/list.rs` | Whether host lists that have run are used again (on by default; `LEONIDA_LIST_POOL=0`: each is made new and thrown away, as before). |
 | `LEONIDA_LIST_SLOTS` | see the code |  |  |  | `leonida-gpu/draw.rs` | For the frame listing, after a draw whose shader `LEONIDA_LIST_SLOTS` names: the heap slots it will pick textures from by index, and what the title and the host hold there (one `~slot` line each), with the words they wer... |
-| `LEONIDA_LIST_VALUE_PRODUCERS` | see the code |  |  | yes | `leonida-gpu/host.rs` +2 | `LEONIDA_LIST_VALUE_PRODUCERS=0` is as before: those methods are only seen, a wait takes no mask. |
+| `LEONIDA_LIST_VALUE_PRODUCERS` | see the code |  |  | yes | `leonida-gpu/host.rs` +2 | `call.mask` and `call.engine` are the call's own arguments; with `LEONIDA_LIST_VALUE_PRODUCERS=0` they are not read (no mask, engine unknown). |
 | `LEONIDA_LIST_VIEWS` | on, `0` turns it off | yes |  |  | `leonida-gpu/descriptor/host.rs` | Whether a list makes a view its tables hold once (`LEONIDA_LIST_VIEWS=0`: for every table). |
 | `LEONIDA_LOW_COMMIT_MB` | see the code |  |  |  | `leonida-gpu/low_commit.rs` | `LEONIDA_LOW_COMMIT_MB`: under that many megabytes left to commit (2048 where it is unset; `0` turns the warning off) a short notice is laid over the picture, where the Lua mods draw (`leonida_menu::overlay::notice`, in... |
 | `LEONIDA_MAPPED_BY_PAGE` | see the code |  |  |  | `leonida-gpu/texture.rs` | ... pass over the heap's views at 90-160 ms a frame (run 81). `LEONIDA_MAPPED_BY_PAGE=1`: by page.... |
@@ -815,6 +815,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_TEST_WARM_CHILD`
 - `LEONIDA_TILES_TEST_CARD`
 - `LEONIDA_TRAP_LOG`
+- `LEONIDA_WAIT_TEST_CHILD`
 - `LEONIDA_XMA_REFERENCE`
 - `LEONIDA_XMA_STREAMS`
 
