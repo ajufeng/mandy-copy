@@ -33,10 +33,13 @@ pub(crate) fn presented() {
         return;
     }
     let start = *START.get_or_init(|| {
+        // The clock is read before the watcher starts and handed to it: `OnceLock::get` does not wait for an
+        // initialisation under way, so a watcher that asked for `START` itself could find it empty and end.
+        let start = Instant::now();
         let _ = std::thread::Builder::new()
             .name("leonida stall report".into())
-            .spawn(watch);
-        Instant::now()
+            .spawn(move || watch(start));
+        start
     });
     LAST.store((start.elapsed().as_millis() as u64).max(1), Relaxed);
     if REPORTED.swap(false, Relaxed) {
@@ -49,10 +52,7 @@ fn stalled(last_ms: u64, now_ms: u64) -> bool {
     last_ms != 0 && now_ms.saturating_sub(last_ms) >= STALL_SECS * 1000
 }
 
-fn watch() {
-    let Some(start) = START.get().copied() else {
-        return;
-    };
+fn watch(start: Instant) {
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let last = LAST.load(Relaxed);
@@ -66,6 +66,10 @@ fn watch() {
             continue;
         }
         let after = threads();
+        // (And again: a frame that came while the threads were looked at is no stall.)
+        if LAST.load(Relaxed) != last {
+            continue;
+        }
         REPORTED.store(true, Relaxed);
         report(start.elapsed().as_millis() as u64 - last, &before, &after);
     }

@@ -853,7 +853,8 @@ mod tests {
         let code: Vec<u8> = (0u8..64).collect();
         use crate::threads::InTitle;
         // Outside the title's images the bytes are shown (this test's own code).
-        let line = code_around_line(code_around_line as fn(usize) -> Option<String> as usize).unwrap();
+        let here = code_around_line as fn(usize) -> Option<String> as usize;
+        let line = line_for(here, InTitle::No).unwrap();
         assert!(line.starts_with("  code in memory around the fault: ") && line.contains(" | "), "{line}");
         // The title's code, or where that is not known: the offset or nothing, never a byte.
         let at = code.as_ptr() as usize;
