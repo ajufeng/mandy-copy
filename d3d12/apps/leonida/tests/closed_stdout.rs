@@ -2,13 +2,14 @@
 //! a launcher that closes the pipe it started the run with leaves exactly
 //! that, and `println!` panics on it (the panic ends the command with 101).
 //!
-//! Windows only. On Linux, `std` treats a failed write to stdout as if it had
-//! succeeded (a read-only descriptor gives `EBADF`, a closed pipe `EPIPE`, and
-//! `Stdout::write` returns the buffer's length either way), so `println!` would
-//! not panic there and the command would end with 0 whether or not the fix is
-//! in place: the test would prove nothing. On Windows the error reaches
-//! `println!`, which panics and ends the command with 101, which is what the
-//! last assertion catches.
+//! Windows only. On Linux, `std` swallows an `EBADF` from a write to stdout:
+//! `StdoutRaw::write` maps a bad descriptor to `Ok` with the buffer's length,
+//! so the read-only descriptor this test uses as stdout (the premise below)
+//! would not make `println!` panic, and the command would end with 0 whether or
+//! not the fix is in place: the test would prove nothing. Every other error,
+//! a closed pipe's `EPIPE` included, still reaches `println!`. On Windows the
+//! error reaches it, which panics and ends the command with 101 — what the last
+//! assertion catches.
 
 #![cfg(windows)]
 

@@ -13,11 +13,14 @@
 use std::io::{self, Write};
 
 /// Writes `args` and its newline to `out`, dropping a failed write: a stream
-/// the write cannot reach is not a reason to end the process. The text and the
-/// newline go out in one `write_fmt`, not as a write of the text followed by a
-/// separate write of the newline.
+/// the write cannot reach is not a reason to end the process. The whole line is
+/// formatted first and written with one `write_all`: `write_fmt` would write a
+/// piece per literal and per argument and a separate one for the newline, and a
+/// writer outside this stream's lock could land between them.
 pub(crate) fn line_to(mut out: impl Write, args: std::fmt::Arguments<'_>) {
-    let _ = out.write_fmt(format_args!("{args}\n"));
+    let mut text = args.to_string();
+    text.push('\n');
+    let _ = out.write_all(text.as_bytes());
 }
 
 /// One line to stdout, dropped if stdout cannot be written (see [`say!`]).
