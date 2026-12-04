@@ -20,6 +20,10 @@ its commit), plus the build below.
 - Updated on 2026-12-04: #3401, #3403, #3406, #3407, #3408, #3412 added on top (no rebuild). #3404 (FSR 4 on AMD) is
   left out: it conflicts in code with #3378 (both add a field to the upscale record and take the same bit of
   it, `list.rs` and `ffx.rs`); it comes in once one of them is moved onto the other.
+- Updated on 2026-12-04: #3404 (FSR 4 on AMD) added on top (no rebuild), fitted next to #3378: each has its own bit of
+  the upscale record now (#3378's "motion vectors jittered" keeps bit 2, #3404's FSR 4 moved to bit 3, the field of view
+  in the high half), and FSR 4's context takes the title's flags, its jitter flag included, as DLSS does. Whichever of
+  the two is merged into `main` second needs the same fit.
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
@@ -33,6 +37,7 @@ its commit), plus the build below.
 | #3401 | `ca67a50c7` | hardware ray tracing: a page-mapping copy walks the ray tracing tables once for all the ranges it frees, not once per range | yes (runtime default); only with hardware ray tracing | `LEONIDA_HWRT_FREED_GATHERED=0` |
 | #3408 | `41e56ebff` | a short notice on screen when Windows has less than 2 GB of commit memory left (the page file is nearly full) | yes (runtime default, 2048 MB) | `LEONIDA_LOW_COMMIT_MB=0` (another number moves the threshold) |
 | #3412 | `402eefcca` | Series S profile with its picture output at 2560x1440 or 3840x2160 through DLSS, instead of 1920x1080 | no: a player's choice (below) | it is off unless asked for |
+| #3404 | `aa858e69f` | AMD's FSR 4 upscaler (AMD's signed PC DLL, FidelityFX SDK v2.4.0) makes the picture on AMD cards instead of the stretch to the screen | yes, on supported AMD cards only (see below); unchanged on NVIDIA and Intel | `LEONIDA_UPSCALE=stretch` |
 | #3403 | `a079dd5cf` | the relay is off on AMD cards when `LEONIDA_RELAY` is not set (Darner's players saw fewer device losses on AMD with it off) | yes on AMD cards (see below); unchanged on NVIDIA and Intel | `LEONIDA_RELAY=2` turns the relay back on |
 
 Switches are set in the launcher's Advanced mode (Settings) or with `-More @{NAME='value'}` on the play scripts.
@@ -63,7 +68,17 @@ not set before the start. `scripts/play-linux.sh` does not read the file.
   really runs on: relay off on AMD, stage 2 on any other card (the same as before). Expect fewer frames a second on AMD
   with it off (Darner's players measured about half) in exchange for fewer device losses; `LEONIDA_RELAY=2` brings the
   relay back. On NVIDIA and Intel nothing changes.
-- **#3404, FSR 4:** not in this build (see above). AMD cards keep the stretch to the screen as before.
+- **#3404, FSR 4:** on this branch only, `play-nvidia.ps1` sets `LEONIDA_UPSCALE=fsr4` when the card the game runs on
+  is AMD's (the `-Adapter` one, else all the cards, with no NVIDIA card among them), the picture would otherwise be
+  stretched and you did not choose `LEONIDA_UPSCALE` yourself; it prints "Beta (#3404): FSR 4 on <card>". Supported
+  cards, by name (#3404's list): Radeon RX 6000, RX 7000 and RX 9000, and the integrated Radeon 680M, 780M, 890M (any
+  `6x0M`/`7x0M`/`8x0M`) and 8060S-style (`80x0S`). The first time, AMD's upscaler DLL (about 55 MB) is fetched once
+  with `scripts\get-amd-fidelityfx.ps1 -Upscaler` (size, hash and AMD's signature checked); if that fails the start
+  keeps the stretch and says why. On any other AMD card (RX 5000 and older, "AMD Radeon(TM) Graphics" iGPUs) nothing is
+  fetched and the start prints "FSR 4: not available on this card, the picture is stretched". The runtime still checks
+  the card's vendor and the DLL's signature, and stretches without them. **Untested on AMD so far:** if the picture is
+  wrong (smeared, shaking, too dark or too bright), try `LEONIDA_FSR4_FLAGS=0x68` and report it; `LEONIDA_UPSCALE=stretch`
+  turns FSR 4 off.
 
 ### Heap twin (#3399): a caution
 

@@ -476,13 +476,14 @@ $lines = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoPrecom
             files = [line[5:] for line in result.stdout.splitlines() if line.startswith("FILE ")]
             # The menu's saved frame generation wins without the mask ...
             self.assertIn("menu-wins LEONIDA_FRAME_GEN=2", got, result.stdout)
-            # ... with it this start runs without them, the menu's FSR frame generation kept ...
-            for line in ("card LEONIDA_UPSCALE=stretch", "card LEONIDA_FRAME_GEN=", "card LEONIDA_MENU_SMOOTH_MOTION=0",
+            # ... with it this start runs without them, the menu's FSR frame generation kept (beta only, #3404: the
+            # RX 9070's stretch becomes AMD's FSR 4, play-nvidia.ps1's beta FSR 4 block; the masked DLSS is no choice) ...
+            for line in ("card LEONIDA_UPSCALE=fsr4", "card LEONIDA_FRAME_GEN=", "card LEONIDA_MENU_SMOOTH_MOTION=0",
                          "card-fsr LEONIDA_FSR_FRAMEGEN=1", "card-fsr LEONIDA_MENU_SMOOTH_MOTION=0"):
                 self.assertIn(line, got, result.stdout + result.stderr)
             # ... a SAVE AND RESTART keeps the mask (review of #3272) ...
             self.assertIn("REPLAY-MASK True", result.stdout, result.stdout + result.stderr)
-            for line in ("restart LEONIDA_FRAME_GEN=", "restart LEONIDA_UPSCALE=stretch"):
+            for line in ("restart LEONIDA_FRAME_GEN=", "restart LEONIDA_UPSCALE=fsr4"):
                 self.assertIn(line, got, result.stdout + result.stderr)
             # ... and a real start leaves every one of them in the menu file.
             for line in ("LEONIDA_UPSCALE=dlss", "LEONIDA_FRAME_GEN=2", "LEONIDA_MENU_SMOOTH_MOTION=1",

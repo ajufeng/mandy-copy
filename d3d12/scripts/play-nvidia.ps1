@@ -738,6 +738,64 @@ if ($betaAmd.Count -and -not $relayChosen -and $settings.ContainsKey('LEONIDA_RE
     Write-Host "Beta (#3403): AMD card ($($betaAmd[0].Name)): LEONIDA_RELAY left unset, the relay is off on AMD (fewer device losses, fewer frames a second); -More @{LEONIDA_RELAY='2'} turns it back on."
 }
 # End of the beta relay block.
+# Beta branch only (BETA.md, #3404): AMD's FSR 4 upscaler by default on the AMD cards it is made for. When the cards the
+# title may run on (-Adapter's, else all; the relay block's list above) hold an AMD card, no NVIDIA card, the upscale
+# would be the stretch and nobody chose LEONIDA_UPSCALE (-More or the launcher's Advanced mode, the F1 menu's file, the
+# environment), LEONIDA_UPSCALE=fsr4 on a card of #3404's list (fsr4.rs fsr4_card: RX 6000, 7000, 9000, Radeon
+# 680M/780M/890M-style and 80x0S), with AMD's upscaler DLL fetched once by get-amd-fidelityfx.ps1 -Upscaler when it is
+# missing. Any other AMD card keeps the stretch. LEONIDA_UPSCALE=stretch turns it off; the runtime still checks the
+# card's vendor and the DLL's signature and stretches without them.
+function Test-BetaFsr4Card([string]$Name) {
+    $lower = $Name.ToLowerInvariant()
+    if (-not ($lower.Contains('radeon') -or $lower.StartsWith('amd '))) { return $false }
+    $words = @(($Name.ToUpperInvariant() -replace '[^A-Z0-9]', ' ').Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
+    for ($i = 0; $i + 1 -lt $words.Count; $i++) {
+        if ($words[$i] -ceq 'RX' -and $words[$i + 1] -match '^[679][0-9]{3}$') { return $true }
+    }
+    return [bool]@($words | Where-Object { $_ -match '^80[0-9]{2}S$' -or $_ -match '^[678][0-9]{2}M$' }).Count
+}
+$upscaleChosen = $More.ContainsKey('LEONIDA_UPSCALE') -or $env:LEONIDA_UPSCALE -or
+    ($menu.Contains('LEONIDA_UPSCALE') -and -not ($masked -and $masked.ContainsKey('LEONIDA_UPSCALE')))
+$betaStretch = $settings.LEONIDA_UPSCALE -eq 'stretch' -or
+    ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan -and $console -ne 'series-x')
+$betaNvidia = @($betaCards | Where-Object { $_.Pnp -match 'VEN_10DE' -or $_.Maker -match 'NVIDIA' -or $_.Name -match '\bNVIDIA\b' })
+if ($betaAmd.Count -and -not $betaNvidia.Count -and $betaStretch -and -not $upscaleChosen) {
+    $fsr4Card = @($betaAmd | Where-Object { Test-BetaFsr4Card $_.Name } | Select-Object -First 1)
+    if (-not $fsr4Card.Count) {
+        Write-Host 'FSR 4: not available on this card, the picture is stretched'
+    } else {
+        $fsr4Dir = if ($FidelityFxDir) { $FidelityFxDir } elseif ($env:LEONIDA_FIDELITYFX_DIR) { $env:LEONIDA_FIDELITYFX_DIR } else { Join-Path $root 'amd-sdk\FidelityFX\bin' }
+        $fsr4Dll = 'amd_fidelityfx_upscaler_dx12.dll'
+        $fsr4Ready = Test-Path (Join-Path $fsr4Dir $fsr4Dll)
+        if (-not $fsr4Ready -and $DryRun) {
+            Write-Host "Beta (#3404): AMD's FSR 4 upscaler is not in $fsr4Dir; a real start fetches it once (get-amd-fidelityfx.ps1 -Upscaler)."
+            $fsr4Ready = $true
+        } elseif (-not $fsr4Ready) {
+            Write-Host "Beta (#3404): FSR 4 for $($fsr4Card[0].Name): fetching AMD's upscaler once (get-amd-fidelityfx.ps1 -Upscaler)..."
+            if ($null -eq $betaFsr4Fetch) {
+                $betaFsr4Fetch = {
+                    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\get-amd-fidelityfx.ps1') -Upscaler | Out-Host
+                    $LASTEXITCODE -eq 0
+                }
+            }
+            $fetched = try { [bool](& $betaFsr4Fetch | Select-Object -Last 1) } catch { Write-Host "  $($_.Exception.Message)"; $false }
+            # The fetcher puts it in amd-sdk\FidelityFX\bin, where the start looks unless told another folder.
+            $fetchedDir = Join-Path $root 'amd-sdk\FidelityFX\bin'
+            if ($fetched -and -not (Test-Path (Join-Path $fsr4Dir $fsr4Dll)) -and (Test-Path (Join-Path $fetchedDir $fsr4Dll))) { $fsr4Dir = $fetchedDir }
+            $fsr4Ready = $fetched -and (Test-Path (Join-Path $fsr4Dir $fsr4Dll))
+            if (-not $fsr4Ready) {
+                Write-Host "FSR 4: AMD's upscaler could not be fetched (see above; Get-AMD-FidelityFX.cmd -Upscaler tries again): the picture is stretched on this start."
+            }
+        }
+        if ($fsr4Ready) {
+            $settings.LEONIDA_UPSCALE = 'fsr4'
+            $settings.LEONIDA_FIDELITYFX_DIR = $fsr4Dir
+            $FidelityFxDir = $fsr4Dir
+            Write-Host "Beta (#3404): FSR 4 on $($fsr4Card[0].Name)"
+        }
+    }
+}
+# End of the beta FSR 4 block.
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
