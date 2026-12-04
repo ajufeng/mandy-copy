@@ -13660,7 +13660,7 @@ impl Meter {
                      levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
                      {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
                      out as the host copy held those bytes (LEONIDA_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
-                     {} looks for textures to let go, {:.2} ms each (gathering and ranking included), the longest {:.1}; \n                     {} of them bounded under pressure (LEONIDA_SWEEP_MB), {} stopped at 4 ms",
+                     {} looks for textures to let go, {:.2} ms each (gathering and ranking included), the longest {:.1}; {} of them bounded under pressure (LEONIDA_SWEEP_MB), {} stopped at 4 ms",
                     bytes >> 20,
                     whole >> 20,
                     crate::draw::HEAP_TEXTURES_SAME.load(Ordering::Relaxed),
