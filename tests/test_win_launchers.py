@@ -40,6 +40,68 @@ public class FakePython {
 
 
 class WinLaunchersTests(unittest.TestCase):
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_preflight_failures_return_nonzero_and_keep_the_dry_run_preview(self) -> None:
+        command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '19045' }
+}
+$options = @{
+    Exe = $env:TEST_LAUNCHER_EXE
+    Build = 'release'
+    NoDlss = $true
+    NoPrecompile = $true
+    WindowsBarMB = 0
+}
+switch ($env:TEST_LAUNCHER_CASE) {
+    'missing_title' { $options.Exe += '.missing' }
+    'dlss_and_height' { $options.Dlss = 'quality'; $options.Resolution = '1080'; $options.Remove('NoDlss') }
+    'fixed_and_dynamic' { $options.Resolution = '1080'; $options.Lowest = '720' }
+    'dlss_and_no_dlss' { $options.Dlss = 'quality' }
+    'no_cargo' { $options.Build = 'diag'; $env:PATH = '' }
+    'preview' { $options.DryRun = $true }
+}
+& $env:TEST_LAUNCHER_SCRIPT @options
+exit $LASTEXITCODE
+"""
+        cases = (
+            ("missing_title", 1, "synthetic title.exe.missing"),
+            ("dlss_and_height", 1, "-Dlss sets the render height by its mode"),
+            ("fixed_and_dynamic", 1, "-Resolution holds one height"),
+            ("dlss_and_no_dlss", 1, "-Dlss and -NoDlss: one or the other"),
+            ("no_cargo", 1, "No build and no cargo"),
+            ("missing_runtime", 1, "Build it first"),
+            ("missing_agility", 1, "Windows 10 (build 19045)"),
+            ("preview", 0, "LEONIDA_UPSCALE=stretch"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            title = root / "synthetic title.exe"
+            title.touch()
+            runtime = root / "target" / "release" / "leonida.exe"
+            runtime.parent.mkdir(parents=True)
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_LAUNCHER_SCRIPT=str(launcher), TEST_LAUNCHER_EXE=str(title))
+
+            for case, code, message in cases:
+                with self.subTest(case=case):
+                    if case == "missing_agility":
+                        runtime.touch()
+                    result = subprocess.run(
+                        [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                        env={**env, "TEST_LAUNCHER_CASE": case}, capture_output=True, text=True, encoding="utf-8",
+                        errors="replace", timeout=30,
+                    )
+                    self.assertIn(message, result.stdout, result.stdout + result.stderr)
+                    self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
     @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
     def test_button_prompts_take_the_installed_app_s_python_first(self) -> None:
         """play-nvidia.ps1 runs prompt_glyph_movies.py with LEONIDA_PYTHON (a JSON list: the installed Mandy.exe and

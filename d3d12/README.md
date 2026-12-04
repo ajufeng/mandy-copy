@@ -451,6 +451,12 @@ of the `D3D12Core.dll` there, and `D3D12SDKPath`). Windows 11 needs nothing:
 where no such folder is there, the exe asks for Windows' own runtime.
 `scripts\play-nvidia.ps1` stops with this hint on Windows 10 without the folder.
 
+To try [Agility SDK 1.621.0](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.621.0)
+on Windows 10 or 11, close Leonida and run `Get-D3D12.cmd -Version 1.621.0`.
+Use `-To <folder>` for a different build's `D3D12` folder beside `leonida.exe`.
+Run the same command with `-Version 1.614.1` to switch back. Windows uses its
+inbox runtime if it is at least as new as the requested SDK.
+
 **For DLSS and DLSS frame generation, run `Get-NVIDIA-DLSS.cmd` once** (double
 click it, or `Get-NVIDIA-DLSS.cmd -NoStreamline` for DLSS alone). It downloads
 the few NVIDIA files they need, about 70 MB, from NVIDIA's own GitHub

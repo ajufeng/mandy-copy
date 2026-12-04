@@ -16,12 +16,13 @@
 //! above the threshold closes the producer gate and detaches/writes the Chrome
 //! trace JSON and sibling `.txt` summary on a background thread without
 //! overwriting existing files. Stall mode keeps per-event work light: stack
-//! sampling, stack backtraces, GPU command-queue timestamp queries and paired
-//! thread-cycle snapshots stay in timed mode, while elapsed CPU-side submissions
-//! (with fence IDs), completed waits, wakeups and spans are retained. Invalid
-//! stall settings (including paths without a `.json` extension or aliasing the
-//! sibling `.txt`) warn once and leave tracing off. `LEONIDA_TIMELINE_FRAMES`
-//! applies only to timed captures.
+//! sampling, general wait stack backtraces, GPU command-queue timestamp queries
+//! and paired thread-cycle snapshots stay in timed mode, while elapsed CPU-side
+//! submissions (with fence IDs), completed waits, wakeups, spans, and long list
+//! calls (`>= 50 us`, with their list op, caller return site, and bound title
+//! pipeline pointer) are retained. Invalid stall settings (including paths without
+//! a `.json` extension or aliasing the sibling `.txt`) warn once and leave tracing
+//! off. `LEONIDA_TIMELINE_FRAMES` applies only to timed captures.
 //!
 //! What is recorded while it runs, by every thread:
 //! - spans of ours ([`span`]): the title's calls, the submitting thread's
@@ -52,7 +53,7 @@ pub use hooks::import;
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) use record::{
-    called, card_wait, polled, presented, sent, ticks, timed_on, title_thread, told,
+    called_from_list, card_wait, on, polled, presented, sent, ticks, timed_on, title_thread, told,
 };
 
 /// A span of ours: from where it is made until it is dropped.

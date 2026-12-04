@@ -452,17 +452,12 @@ impl Menu {
             self.note = "SAVED. RESTART PLAY.PS1 YOURSELF".to_owned();
             return;
         };
-        let play = play.to_string_lossy().replace('\'', "''");
         let args = get("LEONIDA_MENU_ARGS");
-        let command = format!("Start-Sleep 3; & '{play}' {args}");
         const CREATE_NEW_CONSOLE: u32 = 0x10;
-        match std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command])
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-        {
+        let mut restart = restart_process(&play, &args);
+        match restart.creation_flags(CREATE_NEW_CONSOLE).spawn() {
             Ok(_) => {
-                tracing::info!(command, "settings menu: restarting");
+                tracing::info!(?restart, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, and with Streamline
                 // loaded that never came back (11/26: a windowless leftover with one thread
                 // and 27 GB, which also kept the new build from being put in place).
@@ -602,6 +597,17 @@ impl Menu {
     }
 }
 
+fn restart_process(play: &std::ffi::OsStr, args: &str) -> std::process::Command {
+    // PowerShell reads several typographic apostrophes as quotes in source text.
+    // The call operator takes the exact script path from the child environment.
+    let command = format!("Start-Sleep 3; & $env:LEONIDA_MENU_PLAY {args}");
+    let mut restart = std::process::Command::new("powershell.exe");
+    restart
+        .env("LEONIDA_MENU_PLAY", play)
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command]);
+    restart
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,5 +638,58 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    }
+
+    #[test]
+    fn restart_passes_the_launcher_path_through_the_environment() {
+        use std::ffi::OsStr;
+
+        let path = OsStr::new("C:\\Mandy’s checkout\\play-nvidia.ps1");
+        let restart = restart_process(path, "-MenuRestart -NoDlss");
+        assert!(restart
+            .get_envs()
+            .any(|(name, value)| name == "LEONIDA_MENU_PLAY" && value == Some(path)));
+        assert_eq!(
+            restart.get_args().last(),
+            Some(OsStr::new("Start-Sleep 3; & $env:LEONIDA_MENU_PLAY -MenuRestart -NoDlss")),
+        );
+    }
+
+    #[test]
+    fn restart_runs_the_launcher_script_from_a_quoted_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path().join("Mandy’s checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let script = checkout.join("play nvidia.ps1");
+        let result = directory.path().join("restart-result.txt");
+        std::fs::write(
+            &script,
+            r#"param([switch]$MenuRestart, [switch]$NoDlss)
+if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
+[IO.File]::WriteAllText($env:RESTART_TEST_RESULT, $PSCommandPath)
+"#,
+        )
+        .unwrap();
+
+        let output = match restart_process(script.as_os_str(), "-MenuRestart -NoDlss")
+            .env("RESTART_TEST_RESULT", &result)
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("Windows PowerShell is unavailable; restart execution was skipped");
+                return;
+            }
+            Err(error) => panic!("could not start PowerShell: {error}"),
+        };
+        assert!(
+            output.status.success(),
+            "PowerShell: {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let ran = std::fs::read_to_string(result).expect("the launcher recorded its own path");
+        assert_eq!(std::fs::canonicalize(ran).unwrap(), std::fs::canonicalize(script).unwrap());
     }
 }

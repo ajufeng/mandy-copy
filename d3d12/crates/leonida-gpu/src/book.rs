@@ -146,7 +146,7 @@ impl Book {
     /// The live entry that starts last at or below `at`, and the next above.
     fn neighbours(&self, at: u64) -> [Option<&Entry>; 2] {
         let below = self.by_start.range(..=(at, u64::MAX)).next_back();
-        let above = self.by_start.range((at + 1, 0)..).next();
+        let above = at.checked_add(1).and_then(|next| self.by_start.range((next, 0)..).next());
         [below, above].map(|e| e.and_then(|((_, id), ())| self.live.get(id)))
     }
 
@@ -470,7 +470,9 @@ fn bases(names: Names) -> Vec<(&'static str, u64)> {
             out.extend(meta.map(|m| ("metadata", m)));
             out
         }
-        Names::Buffer { base, bytes, .. } => vec![("buffer", base), ("buffer's end", base + bytes - 1)],
+        Names::Buffer { base, bytes, .. } => {
+            vec![("buffer", base), ("buffer's end", base.saturating_add(bytes.saturating_sub(1)))]
+        }
     }
 }
 
@@ -522,7 +524,7 @@ fn walk() {
         // Again a moment later: a slot between two states says nothing.
         let now = crate::host::now_ms();
         let due: Vec<(u32, [u8; 32], u64)> = {
-            let (due, later) = suspects.into_iter().partition(|s| now >= s.2 + 400);
+            let (due, later) = suspects.into_iter().partition(|s| now >= s.2.saturating_add(400));
             suspects = later;
             due
         };
@@ -621,11 +623,15 @@ pub(crate) fn at_loss(va: u64) -> String {
                     let len = with(|b| {
                         b.holders(base)
                             .iter()
-                            .map(|e| e.start + e.size - base)
+                            .map(|e| e.start.saturating_add(e.size).saturating_sub(base))
                             .min()
-                            .or_else(|| b.gone_at(base, 1).first().map(|(e, _)| e.start + e.size - base))
+                            .or_else(|| {
+                                b.gone_at(base, 1)
+                                    .first()
+                                    .map(|(e, _)| e.start.saturating_add(e.size).saturating_sub(base))
+                            })
                     });
-                    (base, len.unwrap_or(64 << 20) + (64 << 10))
+                    (base, len.unwrap_or(64 << 20).saturating_add(64 << 10))
                 }
                 Names::Buffer { base, bytes, .. } => (base, bytes),
             };
@@ -737,5 +743,14 @@ mod tests {
         assert_eq!(b.neighbours(0x1000_0100)[1].map(|e| e.what.as_str()), Some("two"));
         b.remove(two, 3, 13);
         assert!(b.neighbours(u64::MAX - 1)[0].is_none() && b.by_object.is_empty());
+    }
+
+    #[test]
+    fn neighbours_handles_u64_max_without_overflow_or_wrap() {
+        let mut b = Book::default();
+        b.add(1, 0x1000_0000, 0x1000, "low".into(), 1);
+        let [below, above] = b.neighbours(u64::MAX);
+        assert_eq!(below.map(|e| e.what.as_str()), Some("low"));
+        assert!(above.is_none(), "u64::MAX must have no 'above' neighbour");
     }
 }
