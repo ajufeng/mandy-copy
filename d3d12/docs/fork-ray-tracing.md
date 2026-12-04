@@ -153,7 +153,7 @@ after it was given them as an unordered access view.
 |---|---|
 | `LEONIDA_BVH_BUILDER=1` | the builder's stages run |
 | `LEONIDA_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
-| `LEONIDA_BVH_SIZES_WAIT=0` | the old way: submissions that ask for sizes are not checked afterwards (on: the asked slot is read again once landed, and flights are settled before later submissions until it changed or two frames went by) |
+| `LEONIDA_BVH_SIZES_WAIT=0` | the old way: no check of the asked slots (on, with `LEONIDA_BVH_BUILDER=1` only: the slot is read again when its submission landed, and flights are settled before later submissions until it changed or two frames after the first ask) |
 | `LEONIDA_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `LEONIDA_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `LEONIDA_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
