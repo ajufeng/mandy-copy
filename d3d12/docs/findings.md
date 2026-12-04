@@ -1827,3 +1827,22 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+## Retired objects pushed out of order (2026-12-04)
+
+Not measured in game yet; read from the code and from Darner `412a0ec` (ALeCs1080, GPL-3.0), ported.
+
+- **A retired object could wait behind a later number in its queue.** `retire` takes the submission number before the
+  lock of its thread's queue of `RETIRED`; threads share a queue (32 queues, `retired_queue`), so a thread can push a
+  lower number after another thread's higher one. `bury` took only each queue's front while the numbers there were
+  not above the finished one, so what was ready behind that higher number waited for it: freed later than it could be,
+  never sooner.
+- **`RetiredQueue` (host.rs) remembers whether its numbers are in order.** In order, the front is taken as before; after
+  a push below the one before it, the next take looks through the whole queue once and keeps the waiting entries in
+  their order, and the queue takes its front again once what is left is in order. Unit tests in `retired_tests`: the
+  front in order, one out of order no longer holding back those behind it, what is taken dropped by the caller and not
+  under the lock, and every queue of five pushes from four numbers against a plain partition.
+- **Counted in game:** every fifth second the frame meter writes "objects let go out of order in their queue" when such
+  pushes happened since its last line (`retire_order_line`, `RETIRE_INVERSIONS`), with the count since the start. To
+  learn whether it happens: a run on an 8 GB card (memory is short there, so retired memory freed late counts most), and
+  the line's numbers. No line in a whole run means no inversion, and the whole-queue look never ran.
