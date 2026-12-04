@@ -28,7 +28,7 @@ its commit), plus the build below.
 - Updated on 2026-12-04: `main` at `863694e28` merged in (#3428: docs/beta.md, how maintainers fill, check and sync this branch).
 - Updated on 2026-12-04: `main` at `f70caeea4` merged in (the night's 34 merges, among them #3437: background shader work off by default on NVIDIA with Developer Mode on; #3433: the low 4 GiB window is listed when a title reservation fails; #3330: Agility SDK 1.621.0 as an option).
 - Updated on 2026-12-04: `main` at `30c683055` merged in (#3453: clippy -D warnings clean again on leonida-gpu, no behaviour change).
-- Updated on 2026-12-04: #3478 (console queue tables, merged into `main` in `bba262b94`) taken back out of this branch only, at OreoFR's request: players on `main` `f22b9fa64` crash at every start while the intro plays (the title's `0x80000003` at `+0x3e42541`, right after its 32nd page-mapping copy), and #3478 changed that path. Main is unchanged; this tells whether the intro gets through without it.
+- Updated on 2026-12-04: #3478 back in (as in `main`): a player crashed the same way on this branch without it, so it is not the cause of the intro crash.
 - Updated on 2026-12-04: #3461, #3462 and #3465 (Darner ports) added on top at OreoFR's request, before any in-game run and before a separate review: they need AMD cards and an HDR screen to be checked. Documentation conflicts kept both sides; `switches.md` regenerated.
 - Updated on 2026-12-04: `main` at `44c480a5f` merged in (#3469: tests only on the lists' value waits, no change for players).
 - Updated on 2026-12-04: `main` at `ebbb84048` merged in (#3470: switches.md regenerated for LEONIDA_WAIT_TEST_CHILD, no change for players).
