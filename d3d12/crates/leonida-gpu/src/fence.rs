@@ -186,6 +186,10 @@ extern "system" fn creation_flags(this: This) -> u32 {
 }
 /// Where the value lives (GPU addresses are CPU addresses).
 extern "system" fn gpu_address(this: This) -> u64 {
+    address(this)
+}
+/// [`gpu_address`] for our own callers.
+pub(crate) fn address(this: This) -> u64 {
     (&raw const fence(this).value) as u64
 }
 

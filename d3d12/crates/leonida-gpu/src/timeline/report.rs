@@ -516,6 +516,47 @@ fn by_cause(parts: &[Part], label: &dyn Fn(u32) -> String) -> Vec<(String, u64)>
     sums
 }
 
+const LONG_LIST_CALL: &str = "a long list call";
+const LONG_LIST_CALL_PREFIX: &str = "a long list call: ";
+
+fn is_long_list_call(name: &str) -> bool {
+    name == LONG_LIST_CALL || name.starts_with(LONG_LIST_CALL_PREFIX)
+}
+
+fn list_call_op(name: &str) -> &str {
+    name.strip_prefix(LONG_LIST_CALL_PREFIX).unwrap_or(name)
+}
+
+fn clean_site_name(name: String) -> String {
+    name.replace("leonida_gpu::", "").replace("leonida_hle::", "hle::")
+}
+
+fn long_list_call_site(e: &Event, names: &mut Names, stacks: &[[usize; DEPTH]]) -> String {
+    (e.stack as usize)
+        .checked_sub(1)
+        .and_then(|s| stacks.get(s))
+        .map(|s| names.site(s))
+        .filter(|s| !s.is_empty())
+        .or_else(|| (e.a != 0).then(|| clean_site_name(names.of(e.a as usize))))
+        .unwrap_or_default()
+}
+
+fn format_long_list_call(op_name: &str, site: &str, pipeline: u64) -> String {
+    let op = list_call_op(op_name);
+    if op == LONG_LIST_CALL && !site.is_empty() && pipeline == 0 {
+        return site.to_string();
+    }
+    let mut parts = Vec::with_capacity(3);
+    parts.push(op.to_string());
+    if !site.is_empty() {
+        parts.push(format!("at {site}"));
+    }
+    if pipeline != 0 {
+        parts.push(format!("pipeline {pipeline:#x}"));
+    }
+    parts.join(" | ")
+}
+
 /// The summary.
 pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]], before: &Threads, after: &Threads) -> String {
     let mut text = String::new();
@@ -676,9 +717,14 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
 
     // Long list calls.
     let mut calls: HashMap<String, (u64, u64)> = HashMap::new();
-    for e in trace.events.iter().filter(|e| e.name == "a long list call" && e.t1 > start && e.t0 < stop) {
-        let site = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(String::new(), |s| names.site(s));
-        let c = calls.entry(site).or_default();
+    for e in trace
+        .events
+        .iter()
+        .filter(|e| e.kind == Kind::Span && is_long_list_call(e.name) && e.t1 > start && e.t0 < stop)
+    {
+        let site = long_list_call_site(e, names, stacks);
+        let key = format_long_list_call(e.name, &site, e.b);
+        let c = calls.entry(key).or_default();
         *c = (c.0 + (e.t1 - e.t0), c.1 + 1);
     }
     let mut calls: Vec<_> = calls.into_iter().collect();
@@ -948,6 +994,38 @@ pub(super) fn summary_stall_with_freq(
         );
     }
 
+    // Long list calls in trigger interval (thread, op, caller return site, and bound title pipeline).
+    let mut list_calls: HashMap<(u32, String), (u64, u64, u64)> = HashMap::new();
+    for e in trace
+        .events
+        .iter()
+        .filter(|e| e.kind == Kind::Span && is_long_list_call(e.name) && e.t1 > start && e.t0 < stop)
+    {
+        let site = long_list_call_site(e, names, &[]);
+        let desc = format_long_list_call(e.name, &site, e.b);
+        let entry = list_calls.entry((e.thread, desc)).or_default();
+        let took = e.t1.min(stop).saturating_sub(e.t0.max(start));
+        *entry = (entry.0 + took, entry.1 + 1, entry.2.max(took));
+    }
+    if !list_calls.is_empty() {
+        let mut list_calls: Vec<_> = list_calls.into_iter().collect();
+        list_calls.sort_by_key(|c| std::cmp::Reverse(c.1.0));
+        let _ = writeln!(
+            text,
+            "\nlist calls of 50 us or more in trigger interval: who, op, caller site, bound title pipeline"
+        );
+        for ((thread, desc), (sum, n, most)) in list_calls.into_iter().take(40) {
+            let _ = writeln!(
+                text,
+                "  {:8.2} ms in {:5}, longest {:6.2}  {} | {desc}",
+                to_ms(sum),
+                n,
+                to_ms(most),
+                label(thread),
+            );
+        }
+    }
+
     // Completed waits in trigger interval (partial analysis).
     let mut groups: HashMap<(u32, String, String), (u64, u64, u64)> = HashMap::new();
     for (&thread, waits) in &trace.waits {
@@ -1150,6 +1228,26 @@ fn chrome_inner(
                  \"args\":{{\"a\":{},\"b\":{},\"fence\":{},\"timing\":\"cpu_submission_elapsed\",\"cpu\":{cpu}}}}}",
                 e.a, e.b, e.a
             )?,
+            Kind::Span if is_long_list_call(e.name) => {
+                let at = long_list_call_site(e, names, stacks);
+                let pipeline = if e.b != 0 {
+                    format!("{:#x}", e.b)
+                } else {
+                    String::new()
+                };
+                write!(
+                    out,
+                    ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"Span\",\"name\":\"{}\",\
+                     \"args\":{{\"op\":\"{}\",\"at\":\"{}\",\"site\":\"{:#x}\",\"pipeline\":\"{}\",\"a\":{},\"b\":{},\"cpu\":{cpu}}}}}",
+                    escaped(e.name),
+                    escaped(list_call_op(e.name)),
+                    escaped(&at),
+                    e.a,
+                    pipeline,
+                    e.a,
+                    e.b
+                )?
+            }
             _ => write!(
                 out,
                 ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"{:?}\",\"name\":\"{}\",\
@@ -2275,5 +2373,200 @@ mod tests {
                 ) => {}
             Err(err) => panic!("unexpected hard_link failure: {err}"),
         }
+    }
+
+    #[test]
+    fn long_list_call_attribution_formats_op_site_and_pipeline_in_stall_and_timed_reports() {
+        use super::super::record::{PresentMark, StallTrigger};
+
+        let freq = 1_000_000u64; // 1 tick == 1 us
+        let trigger_start = PresentMark {
+            tick: 100_000,
+            thread: 10,
+            cpu: 0,
+        };
+        let trigger_end = PresentMark {
+            tick: 900_000,
+            thread: 10,
+            cpu: 0,
+        }; // 800 ms freeze
+
+        const CALLER_SITE: usize = 0x0001_4023_4560;
+        const OUTER_SITE: usize = 0x0001_4023_9900;
+        const TITLE_PIPELINE: u64 = 0x0000_024a_3b01_7c00;
+
+        let events = vec![
+            event(Kind::Frame, "present", 10, (100_000, 100_000), 0, 0),
+            event(Kind::Frame, "present", 10, (900_000, 900_000), 0, 0),
+            // Present thread 10 waits on leonida-list-3 (thread 33) via WaitOnAddress.
+            event(
+                Kind::Wait,
+                "WaitOnAddress",
+                10,
+                (110_000, 892_000),
+                0x5000,
+                0,
+            ),
+            event(
+                Kind::Wake,
+                "WakeByAddressAll",
+                33,
+                (891_000, 891_000),
+                0x5000,
+                0,
+            ),
+            // leonida-list-3 spends 785 ms inside DrawIndexedInstanced with caller site and bound title pipeline.
+            event(
+                Kind::Span,
+                "a long list call: DrawIndexedInstanced",
+                33,
+                (106_000, 891_000),
+                CALLER_SITE as u64,
+                TITLE_PIPELINE,
+            ),
+            // Generic fallback span with both caller site and bound title pipeline keeps `"a long list call"`.
+            event(
+                Kind::Span,
+                "a long list call",
+                33,
+                (892_500, 893_000),
+                CALLER_SITE as u64,
+                TITLE_PIPELINE,
+            ),
+        ];
+
+        let meta = StallMeta {
+            trigger: StallTrigger {
+                start: trigger_start,
+                end: trigger_end,
+                threshold_ms: 250,
+                threshold_ticks: 250_000,
+                gap_ticks: 800_000,
+            },
+            capacity: 64,
+            ring_events_retained: 6,
+            retained_range: Some((100_000, 900_000)),
+            start_boundary_preserved: false,
+            overwritten: 0,
+            dropped_contention: 0,
+            trimmed_after_cutoff: 0,
+        };
+
+        let mut threads = Threads::default();
+        threads.all.insert(10, (0, "title-present".into(), 0));
+        threads.all.insert(33, (0, "leonida-list-3".into(), 0));
+
+        let mut names = Names {
+            known: HashMap::new(),
+            symbols: None,
+        };
+        names
+            .known
+            .insert(CALLER_SITE, "leonida_gpu::list::thin::translate".into());
+        names
+            .known
+            .insert(OUTER_SITE, "leonida_hle::draw::submit".into());
+
+        let trace = Trace::new(events, &[]);
+
+        // 1. `Trace::doing` / `chain_stall` attributes the stall directly to the specific list Op.
+        let chain = trace.chain_stall(10, trigger_end.tick, trigger_start.tick);
+        assert!(
+            chain.iter().any(|p| p.thread == 33
+                && p.from == 106_000
+                && p.to == 891_000
+                && p.cause == "a long list call: DrawIndexedInstanced"),
+            "expected specific list Op in stall chain: {chain:?}"
+        );
+
+        // 2. `summary_stall_with_freq` formats the Op, resolved caller site, and bound title
+        // pipeline pointer (matching `?this` in `"first bind"` log lines).
+        let stall_txt = summary_stall_with_freq(&trace, &meta, &mut names, &threads, freq);
+        assert!(
+            stall_txt.contains("a long list call: DrawIndexedInstanced"),
+            "{stall_txt}"
+        );
+        assert!(
+            stall_txt.contains(
+                "list calls of 50 us or more in trigger interval: who, op, caller site, bound title pipeline"
+            ),
+            "{stall_txt}"
+        );
+        assert!(
+            stall_txt.contains(
+                "33 \"leonida-list-3\" | DrawIndexedInstanced | at list::thin::translate | pipeline 0x24a3b017c00"
+            ),
+            "{stall_txt}"
+        );
+        assert!(
+            stall_txt.contains(
+                "33 \"leonida-list-3\" | a long list call | at list::thin::translate | pipeline 0x24a3b017c00"
+            ),
+            "{stall_txt}"
+        );
+
+        // 3. Timed `summary` also formats named long list calls with fallback to `Event.a` + `Event.b`.
+        let timed_txt = summary(&trace, &mut names, &[], &threads, &threads);
+        assert!(
+            timed_txt.contains(
+                "DrawIndexedInstanced | at list::thin::translate | pipeline 0x24a3b017c00"
+            ),
+            "{timed_txt}"
+        );
+
+        // 4. `chrome_stall_with_freq` emits valid JSON carrying `op`, `at`, `site`, and `pipeline` in `args`.
+        let mut json_bytes = Vec::new();
+        chrome_stall_with_freq(&trace, &meta, &mut names, &threads, freq, &mut json_bytes).unwrap();
+        let parsed = parse_json(&String::from_utf8(json_bytes).unwrap())
+            .expect("stall Chrome JSON with long list call must parse");
+        let list_entry = parsed.as_obj()["traceEvents"]
+            .as_arr()
+            .iter()
+            .find(|e| {
+                e.as_obj()
+                    .get("name")
+                    .is_some_and(|n| n.as_str() == "a long list call: DrawIndexedInstanced")
+            })
+            .expect("missing long list call Chrome trace event")
+            .as_obj();
+        let args = list_entry["args"].as_obj();
+        assert_eq!(args["op"].as_str(), "DrawIndexedInstanced");
+        assert_eq!(args["at"].as_str(), "list::thin::translate");
+        assert_eq!(args["site"].as_str(), "0x140234560");
+        assert_eq!(args["pipeline"].as_str(), "0x24a3b017c00");
+        assert_eq!(args["a"].as_f64(), CALLER_SITE as f64);
+
+        // 5. Timed `chrome` prefers `Event.stack` (`names.site`) over `Event.a` when present.
+        let mut timed_span = event(
+            Kind::Span,
+            "a long list call: DrawIndexedInstanced",
+            33,
+            (106_000, 891_000),
+            CALLER_SITE as u64,
+            TITLE_PIPELINE,
+        );
+        timed_span.stack = 1;
+        let mut stack_row = [0usize; DEPTH];
+        stack_row[0] = CALLER_SITE;
+        stack_row[1] = OUTER_SITE;
+        let timed_trace = Trace::new(vec![timed_span], &[]);
+        let mut timed_json = Vec::new();
+        chrome(&timed_trace, &mut names, &[stack_row], &threads, &mut timed_json).unwrap();
+        let timed_parsed = parse_json(&String::from_utf8(timed_json).unwrap())
+            .expect("timed Chrome JSON with long list call must parse");
+        let timed_entry = timed_parsed.as_obj()["traceEvents"]
+            .as_arr()
+            .iter()
+            .find(|e| {
+                e.as_obj()
+                    .get("name")
+                    .is_some_and(|n| n.as_str() == "a long list call: DrawIndexedInstanced")
+            })
+            .expect("missing timed long list call Chrome trace event")
+            .as_obj();
+        assert_eq!(
+            timed_entry["args"].as_obj()["at"].as_str(),
+            "list::thin::translate < hle::draw::submit"
+        );
     }
 }

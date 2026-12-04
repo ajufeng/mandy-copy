@@ -119,14 +119,14 @@ param(
     [switch]$PrecompileUsed
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
-if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution and -Lowest out with it.'; return }
-if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; return }
-if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; return }
+if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; exit 1 }
+if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution and -Lowest out with it.'; exit 1 }
+if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; exit 1 }
+if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; exit 1 }
 # Leonida: the Series S output at 1440 or 2160 lines needs the Series S profile and DLSS (checked again below, after the
 # F1 menu's saved values).
-if ($SeriesSOutput -and $SeriesX) { Write-Host '-SeriesSOutput is for the Series S profile; Series X outputs 2560x1440 or 3840x2160 by itself.'; return }
-if ($SeriesSOutput -and ($NoDlss -or $Resolution -or $Lowest)) { Write-Host "-SeriesSOutput $SeriesSOutput needs DLSS: without it the Series S title stops at boot with a scene of 1080 lines or more. Leave -NoDlss, -Resolution and -Lowest out with it."; return }
+if ($SeriesSOutput -and $SeriesX) { Write-Host '-SeriesSOutput is for the Series S profile; Series X outputs 2560x1440 or 3840x2160 by itself.'; exit 1 }
+if ($SeriesSOutput -and ($NoDlss -or $Resolution -or $Lowest)) { Write-Host "-SeriesSOutput $SeriesSOutput needs DLSS: without it the Series S title stops at boot with a scene of 1080 lines or more. Leave -NoDlss, -Resolution and -Lowest out with it."; exit 1 }
 $Exe = (Resolve-Path $Exe).Path
 # The folders typed are read from where this start was made. The runtime runs from $root, and so does the F1 menu's
 # SAVE AND RESTART (LEONIDA_MENU_ARGS), so a relative one would point under it there: each is made whole here, both
@@ -174,12 +174,12 @@ if ($stale -and $noCargo -and (Test-Path $leonida)) {
     Write-Host "NVIDIA's SDK is here: a start builds the layer again with DLSS first."
     $hasDlss = $true
 } elseif (-not $DryRun -and $Build -eq 'diag' -and (-not (Test-Path $leonida) -or $stale)) {
-    if ($noCargo) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; return }
+    if ($noCargo) { Write-Host 'No build and no cargo: install Rust (README.md), then start this again.'; exit 1 }
     Write-Host 'Building the layer (a few minutes the first time) ...'
     & (Join-Path $PSScriptRoot 'build-nvidia.ps1')
     $hasDlss = (Test-Path $built) -and ((Get-Content $built -Raw) -match 'dlss')
 }
-if (-not $DryRun -and -not (Test-Path $leonida)) { Write-Host "No $leonida. Build it first (scripts\build-nvidia.ps1)."; return }
+if (-not $DryRun -and -not (Test-Path $leonida)) { Write-Host "No $leonida. Build it first (scripts\build-nvidia.ps1)."; exit 1 }
 # Windows 10's own Direct3D 12 stops at shader model 6.5 and refuses every translated pipeline (6.6): there the
 # exe needs Microsoft's newer runtime beside it, which it asks Windows for (apps\leonida\src\agility.rs).
 # Nothing is downloaded here: Get-D3D12.cmd fetches it once.
@@ -189,7 +189,7 @@ if ($windowsBuild -lt 22000 -and -not (Test-Path $agility)) {
     Write-Host "Windows 10 (build $windowsBuild): its own Direct3D 12 refuses the game's shaders (shader model 6.6)."
     Write-Host "Get-D3D12.cmd in the d3d12 folder fetches Microsoft's newer runtime (about 22 MB, from nuget.org) into"
     Write-Host "$(Split-Path $agility); then start this again."
-    if (-not $DryRun) { return }
+    if (-not $DryRun) { exit 1 }
 }
 # A build nobody noted the making of (cargo by hand) is taken at its word: with DLSS if the files are there.
 # $dlssCan: DLSS can run (its files and a build with it), whoever asks for it: this start, or the F1 menu later.
@@ -822,7 +822,7 @@ if ($console -eq 'series-s' -and $menu['LEONIDA_UPSCALE'] -eq 'dlss' -and $setti
 # profile with DLSS only, else nothing starts (the runtime refuses that combination too and keeps 1920x1080).
 if ($SeriesSOutput) {
     $ownUpscaler = $settings.LEONIDA_OWN_UPSCALER -and $settings.LEONIDA_OWN_UPSCALER -ne '0'
-    if ($console -ne 'series-s') { Write-Host "-SeriesSOutput is for the Series S profile (the F1 menu's CONSOLE is Series X)."; return }
+    if ($console -ne 'series-s') { Write-Host "-SeriesSOutput is for the Series S profile (the F1 menu's CONSOLE is Series X)."; exit 1 }
     if ($settings.LEONIDA_UPSCALE -ne 'dlss' -or $ownUpscaler) {
         Write-Host "-SeriesSOutput $SeriesSOutput needs DLSS (its files and a build with it, not the title's own upscaler): without it the Series S title stops at boot with a scene of 1080 lines or more. Nothing started."
         return

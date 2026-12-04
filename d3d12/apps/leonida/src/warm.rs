@@ -1,16 +1,20 @@
 //! `leonida warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
+use std::cell::Cell;
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, Read, Write};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use leonida_hle::known_pipelines as known;
+
+use crate::out::say;
 
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
@@ -70,7 +74,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
-    println!(
+    say!(
         "{} pipelines known, {} made before ({mark}), {} bad; {} to make, {jobs} processes",
         keys.len(),
         done.len(),
@@ -100,7 +104,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.1 += usize::from(!there);
                             let count = state.0.len();
                             if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                                say!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
                             if there || done_all {
@@ -111,7 +115,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         match (ended, rest.split_first()) {
                             (Some(why), Some((&n, after))) => {
                                 // The one it was at.
-                                println!("pipeline {n} {}: {why}", keys[n]);
+                                say!("pipeline {n} {}: {why}", keys[n]);
                                 let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
                                 lock(&state).2 += 1;
                                 rest = after;
@@ -126,7 +130,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
-    println!(
+    say!(
         "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
         times.len(),
         began.elapsed().as_secs_f64(),
@@ -233,17 +237,17 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
     let failed_file = dir.join("library-failed.txt");
     let failed = std::fs::read_to_string(&failed_file).unwrap_or_default();
     if failed.lines().filter(|l| *l == fingerprint).count() >= 2 {
-        println!("the pipeline library is not written for this translation (its store failed twice)");
+        say!("the pipeline library is not written for this translation (its store failed twice)");
         return;
     }
-    println!("{} pipelines through the pipeline library (put there, or loaded for this name's driver cache)", todo.len());
+    say!("{} pipelines through the pipeline library (put there, or loaded for this name's driver cache)", todo.len());
     let began = Instant::now();
     let mut there = Vec::new();
     let mut count = 0;
     let listed = dir.join("library-todo.txt");
     let list: Vec<String> = todo.iter().map(usize::to_string).collect();
     if let Err(e) = std::fs::write(&listed, list.join(",")) {
-        println!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
+        say!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
         return;
     }
     let (_, ended) = child(todo, Some(&listed), |n, _, kept| {
@@ -252,7 +256,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
         }
         count += 1;
         if count % 1000 == 0 {
-            println!("{count} of {} into the pipeline library, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
+            say!("{count} of {} into the pipeline library, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
         }
     });
     let _ = std::fs::remove_file(&listed);
@@ -267,10 +271,10 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
                     .open(&file)
                     .and_then(|mut f| f.write_all(lines.as_bytes()));
                 if let Err(e) = noted {
-                    println!("the pipeline library's lists could not be written: {e}");
+                    say!("the pipeline library's lists could not be written: {e}");
                 }
             }
-            println!(
+            say!(
                 "{} of {} in the pipeline library, written in {:.0} s",
                 there.len(),
                 todo.len(),
@@ -283,7 +287,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
                 .append(true)
                 .open(&failed_file)
                 .and_then(|mut f| writeln!(f, "{fingerprint}"));
-            println!("the pipeline library was not written ({why}): the game makes those pipelines itself");
+            say!("the pipeline library was not written ({why}): the game makes those pipelines itself");
         }
     }
 }
@@ -303,14 +307,45 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     let mut out = std::io::stdout();
     // As many threads as the precompile has processes: what the driver's cache lost is compiled again here.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3;
-    known::store(dir, &these, threads, |n, came| {
-        let told = match came {
-            None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
-        };
-        if told.and_then(|()| out.flush()).is_err() {
-            std::process::exit(1);
+    // The periodic saver (see [`save_every_from`]) runs inside this scope, so
+    // it has ended before the final save below: the two never write the library together.
+    let every = save_every_from(std::env::var("LEONIDA_PRELOAD_SAVE_EVERY").ok().as_deref());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // Sets the flag however the scope is left, a panic included, so the saver cannot outlive it.
+        let _stop = StopOnDrop(&stop);
+        if let Some(every) = every {
+            let stop = &stop;
+            s.spawn(move || {
+                save_in_chunks(stop, every, || {
+                    let began = Instant::now();
+                    let (how, pipelines) = known::save_library_report();
+                    let what = match how {
+                        known::LibrarySave::Nothing => "nothing to write".to_owned(),
+                        known::LibrarySave::Written(bytes) => format!("{bytes} bytes"),
+                        known::LibrarySave::Failed => "write failed".to_owned(),
+                    };
+                    // On stdout, as the progress lines are: the parent takes a line that does not begin
+                    // with `made` as a sign of life (it resets its silence limit) and ignores the rest.
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(
+                        out,
+                        "periodic library save: {what}, {pipelines} pipelines made or loaded, {:.1} s",
+                        began.elapsed().as_secs_f64()
+                    )
+                    .and_then(|()| out.flush());
+                });
+            });
         }
+        known::store(dir, &these, threads, |n, came| {
+            let told = match came {
+                None => writeln!(out, "at {n}"),
+                Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+            };
+            if told.and_then(|()| out.flush()).is_err() {
+                std::process::exit(1);
+            }
+        });
     });
     // (A line before the write, which takes a while: whoever waits hears from us.)
     let _ = writeln!(out, "saving").and_then(|()| out.flush());
@@ -318,6 +353,44 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     let _ = out.flush();
     // Only a process that wrote the library ends well.
     std::process::exit(0)
+}
+
+/// `LEONIDA_PRELOAD_SAVE_EVERY=<seconds>` (off by default; unset, `0` or anything that is not a
+/// whole number of seconds is off, and the library is written once, at the end): the warm's
+/// process also saves the pipeline library every that many seconds while it works, so a warm that
+/// is stopped keeps what it made. A save writes the whole file however few pipelines were added
+/// (a library is 1 to 2 GB once warm), so a time bounds the writing; less than 30 is read as 30.
+/// A save goes to a temporary file that is renamed over the library, never onto it, and the last
+/// one waits for the saver to end first.
+///
+/// Idea from Darner PR #147 (GPL-3.0-or-later).
+fn save_every_from(value: Option<&str>) -> Option<Duration> {
+    const LEAST_S: u64 = 30;
+    let s: u64 = value?.trim().parse().ok()?;
+    (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
+}
+
+/// Sets the flag when dropped.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Calls `save` every `every` until `stop` is set. The flag is looked at twice a second, and again
+/// right before a save, so that none starts after the work has ended.
+fn save_in_chunks(stop: &AtomicBool, every: Duration, mut save: impl FnMut()) {
+    let tick = Duration::from_millis(500).min(every);
+    let mut last = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        std::thread::sleep(tick);
+        if !stop.load(Ordering::Acquire) && last.elapsed() >= every {
+            save();
+            last = Instant::now();
+        }
+    }
 }
 
 /// Whether a pipeline that got no host pipeline in the warm's process is written to
@@ -342,7 +415,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+fn child(
+    these: &[usize],
+    store: Option<&Path>,
+    each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>) {
     // (The store's list is in a file: thousands of numbers do not fit a command line.)
     let list = match store {
         Some(file) => format!("@{}", file.display()),
@@ -359,49 +436,192 @@ fn child(these: &[usize], store: Option<&Path>, mut each: impl FnMut(usize, f64,
             // (The store is one process the launcher waits for: not idle.)
             command.creation_flags(IDLE_PRIORITY_CLASS);
         }
-        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
     });
-    let Ok(mut process) = spawned else { return (these.len(), None) };
-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
-    let process = Mutex::new(process);
-    let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
-    let hung = AtomicBool::new(false);
-    let mut made = 0;
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if lock(&heard).elapsed() > LONGEST {
-                    hung.store(true, Ordering::Relaxed);
-                    let _ = lock(&process).kill();
-                    return;
-                }
-            }
+    let Ok(process) = spawned else {
+        return (these.len(), None);
+    };
+    collect_child(process, these.len(), LONGEST, each)
+}
+
+fn collect_child(
+    process: Child,
+    total: usize,
+    quiet_limit: Duration,
+    mut each: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>) {
+    let (progress, reports) = mpsc::channel();
+    std::thread::scope(|scope| {
+        // Keep the watchdog running while a progress callback is writing a receipt or waiting for the log.
+        let watcher = scope.spawn(move || {
+            watch_child(process, total, quiet_limit, |n, ms, there| {
+                let _ = progress.send((n, ms, there));
+            })
         });
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            *lock(&heard) = Instant::now();
-            let mut words = line.split(' ');
+        for (n, ms, there) in reports {
+            each(n, ms, there);
+        }
+        watcher.join().unwrap()
+    })
+}
+
+fn watch_child(
+    mut process: Child,
+    total: usize,
+    quiet_limit: Duration,
+    mut report: impl FnMut(usize, f64, bool),
+) -> (usize, Option<String>) {
+    const STACK_OVERFLOW: &str = "compiler process stack overflow";
+    let (Some(out), Some(err)) = (process.stdout.take(), process.stderr.take()) else {
+        return (total, None);
+    };
+    let mut stdout = PipeLines::new(out);
+    let mut stderr = PipeLines::new(err);
+    let heard = Cell::new(Instant::now());
+    let mut made = 0;
+    let mut report_progress = |line: &[u8]| {
+        if let Ok(line) = std::str::from_utf8(line) {
+            heard.set(Instant::now());
+            let mut words = line.trim_end_matches('\r').split(' ');
             if words.next() == Some("made")
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
             {
                 made += 1;
-                each(n, ms, there == "1");
+                report(n, ms, there == "1");
             }
         }
-        over.store(true, Ordering::Relaxed);
-    });
-    let status = lock(&process).wait();
-    let well = status.as_ref().is_ok_and(|s| s.success());
-    if well {
-        return (these.len(), None);
+        false
+    };
+    let why = loop {
+        let status = process.try_wait();
+        let stopped = !matches!(status, Ok(None));
+        stdout.poll(stopped, &mut report_progress);
+        // A helper can share stderr. The direct child's successful exit takes precedence.
+        if matches!(&status, Ok(Some(status)) if status.success()) {
+            return (total, None);
+        }
+        if stderr.poll(stopped, &mut is_stack_overflow) {
+            // Wine can leave the process alive after the Rust thread reports this diagnostic.
+            break STACK_OVERFLOW.into();
+        }
+        match status {
+            Ok(Some(status)) => return (made, Some(status.to_string())),
+            Err(error) => break error.to_string(),
+            Ok(None) => {}
+        }
+        if heard.get().elapsed() > quiet_limit {
+            break format!("hung for {} s", quiet_limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = process.kill();
+    let status = process.wait();
+    stdout.poll(true, &mut report_progress);
+    if status.is_ok_and(|status| status.success()) {
+        return (total, None);
     }
-    let why = if hung.load(Ordering::Relaxed) {
-        format!("hung for {} s", LONGEST.as_secs())
+    let why = if stderr.poll(true, &mut is_stack_overflow) {
+        STACK_OVERFLOW.into()
     } else {
-        status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
+        why
     };
     (made, Some(why))
+}
+
+fn is_stack_overflow(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    line.starts_with(b"thread '") && line.ends_with(b" has overflowed its stack")
+}
+
+/// Line-by-line access to the bytes already in the pipe. A helper can inherit a write
+/// handle and outlive the warm child, so exit is determined by the process handle.
+struct PipeLines<R> {
+    reader: Option<R>,
+    line: Vec<u8>,
+    discarded: bool,
+}
+
+impl<R: Read + AsRawHandle> PipeLines<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader: Some(reader),
+            line: Vec::new(),
+            discarded: false,
+        }
+    }
+
+    fn poll(&mut self, stopped: bool, on_line: &mut impl FnMut(&[u8]) -> bool) -> bool {
+        match self.read_available(on_line) {
+            Ok(true) => return true,
+            Ok(false) if !stopped => return false,
+            _ => {}
+        }
+        self.reader = None;
+        let found = !self.discarded && !self.line.is_empty() && on_line(&self.line);
+        self.line.clear();
+        found
+    }
+
+    fn read_available(&mut self, on_line: &mut impl FnMut(&[u8]) -> bool) -> io::Result<bool> {
+        const MAX_LINE: usize = 4096;
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(false);
+        };
+        let mut bytes = [0; MAX_LINE];
+        let mut remaining = pipe_bytes_available(reader)?;
+        while remaining != 0 {
+            let count = reader.read(&mut bytes[..remaining.min(MAX_LINE)])?;
+            if count == 0 {
+                break;
+            }
+            remaining -= count;
+            for &byte in &bytes[..count] {
+                if byte == b'\n' {
+                    let found = !self.discarded && on_line(&self.line);
+                    self.line.clear();
+                    self.discarded = false;
+                    if found {
+                        return Ok(true);
+                    }
+                } else if self.line.len() < MAX_LINE {
+                    self.line.push(byte);
+                } else {
+                    self.discarded = true;
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn pipe_bytes_available(pipe: &impl AsRawHandle) -> io::Result<usize> {
+    use std::{ffi::c_void, ptr::null_mut};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            pipe: *mut c_void,
+            buffer: *mut c_void,
+            size: u32,
+            read: *mut u32,
+            available: *mut u32,
+            left: *mut u32,
+        ) -> i32;
+    }
+    let mut available = 0;
+    // SAFETY: the reader owns the pipe for this call. Only `available` requests an output.
+    let ok = unsafe {
+        PeekNamedPipe(pipe.as_raw_handle(), null_mut(), 0, null_mut(), &mut available, null_mut())
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available as usize)
 }
 
 /// What such a process does.
@@ -427,7 +647,37 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::into_library;
+    use super::*;
+
+    #[test]
+    fn save_every_is_off_unless_seconds() {
+        let f = save_every_from;
+        assert_eq!(f(None), None);
+        assert_eq!(f(Some("")), None);
+        assert_eq!(f(Some("0")), None);
+        assert_eq!(f(Some("soon")), None);
+        assert_eq!(f(Some("-5")), None);
+        assert_eq!(f(Some(" 120 ")), Some(Duration::from_secs(120)));
+        assert_eq!(f(Some("5")), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn chunk_saver_saves_until_stopped_and_not_after() {
+        let stop = AtomicBool::new(false);
+        let saves = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                save_in_chunks(&stop, Duration::from_millis(20), || {
+                    saves.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            std::thread::sleep(Duration::from_millis(1500));
+            stop.store(true, Ordering::Release);
+        });
+        assert!(saves.load(Ordering::Relaxed) >= 2);
+        let stopped = AtomicBool::new(true);
+        save_in_chunks(&stopped, Duration::from_millis(1), || panic!("stopped, no save"));
+    }
 
     #[test]
     fn only_pipelines_drawn_with_go_into_the_library() {
@@ -443,5 +693,173 @@ mod tests {
         assert!(!into_library(true, false, false, true, true));
         // Neither made nor kept: nothing to store.
         assert!(!into_library(false, false, true, false, true));
+    }
+
+    #[test]
+    fn warm_child_fixture() {
+        let Ok(mode) = std::env::var("LEONIDA_TEST_WARM_CHILD") else {
+            return;
+        };
+        if mode == "hold" {
+            std::thread::sleep(Duration::from_secs(8));
+            return;
+        }
+        println!("\nmade 7 2.00 1");
+        println!("at 8");
+        std::io::stdout().flush().unwrap();
+        match mode.as_str() {
+            "overflow" => {
+                io::stderr().write_all(&[b'x'; 8192]).unwrap();
+                eprintln!();
+                eprintln!("thread 'main' (36) has overflowed its stack");
+            }
+            "overflow-exit" => {
+                eprint!("thread 'main' (36) has overflowed its stack");
+                io::stderr().flush().unwrap();
+                std::process::exit(7);
+            }
+            "overflow-partial" => {
+                eprint!("thread 'main' (36) has overflowed its stack");
+                io::stderr().flush().unwrap();
+            }
+            "overflow-success" => {
+                eprintln!("thread 'main' (36) has overflowed its stack");
+                return;
+            }
+            "success" => {
+                eprintln!("compiler status: thread 'main' has overflowed its stack counter");
+                return;
+            }
+            "exit" => std::process::exit(7),
+            "inherited" => {
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the fixture must exit while the short-lived helper still owns stderr"
+                )]
+                let _helper = fixture_command("hold")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::inherit())
+                    .spawn()
+                    .unwrap();
+                return;
+            }
+            _ => {}
+        }
+        // Simulate a process whose remaining threads stay alive after the diagnostic.
+        loop {
+            std::thread::park();
+        }
+    }
+
+    fn fixture_command(mode: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "warm::tests::warm_child_fixture", "--nocapture"])
+            .env("LEONIDA_TEST_WARM_CHILD", mode);
+        command
+    }
+
+    fn run_fixture(mode: &str, quiet_limit: Duration) -> (usize, Option<String>) {
+        let process = fixture_command(mode)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reported = Vec::new();
+        let result = collect_child(process, 2, quiet_limit, |n, ms, there| {
+            reported.push((n, ms, there));
+        });
+        assert_eq!(reported, [(7, 2.0, true)]);
+        result
+    }
+
+    #[test]
+    fn reports_stack_overflow_before_waiting_for_the_timeout() {
+        let quiet_limit = Duration::from_secs(8);
+        let started = Instant::now();
+        assert_eq!(
+            run_fixture("overflow", quiet_limit),
+            (1, Some("compiler process stack overflow".into()))
+        );
+        assert!(started.elapsed() < quiet_limit, "the watchdog had to stop the child");
+    }
+
+    #[test]
+    fn reads_the_final_diagnostic_when_the_child_exits() {
+        assert_eq!(
+            run_fixture("overflow-exit", Duration::from_secs(8)),
+            (1, Some("compiler process stack overflow".into()))
+        );
+    }
+
+    #[test]
+    fn reads_the_final_diagnostic_after_stopping_a_child() {
+        assert_eq!(
+            run_fixture("overflow-partial", Duration::from_secs(2)),
+            (1, Some("compiler process stack overflow".into()))
+        );
+    }
+
+    #[test]
+    fn keeps_a_successful_exit_with_a_matching_stderr_line() {
+        let mut process = fixture_command("overflow-success")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(process.wait().unwrap().success());
+        let mut reported = Vec::new();
+        let result = collect_child(process, 2, Duration::from_secs(8), |n, ms, there| {
+            reported.push((n, ms, there));
+        });
+        assert_eq!(reported, [(7, 2.0, true)]);
+        assert_eq!(result, (2, None));
+    }
+
+    #[test]
+    fn silent_child_still_times_out() {
+        assert_eq!(
+            run_fixture("quiet", Duration::from_secs(2)),
+            (1, Some("hung for 2 s".into()))
+        );
+    }
+
+    #[test]
+    fn times_out_while_the_progress_callback_is_waiting() {
+        use std::{ffi::c_void, os::windows::io::AsHandle};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        }
+        let process = fixture_command("quiet")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let handle = process.as_handle().try_clone_to_owned().unwrap();
+        let result = collect_child(process, 2, Duration::from_secs(2), |_, _, _| {
+            // SAFETY: the owned process handle remains valid throughout the wait.
+            assert_eq!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 5000) }, 0);
+        });
+        assert_eq!(result, (1, Some("hung for 2 s".into())));
+    }
+
+    #[test]
+    fn keeps_status_for_ordinary_child_exits() {
+        use std::os::windows::process::ExitStatusExt;
+
+        let quiet_limit = Duration::from_secs(8);
+        assert_eq!(run_fixture("success", quiet_limit), (2, None));
+        let expected = std::process::ExitStatus::from_raw(7).to_string();
+        assert_eq!(run_fixture("exit", quiet_limit), (1, Some(expected)));
+    }
+
+    #[test]
+    fn returns_before_an_inherited_stderr_handle_closes() {
+        let started = Instant::now();
+        assert_eq!(run_fixture("inherited", Duration::from_secs(8)), (2, None));
+        assert!(started.elapsed() < Duration::from_secs(6));
     }
 }

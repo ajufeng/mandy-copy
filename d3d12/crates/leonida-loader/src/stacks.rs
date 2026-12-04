@@ -23,6 +23,7 @@ use crate::crash::{MAX_FRAMES, locate, unwind_into};
 
 /// Reads `LEONIDA_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("LEONIDA_STACKS") else {
         return;
@@ -97,35 +98,50 @@ pub(crate) fn other_threads() -> Vec<u32> {
     ids
 }
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
+struct ThreadHandle(HANDLE);
+
+impl Drop for ThreadHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: opened by `OpenThread`; closed once on drop.
+            unsafe { CloseHandle(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Prints every other thread's stack to stderr without panicking if stderr
+/// fails (e.g. a closed pipe at shutdown). Each thread is suspended only while
+/// its context is read and unwound into a buffer allocated beforehand (it may
+/// hold the heap lock).
 pub fn dump_stacks() {
+    use std::io::Write as _;
     let ids = other_threads();
-    eprintln!("Leonida: stacks of {} threads", ids.len());
+    let _ = writeln!(std::io::stderr(), "Leonida: stacks of {} threads", ids.len());
     for id in ids {
         // SAFETY: opens a thread of our own process.
-        let thread = unsafe {
+        let handle = unsafe {
             OpenThread(
                 THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
                 0,
                 id,
             )
         };
-        if thread.is_null() {
+        if handle.is_null() {
             continue;
         }
-        let (frames, (priority, base, affinity)) = frames_of(thread);
-        eprintln!(
-            "  thread {id} \"{}\" start {} priority {priority} (base {base}) affinity {affinity:#x}",
-            name_of(thread),
-            locate(start_of(thread))
+        let thread = ThreadHandle(handle);
+        let (frames, (priority, base, affinity)) = frames_of(thread.0);
+        let name = name_of(thread.0);
+        let start = locate(start_of(thread.0));
+        drop(thread);
+        let _ = writeln!(
+            std::io::stderr(),
+            "  thread {id} \"{name}\" start {start} priority {priority} (base {base}) affinity {affinity:#x}",
         );
         for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
+            let _ = writeln!(std::io::stderr(), "    #{i:<2} {}", locate(pc as usize));
         }
-        // SAFETY: we opened it.
-        unsafe { CloseHandle(thread) };
     }
 }
 
@@ -254,5 +270,64 @@ mod tests {
         };
         assert_eq!(secs("30, 5,x,-2,inf,NaN,1e20"), [0.0, 5.0, 30.0]);
         assert!(schedule("").is_empty());
+    }
+
+    #[test]
+    fn dump_stacks_does_not_panic_when_stderr_pipe_is_closed() {
+        use std::io::Write as _;
+        const CHILD_ENV: &str = "STACKS_CLOSED_STDERR_TEST";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mut buf = [0u8; 1];
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut buf);
+            assert!(
+                writeln!(std::io::stderr(), "probe").is_err(),
+                "expected writing to a closed stderr pipe to fail"
+            );
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+            let parked = std::thread::spawn(move || {
+                let _ = ready_tx.send(());
+                let _ = stop_rx.recv();
+            });
+            let _ = ready_rx.recv();
+            dump_stacks();
+            let _ = stop_tx.send(());
+            let _ = parked.join();
+
+            // Verify ThreadHandle closes its OS handle on drop even before any
+            // stderr writes (single-threaded here, so the handle value cannot
+            // be recycled between Drop and GetHandleInformation).
+            use windows_sys::Win32::Foundation::GetHandleInformation;
+            // SAFETY: opens a real handle to the current thread.
+            let raw = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, GetCurrentThreadId()) };
+            assert!(!raw.is_null());
+            drop(ThreadHandle(raw));
+            let mut flags = 0u32;
+            // SAFETY: single-threaded child; verifies `Drop` closed `raw`.
+            assert_eq!(unsafe { GetHandleInformation(raw, &mut flags) }, 0);
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut child = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "stacks::tests::dump_stacks_does_not_panic_when_stderr_pipe_is_closed",
+                "--nocapture",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn closed-stderr child");
+        drop(child.stderr.take());
+        drop(child.stdin.take());
+        let output = child.wait_with_output().expect("wait for child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "dump_stacks failed on closed stderr (status={:?}, stdout={stdout})",
+            output.status,
+        );
     }
 }

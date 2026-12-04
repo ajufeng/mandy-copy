@@ -55,6 +55,7 @@ fn lowered(words: &[u32]) -> (Vec<u8>, super::RayQueries) {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        mesh_compute: false,
     })
     .expect("lowered");
     assert!(l.tlas_srvs.is_empty() || l.ray_queries.lifted() > 0);
@@ -214,6 +215,7 @@ fn ray_query_program() -> HostShader {
     s.m.terminate(done, Term::Ret);
     HostShader {
         half_views: Vec::new(),
+        mesh_out: None,
         stage: HwStage::Cs,
         dxil: s.finish(),
         user_data: Vec::new(),

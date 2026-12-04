@@ -352,6 +352,7 @@ pub(crate) fn release_held(all: bool) {
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if all && !value_met(&wait) {
+                            crate::list::wait_passed(&wait);
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(

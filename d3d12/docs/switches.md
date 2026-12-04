@@ -33,6 +33,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_DXIL` | see the code |  |  |  | `leonida/main.rs` +1 | The DLL is found at `LEONIDA_DXIL` if set, else the newest Windows SDK's `bin\&lt;version&gt;\x64\dxil.dll`, else wherever `LoadLibrary` finds it. |
 | `LEONIDA_EMIT_DUMP` | see the code |  |  |  | `leonida/translate.rs` +2 | `LEONIDA_EMIT_DUMP` with `--list`: every emitted shader as a file. |
 | `LEONIDA_FAIL_DUMP` | see the code |  |  |  | `leonida/translate.rs` | `LEONIDA_FAIL_DUMP=&lt;dir&gt;`: the first 3 containers of each failure reason, as the title has them (`.cdxil`), to work on a translator gap offline |
+| `LEONIDA_FFX_SAFE_JITTER` | see the code |  |  | yes | `leonida/run.rs` +1 | `LEONIDA_FFX_SAFE_JITTER=0` gives back what was before: a refused context stays refused and the title's own jitter queries are not checked. |
 | `LEONIDA_FIND_PLAYER` | see the code |  |  |  | `leonida/player.rs` +2 | Diagnostics only (`LEONIDA_FIND_PLAYER=&lt;start s&gt;,&lt;seconds&gt;`): finds, at run time, where the title keeps the local player's position, and how to reach it from the title's image, so that a teleport can write there (`player... |
 | `LEONIDA_FSR_UPSCALER` | see the code |  | yes | yes | `leonida/run.rs` +6 | The title upscales with FidelityFX on Series S, and on the other consoles when the loader makes it (`LEONIDA_FSR_UPSCALER=1`, leonida-loader's hooks.rs). |
 | `LEONIDA_GAME_ACTIONS` | see the code |  |  |  | `leonida/game_actions.rs` +7 | Where the title's own code for the trainer menu's game actions is, and the hook that runs them once a frame on the title's own thread (`docs/mod-menu.md`, "Game actions"). Off unless `LEONIDA_GAME_ACTIONS=1`. |
@@ -79,6 +80,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PLAYER_VEHICLE_AT` | see the code |  |  |  | `leonida/player_context.rs` | ... is null on foot (for a measured offset; none is known). - `LEONIDA_PLAYER_VEHICLE_AT=0x&lt;offset in the image&gt;`: a global of the title that holds the player's vehicle and is null on foot.... |
 | `LEONIDA_POKE` | see the code |  |  |  | `leonida/run.rs` | `LEONIDA_POKE=&lt;rva&gt;:&lt;byte&gt;,...` (hex) writes the byte at each title+rva twice a second. |
 | `LEONIDA_PORT_DESCRIPTORS` | see the code | yes | yes | yes | `leonida/run.rs` +4 | ...e, and the per-frame look at every changed heap page goes (`LEONIDA_PORT_DESCRIPTORS=1`, off by default; read in [`on`]).... |
+| `LEONIDA_PRELOAD_SAVE_EVERY` | see the code |  |  |  | `leonida/warm.rs` | `LEONIDA_PRELOAD_SAVE_EVERY=&lt;seconds&gt;` (off by default; unset, `0` or anything that is not a whole number of seconds is off, and the library is written once, at the end): the warm's process also saves the pipeline librar... |
 | `LEONIDA_RDNA_FLOAT` | see the code |  |  | yes | `leonida/translate.rs` +1 | `LEONIDA_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all of them when it is unset, `0` none. |
 | `LEONIDA_RECORD` | see the code |  |  |  | `leonida/replay.rs` +2 | On with `LEONIDA_RECORD=&lt;folder&gt;` only; without it nothing is hooked. |
 | `LEONIDA_RELAY` | see the code |  | yes | yes | `leonida/leonida.rs` +8 | The relay's first stage (`LEONIDA_RELAY=1`; off by default; it turns [`late`] on at stage 3 unless `LEONIDA_LATE_WAIT` says another stage, and is off with it, in the timing run and with kept snapshots). |
@@ -219,7 +221,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_CROSS_PC` | see the code |  |  |  | `leonida-gpu/host/cross.rs` | With `LEONIDA_CROSS_PC=0` only copies whose both sides are in the card's memory. |
 | `LEONIDA_CUT_WAITS` | see the code |  |  |  | `leonida-gpu/queue.rs` | `LEONIDA_CUT_WAITS=0` holds whole lists, as before. |
 | `LEONIDA_CUT_WRITES` | see the code |  |  |  | `leonida-gpu/list.rs` | The title wrote a value at the bottom of the pipe (not a timestamp, not a query result): listed (diagnostics), and with `LEONIDA_CUT_WRITES=1` the host list is cut right behind it, so that the value is stored when the ca... |
-| `LEONIDA_D3D12_BACKGROUND` | see the code |  |  | yes | `leonida-gpu/host.rs` | `LEONIDA_D3D12_BACKGROUND=0`: the runtime's background work (the driver compiling shaders again on the "D3D Background Thread"s, for minutes after pipelines were made or loaded) is switched off. |
+| `LEONIDA_D3D12_BACKGROUND` | see the code |  |  | yes | `leonida-gpu/host.rs` | `LEONIDA_D3D12_BACKGROUND`: the driver's background shader work is off by default on NVIDIA cards when Windows Developer Mode is already on, `0` switches it off on any card, `1` keeps it (another value counts as unset). |
 | `LEONIDA_D3D12_DEBUG` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` +7 | With `LEONIDA_D3D12_DEBUG` set (diagnostics builds): the debug layer's messages. |
 | `LEONIDA_D3D12_GBV` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` | GPU-based validation (`LEONIDA_D3D12_GBV`): out-of-range descriptor heap indices and the like become messages naming the command instead of page faults. |
 | `LEONIDA_D3D12_WARP` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` +2 | A switch used to be on whenever its variable existed, so `LEONIDA_D3D12_WARP=0` (typed to switch it off, or left over from comparing two runs) still selected the software adapter. |
@@ -378,6 +380,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_LIST_LOCK_FAST` | on, `0` turns it off | yes |  |  | `leonida-gpu/descriptor.rs` +1 | `LEONIDA_LIST_LOCK_FAST=0` takes the locks as before; by turns under A/B (the table is published either way, so a reader finds all of it whenever this comes on). |
 | `LEONIDA_LIST_POOL` | see the code |  |  |  | `leonida-gpu/list.rs` | Whether host lists that have run are used again (on by default; `LEONIDA_LIST_POOL=0`: each is made new and thrown away, as before). |
 | `LEONIDA_LIST_SLOTS` | see the code |  |  |  | `leonida-gpu/draw.rs` | For the frame listing, after a draw whose shader `LEONIDA_LIST_SLOTS` names: the heap slots it will pick textures from by index, and what the title and the host hold there (one `~slot` line each), with the words they wer... |
+| `LEONIDA_LIST_VALUE_PRODUCERS` | see the code |  |  | yes | `leonida-gpu/host.rs` +2 | `LEONIDA_LIST_VALUE_PRODUCERS=0` is as before: those methods are only seen, a wait takes no mask. |
 | `LEONIDA_LIST_VIEWS` | on, `0` turns it off | yes |  |  | `leonida-gpu/descriptor/host.rs` | Whether a list makes a view its tables hold once (`LEONIDA_LIST_VIEWS=0`: for every table). |
 | `LEONIDA_LOW_COMMIT_MB` | see the code |  |  |  | `leonida-gpu/low_commit.rs` | `LEONIDA_LOW_COMMIT_MB`: under that many megabytes left to commit (2048 where it is unset; `0` turns the warning off) a short notice is laid over the picture, where the Lua mods draw (`leonida_menu::overlay::notice`, in... |
 | `LEONIDA_MAPPED_BY_PAGE` | see the code |  |  |  | `leonida-gpu/texture.rs` | ... pass over the heap's views at 90-160 ms a frame (run 81). `LEONIDA_MAPPED_BY_PAGE=1`: by page.... |
@@ -396,6 +399,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_MERGE_PC_COPIES` | on, `0` turns it off | yes |  |  | `leonida-gpu/shadow.rs` | `LEONIDA_MERGE_CARD_COPIES=0` / `LEONIDA_MERGE_PC_COPIES=0` (or off in a `LEONIDA_AB` phase): that kind of copy is settled instead of merged under the flights' writes. |
 | `LEONIDA_MESH_AMPLIFY` | see the code | yes |  | yes | `leonida-gpu/indirect/amplify.rs` +2 | An amplification stage in front of the title's mesh pipelines, which launches an indirect execution of one record itself (`LEONIDA_MESH_AMPLIFY`; off by default, `LEONIDA_AB` can name it): no clamp pass ahead of the draw... |
 | `LEONIDA_MESH_AMPLIFY_DXIL` | see the code |  |  |  | `leonida-gpu/indirect/amplify.rs` | `LEONIDA_MESH_AMPLIFY_DXIL=&lt;file&gt;` takes another build of it from that file, to try one. |
+| `LEONIDA_MESH_COMPUTE` | see the code |  |  |  | `leonida-gpu/host.rs` +1 | `LEONIDA_MESH_COMPUTE=1` runs mesh programs as compute on any card. |
 | `LEONIDA_MESH_OUTPUT_STRICT` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | Experiment (`LEONIDA_MESH_OUTPUT_STRICT=1`): they are refused. |
 | `LEONIDA_MESH_TEST` | see the code |  |  |  | `leonida-gpu/draw.rs` | An experiment on mesh draws (`LEONIDA_MESH_TEST`): 1 for `skip` (none is issued), 2 for `scissor` (each runs its shaders but rasterises one pixel), 0 otherwise. |
 | `LEONIDA_METER_BESIDE` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | `LEONIDA_METER_BESIDE` (on unless `0`): the frame meter's lines of each second are made on a thread of their own instead of in the present, on the line's thread, which the frame waits for. |
@@ -613,7 +617,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_VOLUME_VIEWS` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | ...ead as a volume, levels that are not there), this says so. `LEONIDA_VOLUME_VIEWS=0`: not.... |
 | `LEONIDA_VRAM_MARGIN_MB` | see the code |  |  | yes | `leonida-gpu/host.rs` | The card memory taken off a card's budget under 7,680 MB before the planners use it, in bytes (`LEONIDA_VRAM_MARGIN_MB`: 512 when not given, 0 turns it off, at most 2048; larger cards as before). |
 | `LEONIDA_WAIT_ASK` | see the code |  |  |  | `leonida-gpu/list.rs` | `LEONIDA_WAIT_ASK=1` asks first, as before. |
-| `LEONIDA_WAIT_FORCE` | see the code |  |  |  | `leonida-gpu/queue.rs` | `LEONIDA_WAIT_FORCE=0` keeps it held: for finding out whether the title's waits reach across its presents; a wait nothing ever meets then stops the title for good. |
+| `LEONIDA_WAIT_FORCE` | see the code |  |  | yes | `leonida-gpu/list/values.rs` +1 | `LEONIDA_WAIT_FORCE=0` keeps it held: for finding out whether the title's waits reach across its presents; a wait nothing ever meets then stops the title for good. |
 | `LEONIDA_WAIT_RESIDENT` | see the code |  |  |  | `leonida-gpu/host.rs` | Whether new memory is made resident, and waited for, before anything can name it (on by default; `LEONIDA_WAIT_RESIDENT=0`: as before). |
 | `LEONIDA_WALLS_TRACE` | see the code |  |  |  | `leonida-gpu/host.rs` +1 | The walls trace (`LEONIDA_WALLS_TRACE=1` or `2`; off by default): log lines that say what the title's CPU was given while it decided whether the camera is in a room. |
 | `LEONIDA_WAVE_DEEP_SKIPS` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | (`LEONIDA_WAVE_DEEP_SKIPS=0` and `LEONIDA_WAVE_WIDE=0` turn the two off.) |
@@ -640,6 +644,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_WINDOW_TAILS` | see the code |  |  |  | `leonida-gpu/shadow.rs` | ... goes when nothing holds it any more. shortcut: off unless `LEONIDA_WINDOW_TAILS=1`.... |
 | `LEONIDA_WRITE_SITES` | see the code |  |  | yes | `leonida-gpu/titlewrite.rs` +1 | With `LEONIDA_WRITE_SITES=&lt;file&gt;`, a place that can be made to look first (`can_look`) and mostly left it is written into that file, for the next start (`leonida_loader::write_sites`). |
 | `LEONIDA_WRITE_SKIP` | see the code |  |  |  | `leonida-gpu/draw.rs` | `LEONIDA_WRITE_SKIP=0` declares every such range, as before. |
+| `LEONIDA_XMEM_LOW_WINDOW` | see the code |  |  | yes | `leonida-gpu/title_range.rs` | The same is done for the 32-bit window, [2 GiB, 4 GiB) ([`keep_low_window`], `LEONIDA_XMEM_LOW_WINDOW=0`: nothing is held there): per console behaviour a request for 32-bit memory gets an address in it and nothing else o... |
 
 ## leonida-hle
 
@@ -660,6 +665,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_EFFICIENCY_MODE` | see the code |  |  |  | `leonida-hle/runtime.rs` | `LEONIDA_EFFICIENCY_MODE=1` leaves the system its choice. |
 | `LEONIDA_GAMEPAD_MOUSE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` |  |
 | `LEONIDA_IMAGE_WATCH` | see the code |  |  |  | `leonida-hle/image_watch.rs` | Diagnostics (`LEONIDA_IMAGE_WATCH`; off by default): words of the title's image, logged once a second, for what a launch's own counters say (how much of its streaming memory it uses, whether an allocation failed) where t... |
+| `LEONIDA_INPUT_RECORD` | see the code |  |  |  | `leonida-hle/modules/gameinput/tape.rs` | ... the keyboard and mouse (the stand-in pad) is taped too. - `LEONIDA_INPUT_RECORD=&lt;file&gt;` writes each change of a pad's reading, with the milliseconds since input started. - `LEONIDA_INPUT_REPLAY=&lt;file&gt;` hands the title t... |
+| `LEONIDA_INPUT_REPLAY` | see the code |  |  |  | `leonida-hle/modules/gameinput/tape.rs` | ...ad's reading, with the milliseconds since input started. - `LEONIDA_INPUT_REPLAY=&lt;file&gt;` hands the title the file's readings at their times in place of the live pads; after the last line its readings stay (a line `ms slo... |
 | `LEONIDA_KBM` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +1 | `LEONIDA_KBM=classic` brings back the single table of before ([`super::fallback`]); `LEONIDA_KBM_DRIVE=on\|off\|auto` forces the driving table on or off (a test), `auto` being the default; `LEONIDA_KBM_SETTLE_MS` (400; 0..... |
 | `LEONIDA_KBM_BINDS` | see the code |  |  |  | `leonida-hle/modules/gameinput/kbm.rs` | `LEONIDA_KBM_BINDS` changes the keys without a rebuild: entries `scope:key=action` separated by `;`, the scope `foot`, `vehicle` or `both`, the key a letter, a digit or a name (`Space`, `LShift`, `Numpad8`, `F5`, `MouseL... |
 | `LEONIDA_KBM_DRIVE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +1 | `LEONIDA_KBM_DRIVE=on\|off\|auto` forces the driving table on or off (a test), `auto` being the default; `LEONIDA_KBM_SETTLE_MS` (400; 0..3000) is the pause after a change. |
@@ -686,6 +693,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_STREAM_PRIORITY` | see the code |  |  |  | `leonida-hle/modules/xmem.rs` | Called where that thread maps and submits: lifts a thread that is below normal to above it (`LEONIDA_STREAM_PRIORITY=0`: left as the title set it). |
 | `LEONIDA_WINDOW_MAX` | see the code |  |  |  | `leonida-hle/modules/lifecycle.rs` | `LEONIDA_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller limit without changing the title's render targets. |
 | `LEONIDA_XMA_DUMP` | see the code |  |  |  | `leonida-hle/modules/audio.rs` | `LEONIDA_XMA_DUMP=&lt;dir&gt;`: saves the context words (`&lt;n&gt;-&lt;index&gt;.ctx`) and input buffer 0 (`.xma`) of the first 32 voices enabled, to test the decoder on a title's streams outside the title. |
+| `LEONIDA_XMEM_FALLBACK_ERROR` | see the code |  |  | yes | `leonida-hle/modules/xmem.rs` | Whether a refused commit of 2 MiB pages is told with the error that makes the title retry with 64 KiB pages (`LEONIDA_XMEM_FALLBACK_ERROR=0`: the host's own error, as before). |
+| `LEONIDA_XMEM_STATS_V2` | see the code |  |  | yes | `leonida-hle/modules/xmem.rs` | The bytes older titles knew of [`WorkingSet`] (`LEONIDA_XMEM_STATS_V2=0` writes only these). |
 
 ## leonida-loader
 
@@ -799,6 +808,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_TEST_FOLDER`
 - `LEONIDA_TEST_KEYS`
 - `LEONIDA_TEST_ROUNDS`
+- `LEONIDA_TEST_WARM_CHILD`
 - `LEONIDA_TILES_TEST_CARD`
 - `LEONIDA_TRAP_LOG`
 - `LEONIDA_XMA_REFERENCE`

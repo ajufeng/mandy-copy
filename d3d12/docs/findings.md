@@ -2008,3 +2008,166 @@ the log says so once. A value set always decides, on any card. The launcher's sc
 `scripts/play-linux.sh`) set `LEONIDA_RELAY=2` for every card, so this default only reaches AMD players once the
 launcher leaves the variable unset there. Still to measure: an A/B of 30 minutes on an AMD card, relay 0 against 2,
 counting device losses and the frame rate.
+## The title's low 4 GiB when a 32-bit reservation is refused (2026-12-04, #3337)
+
+- **Nothing holds the low 4 GiB for the title.** `title_range::keep` (`apps/leonida/src/main.rs`, before Streamline and
+  DLSS load) holds only [4 GiB, 2^37 - 64 KiB) for the whole run, so the CUDA reservations DLSS's start makes there
+  (36 GB at 0xf00000000 and 16 GB at 0x1800000000, measured by SandBar-developer/VIctory-SandBar, their
+  `docs/memory.md`; `cuInit`'s 68 and 28 GiB from 8 GiB in `title_range.rs`) should land above it here (hypothesis,
+  not measured in Leonida), and SandBar's fence around DLSS's start is not ported. A 32-bit request (`XMemVirtualAlloc` flags bit 0x4) goes to the
+  host in [0, 4 GiB): on an RX 7800 XT (no CUDA) the title's 185 MB `flags 0x7` reservation was refused with a 27.8 MiB
+  free run left, then the title stopped with `0x80000003` (#3337, reported, no log here).
+- **The refusal now says what fills that window, once** (`xmem::log_low_window_once`): the 32 largest free runs and the
+  32 largest allocations (committed bytes, type, and the owning module's file name or the title's own 32-bit
+  reservation); only for a reservation refused without commit. Which
+  library takes the room is not measured yet: it needs a log of an affected run.
+
+## The 32-bit window [2 GiB, 4 GiB) held for the title (2026-12-04, #3337)
+
+- **What changes** (`title_range::keep_low_window`, called by `title_range::keep` at the same place as the title's range,
+  before Streamline, DLSS and the drivers load): the free places of [2 GiB, 4 GiB) are reserved with no access, in pieces
+  of 1 GiB at most, and `XMemVirtualAlloc` places a 32-bit request (flags bit 0x4, no base) in them, the lowest place
+  that fits, as it does for the title's range above 4 GiB. Per console behaviour a request of this kind gets an address in
+  that window, and nothing else of the process lies there. A request the window cannot place (full, or the part held is
+  too small) is made of the host as before, anywhere below 4 GiB, and the warning says so (a power-of-two count of
+  them); the first refusal there still lists what fills the low window (`log_low_window_once`).
+- **What is held is what was free.** If something loaded before `keep` lies in the window, the rest is held and one
+  line says how many MiB of 2048 (`32-bit window: only part of [2 GiB, 4 GiB) was free to hold`). The window is held as
+  plain reservations (like the title's range, whose header says why placeholders do not fit write-watched memory), not
+  as one placeholder: a 32-bit request is still a placeholder (kind 0x42000) once the host makes it inside a released piece.
+- **Switch:** `LEONIDA_XMEM_LOW_WINDOW=0` holds nothing there (32-bit requests go to [0, 4 GiB) as before).
+- **Predictions (not measured, no run was made for this change):** on the RX 7800 XT of #3337 the title's 185 MB
+  `flags 0x7` reservation is no longer refused at the start (the log has no `XMemVirtualAlloc refused` with `flags 0x7`
+  and no `low window:` lines) and the address it gets lies in 0x80000000-0xffffffff. Unknown: whether a library that
+  loads with the process and needs an address below 4 GiB (a 64-bit image without high-entropy ASLR) fails to load
+  with the window held; if a start fails right after this change, run once with `LEONIDA_XMEM_LOW_WINDOW=0`.
+- **Test in a game run (not done here):** the log has `32-bit window held ... 2048` (or the one line of shortfall) near
+  the start; `XMemVirtualAlloc` at debug level shows the 32-bit reservations at 0x8xxxxxxx-0xfxxxxxxx. Series X and
+  Series S profiles, on an 8 GB NVIDIA card and on an AMD card, 300 s in the game without a device loss, once with and
+  once with `=0`.
+
+## XMem: the 2 MiB commit error and the working-set statistics (2026-12-04)
+
+- **A refused commit of 2 MiB pages is told as "not enough system resources" (1450).** `XMemVirtualAlloc` with
+  `MEM_COMMIT` and 2 MiB pages (no 64 KiB bit) that the host refuses for lack of memory (8, 14, 1816) now ends with
+  error 1450; 1455 (commit limit) is already one the console's allocator retries on, a bad parameter (87) is a different
+  answer and stays. Per console behaviour its allocator then goes from 2 MiB to 64 KiB pages and asks again; any other
+  code is a failed allocation, which is where the title's `0x8007000E` came from (hypothesis, from the console's
+  documented behaviour; no run yet). The host's own error is also kept for every refused request now: the logging after
+  it asked the host for more and the title read whatever was left (a test saw 0). `LEONIDA_XMEM_FALLBACK_ERROR=0`: as before.
+- **`XMemGetWorkingSetStatistics` writes the console's 0x78 bytes to a caller that passes a partition mask** (first
+  argument with 0x20000000 set); a caller without the mark gets the 0x50 older titles knew. `LEONIDA_XMEM_STATS_V2=0`:
+  0x50 bytes for all, the first argument ignored, the whole process's commit as the use, and nothing counted. The first argument is
+  a mask of partitions (0x20000001 is the title's, at all seven FSR call sites; 0x2 tools, 0x4 stacks, 0x8 kernel pool,
+  0x10 page tables); a partition not asked for stays zero, and so does what we cannot tell (stacks, DirectStorage, page
+  tables, tools). New fields: kernel pool (4 MiB used, 16 MiB of margin above, as the console gives), the peak, the
+  number of 64 KiB pages `XMemAllocatePhysicalPages` has given.
+- **The use is the title's own now:** the bytes it committed through `XMemVirtualAlloc`, its own `VirtualAlloc` and the
+  host heap behind `XMemAlloc` (an estimate: committed address ranges, so a recommit counts once; a decommit or release
+  takes exactly what lay in its range, a size of 0 being the whole allocation), plus
+  its physical pages at 64 KiB each, never more than the limit. Images, stacks and the Win32 heaps are not counted
+  (ASSUMED small beside the rest). The bandwidth-optimal limit is the console's; its use is the title's up to that
+  limit (use is not told apart by class here); both are zero in standard mode.
+  The log line at the first asking and every 1,024th now has the mask, the peak, the pages and the process's commit.
+- **Predictions (not measured, no run made):** the log's `used_mb` falls from about 27 GB (the process's commit, run 60)
+  to the title's few GB, always under `limit_mb`; no 185 MB refusal at the
+  start (the window above) and, where the host cannot commit 2 MiB pages, a retry with 64 KiB pages instead of
+  `0x8007000E`. If the title still frees about 406 MB of pages and stops, the budget was not the trigger.
+- **Freeing pages that views still show is not changed**, only said once (`XMemFreePhysicalPages: pages freed while
+  views still show them`): the console documents the order unmap, free; what it does otherwise is not documented.
+- **Test in a game run (not done here):** Series X and Series S profiles, on an 8 GB NVIDIA card and on an AMD card, 300 s
+  in the game without a device loss, once with the defaults and once with `LEONIDA_XMEM_STATS_V2=0` and
+  `LEONIDA_XMEM_FALLBACK_ERROR=0` together; compare `used_mb` of the statistics line, the count of `0x8007000E`, and whether
+  the title's streaming frees or refuses less.
+
+## The driver's background shader work off by default on NVIDIA (2026-12-04)
+
+`LEONIDA_D3D12_BACKGROUND` (`host.rs`, `background_work`): unset, the host switches the runtime's background shader work
+off (`ID3D12Device6::SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK, KEEP_ALL)`) on an NVIDIA adapter (vendor
+0x10DE) when Windows Developer Mode is already on (`AllowDevelopmentWithoutDevLicense` = 1 under
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock`, read only). `0` switches it off on any card, `1` keeps
+it. Without Developer Mode the runtime does not accept the call; the log then says the work stays on and how to turn
+Developer Mode on. Mandy never changes that setting.
+
+- **Device losses (#2821, `DXGI_ERROR_DEVICE_REMOVED` 0x887A0005), MEASURED, about 14 runs with `=0` on 5 NVIDIA PCs,
+  0 losses:**
+  - RTX 4060 Laptop 8 GB, 621.47 ([comment 7868](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7868)):
+    without either switch 5 losses in 6 runs (3.7 to 8.5 min in the world); with `=0` 3 runs of 30 to 45 min (one with
+    the allocator trim switches too), no loss.
+  - RTX 4080 SUPER 16 GB, 621.40 ([7870](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7870)): 3
+    losses in 3 runs without it, 1 run of 35 min with it, no loss (n=1).
+  - RTX 4070 12 GB, 621.40 ([7871](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7871)): no loss in
+    2 runs with it (33 min and 1 h 36 min); the allocator trim switches without it lost the device after about 6.5 min.
+  - RTX 3070 8 GB, 621.47 ([25224](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25224)): with DLSS,
+    5 losses in 6 runs without it, 0 in 2 runs of 600 s with it (n=2, standing).
+  - RTX 4080, 617.42 ([25163](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25163)): runs with it
+    and DLSS, FG 2x, no loss (run count not given).
+  - The one loss report with Developer Mode off (RTX 4090 D, [7869](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7869))
+    could not have had the work off.
+- **Cost on an RTX 3090, MEASURED (n=1 valid ABBA pair, 600 s each, Series X 2560x1440, DLSS quality, standing;
+  [25327](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25327)):** 35.2 against 34.8 frames/s over
+  150-600 s (+0.4, inside the noise), median frame 27.85 against 28.50 ms, p99 43.3 against 46.3 ms; the other pair
+  went the same way but the PC was busier in it. No loss in any of the 4 runs, on or off: that card does not lose the
+  device in such runs, so they show the cost, not the cure.
+- **Against it:** one run on an RTX 4060 Ti on 2026-11-27 (table above, "Frame-rate switches measured on a six-core
+  PC") gave 118.6 ms at 7,200 draws against about 80 with the work on (n=1, before the 3090 pair and many runtime
+  changes). `LEONIDA_D3D12_BACKGROUND=1` gives it back on a PC where it costs frames.
+- Why the background recompiles end in a loss is not known (ASSUMED: the losses fall in load bursts, when many new
+  pipelines are made, #2821 comment 25306). Other vendors keep the work by default: no loss has been tied to it there.
+
+## Memory-value waits: the writers the list model left out (2026-12-04)
+
+- **Only ranks 71 and 72 (bottom-of-pipe writes) put a value in memory; the title's lists have five more methods that do**
+  (newer table: top of pipe 32/64 bits at 90 and 91, bottom of shader at 92, bottom of pipe "2X" at 137 and 138; per
+  console behaviour, not measured here). A wait whose value one of them writes was never met, and stood until a present
+  went ahead of it (`queue::forces`, `LEONIDA_WAIT_FORCE`), so the lists behind it ran early. Hypothesis, not measured:
+  those passed waits are part of the `0x887A0005` device losses (a consumer that reads indirect arguments or data not
+  written yet).
+- **The wait calls carry two more arguments than were read**, per console behaviour: the 32-bit wait is
+  `(address, comparison, reference, mask, engine)`, the 64-bit one `(address, comparison, reference, engine)` with no mask.
+  The "fourth word" every measured 64-bit wait had (value 1) is the engine (0 ME, 1 PFP, 2 CE). The mask is applied to the
+  value read, not to the reference; the compare is unsigned (already so).
+- **What changes** (`LEONIDA_LIST_VALUE_PRODUCERS`, on by default; `=0` is as before): ranks 90, 91, 92, 137 and 138 store
+  their value when the list has run, as 71 and 72 do (clock flags: 64-bit bottom of pipe 1 GPU / 2 system, top of pipe
+  bit 4 / 8); the 32-bit wait takes its mask; the engine is kept in the wait and counted; a wait at a fence's GPU address
+  is met by a signal of that fence behind the flights in the air (`host::late_met_known`), as it is by a write there. Not
+  changed: the passing of a wait at a present, the cuts, the "a wait holds back its whole list" shortcut when waits are
+  not cut, and the comparison "never" (1), which still never meets (logged once now).
+- **Diagnostic, always on** (`list/values.rs`): every wait passed unmet at a present is counted by address and by cause
+  (no write seen at the address; a write seen that does not meet it; a write by a method not modelled whose value would
+  have met it; one whose value would not), one cumulative line at most every 10 s and 30 a run ("memory-value waits
+  passed without being met ...", with the waits recorded by engine). Addresses and counters only.
+- **Prediction:** with the switch on, fewer waits are passed unmet (with it off, the "unmodelled writer's value would
+  meet" count says how many were these writers; on, that count is 0 by construction and the total should fall by about
+  that much), and fewer `0x887A0005` losses in runs that had them. If the total does not fall, "no write seen" waits
+  have a writer still not modelled (the CPU, or a method not listed).
+- **In-game test to do** (not run here): two runs, `LEONIDA_LIST_VALUE_PRODUCERS=0` against the default, each 300 s in the
+  world and in a cutscene, comparing the last "memory-value waits passed ..." line, the "a queue still stood at a wait at
+  a present" warning and the device losses. A rendering change: no merge before a run without device loss.
+
+## The upscaler's jitter phase count is never 0 (2026-12-04, LEONIDA_FFX_SAFE_JITTER)
+
+The crash 0xC0000094 (integer division by zero at title+0x28f03e8, right after the first upscale) is still reported
+after #3022 (RTX 5070 Ti, Series S, DLSS performance, so most likely a 960x540 to 1920x1080 context). Hypothesis, not
+measured: the title's DLL refuses the context (or the title's own `ffxCreateContext` is not found), the title keeps a
+null context, its jitter phase count query answers nothing, and its frame counter is taken modulo that 0.
+Two causes are possible and the log of the player separates them: a build without the 960x540 case of #3022, or a
+refusal whatever the sizes.
+
+- **What changes** (`modules/ffx.rs`, default on; `LEONIDA_FFX_SAFE_JITTER=0` gives back the old behaviour):
+  - a refused creation (result not 0, no context written, or no DLL function to call) gives the title a stand-in
+    context of ours, not null, and result 0. `ffxQuery`, `ffxDestroyContext` and `ffxConfigure` are ours as well while the
+    dispatch is ours, so that nothing hands the stand-in to the title's DLL; a dispatch on it still stretches or runs DLSS
+    through our own upscale, and is an error only where no stretch was recorded.
+  - the jitter phase count query (`ffxQueryDescUpscaleGetJitterPhaseCount`, 0x10004) is passed to the title's DLL; when
+    that answers an error or 0, or the context is the stand-in, the count is `ceil(8 * (display / render)^2)`, at least 1
+    (public FSR 2 formula, GPUOpen `ffxFsr2GetJitterPhaseCount`: 720 to 1080 gives 18, 540 to 1080 gives 32, 1080 to
+    1080 gives 8), with 8 for a width of 0 and at most 4096. The module computed nothing of this before: the DLL does the
+    arithmetic. The offset query (0x10005) on a stand-in is the public Halton (2, 3) sequence.
+  - one warning line the first time the fallback serves (widths and reason), and one per refused creation.
+- **Layout is the public header's** (`ffx_upscale.h` of the public FidelityFX SDK, read online: render width, display width, output pointer for the count; index,
+  phase count, two output pointers for the offset); 0x10002 and 0x10003 are the ratio and render resolution of a quality mode and are never answered for a stand-in (error, nothing written); not measured against the title's own calls. Whether the title
+  uses other queries as divisors is open.
+- **In-game test to do** (not run): Series S, DLSS performance, FG 2x, on an RTX 50 card if possible, 300 s in the
+  world with no device loss. The log must show whether the fallback serves: "upscale context: a stand-in context" or "upscale
+  jitter: the phase count is made here" means it did (and the cause); neither means the crash comes from elsewhere.

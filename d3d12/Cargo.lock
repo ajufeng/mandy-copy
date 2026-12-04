@@ -322,6 +322,7 @@ dependencies = [
  "mimalloc",
  "tempfile",
  "tracing",
+ "tracing-subscriber",
  "windows",
  "windows-sys",
  "zlib-rs",

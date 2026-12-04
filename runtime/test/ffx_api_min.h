@@ -21,6 +21,7 @@
 // IN THE SOFTWARE.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ffx {
@@ -120,6 +121,25 @@ struct QueryDescUpscaleGetRenderResolutionFromQualityMode {
     uint32_t* pOutRenderWidth;
     uint32_t* pOutRenderHeight;
 };
+
+constexpr StructType QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT = effect_sub_id(EFFECT_ID_UPSCALE, 0x04);
+struct QueryDescUpscaleGetJitterPhaseCount {
+    Header header;
+    uint32_t renderWidth;
+    uint32_t displayWidth;
+    int32_t* pOutPhaseCount;
+};
+static_assert(offsetof(QueryDescUpscaleGetJitterPhaseCount, pOutPhaseCount) == 24, "ffx_upscale.h layout");
+
+constexpr StructType QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET = effect_sub_id(EFFECT_ID_UPSCALE, 0x05);
+struct QueryDescUpscaleGetJitterOffset {
+    Header header;
+    int32_t index;
+    int32_t phaseCount;
+    float* pOutX;
+    float* pOutY;
+};
+static_assert(offsetof(QueryDescUpscaleGetJitterOffset, pOutY) == 32, "ffx_upscale.h layout");
 
 enum : uint32_t { QUALITY_MODE_NATIVEAA = 0, QUALITY_MODE_QUALITY = 1, QUALITY_MODE_PERFORMANCE = 3 };
 

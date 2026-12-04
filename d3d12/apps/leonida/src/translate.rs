@@ -15,6 +15,7 @@ use leonida_shader::{
 };
 use leonida_shader::{io, resource};
 
+use crate::out::say;
 use crate::shader::{MAX_FILE, Source, sources};
 
 #[derive(Default)]
@@ -208,7 +209,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
                             if n.is_multiple_of(1000) {
-                                println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
+                                say!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
                             }
                             let which = match leonida_hle::modules::d3d12x::warm_shader(&bytes) {
                                 Ok(true) => 0,
@@ -225,7 +226,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let [translated, there, failed] = [0, 1, 2].map(|i| counts[i].load(Ordering::Relaxed));
     let asked = if all { "all".to_owned() } else { wanted.len().to_string() };
     let stopped = if counts[3].load(Ordering::Relaxed) > 0 { " (stopped at the time limit)" } else { "" };
-    println!(
+    say!(
         "warm-up      {asked} hashes asked, {} found: {translated} translated now, {there} in the cache already, {failed} do not translate; {:.1} s on {threads} threads{stopped}",
         translated + there + failed,
         began.elapsed().as_secs_f64()
@@ -255,7 +256,7 @@ pub fn run(
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
-        println!(
+        say!(
             "validator    {}",
             dll.as_ref()
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
@@ -314,15 +315,15 @@ pub fn run(
         }
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
-    println!(
+    say!(
         "containers   {} ({} duplicates skipped)",
         t.containers, t.duplicates
     );
-    println!(
+    say!(
         "programs     {} translated of {} ({} IR instructions)",
         t.translated, t.programs, t.instructions
     );
-    println!(
+    say!(
         "structured   {} of {} ({} vector instructions, {} guarded, {} on opaque masks; \
          branches {} per lane, {} uniform)",
         t.structured,
@@ -333,32 +334,32 @@ pub fn run(
         t.lane_branches,
         t.uniform_branches
     );
-    println!(
+    say!(
         "resources    {} of {} tracked (descriptors {} loaded, {} built, {} constant; \
          {} scalar accesses; {} with a computed term)",
         t.tracked, t.translated, t.loaded, t.built, t.constant, t.scalar, t.dynamic
     );
-    println!(
+    say!(
         "  used-resource entries {}: {} not traced {:?}; {} traced parameters not listed",
         t.used,
         t.untraced_used.values().sum::<usize>(),
         t.untraced_used,
         t.unlisted
     );
-    println!(
+    say!(
         "I/O          {} of {} vertex and pixel programs raised ({} interpolations, \
          {} vertex values; exports {:?}, {} still f16 pairs)",
         t.io_raised, t.io_programs, t.interpolated, t.vertex_values, t.exports, t.compressed
     );
-    println!(
+    say!(
         "DXIL         {} emitted of {} vertex and pixel programs; {} validated, {} pipelines",
         t.emitted, t.emit_programs, t.validated, t.pipelines
     );
-    println!(
+    say!(
         "             {} emitted of {} compute programs; {} validated, {} pipelines",
         t.cs_emitted, t.cs_programs, t.cs_validated, t.cs_pipelines
     );
-    println!(
+    say!(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
@@ -377,18 +378,18 @@ pub fn run(
                 .unwrap_or_else(|e| e),
                 _ => "not emitted".to_owned(),
             };
-            println!("pair {v} + {p}: {made}");
+            say!("pair {v} + {p}: {made}");
         }
     }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
-        println!("{l}");
+        say!("{l}");
     }
     let mut failed: Vec<_> = t.failed.into_iter().collect();
     failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
     for (reason, (n, example)) in failed {
-        println!("  {n:>7}  {reason}  (e.g. {example})");
+        say!("  {n:>7}  {reason}  (e.g. {example})");
     }
     Ok(())
 }
@@ -427,7 +428,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                        say!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                                     }
                                 }
                                 Err(why) => {
@@ -442,14 +443,14 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         }
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
-    println!(
+    say!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
         done.load(Ordering::Relaxed),
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
     for (why, (n, hash)) in failed {
-        println!("  {n:>5}  {why}  (e.g. {hash})");
+        say!("  {n:>5}  {why}  (e.g. {hash})");
     }
     Ok(())
 }

@@ -23,15 +23,18 @@ class BuildExitTests(unittest.TestCase):
                 folder.mkdir(parents=True)
             shutil.copyfile(BUILD, script)
 
+            # rustc -vV fails here, so the build is the plain one whatever this PC's Rust is (with a host that is
+            # not MSVC the script builds the msvc target: test_build_nvidia_msvc_target.py).
             if os.name == "nt":
                 (root / "cargo.cmd").write_bytes(
                     b"@echo off\r\necho Cargo fixture\r\nexit /b %TEST_CARGO_STATUS%\r\n"
                 )
+                (root / "rustc.cmd").write_bytes(b"@exit /b 1\r\n")
             else:
-                cargo = root / "cargo"
-                cargo.write_text('#!/bin/sh\necho Cargo fixture\nexit "$TEST_CARGO_STATUS"\n',
-                                 encoding="utf-8", newline="\n")
-                cargo.chmod(0o755)
+                for name, body in (("cargo", 'echo Cargo fixture\nexit "$TEST_CARGO_STATUS"\n'), ("rustc", "exit 1\n")):
+                    tool = root / name
+                    tool.write_text("#!/bin/sh\n" + body, encoding="utf-8", newline="\n")
+                    tool.chmod(0o755)
             env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"], VCINSTALLDIR=str(root))
 
             for status in (0, 7):

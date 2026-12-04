@@ -42,6 +42,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod mesh_fallback;
 #[cfg(any(windows, test))]
 mod drops;
 #[cfg(windows)]

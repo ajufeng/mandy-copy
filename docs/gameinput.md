@@ -368,6 +368,29 @@ gives the mouse back. Settings: `LEONIDA_MOUSE_SENSITIVITY` (1, 0.1..10), `LEONI
 whenever the window has focus). Unit-tested (`mouse_look_turns_speed_into_a_stick_past_the_dead_zone`); the dead zone
 and curve are first guesses at the title's own stick response, not measured.
 
+### Taped pads: the same input in every run (D3D12 runtime)
+
+`LEONIDA_INPUT_RECORD=<file>` writes the pads the D3D12 runtime hands the title, after the keyboard, mouse look and
+host pads are merged, one line per change: `ms slot -` (no pad) or `ms slot buttons lt rt lx ly rx ry`, hexadecimal,
+the floats as their bits, `ms` counted from the start of input. Slots 0-3 are the host pads and 4 the stand-in pad.
+`LEONIDA_INPUT_REPLAY=<file>` hands the title those readings at those times in place of the live pads (it wins over
+`LEONIDA_INPUT_RECORD`); after the last line its readings stay. A line `wait` holds the replay until `<file>.go`
+exists, looked for four times a second at most; the line after it plays then and later lines keep their spacing,
+so a recording can be cut with a `wait` wherever it should start (each `wait` re-bases the spacing on the line after it).
+Until the first line is due, for instance behind a leading `wait`, the live pads stay, so the save can be loaded with a
+controller. A poll that comes late still gives each taped
+time its own reading, so `GetNextReading` sees a short tap; a client that only reads the current state can still
+miss one between two reads. Lines starting with `#` and
+blank lines are skipped; any other line that is not a step is counted in the log, with the first one shown (a
+mistyped `wait` such as `WAIT` or `wait # note` is one), and skipped, never read as a disconnect. The file is UTF-8;
+a byte order mark at its start (Windows PowerShell 5.1's `Set-Content -Encoding UTF8`) is skipped, but a UTF-16
+file (its `Out-File` and `>`) is not read and the pads stay live. A line taped earlier than the one before it (two
+tapes spliced) plays with that one, so readings never go back in time, and a time past `7fffffffffffffff` is not a
+step. With `LEONIDA_ONE_PAD` on, every taped slot drives the one pad. The keyboard device, the mouse and the
+active input family stay live. `gameinput/tape.rs`, adapted from trustno1-coder/VIctory-NVIDIA `1082df39e`, whose
+tapes play the same here unless they hold a `wait`; tested by its unit tests and
+`a_taped_run_hands_the_title_the_tapes_pads_in_both_pad_modes`.
+
 ## PlayStation pads and the active input of the D3D12 runtime
 
 The D3D12 runtime has no SDL. Besides XInput it reads Sony pads (vendor `054C`: DualSense `0CE6`, DualSense Edge `0DF2`,
