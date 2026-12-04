@@ -68,6 +68,9 @@ pub(super) const fn glyph(c: u8) -> [u8; 7] {
 pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
     Some(match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],
+        // Leonida: white at paper white in PQ while the swap chain shows HDR10 (`super::hdr`), not at a full
+        // code (10000 nits).
+        DXGI_FORMAT_R10G10B10A2_UNORM if super::hdr::active() => [&[0, 0, 0, 0xC0], super::hdr::pq_white()],
         DXGI_FORMAT_R10G10B10A2_UNORM => [&[0, 0, 0, 0xC0], &[0xFF; 4]],
         // Halves of 0 and 1.
         DXGI_FORMAT_R16G16B16A16_FLOAT => [

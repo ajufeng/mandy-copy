@@ -66,6 +66,36 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
+/// Leonida: the entry point used instead of `ps` while the swap chain shows HDR10 (`crate::host::hdr`): the scene
+/// plane is PQ (BT.2020), the interface plane SDR (gamma 2.2, BT.709, premultiplied); the interface is put over
+/// the scene in linear light at paper white (`PAPER_WHITE`, nits) and the sum written back in PQ. Compiled only
+/// then, after [`SOURCE`] and `crate::host::hdr::HLSL`: without HDR the composer is the same program as before.
+/// After TrustNo1/Darner's compose.rs (CodeFloe PR #174, Robbie Groenewoudt), GPL-3.0-or-later.
+const PQ_SOURCE: &str = r#"
+[RootSignature(RS)]
+float4 ps_pq(V v) : SV_Target {
+    float3 s = sharpened(v.uv);
+    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float a = clean1(o.a);
+    float3 ui = a > 0 ? sdr_to_linear2020(o.rgb / a, PAPER_WHITE) : 0;
+    return float4(clean(linear_to_pq(ui * a + pq_to_linear(clean(s)) * (1 - a))), 1);
+}
+"#;
+
+/// Whether a composer for a swap chain of `format` writes PQ: an HDR10 buffer the swap chain shows as HDR10.
+pub(crate) fn pq_for(format: DXGI_FORMAT) -> bool {
+    format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::host::hdr::active()
+}
+
+/// [`source`] with the HDR10 entry point after it ([`PQ_SOURCE`]), its interface at `paper_white` nits.
+fn pq_source(sharpen: f32, clean: bool, paper_white: f32) -> String {
+    format!(
+        "{}\n#define PAPER_WHITE {paper_white:.1}\n{}{PQ_SOURCE}",
+        source(sharpen, clean),
+        crate::host::hdr::HLSL
+    )
+}
+
 /// Whether the composer's clamp keeps a NaN from coming out black (`clean1` in [`SOURCE`]). On by default;
 /// `LEONIDA_COMPOSE_NAN=0`: plain `saturate`, as before.
 fn clean() -> bool {
@@ -97,6 +127,8 @@ pub(crate) struct Composer {
     pso: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
+    /// It writes PQ ([`pq_for`]).
+    pq: bool,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -131,10 +163,15 @@ fn compile_source(source: &str, entry: PCSTR, target: PCSTR) -> windows::core::R
 
 impl Composer {
     pub(crate) fn new(host: &Host, format: DXGI_FORMAT) -> windows::core::Result<Self> {
-        let (vs, ps) = (
-            compile(s!("vs"), s!("vs_5_1"))?,
-            compile(s!("ps"), s!("ps_5_1"))?,
-        );
+        let pq = pq_for(format);
+        let (vs, ps) = if pq {
+            let white = crate::host::hdr::paper_white();
+            let source = pq_source(sharpen(), clean(), white);
+            tracing::info!(paper_white = white, "HDR: the composer writes PQ, the interface at paper white");
+            (compile_source(&source, s!("vs"), s!("vs_5_1"))?, compile_source(&source, s!("ps_pq"), s!("ps_5_1"))?)
+        } else {
+            (compile(s!("vs"), s!("vs_5_1"))?, compile(s!("ps"), s!("ps_5_1"))?)
+        };
         // SAFETY: the blobs' own bytes, alive through the calls.
         unsafe {
             let bytes = |b: &ID3DBlob| {
@@ -174,8 +211,14 @@ impl Composer {
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                pq,
             })
         }
+    }
+
+    /// It writes PQ ([`pq_for`]).
+    pub(crate) fn pq(&self) -> bool {
+        self.pq
     }
 
     /// Draws the two planes over `width` x `height` of `back` from (`left`, `top`).
@@ -300,6 +343,21 @@ mod source_tests {
         compile_source(&source(0.6, true), s!("vs"), s!("vs_5_1")).expect("the vertex program compiles");
         assert!(source(0.25, true).starts_with("#define SHARPEN 0.250\n#define CLEAN 1\n"));
         assert!(source(0.0, false).contains("#define CLEAN 0\n"));
+    }
+
+    /// The HDR10 entry point compiles (sharpened or not, either clamp), and the SDR program is the one it was:
+    /// the HDR source only adds to it.
+    #[test]
+    fn the_hdr10_composer_compiles_and_leaves_the_sdr_one_alone() {
+        for (sharpen, clean) in [(0.0, true), (0.6, true), (0.6, false)] {
+            let hdr = pq_source(sharpen, clean, 150.0);
+            assert!(hdr.starts_with(&source(sharpen, clean)));
+            assert!(hdr.contains("#define PAPER_WHITE 150.0\n"));
+            compile_source(&hdr, s!("ps_pq"), s!("ps_5_1")).expect("the HDR10 pixel program compiles");
+            compile_source(&hdr, s!("vs"), s!("vs_5_1")).expect("the vertex program compiles with it");
+        }
+        assert!(!source(0.6, true).contains("ps_pq"), "the SDR source has no HDR code");
+        assert!(!pq_for(DXGI_FORMAT_R8G8B8A8_UNORM));
     }
 }
 

@@ -147,6 +147,18 @@ mod texback;
 #[cfg(windows)]
 pub use host::on_failure;
 
+/// Leonida: the display's luminance `[min, max, max_full_frame]` in nits when `LEONIDA_HDR=1` and Windows shows
+/// the display in HDR (the title is then told HDR is enabled); `None` otherwise, and with the switch off the
+/// display is not asked at all.
+#[cfg(windows)]
+pub fn hdr_display_info() -> Option<[f32; 3]> {
+    host::hdr::display_info()
+}
+#[cfg(not(windows))]
+pub fn hdr_display_info() -> Option<[f32; 3]> {
+    None
+}
+
 /// Whether `switch` is on now, if it is one of those `LEONIDA_AB` turns on and
 /// off while the title runs (`ab`).
 #[cfg(all(windows, feature = "diagnostics"))]

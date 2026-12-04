@@ -56,6 +56,26 @@ float4 ps(V v) : SV_Target {
 }
 "#;
 
+/// Leonida: the menu on an HDR10 output (`crate::host::hdr`): its premultiplied SDR colour written in PQ at paper
+/// white (`PAPER_WHITE`), after [`SOURCE`] and `hdr::HLSL`; compiled only then.
+const PQ_SOURCE: &str = r#"
+[RootSignature(RS)]
+float4 ps_pq(V v) : SV_Target {
+    float4 c = ps(v);
+    float3 pq = c.a > 0 ? linear_to_pq(sdr_to_linear2020(c.rgb / c.a, PAPER_WHITE)) * c.a : 0;
+    return float4(pq, c.a);
+}
+"#;
+
+/// The menu's shader source: [`SOURCE`], with the HDR10 entry point after it when `pq`.
+fn source(pq: bool) -> std::borrow::Cow<'static, str> {
+    if pq {
+        format!("{SOURCE}\n#define PAPER_WHITE {:.1}\n{}{PQ_SOURCE}", super::hdr::paper_white(), super::hdr::HLSL).into()
+    } else {
+        SOURCE.into()
+    }
+}
+
 /// Uploads written in turn: the card reads one while the next is written
 /// (a present sent ahead runs a frame or two after it was recorded).
 const UPLOADS: usize = 4;
@@ -68,6 +88,7 @@ const UNDER_PANEL: f32 = 8.0;
 const AWAY: f32 = 0.25;
 
 fn compile(
+    source: &str,
     entry: windows::core::PCSTR,
     target: windows::core::PCSTR,
 ) -> windows::core::Result<ID3DBlob> {
@@ -76,8 +97,8 @@ fn compile(
     // SAFETY: the source and names live through the call; out pointers are ours.
     let made = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             windows::core::s!("leonida trainer menu"),
             None,
             None,
@@ -117,11 +138,15 @@ struct Pipeline {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     format: DXGI_FORMAT,
+    /// It writes PQ (`crate::compose::pq_for`).
+    pq: bool,
 }
 
-fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Pipeline> {
-    let vs = compile(windows::core::s!("vs"), windows::core::s!("vs_5_1"))?;
-    let ps = compile(windows::core::s!("ps"), windows::core::s!("ps_5_1"))?;
+fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT, pq: bool) -> windows::core::Result<Pipeline> {
+    let source = source(pq);
+    let vs = compile(&source, windows::core::s!("vs"), windows::core::s!("vs_5_1"))?;
+    let entry = if pq { windows::core::s!("ps_pq") } else { windows::core::s!("ps") };
+    let ps = compile(&source, entry, windows::core::s!("ps_5_1"))?;
     // SAFETY: the blobs' own bytes (the root signature is inside them);
     // plain object creation.
     unsafe {
@@ -169,7 +194,7 @@ fn pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result
             ..Default::default()
         };
         let pso = device.CreateGraphicsPipelineState(&desc)?;
-        Ok(Pipeline { root, pso, format })
+        Ok(Pipeline { root, pso, format, pq })
     }
 }
 
@@ -432,8 +457,10 @@ impl Overlay {
         frame: &leonida_menu::Frame,
     ) -> windows::core::Result<()> {
         let layers = &frame.layers;
-        if self.pipeline.as_ref().is_none_or(|p| p.format != format) {
-            self.pipeline = Some(pipeline(device, format)?);
+        // (Leonida: in PQ while the swap chain shows HDR10, `crate::host::hdr`.)
+        let pq = crate::compose::pq_for(format);
+        if self.pipeline.as_ref().is_none_or(|p| p.format != format || p.pq != pq) {
+            self.pipeline = Some(pipeline(device, format, pq)?);
         }
         let fits = |p: &Picture| p.width == layers.width && p.height == layers.height;
         if self.picture.as_ref().is_none_or(|p| !fits(p)) {
@@ -1141,5 +1168,21 @@ mod tests {
         assert_eq!(sharpness_of(Some("0.35")), 0.35);
         assert_eq!(sharpness_of(Some("nan")), 0.0);
         assert_eq!(sharpness_of(Some("3")), 1.0);
+    }
+}
+
+/// No card needed: the compiler alone.
+#[cfg(test)]
+mod hdr_source_tests {
+    use super::*;
+
+    /// The menu's HDR10 entry point compiles, and the SDR source is the one it was.
+    #[test]
+    fn the_hdr10_menu_shader_compiles() {
+        let hdr = source(true);
+        assert!(hdr.starts_with(SOURCE));
+        compile(&hdr, windows::core::s!("ps_pq"), windows::core::s!("ps_5_1")).expect("the HDR10 pixel program");
+        compile(&hdr, windows::core::s!("vs"), windows::core::s!("vs_5_1")).expect("the vertex program");
+        assert_eq!(source(false), SOURCE);
     }
 }
