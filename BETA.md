@@ -32,6 +32,7 @@ its commit), plus the build below.
 - Updated on 2026-12-04: `main` at `44c480a5f` merged in (#3469: tests only on the lists' value waits, no change for players).
 - Updated on 2026-12-04: `main` at `ebbb84048` merged in (#3470: switches.md regenerated for LEONIDA_WAIT_TEST_CHILD, no change for players).
 - Updated on 2026-12-04: `main` at `bba262b94` merged in (the GXDK batch #3472 to #3478: barriers, tiling, counted graphics overflow, samplers, frame waits, Freebuff descriptors, queue tables; in-game gate PASS on an RTX 4060).
+- Updated on 2026-12-04: `main` at `00e245be5` merged in (#3291: an opt-in ceiling on a frame's texture passes, LEONIDA_TEXTURE_FRAME_MS; #3480 LEONIDA_DSTORAGE_THREADS and #3481 an indirect census, both off by default; nothing changes for players).
   the upscale record now (#3378's "motion vectors jittered" keeps bit 2, #3404's FSR 4 moved to bit 3, the field of view
   in the high half), and FSR 4's context takes the title's flags, its jitter flag included, as DLSS does. Whichever of
   the two is merged into `main` second needs the same fit.
