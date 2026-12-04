@@ -81,7 +81,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_PORT_DESCRIPTORS` | see the code | yes | yes | yes | `leonida/run.rs` +4 | ...e, and the per-frame look at every changed heap page goes (`LEONIDA_PORT_DESCRIPTORS=1`, off by default; read in [`on`]).... |
 | `LEONIDA_RDNA_FLOAT` | see the code |  |  | yes | `leonida/translate.rs` +1 | `LEONIDA_RDNA_FLOAT`: a set of [`rdna`]'s bits (decimal or `0x` hex); all of them when it is unset, `0` none. |
 | `LEONIDA_RECORD` | see the code |  |  |  | `leonida/replay.rs` +2 | On with `LEONIDA_RECORD=&lt;folder&gt;` only; without it nothing is hooked. |
-| `LEONIDA_RELAY` | see the code |  | yes |  | `leonida/leonida.rs` +8 | The relay's first stage (`LEONIDA_RELAY=1`; off by default; it turns [`late`] on at stage 3 unless `LEONIDA_LATE_WAIT` says another stage, and is off with it, in the timing run and with kept snapshots). |
+| `LEONIDA_RELAY` | see the code |  | yes | yes | `leonida/leonida.rs` +8 | The relay's first stage (`LEONIDA_RELAY=1`; off by default; it turns [`late`] on at stage 3 unless `LEONIDA_LATE_WAIT` says another stage, and is off with it, in the timing run and with kept snapshots). |
 | `LEONIDA_RENDER_SCALE` | see the code |  | yes |  | `leonida/leonida.rs` +5 | The scale `LEONIDA_RENDER_SCALE` asks for, if valid. |
 | `LEONIDA_SHADER_CENSUS` | see the code |  |  | yes | `leonida/translate.rs` +2 | `LEONIDA_SHADER_CENSUS=&lt;file&gt;`: one line per emitted program, appended: its label, the console program's instructions by encoding class (a static count of the whole program, not of one thread's path), and the host module... |
 | `LEONIDA_SKIP_BINK` | see the code |  |  |  | `leonida/run.rs` +1 | Skipping the title's Bink movies on request (`LEONIDA_SKIP_BINK`). - unset, empty or `0`: nothing changes, and no import is bound anew; - `1`: the movies that play once (logos, the intro) are skipped; - `all`: the loopin... |
@@ -114,7 +114,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
 | `LEONIDA_ACTIVATE_RAYS` | see the code |  | yes |  | `leonida-gpu/pipeline/make.rs` +1 |  |
-| `LEONIDA_ADAPTER` | see the code |  | yes |  | `leonida-gpu/host.rs` +3 | LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one. |
+| `LEONIDA_ADAPTER` | see the code |  | yes | yes | `leonida-gpu/host.rs` +3 | LOCAL: the card `LEONIDA_ADAPTER` names, for a PC with more than one. |
 | `LEONIDA_AHEAD_INDEX` | on, `0` turns it off | yes |  |  | `leonida-gpu/watch.rs` | Whether the page ranges asked ahead ([`Journal::ahead`]) are kept in order, so that the one that holds a range is found in a few steps (`LEONIDA_AHEAD_INDEX=0`: a list looked through from its start, as before). |
 | `LEONIDA_AHEAD_KEPT_THREAD` | on, `0` turns it off | yes |  |  | `leonida-gpu/queue.rs` | `LEONIDA_AHEAD_KEPT_THREAD` (on; `0`: off, `LEONIDA_AB` can switch it): the textures' half of a split list ahead ([`crate::draw::ahead_split`]) is recorded by one thread kept for the run ([`AHEAD_BESIDE`]), instead of by... |
 | `LEONIDA_AHEAD_SPLIT` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/draw.rs` +1 | `LEONIDA_AHEAD_SPLIT=1`: the list ahead of a frame is recorded as two lists by two threads at once, the buffer views' pass and the textures' pass (sent in that order), instead of one after the other into one list. |

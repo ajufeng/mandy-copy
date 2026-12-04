@@ -1552,12 +1552,74 @@ mod card_tests {
 ///   had not received from bytes the card wrote.
 pub(crate) fn relay() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // On by default (stage 2, `crate::host::relay_exact`); `LEONIDA_RELAY=0`
-    // turns it off, `=1` asks for the first stage.
+    // On by default (stage 2, `crate::host::relay_exact`), except on an AMD
+    // card ([`relay_wanted`]); `LEONIDA_RELAY=0` turns it off, `=1` asks for
+    // the first stage, `=2` the second, on any card.
     // The crate's own tests run without it unless they ask: several of
     // them look at title memory right after a submission, which the
     // relay's landing thread may still be writing.
-    *ON.get_or_init(|| std::env::var("LEONIDA_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
+    *ON.get_or_init(|| {
+        let var = std::env::var("LEONIDA_RELAY").ok();
+        if var.is_none() && cfg!(test) {
+            return false;
+        }
+        // The card is asked only when the variable is unset.
+        let vendor = if var.is_none() { crate::host::host_card_vendor() } else { None };
+        let on = relay_wanted(var.as_deref(), vendor);
+        if var.is_none() && !on {
+            tracing::info!(
+                "LEONIDA_RELAY unset on an AMD card: the relay is off (as LEONIDA_RELAY=0; device losses at stage 2 \
+                 on AMD, Darner's players' runs); LEONIDA_RELAY=2 turns it on"
+            );
+        }
+        on && !keeps()
+    })
+}
+
+/// AMD's PCI vendor number (`DXGI_ADAPTER_DESC1::VendorId`).
+const AMD_VENDOR: u32 = 0x1002;
+
+/// Whether the relay is on, from `LEONIDA_RELAY` (`var`, `None`: unset) and
+/// the vendor of the host's card. A value set always decides (`1` or `2`:
+/// on, anything else: off). Unset: on, except on an AMD card.
+///
+/// Why not on AMD: Darner (tyr0nsur/Darner, `apps/darner/src/play.rs`, the
+/// relay at stage 0 on AMD cards unless the player set it; GPL-3.0-or-later
+/// like this repository) counted, in its players' AMD runs of 2026-12-02/03
+/// with ray tracing off, 4.8 device losses an hour at stage 2 with Resizable
+/// BAR and 16 without, losses at stage 1 too (RX 6800), and 20 to 50 minutes
+/// clean at stage 0 for three players who lost the card every run before (RX
+/// 6700 XT, RX 6800, RX 7900 GRE). Stage 0 cost about half the frame rate
+/// there. Not yet measured here (d3d12/docs/findings.md).
+fn relay_wanted(var: Option<&str>, vendor: Option<u32>) -> bool {
+    match var {
+        Some(v) => v == "1" || v == "2",
+        None => vendor != Some(AMD_VENDOR),
+    }
+}
+
+#[cfg(test)]
+mod relay_default_tests {
+    use super::{AMD_VENDOR, relay_wanted};
+
+    #[test]
+    fn unset_the_relay_is_off_on_amd_only() {
+        assert!(!relay_wanted(None, Some(AMD_VENDOR)));
+        assert!(relay_wanted(None, Some(0x10DE)));
+        assert!(relay_wanted(None, Some(0x8086)));
+        // The card not known: as before.
+        assert!(relay_wanted(None, None));
+    }
+
+    #[test]
+    fn a_value_set_always_decides() {
+        for vendor in [Some(AMD_VENDOR), Some(0x10DE), None] {
+            assert!(relay_wanted(Some("2"), vendor));
+            assert!(relay_wanted(Some("1"), vendor));
+            assert!(!relay_wanted(Some("0"), vendor));
+            assert!(!relay_wanted(Some(""), vendor));
+        }
+    }
 }
 
 /// The submission being prepared (its number among those started): what

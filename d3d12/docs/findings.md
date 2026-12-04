@@ -1827,3 +1827,19 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+## The relay off by default on AMD cards (2026-12-04, not yet measured here)
+
+Device losses (0x887A0005) are the players' most frequent crash. Darner (tyr0nsur/Darner, `apps/darner/src/play.rs`,
+GPL-3.0-or-later like this repository) sets its relay to stage 0 on AMD cards unless the player set it, from its
+players' AMD runs of 2026-12-02/03 with ray tracing off: 4.8 device losses an hour at stage 2 with Resizable BAR and
+16 without, losses at stage 1 too (RX 6800), and 20 to 50 minutes clean at stage 0 for three players who lost the
+card every run before (RX 6700 XT, RX 6800, RX 7900 GRE). Stage 0 cost about half the frame rate there.
+
+Taken here in the runtime (`relay_wanted` in `crates/leonida-gpu/src/shadow.rs`, unit tests
+`relay_default_tests`): with `LEONIDA_RELAY` unset and the host's card an AMD one (`VendorId` 0x1002, the card
+`LEONIDA_ADAPTER` names or DXGI's first, `host::host_card_vendor`), the relay is off as with `LEONIDA_RELAY=0`, and
+the log says so once. A value set always decides, on any card. The launcher's scripts (`play.ps1`, `play-nvidia.ps1`,
+`scripts/play-linux.sh`) set `LEONIDA_RELAY=2` for every card, so this default only reaches AMD players once the
+launcher leaves the variable unset there. Still to measure: an A/B of 30 minutes on an AMD card, relay 0 against 2,
+counting device losses and the frame rate.
