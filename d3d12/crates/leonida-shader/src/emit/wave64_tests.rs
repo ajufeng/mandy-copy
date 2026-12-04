@@ -2002,3 +2002,706 @@ fn one_d_wave64_group_skips_entry_ticket_barrier_and_keeps_thread_ids() {
         assert_eq!(out[0], want, "{label}: every 1-D console thread 0..127 must write its own slot");
     }
 }
+
+// ---- one-thread LDS regions taken whole before the split form (`LEONIDA_LDS_EXACT_FIRST`) ----
+
+/// DS `op` with its data and address VGPRs (`vdst` for a read) and its two offset bytes.
+const fn ds2(op: u32, vdst: u32, addr: u32, data0: u32, data1: u32, offset0: u32, offset1: u32) -> [u32; 2] {
+    [0x36 << 26 | op << 18 | offset1 << 8 | offset0, vdst << 24 | data1 << 16 | data0 << 8 | addr]
+}
+
+/// `buffer_store_dword v<data>, v<addr>, s[8:11], 0 offen offset:<offset>`.
+const fn store_at(data: u32, addr: u32, offset: u32) -> [u32; 2] {
+    [0x38 << 26 | 0x1C << 18 | 1 << 12 | offset, 0x80 << 24 | 2 << 16 | data << 8 | addr]
+}
+
+const OP_DS_WRITE_B32: u32 = 0x0D;
+const OP_DS_WRITE2_B32: u32 = 0x0E;
+const OP_DS_READ_B32: u32 = 0x36;
+const WAITCNT_LGKM0: u32 = 0xBF8C_C07F;
+const S_BARRIER: u32 = 0xBF8A_0000;
+const MBCNT_LO_V10: [u32; 2] = [0xD765_000A, 0x0001_00C1]; // v_mbcnt_lo_u32_b32 v10, -1, 0
+const CMP_TID_0: u32 = 0x7D84_0080; // v_cmp_eq_u32 vcc, 0, v0
+const CMP_TID_S1: u32 = 0x7D84_0001; // v_cmp_eq_u32 vcc, s1, v0: thread s1
+const SAVE_EXEC_VCC: u32 = 0xBE8C_246A; // s_and_saveexec_b64 s[12:13], vcc
+const RESTORE_EXEC: u32 = 0xBEFE_040C; // s_mov_b64 exec, s[12:13]
+const GUARD_NE_S1: u32 = 0x7DAA_0001; // v_cmpx_ne_u32 exec, s1, v0: the lanes but thread s1
+
+/// `cmp` (a VOPC into vcc) and `s_and_saveexec` around `region`, skipped (`s_cbranch_execz`) when
+/// no lane is left for it, EXEC restored after it: with [`CMP_TID_S1`], a region thread s1 alone runs.
+fn thread_region(cmp: u32, region: &[u32]) -> Vec<u32> {
+    let mut w = vec![cmp, SAVE_EXEC_VCC, 0xBF88_0000 | region.len() as u32];
+    w.extend_from_slice(region);
+    w.push(RESTORE_EXEC);
+    w
+}
+
+/// A scalar loop of thread 0 (s16 from `first` while below `last`): `before` (which leaves v4 to
+/// be read), then `add` (instructions on v4), v4's first lane read into s17
+/// (`v_readfirstlane_b32`), s17 stored at LDS dword s16. `guard`: EXEC narrowed to the lanes but
+/// thread s1 before the first-lane read.
+fn first_lane_loop(first: u32, last: u32, before: &[u32], add: &[u32], guard: bool) -> Vec<u32> {
+    let mut body = vec![
+        0x8F12_8210, // s_lshl_b32 s18, s16, 2: this round's byte address
+        0x7E06_0212, // v_mov_b32 v3, s18
+    ];
+    body.extend_from_slice(before);
+    body.push(WAITCNT_LGKM0);
+    body.extend_from_slice(add);
+    if guard {
+        body.push(GUARD_NE_S1);
+    }
+    body.extend([
+        0x7E22_0504, // v_readfirstlane_b32 s17, v4
+        0x7E0A_0211, // v_mov_b32 v5, s17
+    ]);
+    body.extend(ds2(OP_DS_WRITE_B32, 0, 3, 5, 0, 0, 0)); // ds_write_b32 v3, v5
+    body.extend([
+        0x8110_8110,                     // s_add_i32 s16, s16, 1
+        0xBF0A_0010 | (128 + last) << 8, // s_cmp_lt_u32 s16, last
+    ]);
+    let back = body.len() as u32 + 1;
+    body.push(0xBF85_0000 | (back.wrapping_neg() & 0xFFFF)); // s_cbranch_scc1 back to the top
+    let mut w = vec![0xBE90_0380 | (128 + first)]; // s_mov_b32 s16, first
+    w.extend(body);
+    w
+}
+
+/// Two console waves by default (`threads`), 512 bytes of LDS, the shape of the title's
+/// one-thread clear-and-scan programs. The lanes past s0 leave first (`v_cmpx_gt_u32`,
+/// `s_cbranch_execz` to the end). Every thread t stores t + 1 at LDS dword t and reads
+/// `v_mbcnt_lo` of all lanes (a read across the halves: the two host waves exchange); after
+/// `s_barrier`, thread s1 alone clears dwords 16..16 + 2 * `pairs` with `ds_write2_b32` at a
+/// constant address, then runs the inclusive prefix of dwords 0..15 through a scalar loop that
+/// reads each running sum's first lane; after another `s_barrier` thread t stores LDS dword
+/// t & 31 at out[t] and its `v_mbcnt_lo` at out[128 + t]. `guard`: see [`first_lane_loop`].
+fn clear_and_scan(pairs: u32, guard: bool, threads: [u32; 3]) -> NativeProgram {
+    let mut region = vec![
+        0x7E10_0280, // v_mov_b32 v8, 0
+        0x7E0E_02C0, // v_mov_b32 v7, 64: dword 16
+    ];
+    for k in 0..pairs {
+        region.extend(ds2(OP_DS_WRITE2_B32, 0, 7, 8, 8, 2 * k, 2 * k + 1)); // ds_write2_b32 v7, v8, v8
+    }
+    region.push(0xBE91_0380); // s_mov_b32 s17, 0: the running sum
+    let read = ds2(OP_DS_READ_B32, 4, 3, 0, 0, 0, 0); // ds_read_b32 v4, v3
+    region.extend(first_lane_loop(0, 16, &read, &[0x4A08_0811], guard)); // v_add_nc_u32 v4, s17, v4
+    let mut rest: Vec<u32> = Vec::new();
+    rest.extend(MBCNT_LO_V10);
+    rest.extend([
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A04_0081, // v_add_nc_u32 v2, 1, v0
+    ]);
+    rest.extend(ds2(OP_DS_WRITE_B32, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+    rest.extend([WAITCNT_LGKM0, S_BARRIER]);
+    rest.extend(thread_region(CMP_TID_S1, &region));
+    rest.extend([
+        WAITCNT_LGKM0,
+        S_BARRIER,
+        0x360C_009F, // v_and_b32 v6, 31, v0
+        0x340C_0C82, // v_lshlrev_b32 v6, 2, v6
+    ]);
+    rest.extend(ds2(OP_DS_READ_B32, 7, 6, 0, 0, 0, 0)); // ds_read_b32 v7, v6
+    rest.push(WAITCNT_LGKM0);
+    rest.extend(store_at(7, 1, 0));
+    rest.extend(store_at(10, 1, 512));
+    let mut body = vec![
+        0x7DA8_0000,                     // v_cmpx_gt_u32 exec, s0, v0: the lanes past s0 leave
+        0xBF88_0000 | rest.len() as u32, // s_cbranch_execz to the end
+    ];
+    body.extend(rest);
+    let mut native = native_of(&body, true, threads.iter().product());
+    native.io = StageIo::Cs(ComputeIo {
+        rsrc2: 5 << 1 | u32::from(threads[1] > 1) << 11 | 1 << 15, // 5 user SGPRs, ids, 512 B of LDS
+        threads,
+    });
+    native
+}
+
+/// What the console stores for [`clear_and_scan`] with s0 = `keep` (32 or more) and s1 = `who`:
+/// 256 dwords. (A thread that left early runs no region: the dwords keep t + 1.)
+fn clear_and_scan_expected([keep, who]: [u32; 2]) -> Vec<u32> {
+    let mut out = vec![0u32; 256];
+    for t in 0..keep.min(128) {
+        let i = t & 31;
+        out[t as usize] = match i {
+            _ if who >= keep.min(128) => i + 1,
+            0..=15 => (i + 1) * (i + 2) / 2,
+            16..=23 => 0,
+            _ => i + 1,
+        };
+        out[128 + t as usize] = (t % 64).min(32);
+    }
+    out
+}
+
+/// One console wave (64 threads), 512 bytes of LDS, no barrier: the shape of the title's
+/// one-thread allocators. Thread s1 alone stores s0 at LDS dword 0, then for i in 1..8 the first
+/// lane of dword i - 1 plus i plus the lane's thread id (s1: it is the one lane) at dword i; then
+/// thread t stores dword t & 7 at out[t] and its `v_mbcnt_lo` at out[64 + t]. `guard`: see
+/// [`first_lane_loop`].
+fn one_wave_scan(guard: bool) -> NativeProgram {
+    let mut region = vec![
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E0A_0200, // v_mov_b32 v5, s0
+    ];
+    region.extend(ds2(OP_DS_WRITE_B32, 0, 3, 5, 0, 0, 0)); // ds_write_b32 v3, v5
+    let mut before = vec![
+        0x8113_C412, // s_add_i32 s19, s18, -4: the dword before
+        0x7E12_0213, // v_mov_b32 v9, s19
+    ];
+    before.extend(ds2(OP_DS_READ_B32, 4, 9, 0, 0, 0, 0)); // ds_read_b32 v4, v9
+    let add = [
+        0x4A08_0810, // v_add_nc_u32 v4, s16, v4
+        0x4A08_0104, // v_add_nc_u32 v4, v4, v0
+    ];
+    region.extend(first_lane_loop(1, 8, &before, &add, guard));
+    let mut body: Vec<u32> = Vec::new();
+    body.extend(MBCNT_LO_V10);
+    body.push(0x3402_0082); // v_lshlrev_b32 v1, 2, v0
+    body.extend(thread_region(CMP_TID_S1, &region));
+    body.extend([
+        0x360C_0087, // v_and_b32 v6, 7, v0
+        0x340C_0C82, // v_lshlrev_b32 v6, 2, v6
+    ]);
+    body.extend(ds2(OP_DS_READ_B32, 7, 6, 0, 0, 0, 0)); // ds_read_b32 v7, v6
+    body.push(WAITCNT_LGKM0);
+    body.extend(store_at(7, 1, 0));
+    body.extend(store_at(10, 1, 256));
+    let mut native = native_of(&body, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// What the console stores for [`one_wave_scan`] with s0 = `start` and s1 = `who` (below 64):
+/// 128 dwords.
+fn one_wave_scan_expected([start, who]: [u32; 2]) -> Vec<u32> {
+    let mut out = vec![0u32; 128];
+    for t in 0..64u32 {
+        let j = t & 7;
+        out[t as usize] = start.wrapping_add(j * (j + 1) / 2 + j * who);
+        out[64 + t as usize] = t.min(32);
+    }
+    out
+}
+
+/// `native` as it is, lowered for a host of 32-lane waves as [`super::emit`] tries it before it
+/// keeps the split form without skips (the one-thread LDS regions, `first` as
+/// `LEONIDA_LDS_EXACT_FIRST`): the wave size it lowers to.
+fn exact_wave(native: &NativeProgram, first: bool) -> Result<Option<u32>, ShaderError> {
+    lowered_wave(native, first, true)
+}
+
+/// `native` as it is, lowered for a host of 32-lane waves with the lane-branch LDS regions taken
+/// (`LEONIDA_LDS_EXACT_FIRST` as `first`): in the attempt before the split form without skips
+/// when `early` ([`super::lds_exact::with_exact_first`]), else as the last forms `emit` tries
+/// ([`super::lds_exact::with_exact`]). The wave size it lowers to.
+fn lowered_wave(native: &NativeProgram, first: bool, early: bool) -> Result<Option<u32>, ShaderError> {
+    let p = crate::spill::build(native).expect("build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was_exact = super::lds_exact::TEST_EXACT.replace(Some(true));
+    let was_first = super::lds_exact::TEST_EXACT_FIRST.replace(Some(first));
+    let run = || {
+        lower::lower(&lower::Parts {
+            native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    };
+    let lowered = if early {
+        super::lds_exact::with_exact_first(run)
+    } else {
+        super::lds_exact::with_exact(run)
+    };
+    super::lds_exact::TEST_EXACT_FIRST.set(was_first);
+    super::lds_exact::TEST_EXACT.set(was_exact);
+    lower::TEST_HOST_WAVE.set(was);
+    lowered.map(|l| l.wave_size)
+}
+
+/// `native` translated by [`super::emit`] for a host of 32-lane waves with
+/// `LEONIDA_LDS_EXACT_FIRST` as `first`, validated when `dxil.dll` is there: the shader and its
+/// group barriers, and how many times the forms before the split form without skips were tried
+/// with the one-thread regions.
+fn chain_result(native: &NativeProgram, first: bool) -> (Result<(HostShader, u32), ShaderError>, u32) {
+    let p = crate::spill::build(native).expect("build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = crate::dxbc::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let was_exact = super::lds_exact::TEST_EXACT.replace(Some(true));
+    let was_first = super::lds_exact::TEST_EXACT_FIRST.replace(Some(first));
+    let was_census = super::bitcode::census::TEST_CENSUS.replace(true);
+    let tried = super::lds_exact::TEST_FIRST_TRIED.get();
+    lower::take_needs();
+    let shader = super::emit(&c, native, &p, &st, &io, &res);
+    let tried = super::lds_exact::TEST_FIRST_TRIED.get() - tried;
+    let census = shader.as_ref().ok().and_then(|s| super::bitcode::census::take(&s.dxil));
+    super::bitcode::census::TEST_CENSUS.set(was_census);
+    super::lds_exact::TEST_EXACT_FIRST.set(was_first);
+    super::lds_exact::TEST_EXACT.set(was_exact);
+    lower::TEST_HOST_WAVE.set(was);
+    let k = super::bitcode::census::KINDS.iter().position(|k| *k == "barrier").expect("barrier");
+    let shader = shader.map(|shader| {
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        (shader, census.expect("census of the shader kept").counts[k])
+    });
+    (shader, tried)
+}
+
+/// [`chain_result`] of a program that translates.
+fn chain(native: &NativeProgram, first: bool) -> (HostShader, u32) {
+    chain_result(native, first).0.expect("emit")
+}
+
+#[test]
+fn a_first_lane_read_where_one_thread_runs_is_that_threads_own() {
+    // Thread s1 alone runs the loop: the console wave's first lane is that thread, and no lane of
+    // the other host wave is there to ask.
+    assert_eq!(exact_wave(&one_wave_scan(false), true).map_err(|e| e.to_string()), Ok(Some(32)));
+    // `=0`: refused as before
+    let error = exact_wave(&one_wave_scan(false), false).expect_err("the switch off refuses the read");
+    assert!(error.to_string().contains("a first-lane read where not every lane runs"), "{error}");
+}
+
+#[test]
+fn a_first_lane_read_under_a_guard_of_its_own_still_asks_the_other_half() {
+    // EXEC narrowed again inside the region: with no lane left the console reads lane 0.
+    let error = exact_wave(&one_wave_scan(true), true).expect_err("the guard keeps the exchange");
+    assert!(error.to_string().contains("a first-lane read where not every lane runs"), "{error}");
+}
+
+/// A group of 32 x 2 threads (one console wave), 512 bytes of LDS: `v_mbcnt_lo` (the halves
+/// exchange), then the threads of column 0, (0, 0) and (0, 1), one in each host wave, store the
+/// first lane of their row number (0 on the console) at LDS dword 32y + x in a region of their own
+/// (it writes LDS and reads none); every thread stores its dword at out[32y + x] and its
+/// `v_mbcnt_lo` at out[64 + 32y + x].
+fn first_lane_of_column() -> NativeProgram {
+    let mut region = vec![
+        0x7E22_0501, // v_readfirstlane_b32 s17, v1
+        0x7E0A_0211, // v_mov_b32 v5, s17
+    ];
+    region.extend(ds2(OP_DS_WRITE_B32, 0, 9, 5, 0, 0, 0)); // ds_write_b32 v9, v5
+    let mut body: Vec<u32> = Vec::new();
+    body.extend(MBCNT_LO_V10);
+    body.extend([
+        0x3410_0285, // v_lshlrev_b32 v8, 5, v1
+        0x4A10_0108, // v_add_nc_u32 v8, v8, v0: 32y + x
+        0x3412_1082, // v_lshlrev_b32 v9, 2, v8
+    ]);
+    body.extend(thread_region(CMP_TID_0, &region));
+    body.extend(ds2(OP_DS_READ_B32, 7, 9, 0, 0, 0, 0)); // ds_read_b32 v7, v9
+    body.push(WAITCNT_LGKM0);
+    body.extend(store_at(7, 9, 0));
+    body.extend(store_at(10, 9, 256));
+    let mut native = native_of(&body, true, 64);
+    native.io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 11 | 1 << 15, threads: [32, 2, 1] });
+    native
+}
+
+#[test]
+fn a_first_lane_read_in_a_two_dimensional_group_is_not_taken_as_one_threads() {
+    // `v_cmp_eq(v0, 0)` is a column of the group there, not one thread: two threads in two host
+    // waves of one console wave.
+    let error = exact_wave(&first_lane_of_column(), true).expect_err("two threads keep the exchange");
+    assert!(error.to_string().contains("a first-lane read where not every lane runs"), "{error}");
+    // and the region of a column of the clear-and-scan in a 64 x 2 group, which reads and writes
+    // LDS, is not taken either
+    assert_eq!(exact_wave(&clear_and_scan(2, false, [64, 2, 1]), true).map_err(|e| e.to_string()), Ok(Some(64)));
+}
+
+#[test]
+fn a_one_thread_region_costs_no_group_barrier_per_access() {
+    let (_, two) = chain(&clear_and_scan(2, false, [128, 1, 1]), true);
+    let (_, six) = chain(&clear_and_scan(6, false, [128, 1, 1]), true);
+    // The region's accesses and first-lane reads add no barrier, however many.
+    assert_eq!(two, six, "group barriers with 2 and with 6 pairs of stores in the region");
+    // The two `s_barrier`s, the barrier before each of the two accesses every thread makes, and
+    // the halves meeting on the region's way in and way out (`lds_meetings`): its writes reach
+    // the code after it, and what came before reaches it.
+    assert_eq!(two, 6, "group barriers with the region taken whole");
+    // `=0`: the split form as before, a barrier before each of the region's accesses
+    let (_, two_off) = chain(&clear_and_scan(2, false, [128, 1, 1]), false);
+    let (_, six_off) = chain(&clear_and_scan(6, false, [128, 1, 1]), false);
+    assert_eq!(six_off - two_off, 4, "the split form: one barrier per store");
+    eprintln!("group barriers: {two} with the switch, {two_off} and {six_off} without");
+}
+
+/// One console wave (64 threads), 512 bytes of LDS: `v_mbcnt_lo` (the halves exchange), then the
+/// lanes `cmp` picks (a VOPC into vcc) read LDS dword `from`, add 1 and write dword 0 in a region
+/// of their own; then every thread stores dword 0 at out[t] and its `v_mbcnt_lo` at out[64 + t].
+/// `rewrite`: v0 is `v0 >> 6` before the compare (no longer the thread id).
+fn add_one_region(cmp: u32, from: u32, rewrite: bool) -> NativeProgram {
+    let mut region = ds2(OP_DS_READ_B32, 4, 3, 0, 0, 4 * from, 0).to_vec(); // ds_read_b32 v4, v3 offset:4·from
+    region.extend([WAITCNT_LGKM0, 0x4A08_0881]); // v_add_nc_u32 v4, 1, v4
+    region.extend(ds2(OP_DS_WRITE_B32, 0, 3, 4, 0, 0, 0)); // ds_write_b32 v3, v4
+    let mut body: Vec<u32> = Vec::new();
+    body.extend(MBCNT_LO_V10);
+    body.extend([
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7E06_0280, // v_mov_b32 v3, 0
+    ]);
+    if rewrite {
+        body.push(0x2C00_0086); // v_lshrrev_b32 v0, 6, v0
+    }
+    body.extend(thread_region(cmp, &region));
+    body.extend(ds2(OP_DS_READ_B32, 7, 3, 0, 0, 0, 0)); // ds_read_b32 v7, v3
+    body.push(WAITCNT_LGKM0);
+    body.extend(store_at(7, 1, 0));
+    body.extend(store_at(10, 1, 256));
+    let mut native = native_of(&body, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// One console wave (64 threads), 512 bytes of LDS: `v_mbcnt_lo` (the halves exchange), then
+/// threads 31 and 32, one in each host wave, store the first lane of their thread ids (31 on the
+/// console) at LDS dword t in a region of their own (it writes LDS and reads none); every thread
+/// stores dword t at out[t] and its `v_mbcnt_lo` at out[64 + t].
+fn first_lane_of_two() -> NativeProgram {
+    let mut region = vec![
+        0x7E22_0500, // v_readfirstlane_b32 s17, v0
+        0x7E0A_0211, // v_mov_b32 v5, s17
+    ];
+    region.extend(ds2(OP_DS_WRITE_B32, 0, 1, 5, 0, 0, 0)); // ds_write_b32 v1, v5
+    let mut body: Vec<u32> = Vec::new();
+    body.extend(MBCNT_LO_V10);
+    body.extend([
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A04_00FF, // v_add_nc_u32 v2, lit, v0
+        0xFFFF_FFE1, // -31
+    ]);
+    body.extend(thread_region(0x7D88_0482, &region)); // v_cmp_gt_u32 vcc, 2, v2: threads 31 and 32
+    body.extend(ds2(OP_DS_READ_B32, 7, 1, 0, 0, 0, 0)); // ds_read_b32 v7, v1
+    body.push(WAITCNT_LGKM0);
+    body.extend(store_at(7, 1, 0));
+    body.extend(store_at(10, 1, 256));
+    let mut native = native_of(&body, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// One console wave (64 threads): `v_mbcnt_lo` (the halves exchange), then in a region of the
+/// threads below s0 a loop that each round lets the lane whose number is s5 leave
+/// (`v_cmp_eq_u32 vcc, s5, v0`, `s_andn2_b64 exec, exec, vcc`, s5 + 1, `s_cbranch_execnz`); after
+/// it EXEC is the region's again and every thread stores the first lane of the thread ids (0 on
+/// the console) at out[t]. The loop's exit is taken by one lane a round, but by every lane of the
+/// region in all.
+fn first_lane_after_a_loop() -> NativeProgram {
+    let mut region = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_047E, // s_mov_b64 s[6:7], exec
+        0x7D84_0005, // loop: v_cmp_eq_u32 vcc, s5, v0
+        0x8AFE_6A7E, // s_andn2_b64 exec, exec, vcc
+        0x8005_8105, // s_add_u32 s5, s5, 1
+        0xBF89_FFFC, // s_cbranch_execnz loop
+        0x88FE_067E, // s_or_b64 exec, exec, s[6:7]
+        0x7E22_0500, // v_readfirstlane_b32 s17, v0
+        0x7E0C_0211, // v_mov_b32 v6, s17
+    ];
+    region.extend(store_at(6, 1, 0));
+    let mut body: Vec<u32> = Vec::new();
+    body.extend(MBCNT_LO_V10);
+    body.push(0x3402_0082); // v_lshlrev_b32 v1, 2, v0
+    body.extend(thread_region(0x7D88_0000, &region)); // v_cmp_gt_u32 vcc, s0, v0
+    body.extend(store_at(10, 1, 256));
+    native_of(&body, true, 64)
+}
+
+/// One console wave (64 threads), 512 bytes of LDS: `v_mbcnt_lo` (the halves exchange); thread 0
+/// adds 1 to LDS dword t in a region of its own and reads the result's first lane into s5 (0
+/// before); after the region, the whole wave skips a store to LDS when s5 is 0 (the console's
+/// s5 is thread 0's value in every lane), then every thread stores its dword at out[t].
+fn first_lane_read_after_its_region() -> NativeProgram {
+    let mut region = ds2(OP_DS_READ_B32, 3, 1, 0, 0, 0, 0).to_vec(); // ds_read_b32 v3, v1
+    region.extend([WAITCNT_LGKM0, 0x4A06_0681]); // v_add_nc_u32 v3, 1, v3
+    region.extend(ds2(OP_DS_WRITE_B32, 0, 1, 3, 0, 0, 0)); // ds_write_b32 v1, v3
+    region.push(0x7E0A_0503); // v_readfirstlane_b32 s5, v3
+    let mut body: Vec<u32> = Vec::new();
+    body.extend(MBCNT_LO_V10);
+    body.extend([
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x7E04_0287, // v_mov_b32 v2, 7
+        0xBE85_0380, // s_mov_b32 s5, 0
+    ]);
+    body.extend(thread_region(CMP_TID_0, &region));
+    let write = ds2(OP_DS_WRITE_B32, 0, 1, 2, 0, 0, 0); // ds_write_b32 v1, v2
+    body.extend([0xBF06_8005, 0xBF85_0000 | write.len() as u32]); // s_cmp_eq_u32 s5, 0; s_cbranch_scc1 past the store
+    body.extend(write);
+    body.extend(ds2(OP_DS_READ_B32, 7, 1, 0, 0, 0, 0)); // ds_read_b32 v7, v1
+    body.push(WAITCNT_LGKM0);
+    body.extend(store_at(7, 1, 0));
+    let mut native = native_of(&body, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+#[test]
+fn a_program_with_no_one_thread_region_keeps_its_form() {
+    let two_threads = 0x7D88_0082; // v_cmp_gt_u32 vcc, 2, v0
+    let mut wrong = Vec::new();
+    for (name, native) in [
+        ("a column of a 64 x 2 group: two threads, one in each console wave", clear_and_scan(2, false, [64, 2, 1])),
+        ("thread s1's first-lane read under a guard of its own", clear_and_scan(2, true, [128, 1, 1])),
+        ("two threads reading and writing one dword", add_one_region(two_threads, 0, false)),
+        ("two threads reading one dword and writing another", add_one_region(two_threads, 1, false)),
+        ("v0 == 0 after v0 was rewritten: 64 threads", add_one_region(CMP_TID_0, 0, true)),
+        ("a first-lane read of two threads in two host waves", first_lane_of_two()),
+        ("a first-lane read after a loop each lane leaves on its own round", first_lane_after_a_loop()),
+    ] {
+        let (on, tried) = chain_result(&native, true);
+        let (off, _) = chain_result(&native, false);
+        let (on, off) = (on.expect(name).0, off.expect(name).0);
+        if tried == 0 {
+            wrong.push(format!("{name}: not a program the split form without skips takes"));
+        }
+        if on.dxil != off.dxil {
+            wrong.push(format!("{name}: the switch changed it"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_first_lane_read_whose_value_leaves_its_region_is_not_taken_as_one_threads() {
+    // The forms after the split form are as before: thread 0's first-lane read seen by the whole
+    // console wave after the region is no one thread's.
+    let native = first_lane_read_after_its_region();
+    let (on, tried) = chain_result(&native, true);
+    // The premise the one-thread rule leans on: the join after the region merges the s5 the
+    // region made, so the form without skips keeps that skip (`ir::without_skips`) and, with no
+    // early-out either, takes nothing; the attempt before it is never made. A form without skips
+    // that dropped such a skip, or an attempt made without it, shows here.
+    assert_eq!(tried, 0, "a program whose first lane leaves its region reached the attempt before the split form");
+    let on = on.map(|(s, _)| s.dxil).map_err(|e| e.to_string());
+    let off = chain_result(&native, false).0.map(|(s, _)| s.dxil).map_err(|e| e.to_string());
+    assert!(on == off, "the switch changed a program whose first lane leaves its region");
+}
+
+#[test]
+fn a_first_lane_read_whose_scalar_is_read_past_its_region_keeps_the_exchange_in_the_attempt() {
+    // The same program lowered straight in the attempt, as if the split form had taken it: the
+    // one-thread rule is checked where it is used, not only through the form without skips. s5
+    // reaches the code after the region through the join, where the console wave's other lanes
+    // see thread 0's value and the other host wave would see its own 0.
+    let error = exact_wave(&first_lane_read_after_its_region(), true).expect_err("the read keeps the exchange");
+    assert!(error.to_string().contains("a first-lane read where not every lane runs"), "{error}");
+}
+
+#[test]
+fn a_first_lane_read_where_one_thread_runs_is_refused_in_the_last_forms() {
+    // The rule is the attempt's only (`lds_exact::early`): the last forms `emit` tries, with the
+    // lane-branch regions taken but not as the attempt before the split form, keep the exchange.
+    let error = lowered_wave(&one_wave_scan(false), true, false).expect_err("the last forms refuse the read");
+    assert!(error.to_string().contains("a first-lane read where not every lane runs"), "{error}");
+    // and the attempt itself takes it
+    assert_eq!(lowered_wave(&one_wave_scan(false), true, true).map_err(|e| e.to_string()), Ok(Some(32)));
+}
+
+#[test]
+fn a_panic_inside_the_lds_regions_leaves_them_off_on_its_thread() {
+    // The pipeline workers catch a translation's panic and go on with the next shader on the same
+    // thread: neither the regions nor the attempt's first-lane rule may stay on after it.
+    let was_exact = super::lds_exact::TEST_EXACT.replace(Some(true));
+    let was_first = super::lds_exact::TEST_EXACT_FIRST.replace(Some(true));
+    let first = std::panic::catch_unwind(|| super::lds_exact::with_exact_first::<()>(|| panic!("a translation that panics (expected)")));
+    let after_first = (super::lds_exact::on(), super::lds_exact::with_exact(super::lds_exact::early));
+    let last = std::panic::catch_unwind(|| super::lds_exact::with_exact::<()>(|| panic!("a translation that panics (expected)")));
+    let after_last = super::lds_exact::on();
+    super::lds_exact::TEST_EXACT_FIRST.set(was_first);
+    super::lds_exact::TEST_EXACT.set(was_exact);
+    assert!(first.is_err() && last.is_err(), "the closures panic");
+    assert_eq!(after_first, (false, false), "(regions on, attempt's rule on) after a panic in the attempt");
+    assert!(!after_last, "the regions stayed on after a panic in the last forms");
+}
+
+/// One console wave (64 threads), 512 bytes of LDS: `v_mbcnt_lo` (the halves exchange); every
+/// thread t stores t + 1 at LDS dword t and sets v6 to 0; thread s1 alone reads its dword, adds s0,
+/// and takes the first lane of that into s17 and on into v6, the value leaving its region in a
+/// vector register (no scalar it makes is read past it); every thread stores v6 at out[t] and its
+/// `v_mbcnt_lo` at out[64 + t].
+fn first_lane_into_a_vector() -> NativeProgram {
+    let mut region = ds2(OP_DS_READ_B32, 4, 1, 0, 0, 0, 0).to_vec(); // ds_read_b32 v4, v1
+    region.extend([
+        WAITCNT_LGKM0,
+        0x4A08_0800, // v_add_nc_u32 v4, s0, v4
+        0x7E22_0504, // v_readfirstlane_b32 s17, v4
+        0x7E0C_0211, // v_mov_b32 v6, s17
+    ]);
+    let mut body: Vec<u32> = Vec::new();
+    body.extend(MBCNT_LO_V10);
+    body.extend([
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A04_0081, // v_add_nc_u32 v2, 1, v0
+        0x7E0C_0280, // v_mov_b32 v6, 0
+    ]);
+    body.extend(ds2(OP_DS_WRITE_B32, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+    body.push(WAITCNT_LGKM0);
+    body.extend(thread_region(CMP_TID_S1, &region));
+    body.extend(store_at(6, 1, 0));
+    body.extend(store_at(10, 1, 256));
+    let mut native = native_of(&body, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// What the console stores for [`first_lane_into_a_vector`] with s0 = `add` and s1 = `who`: 128
+/// dwords.
+fn first_lane_into_a_vector_expected([add, who]: [u32; 2]) -> Vec<u32> {
+    let mut out = vec![0u32; 128];
+    for t in 0..64u32 {
+        out[t as usize] = if t == who { (t + 1).wrapping_add(add) } else { 0 };
+        out[64 + t as usize] = t.min(32);
+    }
+    out
+}
+
+#[test]
+fn a_first_lane_value_that_leaves_its_region_in_a_vector_register_reaches_the_attempt() {
+    // No scalar the region makes is read past it, so the form without skips takes the program and
+    // the attempt before it keeps the one-thread region (the card checks its bytes below, in
+    // `one_thread_regions_store_the_consoles_bytes_and_every_group_ends`).
+    let native = first_lane_into_a_vector();
+    let (on, tried) = chain_result(&native, true);
+    let on = on.expect("emit").0;
+    let (off, _) = chain(&native, false);
+    assert!(tried > 0, "not a program the split form without skips takes");
+    assert!(on.dxil != off.dxil, "the attempt did not keep the one-thread region");
+}
+
+/// `shader` dispatched once (one group) with root constants s0, s1 = `constants` on WARP or on
+/// the card, in a thread of its own: why not, without that device or one that takes waves of 32;
+/// a panic with the thread's reason if it failed, or if it has not come back after `LIMIT` (a
+/// group stuck at a barrier on WARP: the card's own timeout removes the device after about 2 s,
+/// which comes back as a failed dispatch).
+fn dispatched_within(shader: &HostShader, constants: [u32; 2], dwords: u32, warp: bool) -> Result<Vec<u32>, String> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1};
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+    let shader = shader.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let out = (|| {
+            let host = Host::new(warp).map_err(|e| format!("no device: {e}"))?;
+            let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            // SAFETY: the output points at a feature structure of the size given.
+            unsafe {
+                host.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    (&raw mut waves).cast(),
+                    size_of_val(&waves) as u32,
+                )
+            }
+            .map_err(|e| format!("no wave sizes: {e}"))?;
+            if !waves.WaveOps.as_bool() || !(waves.WaveLaneCountMin..=waves.WaveLaneCountMax).contains(&32) {
+                return Err(format!("waves of {}..{} lanes", waves.WaveLaneCountMin, waves.WaveLaneCountMax));
+            }
+            let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                if let (RootType::Constants, 0, d @ 0..=1) = (u.root, u.slot, u.dword) {
+                    ud[u.index as usize] = constants[d as usize];
+                }
+            }
+            let out = host
+                .dispatch(&root, &pso, &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(dwords)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                })
+                .unwrap_or_else(|e| panic!("dispatch failed: {e}"));
+            Ok(out[0].clone())
+        })();
+        let _ = tx.send(out);
+    });
+    match rx.recv_timeout(LIMIT) {
+        Ok(out) => out,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("no answer after {LIMIT:?}: a group did not end"),
+        // (the thread panicked: its reason)
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => match thread.join() {
+            Err(why) => std::panic::resume_unwind(why),
+            Ok(()) => panic!("the dispatch thread ended without an answer"),
+        },
+    }
+}
+
+#[test]
+fn one_thread_regions_store_the_consoles_bytes_and_every_group_ends() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    type Expected = fn([u32; 2]) -> Vec<u32>;
+    // (s0, s1): the lanes kept and the thread that runs the region, in either host wave and
+    // either console wave, or one that left early
+    let cases: Vec<(&str, NativeProgram, Vec<[u32; 2]>, u32, Expected)> = vec![
+        (
+            "clear and scan",
+            clear_and_scan(4, false, [128, 1, 1]),
+            vec![[128, 0], [128, 40], [128, 127], [100, 64], [100, 100], [32, 31]],
+            256,
+            clear_and_scan_expected,
+        ),
+        (
+            "one-wave scan",
+            one_wave_scan(false),
+            vec![[0, 0], [7, 31], [7, 32], [0xFFFF_FFF0, 63]],
+            128,
+            one_wave_scan_expected,
+        ),
+        (
+            "first lane into a vector",
+            first_lane_into_a_vector(),
+            vec![[0, 0], [5, 31], [5, 32], [0xFFFF_FFF0, 63], [9, 64]],
+            128,
+            first_lane_into_a_vector_expected,
+        ),
+    ];
+    let mut ran = Vec::new();
+    for (name, native, constants, dwords, expected) in cases {
+        let (on, _) = chain(&native, true);
+        let (off, _) = chain(&native, false);
+        assert!(on.dxil != off.dxil, "{name}: the switch changes the form");
+        'devices: for warp in [true, false] {
+            let device = if warp { "WARP" } else { "the card" };
+            for &k in &constants {
+                for (form, shader) in [("exact regions", &on), ("split form", &off)] {
+                    // (three times: an order the halves leave to chance would show as a difference)
+                    for _ in 0..3 {
+                        let got = match dispatched_within(shader, k, dwords, warp) {
+                            Ok(got) => got,
+                            Err(why) => {
+                                eprintln!("{device}: {why}; {name} not run there");
+                                continue 'devices;
+                            }
+                        };
+                        assert_eq!(got, expected(k), "{name}, {form}, (s0, s1) = {k:?} on {device}");
+                    }
+                    ran.push(format!("{name}/{form}/{k:?}/{device}"));
+                }
+            }
+        }
+    }
+    eprintln!("{} cases stored the console's bytes three times each: {ran:?}", ran.len());
+}

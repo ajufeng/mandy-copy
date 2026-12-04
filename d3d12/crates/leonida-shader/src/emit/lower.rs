@@ -663,6 +663,9 @@ struct Lower<'a> {
     rq_merge_phis: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
     tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Per IR block whether one thread of the group runs it at most
+    /// ([`super::lds_exact::single_thread_blocks`]), once asked for.
+    one_thread: Option<Vec<bool>>,
 }
 
 /// The paired form: what the lowering keeps per console lane ([`Lower::swap_lanes`]).
@@ -3072,6 +3075,7 @@ impl<'a> Lower<'a> {
             lds_last: None,
             lane_scalars: if paired { paired::lane_scalars(p, x.res) } else { HashSet::new() },
             all_blocks: None,
+            one_thread: None,
         };
         if let Some((_, false, all)) = &this.exchange
             && !LOCAL_WAVES.get()
@@ -6524,6 +6528,34 @@ impl<'a> Lower<'a> {
     /// Whether every lane runs IR block `b` (always true without `exchange`).
     fn all_lanes(&self, b: usize) -> bool {
         self.exchange.as_ref().is_none_or(|(_, _, all)| all.get(b).copied().unwrap_or(false))
+    }
+
+    /// Whether one thread of the group runs IR block `b` at most, in the forms `emit` tries before
+    /// it keeps the split form without skips ([`super::lds_exact::with_exact_first`]); cached.
+    /// (Only there: the split form took the program, so the skip around such a region is one the
+    /// code after it cannot see, `ir::without_skips`, and no scalar the region makes, a first lane
+    /// among them, is read past it, where the console wave's other lanes would see it too.)
+    fn one_thread_block(&mut self, b: usize) -> bool {
+        if !super::lds_exact::early() {
+            return false;
+        }
+        let StageIo::Cs(cs) = self.x.native.io else {
+            return false;
+        };
+        let (p, st) = (self.x.p, self.x.st);
+        self.one_thread
+            .get_or_insert_with(|| super::lds_exact::single_thread_blocks(p, st, cs.threads))
+            .get(b)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether the scalars `inst` writes, a first-lane read in a block [`Self::one_thread_block`]
+    /// holds, are read only in the blocks one thread runs ([`super::lds_exact::stays_inside`]): the
+    /// split form's premise, checked for the region the read is in.
+    fn stays_in_one_thread(&self, inst: &Inst) -> bool {
+        let made: Vec<_> = inst.writes.iter().map(|w| w.1).collect();
+        self.one_thread.as_deref().is_some_and(|single| super::lds_exact::stays_inside(self.x.p, single, &made))
     }
 
     /// Whether IR block `b` lies outside every per-lane branch region (`all_lane_blocks`), cached.
@@ -11581,6 +11613,14 @@ impl<'a> Lower<'a> {
                         // scalars this way, inside a loop whose exit is per console wave).
                         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                         if *OWN.get_or_init(|| std::env::var_os("LEONIDA_FIRSTLANE_OWN").is_some_and(|v| v == "1")) {
+                            return int(self, mine);
+                        }
+                        // A block one thread of the group runs (`lds_exact`): the console wave's
+                        // first lane is that thread, the one lane of its host wave, and the other
+                        // host wave has none here. Not under a guard of the instruction's own,
+                        // which may leave no lane (the console then reads lane 0). Nor when what it
+                        // reads is seen past the region, where the console wave's other lanes have it.
+                        if guard.is_none() && self.one_thread_block(self.cur_ir) && self.stays_in_one_thread(inst) {
                             return int(self, mine);
                         }
                         need(self.cur_ir);

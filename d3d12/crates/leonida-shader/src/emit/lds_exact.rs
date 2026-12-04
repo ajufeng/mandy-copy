@@ -25,6 +25,13 @@
 //!
 //! Two writes in one region are taken not to hit the same dword from both halves (the same
 //! shortcut as `lds_meetings`). `LEONIDA_LDS_EXACT=0` turns this off.
+//!
+//! `emit` tries both kinds after every other form ([`with_exact`]). It also tries the first kind
+//! alone before it keeps a program in the split form without its skips ([`with_exact_first`],
+//! when [`first`] is on), a form that runs every thread through a region one thread runs on
+//! the console, with a group barrier before each LDS access in it. There, and only there, a
+//! `v_readfirstlane` in a block one thread runs, with no guard of its own, is that thread's value
+//! (`lower.rs`, `one_thread_block`): the console wave's first lane is the one lane there.
 
 use std::collections::{HashMap, HashSet};
 
@@ -47,27 +54,79 @@ pub(super) fn switch() -> bool {
 thread_local! {
     /// [`with_exact`] is running.
     static ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`with_exact_first`] is running.
+    static EARLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the regions are taken now: inside [`with_exact`], the last forms `emit` tries.
+/// Whether the regions are taken now: inside [`with_exact`] (the last forms `emit` tries, and the
+/// forms before the split form without skips, [`with_exact_first`]).
 pub(super) fn on() -> bool {
     switch() && ACTIVE.get()
 }
 
 /// Runs `f` with these regions taken, and the allocation idiom knowing the reservation by an LDS
 /// atomic. `emit` runs the forms of a program that translates without them as it always has;
-/// only a program nothing else took gets here.
+/// only a program nothing else took gets here, but for the first kind before the split form
+/// without skips ([`with_exact_first`]).
 pub(super) fn with_exact<R>(f: impl FnOnce() -> R) -> R {
-    let was = ACTIVE.replace(true);
-    let r = f();
-    ACTIVE.set(was);
-    r
+    let _restore = Restore { active: ACTIVE.replace(true), early: EARLY.get() };
+    f()
+}
+
+/// What [`ACTIVE`] and [`EARLY`] were before [`with_exact`] or [`with_exact_first`] set them, put
+/// back when it drops: on the way out and also when the translation panics, which the pipeline
+/// workers catch before they go on with the next shader on the same thread.
+struct Restore {
+    active: bool,
+    early: bool,
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        ACTIVE.set(self.active);
+        EARLY.set(self.early);
+    }
 }
 
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`switch`], for its thread only.
     pub(super) static TEST_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`first`], for its thread only.
+    pub(super) static TEST_EXACT_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// How many times [`with_exact_first`] ran on this thread.
+    pub(super) static TEST_FIRST_TRIED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` as `emit` tries a form before it keeps the split form without skips ([`first`]): with
+/// the regions one thread runs only (not those whose reads and writes cannot meet, which lean on
+/// the shortcut above that the form with a barrier before each access does not need), a thread
+/// picked by a constant or a value the program starts with (a scalar a loop changes may pick
+/// another thread each round: the lanes it lets out of a loop gather at its exit), and
+/// [`early`] for the first-lane read of such a region (`lower.rs`, `one_thread_block`).
+pub(super) fn with_exact_first<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(test)]
+    TEST_FIRST_TRIED.set(TEST_FIRST_TRIED.get() + 1);
+    let _restore = Restore { active: ACTIVE.replace(true), early: EARLY.replace(true) };
+    f()
+}
+
+/// Whether [`with_exact_first`] is running, the regions taken ([`on`]) and [`first`] on.
+pub(super) fn early() -> bool {
+    on() && first() && EARLY.get()
+}
+
+/// Whether a program the split form takes without its skips is first tried with the regions one
+/// thread runs in the forms before that one, and a first-lane read in a block one thread runs is
+/// that thread's own there. `LEONIDA_LDS_EXACT_FIRST=0`: a program the split form takes without its skips keeps
+/// that form, a group barrier before each LDS access, as before (on unless `0`).
+pub(super) fn first() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EXACT_FIRST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_LDS_EXACT_FIRST").is_none_or(|v| v != "0"))
 }
 
 /// Where each value is written: (block, instruction).
@@ -105,6 +164,10 @@ fn single_thread_compares(p: &Program, threads: [u32; 3]) -> HashSet<Value> {
         let is_tid = |o: &Operand| matches!(*o, Operand::Vector { reg, .. } if inst.read(Reg::V(reg)) == Some(tid));
         let uniform = |o: &Operand| match *o {
             Operand::Const(_) | Operand::Literal(_) => true,
+            // (before the split form, [`with_exact_first`]: a scalar the program starts with)
+            Operand::Scalar { code, .. } if early() => {
+                code < crate::ir::PARKED && inst.read(Reg::S(code)).is_some_and(|v| p.inputs.iter().any(|&(_, x)| x == v))
+            }
             Operand::Scalar { code, .. } => code < crate::ir::PARKED,
             _ => false,
         };
@@ -216,6 +279,43 @@ pub(super) fn single_thread_blocks(p: &Program, st: &Structured, threads: [u32; 
         }
     }
     s
+}
+
+/// Whether the scalars `made` (what a first-lane read in a block one thread runs writes), and
+/// every scalar made from them, are read only in blocks `single` marks: not by the code after the
+/// region, directly or through a join's phi, where the rest of the console wave would see the one
+/// thread's value and the other host wave its own (`lower.rs`, the first-lane rule of
+/// [`with_exact_first`]). That the split form took the program says so of the skips it left out;
+/// this says it of the region the read is in. A vector register made from them is the lane's own
+/// and may leave the region.
+pub(super) fn stays_inside(p: &Program, single: &[bool], made: &[Value]) -> bool {
+    let mut seen: HashSet<Value> = made.iter().copied().collect();
+    let inside = |b: usize| single.get(b).copied().unwrap_or(false);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                if phi.args.iter().any(|a| seen.contains(a)) {
+                    if !inside(b) {
+                        return false;
+                    }
+                    changed |= seen.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                if inst.reads.iter().any(|r| seen.contains(&r.1)) {
+                    if !inside(b) {
+                        return false;
+                    }
+                    for w in inst.writes.iter().filter(|w| !matches!(w.0, Reg::V(_))) {
+                        changed |= seen.insert(w.1);
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// A byte range of LDS, both ends included.
@@ -340,6 +440,9 @@ pub(super) fn exact_region(
     }
     if blocks.iter().all(|&b| single.get(b).copied().unwrap_or(false)) {
         return Ok(());
+    }
+    if early() {
+        return Err("not a region one thread runs (before the split form, only those)");
     }
     let def = definitions(p);
     let mut all: Vec<(Range, Kind)> = Vec::new();

@@ -953,10 +953,29 @@ pub fn emit(
             ("without skips", form("without skips", ir::without_skips(p, false))),
         ];
         for (name, f) in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
+            if let Some((p2, st2, io2, res2)) = f {
+                let again = emit_program(c, native, p2, st2, io2, res2);
                 report(name, &again);
                 if done(&again) {
+                    // `without skips` puts a group barrier before every LDS access its skips no longer
+                    // cut off, and runs every thread through regions that one thread runs on the
+                    // console. Where the forms before it translate whole with those regions taken as
+                    // one thread's (`lds_exact::with_exact_first`), they are kept instead: no barrier
+                    // inside such a region, the edges as before (`LEONIDA_LDS_EXACT_FIRST`).
+                    if *name == "without skips" && lds_exact::first() && lds_exact::switch() {
+                        let mut earlier = Vec::new();
+                        if let Some((p0, st0, io0, res0)) = &forms[0].1 {
+                            earlier.push((forms[0].0, p0, st0, io0, res0));
+                        }
+                        earlier.push(("as it is", p, st, io, res));
+                        for (base, p0, st0, io0, res0) in earlier {
+                            let whole = lds_exact::with_exact_first(|| emit_program(c, native, p0, st0, io0, res0));
+                            report(&format!("exact LDS regions before {name}, {base}"), &whole);
+                            if done(&whole) {
+                                return whole.map(|(shader, _)| shader);
+                            }
+                        }
+                    }
                     return again.map(|(shader, _)| shader);
                 }
             }
@@ -1156,7 +1175,8 @@ pub fn emit(
         // And after that: the lane-branch regions of LDS that need no order between the halves
         // ([`lds_exact`]), in the forms above that translated them whole, each also as the
         // allocation idiom's local waves. Only here, so that a program that translates without
-        // them keeps its form.
+        // them keeps its form (but for the regions one thread runs in a program the split form
+        // takes without its skips: `LEONIDA_LDS_EXACT_FIRST`, above).
         if lds_exact::switch() {
             let mut bases: Vec<(&str, &ir::Program, &structure::Structured, &io::Io, &resource::Resources)> = Vec::new();
             for (name, f) in &forms {
