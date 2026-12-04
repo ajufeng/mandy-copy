@@ -253,18 +253,19 @@ fn early_budgets() -> (u64, u64) {
 
 /// The most milliseconds all of a frame's texture passes
 /// ([`State::heap_textures`]) may take together (`LEONIDA_TEXTURE_FRAME_MS`,
-/// 1 to 1000; unset or 0: off, as before). Each pass has its own time
-/// (`LEONIDA_TEXTURE_STAGE_MS`, 250) and the frame a budget of bytes, but
-/// the pass runs once per list, so while the world streams the passes of
-/// one frame could together take far more than any one of them; with this,
-/// what does not fit waits for the next frame, as it does past the bytes. A
-/// soft limit, checked at slot boundaries: a pass reserves its slice of the
-/// frame before its queue is prepared (that preparation counts), passes
+/// 1 to 1000; unset or 0: off, as before). Each pass has its own time (its
+/// span, 250 ms) and the frame a budget of bytes, but the pass runs once per
+/// list, so while the world streams the passes of one frame could together
+/// take far more than any one of them; with this, what does not fit waits
+/// for the next frame, as it does past the bytes. A soft limit, checked at
+/// slot boundaries: a pass reserves a slice of the frame (half the ceiling
+/// at most) before its queue is prepared (that preparation counts), asks
+/// again for what the frame has left once the slice is spent, passes
 /// running at once share the frame's time ([`FrameTime`]), and a pass that
-/// finds the frame's time used up skips its queue's scan and sort. A
-/// backlog (catch-up, as the last pass found it) gets three times the
-/// ceiling, as it gets three times the span. Early runs and bakes keep their
-/// own budgets.
+/// finds the frame's time used up, or less than an eighth of it left, skips
+/// its queue's scan and sort. A backlog (catch-up, as the last plain pass
+/// found it) gets three times the ceiling, as it gets three times the span.
+/// Early runs and bakes keep their own budgets.
 ///
 /// After TrustNo1/Darner `DARNER_TEXSPK_PASS_MS` (draw.rs `texspk_pass_ms`,
 /// GPL-3.0-or-later; 8 ms in its launcher), which measured 39.4 to 47.0 fps
@@ -286,7 +287,9 @@ fn parse_texture_frame_ms(text: Option<&str>) -> Option<u64> {
 /// starts, so passes of the frame running at once on several list workers
 /// share one budget instead of each reading the same remainder; it settles
 /// against the frame it reserved from when it ends (what it did not use goes
-/// back, what it took past its slice, at most one slot, is charged), and a
+/// back, and what it took past its slice is charged: the slot it was in when
+/// the slice ran out, and the preparation of its queue, which counts from the
+/// reservation on but is not checked against the slice), and a
 /// settle for a frame that has ended is dropped, so a late pass of frame N
 /// takes nothing from frame N+1. The frame in the word only moves forward: a
 /// reservation that reaches it with an older frame (its worker paused between
@@ -325,8 +328,10 @@ impl FrameTime {
     }
 
     /// Takes up to `want_us` of frame `frame`'s `cap_us`; None when the
-    /// frame has nothing left (its passes stop before any work).
-    fn reserve(&self, frame: u64, cap_us: u32, want_us: u32) -> Option<TimeSlice> {
+    /// frame has nothing left, or less than `floor_us` (and less than
+    /// `want_us`): a pass stops before any work rather than sort its whole
+    /// queue for a few microseconds of uploads (review of #3291).
+    fn reserve(&self, frame: u64, cap_us: u32, want_us: u32, floor_us: u32) -> Option<TimeSlice> {
         let tag = frame as u32;
         let mut now = self.word.load(Ordering::Relaxed);
         loop {
@@ -336,7 +341,7 @@ impl FrameTime {
             }
             let spent = if seen == tag { spent } else { 0 };
             let granted = want_us.min(cap_us.saturating_sub(spent));
-            if granted == 0 {
+            if granted == 0 || granted < floor_us.min(want_us) {
                 return None;
             }
             match self.word.compare_exchange_weak(
@@ -346,6 +351,37 @@ impl FrameTime {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => return Some(TimeSlice { frame: tag, granted_us: granted }),
+                Err(actual) => now = actual,
+            }
+        }
+    }
+
+    /// Adds to `slice` up to `want_us` more of its frame's `cap_us`, as
+    /// [`reserve`](Self::reserve) would give it, once the pass has spent
+    /// what it had and its frame has time left (review of #3291: a frame
+    /// with one pass used half its ceiling). False when its frame has ended,
+    /// or has nothing (or less than the floor) left.
+    fn extend(&self, slice: &mut TimeSlice, cap_us: u32, want_us: u32, floor_us: u32) -> bool {
+        let mut now = self.word.load(Ordering::Relaxed);
+        loop {
+            let (seen, spent) = Self::unpack(now);
+            if seen != slice.frame {
+                return false; // the frame ended: the pass stops, the slots stay due
+            }
+            let granted = want_us.min(cap_us.saturating_sub(spent));
+            if granted == 0 || granted < floor_us.min(want_us) {
+                return false;
+            }
+            match self.word.compare_exchange_weak(
+                now,
+                Self::pack(seen, spent.saturating_add(granted)),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    slice.granted_us = slice.granted_us.saturating_add(granted);
+                    return true;
+                }
                 Err(actual) => now = actual,
             }
         }
@@ -376,6 +412,31 @@ impl FrameTime {
 /// The texture passes' shared frame time.
 static FRAME_TIME: FrameTime = FrameTime::new();
 
+/// What a pass that holds `granted_us` asks for next: half the frame's
+/// `cap_us` at most each time (so passes running at once share it; review
+/// of #3291: the frame's first pass took all of it), and no more than its
+/// own time `own_us` in all.
+fn pass_ask_us(cap_us: u32, own_us: u32, granted_us: u32) -> u32 {
+    own_us.saturating_sub(granted_us).min(cap_us / 2)
+}
+
+/// The smallest slice worth a pass's queue scan and sort: an eighth of the
+/// frame's ceiling. Less than that left counts as a spent ceiling.
+fn slice_floor_us(cap_us: u32) -> u32 {
+    cap_us / 8
+}
+
+/// Notes how many slots the pass found on time, which picks the next plain
+/// pass's catch-up ceiling, for a plain pass only: an early run or a bake
+/// (`own_budget`, `PASS_BUDGET`) looks at up to 1 << 16 slots, and its count
+/// would give the passes after it three times the frame's ceiling (review
+/// of #3291).
+fn note_on_time(last: &AtomicU64, on_time: usize, own_budget: bool) {
+    if !own_budget {
+        last.store(on_time as u64, Ordering::Relaxed);
+    }
+}
+
 /// Microseconds of a [`std::time::Duration`], at most `u32::MAX`.
 fn duration_us(d: std::time::Duration) -> u32 {
     u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
@@ -386,11 +447,25 @@ fn duration_us(d: std::time::Duration) -> u32 {
 struct FrameTimeGuard {
     slice: TimeSlice,
     began: std::time::Instant,
+    /// The frame's ceiling and the pass's own time, in microseconds, for
+    /// [`more`](Self::more).
+    cap_us: u32,
+    own_us: u32,
 }
 
 impl FrameTimeGuard {
     fn granted(&self) -> std::time::Duration {
         std::time::Duration::from_micros(u64::from(self.slice.granted_us))
+    }
+
+    /// Whether the pass may go on: within its slice, or its slice spent and
+    /// another taken from what is left of the frame's ceiling.
+    fn more(&mut self) -> bool {
+        if self.began.elapsed() <= self.granted() {
+            return true;
+        }
+        let want = pass_ask_us(self.cap_us, self.own_us, self.slice.granted_us);
+        FRAME_TIME.extend(&mut self.slice, self.cap_us, want, slice_floor_us(self.cap_us))
     }
 }
 
@@ -402,7 +477,8 @@ impl Drop for FrameTimeGuard {
 
 #[cfg(test)]
 mod texture_frame_tests {
-    use super::{parse_texture_frame_ms, FrameTime, TimeSlice};
+    use super::{note_on_time, parse_texture_frame_ms, pass_ask_us, slice_floor_us, FrameTime, TimeSlice};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn the_ceiling_is_read_as_said() {
@@ -418,18 +494,18 @@ mod texture_frame_tests {
         // Two passes of frame 7 start before either ends (two list workers):
         // the second gets what the first left, not the full 8 ms again.
         let t = FrameTime::new();
-        let a = t.reserve(7, 8_000, 250_000).unwrap();
+        let a = t.reserve(7, 8_000, 250_000, 0).unwrap();
         assert_eq!(a.granted_us, 8_000);
-        assert_eq!(t.reserve(7, 8_000, 250_000), None);
+        assert_eq!(t.reserve(7, 8_000, 250_000, 0), None);
         // The first ends early: what it did not use goes to the next pass.
         t.settle(a, 5_000);
-        assert_eq!(t.reserve(7, 8_000, 250_000).unwrap().granted_us, 3_000);
+        assert_eq!(t.reserve(7, 8_000, 250_000, 0).unwrap().granted_us, 3_000);
         // Many threads at once never take more than the cap together.
         let t = std::sync::Arc::new(FrameTime::new());
         let granted: u32 = (0..8)
             .map(|_| {
                 let t = t.clone();
-                std::thread::spawn(move || (0..100).filter_map(|_| t.reserve(1, 8_000, 300)).map(|s| s.granted_us).sum::<u32>())
+                std::thread::spawn(move || (0..100).filter_map(|_| t.reserve(1, 8_000, 300, 0)).map(|s| s.granted_us).sum::<u32>())
             })
             .collect::<Vec<_>>()
             .into_iter()
@@ -441,28 +517,28 @@ mod texture_frame_tests {
     #[test]
     fn a_late_pass_charges_its_own_frame_only() {
         let t = FrameTime::new();
-        let late = t.reserve(10, 8_000, 250_000).unwrap();
+        let late = t.reserve(10, 8_000, 250_000, 0).unwrap();
         // Frame 11 begins while frame 10's pass still runs.
-        let first = t.reserve(11, 8_000, 3_000).unwrap();
+        let first = t.reserve(11, 8_000, 3_000, 0).unwrap();
         assert_eq!(first, TimeSlice { frame: 11, granted_us: 3_000 });
         // Frame 10's pass ends having taken 12 ms: frame 11 is not charged.
         t.settle(late, 12_000);
-        assert_eq!(t.reserve(11, 8_000, 250_000).unwrap().granted_us, 5_000);
+        assert_eq!(t.reserve(11, 8_000, 250_000, 0).unwrap().granted_us, 5_000);
     }
 
     #[test]
     fn a_pass_past_its_slice_is_charged_and_an_exhausted_frame_skips_the_work() {
         let t = FrameTime::new();
-        let a = t.reserve(3, 8_000, 8_000).unwrap();
+        let a = t.reserve(3, 8_000, 8_000, 0).unwrap();
         // Over by one slot: charged to the frame (a soft limit at slot boundaries).
         t.settle(a, 9_500);
         // Nothing left: the next pass gets no slice, so it skips its queue's
         // preparation (heap_textures returns before texture_slots_due).
-        assert_eq!(t.reserve(3, 8_000, 250_000), None);
+        assert_eq!(t.reserve(3, 8_000, 250_000, 0), None);
         // A catch-up pass's larger ceiling still has room in the same frame.
-        assert_eq!(t.reserve(3, 24_000, 250_000).unwrap().granted_us, 14_500);
+        assert_eq!(t.reserve(3, 24_000, 250_000, 0).unwrap().granted_us, 14_500);
         // The next frame starts afresh.
-        assert_eq!(t.reserve(4, 8_000, 250_000).unwrap().granted_us, 8_000);
+        assert_eq!(t.reserve(4, 8_000, 250_000, 0).unwrap().granted_us, 8_000);
     }
 
     #[test]
@@ -470,14 +546,76 @@ mod texture_frame_tests {
         // Frame 11 holds 3 ms; a worker that read frame 10 before pausing
         // reserves now: it gets nothing, and frame 11 keeps its 5 ms.
         let t = FrameTime::new();
-        assert_eq!(t.reserve(11, 8_000, 3_000).unwrap().granted_us, 3_000);
-        assert_eq!(t.reserve(10, 8_000, 250_000), None);
-        assert_eq!(t.reserve(11, 8_000, 250_000).unwrap().granted_us, 5_000);
+        assert_eq!(t.reserve(11, 8_000, 3_000, 0).unwrap().granted_us, 3_000);
+        assert_eq!(t.reserve(10, 8_000, 250_000, 0), None);
+        assert_eq!(t.reserve(11, 8_000, 250_000, 0).unwrap().granted_us, 5_000);
         // Across the 32-bit wrap the order holds: u32::MAX comes before 0.
         let t = FrameTime::new();
-        assert_eq!(t.reserve(u64::from(u32::MAX) + 1, 8_000, 2_000).unwrap().granted_us, 2_000); // frame 0 of the next lap
-        assert_eq!(t.reserve(u64::from(u32::MAX), 8_000, 250_000), None);
+        assert_eq!(t.reserve(u64::from(u32::MAX) + 1, 8_000, 2_000, 0).unwrap().granted_us, 2_000); // frame 0 of the next lap
+        assert_eq!(t.reserve(u64::from(u32::MAX), 8_000, 250_000, 0), None);
         assert!(FrameTime::older(u32::MAX, 0) && !FrameTime::older(0, u32::MAX) && !FrameTime::older(7, 7));
+    }
+
+    #[test]
+    fn a_lone_pass_asks_again_for_the_rest_of_the_frame() {
+        // One pass in the frame, an 8 ms ceiling, its own 250 ms: its first
+        // slice is half the ceiling (so passes at once can share it); once
+        // that is spent it asks again and gets the other half.
+        let (cap, own) = (8_000, 250_000);
+        let t = FrameTime::new();
+        let mut a = t.reserve(5, cap, pass_ask_us(cap, own, 0), slice_floor_us(cap)).unwrap();
+        assert_eq!(a.granted_us, 4_000);
+        let want = pass_ask_us(cap, own, a.granted_us);
+        assert!(t.extend(&mut a, cap, want, slice_floor_us(cap)));
+        assert_eq!(a.granted_us, 8_000);
+        // The ceiling is then used up: no third slice, and it settles as one.
+        let want = pass_ask_us(cap, own, a.granted_us);
+        assert!(!t.extend(&mut a, cap, want, slice_floor_us(cap)));
+        t.settle(a, 8_000);
+        assert_eq!(t.reserve(5, cap, 1_000, 0), None);
+        // A pass's own time still bounds what it asks for in all.
+        assert_eq!(pass_ask_us(cap, 3_000, 0), 3_000);
+        assert_eq!(pass_ask_us(cap, 3_000, 3_000), 0);
+        // A frame that ended gives nothing more to the pass that began in it.
+        let t = FrameTime::new();
+        let mut c = t.reserve(7, cap, 4_000, 0).unwrap();
+        assert!(t.reserve(8, cap, 1_000, 0).is_some());
+        assert!(!t.extend(&mut c, cap, 4_000, 0));
+        assert_eq!(c.granted_us, 4_000);
+    }
+
+    #[test]
+    fn a_crumb_of_the_ceiling_counts_as_spent() {
+        // 7.5 ms of an 8 ms ceiling are taken: the 0.5 ms left is below the
+        // floor (1/8 of the ceiling), so the next pass skips its queue's sort.
+        let cap = 8_000;
+        assert_eq!(slice_floor_us(cap), 1_000);
+        let t = FrameTime::new();
+        assert!(t.reserve(9, cap, 7_500, slice_floor_us(cap)).is_some());
+        assert_eq!(t.reserve(9, cap, 4_000, slice_floor_us(cap)), None);
+        // The refusal took nothing: a pass that asks for less than the floor
+        // still gets what it asks for.
+        assert_eq!(t.reserve(9, cap, 500, slice_floor_us(cap)).unwrap().granted_us, 500);
+        // The same for a second slice.
+        let t = FrameTime::new();
+        let mut a = t.reserve(9, cap, 4_000, slice_floor_us(cap)).unwrap();
+        assert!(t.reserve(9, cap, 3_500, slice_floor_us(cap)).is_some());
+        assert!(!t.extend(&mut a, cap, 4_000, slice_floor_us(cap)));
+        assert_eq!(a.granted_us, 4_000);
+    }
+
+    #[test]
+    fn only_plain_passes_note_the_backlog() {
+        // A bake's pass looks at up to 1 << 16 slots: what it found is not a
+        // backlog of the plain passes, which would otherwise get three times
+        // the frame's ceiling.
+        let last = AtomicU64::new(0);
+        note_on_time(&last, 60_000, true);
+        assert_eq!(last.load(Ordering::Relaxed), 0);
+        note_on_time(&last, 2_000, false);
+        assert_eq!(last.load(Ordering::Relaxed), 2_000);
+        note_on_time(&last, 60_000, true);
+        assert_eq!(last.load(Ordering::Relaxed), 2_000);
     }
 }
 
@@ -4466,22 +4604,25 @@ impl State {
         static LAST_ON_TIME: AtomicU64 = AtomicU64::new(0);
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("LEONIDA_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
+        // The most milliseconds one pass takes (`LEONIDA_TEXTURE_STAGE_MS`,
+        // 250; three times that for a backlog), checked at slot boundaries.
         static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let span_ms = *SPAN_MS.get_or_init(|| {
             std::env::var("LEONIDA_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
         });
         let mut time_spent = false;
-        let frame_time = match texture_frame_ms() {
+        let mut frame_time = match texture_frame_ms() {
             Some(cap) if PASS_BUDGET.get().is_none() => {
                 let backlog = catchup && LAST_ON_TIME.load(Ordering::Relaxed) >= 1024;
                 let (cap, own) = if backlog { (cap.saturating_mul(3), span_ms.saturating_mul(3)) } else { (cap, span_ms) };
                 let ms_us = |ms: u64| u32::try_from(ms.saturating_mul(1000)).unwrap_or(u32::MAX);
-                // One pass asks for half of the ceiling at most (review: the
-                // frame's first pass took all of it, and the passes running at
-                // once found none left): what it does not use goes back when it
-                // ends (`settle`).
-                match FRAME_TIME.reserve(frame, ms_us(cap), ms_us(own).min(ms_us(cap) / 2).max(1)) {
-                    Some(slice) => Some(FrameTimeGuard { slice, began: std::time::Instant::now() }),
+                // One pass asks for half of the ceiling at most at a time
+                // (`pass_ask_us`) and again when that is spent (`more`); what
+                // it does not use goes back when it ends (`settle`). Less than
+                // an eighth of the ceiling left counts as none.
+                let (cap_us, own_us) = (ms_us(cap), ms_us(own));
+                match FRAME_TIME.reserve(frame, cap_us, pass_ask_us(cap_us, own_us, 0).max(1), slice_floor_us(cap_us)) {
+                    Some(slice) => Some(FrameTimeGuard { slice, began: std::time::Instant::now(), cap_us, own_us }),
                     // The frame's time is used up: the slots' bookkeeping below
                     // still runs (it notes what changed), but the pass stops
                     // before its queue's scan and sort; the slots stay due.
@@ -4543,7 +4684,7 @@ impl State {
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
-        LAST_ON_TIME.store(on_time as u64, Ordering::Relaxed);
+        note_on_time(&LAST_ON_TIME, on_time, PASS_BUDGET.get().is_some());
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -4631,7 +4772,7 @@ impl State {
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most
                 || began.elapsed() > span
-                || frame_time.as_ref().is_some_and(|t| t.began.elapsed() > t.granted())
+                || frame_time.as_mut().is_some_and(|t| !t.more())
             {
                 served = false;
                 break;
