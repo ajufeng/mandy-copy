@@ -822,12 +822,12 @@ impl Memory {
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
 const SIZES: usize = usize::MAX - (9 << 33);
 
-/// Whether a submission that asks for the sizes of structures is waited for,
-/// and landed, before the title goes on, and whether the slots it asked are
-/// checked afterwards ([`SizeSlots`]). On unless `LEONIDA_BVH_SIZES_WAIT=0`,
-/// which is how it was before (off: the wait was a plain settle, unchecked).
-/// Only the builder's own program of a size is concerned
-/// (`LEONIDA_BVH_BUILDER=1`).
+/// Whether a submission that asks for the sizes of structures is waited for and its slots checked, only with `LEONIDA_BVH_BUILDER=1` (never with `LEONIDA_HW_RT=1`).
+///
+/// On unless `LEONIDA_BVH_SIZES_WAIT=0`, but only with `LEONIDA_BVH_BUILDER=1`
+/// and never with `LEONIDA_HW_RT=1`. `=0` is how it was before (the wait was
+/// a plain settle, unchecked); the slots asked are checked afterwards
+/// ([`SizeSlots`]).
 ///
 /// The old wait did not help: in run light-15, with it, 33 of 154 copies had
 /// the slot's old size still (all of them recorded one frame after the size
@@ -888,8 +888,9 @@ struct SizeSlots {
     /// Slots whose size came (or came the same, which is an answer): the
     /// value last seen.
     known: HashMap<u64, u32>,
-    /// Asked, ready when landed, ready later, the same after two frames.
-    counts: [u64; 4],
+    /// Asked, ready when landed, ready later, the same after two frames, the
+    /// same as the slot's last answer (maybe stale), dropped before landing.
+    counts: [u64; 6],
     /// Calls of [`SizeSlots::landed`], for the log.
     calls: u64,
 }
@@ -921,7 +922,9 @@ impl SizeSlots {
         self.counts[0] += 1;
         // Lists recorded and never sent (the sender is off, the list was
         // dropped) do not stay.
+        let before = self.open.len();
         self.open.retain(|s| s.state == Slot::Stale || frame.wrapping_sub(s.since) < GIVEN_UP);
+        self.counts[5] += (before - self.open.len()) as u64;
         let mut since = frame;
         if let Some(k) = self.open.iter().position(|s| s.at == at) {
             let old = self.open.swap_remove(k);
@@ -953,7 +956,7 @@ impl SizeSlots {
             }
             // The same size as the last answer of the slot is an answer.
             if known.get(&s.at) == Some(&now) {
-                counts[1] += 1;
+                counts[4] += 1;
                 return false;
             }
             if frame.wrapping_sub(s.since) >= GIVEN_UP {
@@ -994,8 +997,11 @@ pub(crate) fn sizes_landed(lists: &[usize]) -> usize {
     });
     // One line in 300 calls: not tied to a count that moves between them.
     if slots.calls % 300 == 1 {
-        let [asked, ready, late, same] = slots.counts;
-        tracing::info!(asked, ready, late, same, open, frame, "sizes asked: ready when landed, ready later, the same after two frames");
+        let [asked, ready, late, same, repeat, purged] = slots.counts;
+        tracing::info!(
+            asked, ready, late, same, repeat, purged, open, frame,
+            "sizes asked: ready when landed, ready later, the same after two frames, the same as the last answer, dropped before landing"
+        );
     }
     open
 }
@@ -1493,10 +1499,10 @@ mod tests {
         slots.ask(0x100, 7, 10, L1);
         // Landed, and the title's memory still has the slot's old value.
         assert_eq!(slots.landed(10, &[L1], |_| 7), 1);
-        assert_eq!(slots.counts, [1, 0, 0, 0]);
+        assert_eq!(slots.counts, [1, 0, 0, 0, 0, 0]);
         // It came later: after the barrier.
         assert_eq!(slots.landed(11, &[L2], |_| 640), 0);
-        assert_eq!(slots.counts, [1, 0, 1, 0]);
+        assert_eq!(slots.counts, [1, 0, 1, 0, 0, 0]);
     }
 
     #[test]
@@ -1505,7 +1511,7 @@ mod tests {
         slots.ask(0x100, 7, 10, L1);
         slots.ask(0x200, 9, 10, L1);
         assert_eq!(slots.landed(10, &[L1], |at| if at == 0x100 { 64 } else { 9 }), 1);
-        assert_eq!(slots.counts, [2, 1, 0, 0]);
+        assert_eq!(slots.counts, [2, 1, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -1514,10 +1520,10 @@ mod tests {
         slots.ask(0x100, 7, 10, L1);
         // Another submission lands first: the slot is neither read, nor open.
         assert_eq!(slots.landed(10, &[L2], |_| 640), 0);
-        assert_eq!(slots.counts, [1, 0, 0, 0]);
+        assert_eq!(slots.counts, [1, 0, 0, 0, 0, 0]);
         assert_eq!(slots.open[0].state, Slot::Recorded);
         assert_eq!(slots.landed(10, &[L1], |_| 640), 0);
-        assert_eq!(slots.counts, [1, 1, 0, 0]);
+        assert_eq!(slots.counts, [1, 1, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -1532,6 +1538,19 @@ mod tests {
         assert_eq!(waits, [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(slots.counts[3], 1);
         assert!(slots.open.is_empty());
+    }
+
+    #[test]
+    fn a_size_equal_to_the_last_answer_and_a_dropped_ask_have_counts_of_their_own() {
+        let mut slots = SizeSlots::default();
+        slots.ask(0x100, 640, 10, L1);
+        assert_eq!(slots.landed(10, &[L1], |_| 700), 0);
+        slots.ask(0x100, 700, 11, L1);
+        assert_eq!(slots.landed(11, &[L1], |_| 700), 0);
+        assert_eq!(slots.counts, [2, 1, 0, 0, 1, 0]);
+        slots.ask(0x200, 1, 12, L1);
+        slots.ask(0x300, 1, 15, L1);
+        assert_eq!(slots.counts[5], 1);
     }
 
     #[test]

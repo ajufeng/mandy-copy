@@ -8010,6 +8010,7 @@ impl Host {
         RELAY_MOVED.notify_one();
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
+            crate::memory::sizes_landed(&asked);
         } else if !asked.is_empty() || crate::memory::sizes_open() {
             self.settle(&mut submitted, WHY_READ);
             // What this submission asked is read again now that it landed.
