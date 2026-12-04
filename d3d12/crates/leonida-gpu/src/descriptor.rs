@@ -716,14 +716,9 @@ fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, co
             continue;
         }
         let slots = changed_slots(from, to, start, step, count);
-        let mut index = slots.start.max(next);
-        while index < slots.end {
-            let at = start + (index * step) as usize;
-            let left = crate::watch::PAGE - at % crate::watch::PAGE;
-            let n = (left as u64 / step).max(1).min(slots.end - index);
-            parts.push((at, at + (n * step) as usize, false));
-            index += n;
-        }
+        crate::port_descriptors::each_page_run(start as u64, step, slots.start.max(next), slots.end, crate::watch::PAGE, |index, end| {
+            parts.push((start + (index * step) as usize, start + (end * step) as usize, false));
+        });
         next = next.max(slots.end);
     }
     parts
@@ -2748,6 +2743,49 @@ mod tests {
         // A part not starting on a record, or past the mirrored slots, is none.
         assert_eq!(part_records(start + 8, start + 40, start, step, count), None);
         assert_eq!(part_records(start + 4 * 32, start + 5 * 32, start, step, count), None);
+    }
+
+    /// A plan's parts, fed to the read loop's `part_records`: each starts on a
+    /// record and holds whole ones, and on a heap 16 bytes into a page with
+    /// 32-byte records, the record across a page's start (its second half alone
+    /// on the page) is a part of its own, read whole. `plan_parts` makes the
+    /// parts the read loop takes; this checks the two agree on where records
+    /// begin.
+    #[cfg(windows)]
+    #[test]
+    fn each_planned_part_starts_on_a_record_and_reads_the_straddler_whole() {
+        let page = crate::watch::PAGE;
+        let (step, count) = (32u64, 4096u32);
+        let start = page - 16;
+        let end = start + count as usize * step as usize;
+        // The two pages the heap crosses, looked at whole by the fallback: the
+        // record across the first one's start has its second half on it.
+        let parts = crate::port_descriptors::plan_parts(
+            start as u64,
+            end as u64,
+            step,
+            count,
+            &[],
+            &[page, page + crate::watch::PAGE],
+            crate::watch::PAGE,
+        );
+        let mut slots = Vec::new();
+        for &(from, to, _) in &parts {
+            let (first, n) = part_records(from, to, start, step, count)
+                .unwrap_or_else(|| panic!("a part does not start on a record: {from:#x}..{to:#x}"));
+            assert_eq!(start + (first * step) as usize, from, "a part's first record is not where it starts");
+            assert_eq!((to - from) as u64, n * step, "a part holds a record in part: {from:#x}..{to:#x}");
+            slots.push((first, n));
+        }
+        assert_eq!(slots, [(0, 1), (1, 2047), (2048, 1), (2049, 2047)], "{parts:?}");
+        // Each record across a page's end (the heap's 16-byte offset puts one
+        // there) is a part of its own, both halves.
+        for at in [page - 16, page + crate::watch::PAGE - 16] {
+            assert!(
+                parts.contains(&(at, at + step as usize, true)),
+                "the record at {at:#x} is not one whole part: {parts:?}"
+            );
+        }
     }
 
     #[test]
