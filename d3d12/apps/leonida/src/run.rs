@@ -2,6 +2,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
+#[cfg(windows)]
+use crate::out::say;
+#[cfg(all(windows, any(feature = "diagnostics", test)))]
+use crate::out::say_err;
 use crate::{Console, Unimplemented};
 
 #[cfg(any(windows, test))]
@@ -57,8 +61,8 @@ pub fn run(
     let prepared = leonida_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match leonida_game::identify(&hash) {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
+        Some(build) => say!("build          {} ({hash})", build.label),
+        None => say!("build          unknown ({hash})"),
     }
 
     let images = cfg.cache_subdir("images")?;
@@ -77,7 +81,7 @@ pub fn run(
     leonida_hle::runtime::set_image_path(image.base(), exe);
     // The Teleport page and `leonida.teleport` (player.rs).
     crate::player::install(image.base(), image.info().size_of_image as usize);
-    println!(
+    say!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),
         image.info().image_base
@@ -95,7 +99,7 @@ pub fn run(
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = leonida_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
-    println!(
+    say!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
         storage.display(),
@@ -110,7 +114,7 @@ pub fn run(
         Console::SeriesX => leonida_hle::console::Console::SeriesX,
         Console::SeriesS => leonida_hle::console::Console::SeriesS,
     });
-    println!("console        {}", leonida_hle::console::current().name());
+    say!("console        {}", leonida_hle::console::current().name());
     let dlls = leonida_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         if name.eq_ignore_ascii_case(leonida_hle::modules::ffx::LOADER)
@@ -123,7 +127,7 @@ pub fn run(
         {
             leonida_hle::modules::ffx::set_real_create(real);
         }
-        println!("title dll      {name} at {:#x}", dll.base());
+        say!("title dll      {name} at {:#x}", dll.base());
         leonida_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
     let imported: Vec<&str> = image
@@ -142,7 +146,7 @@ pub fn run(
             title_dir.display(),
             if absent.len() == 1 { "it" } else { "them" },
         );
-        println!("missing dlls   {message}");
+        say!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
         // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
         // System Init, #930) with nothing saying why. Stubs only if asked for.
@@ -166,7 +170,7 @@ pub fn run(
     // before. Beneath `TakeDispatch`, which only looks at the FidelityFX DLL.
     let with_dlls = leonida_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
-        println!(
+        say!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
             report.hle,
             report.host,
@@ -174,7 +178,7 @@ pub fn run(
             report.missing.len()
         );
         for m in &report.missing {
-            println!("  missing      {}!{}", m.dll, m.symbol);
+            say!("  missing      {}!{}", m.dll, m.symbol);
         }
     };
     for (name, dll) in &dlls {
@@ -216,7 +220,7 @@ pub fn run(
     let take = (leonida_hle::console::current() == leonida_hle::console::Console::SeriesS || fsr_asked)
         && std::env::var_os("LEONIDA_UPSCALE").is_some_and(|v| v == "stretch" || v == "dlss");
     if take {
-        println!("upscale        the title's ffxDispatch is ours (LEONIDA_UPSCALE=stretch|dlss)");
+        say!("upscale        the title's ffxDispatch is ours (LEONIDA_UPSCALE=stretch|dlss)");
     }
     let has_create = dlls.iter().any(|(name, dll)| {
         name.eq_ignore_ascii_case(leonida_hle::modules::ffx::LOADER) && dll.export("ffxCreateContext").is_some()
@@ -247,26 +251,26 @@ pub fn run(
             // SAFETY: the image stays mapped, nothing of it has run yet, and the marks are a static.
             let done = unsafe { apply(image.base(), size, leonida_gpu::port_descriptors::marks_address(), &SITES) };
             let patched = done.iter().filter(|d| **d == Hooked::Done).count();
-            println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+            say!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
             // A store left unpatched is a writer nothing tells of: then the page route stays, as before.
             if patched == SITES.len() {
                 leonida_gpu::port_descriptors::hooked(image.base(), size, patched);
             } else {
-                println!("renderer port 2: not every store was patched; the heap's changed pages are looked at as before");
+                say!("renderer port 2: not every store was patched; the heap's changed pages are looked at as before");
             }
         } else {
-            println!("renderer port 2: not the 1.0.2.1 executable; no descriptor record store patched");
+            say!("renderer port 2: not the 1.0.2.1 executable; no descriptor record store patched");
         }
     }
     if !execute {
-        println!("not executing (pass --execute to start the title)");
+        say!("not executing (pass --execute to start the title)");
         return Ok(());
     }
     leonida_loader::report_crashes();
     let crash_log = crash_log_file(&temp);
     // Named in the session's own output: a report that keeps only its last lines (a crash reporter's upload refused,
     // an exit code) still says where the crash and the title's last debug output were written (#3008, #3147, #2909).
-    println!("crash log      {}", crash_log.display());
+    say!("crash log      {}", crash_log.display());
     leonida_loader::log_crashes_to(crash_log);
     leonida_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
@@ -287,7 +291,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
-    println!("title exited with {code}");
+    say!("title exited with {code}");
     Ok(())
 }
 
@@ -357,8 +361,7 @@ fn watch(base: usize, size: usize) {
 #[cfg(all(windows, any(feature = "diagnostics", test)))]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 fn report_watch(rva: usize, value: u32) {
-    use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "Leonida: title+{rva:#x} = {value:#x}");
+    say_err!("Leonida: title+{rva:#x} = {value:#x}");
 }
 
 /// Debugging aid: `LEONIDA_POKE=<rva>:<byte>,...` (hex) writes the byte at
@@ -483,7 +486,7 @@ impl LateDlls {
                 // through the movie skipper too (`LEONIDA_SKIP_BINK`).
                 let resolver = leonida_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
-                    println!(
+                    say!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
                     );

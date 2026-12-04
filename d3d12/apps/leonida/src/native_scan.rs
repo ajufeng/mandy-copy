@@ -34,6 +34,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use crate::out::say_err;
+
 #[repr(C)]
 struct MemoryBasicInformation {
     base_address: usize,
@@ -84,7 +86,7 @@ pub fn start(base: usize, info: &leonida_pe::ImageInfo) {
         .filter_map(|s| s.trim().parse().ok())
         .collect();
     if delays.is_empty() {
-        eprintln!("Leonida: LEONIDA_NATIVE_SCAN={list}: expected seconds, e.g. 240 or 120,300");
+        say_err!("Leonida: LEONIDA_NATIVE_SCAN={list}: expected seconds, e.g. 240 or 120,300");
         return;
     }
     let env_num = |name: &str, default: usize| {
@@ -121,7 +123,7 @@ pub fn start(base: usize, info: &leonida_pe::ImageInfo) {
             .collect(),
         starts: OnceLock::new(),
     };
-    eprintln!(
+    say_err!(
         "Leonida: native scan at {delays:?} s; executable ranges (rva) {:x?}; output {}",
         config.exec,
         out_root().display()
@@ -136,12 +138,12 @@ pub fn start(base: usize, info: &leonida_pe::ImageInfo) {
                 let started = std::time::Instant::now();
                 let dir = out_root().join(format!("scan-{delay}s"));
                 match scan(&config, &dir) {
-                    Ok(headline) => eprintln!(
+                    Ok(headline) => say_err!(
                         "Leonida: native scan {delay}s done in {:.1}s: {headline}; details in {}",
                         started.elapsed().as_secs_f32(),
                         dir.display()
                     ),
-                    Err(e) => eprintln!("Leonida: native scan {delay}s failed: {e}"),
+                    Err(e) => say_err!("Leonida: native scan {delay}s failed: {e}"),
                 }
             }
         })

@@ -34,6 +34,7 @@ use leonida_loader::game_actions::{self as places, Site, Sites};
 use leonida_loader::natives::{self, Natives};
 use leonida_menu::model::Value;
 
+use crate::out::{say, say_err};
 use crate::player::mem;
 
 /// The title's deferred call takes four words: what the function is given, the function, how its argument is
@@ -389,10 +390,10 @@ fn out_dir() -> PathBuf {
     std::env::temp_dir().join("leonida-actions")
 }
 
-/// A line for the console and the log file. Writes the file sink first and
-/// does NOT use `eprintln!`, which panics if stderr fails (e.g. a closed pipe
-/// at shutdown, from the title frame hook or the `leonida-game-actions`
-/// thread); failed stderr writes are silently dropped.
+/// A line for the console and the log file. Writes the file sink first, so a
+/// stderr nothing reads (a closed pipe at shutdown, from the title frame hook
+/// or the `leonida-game-actions` thread) still leaves the line in the file;
+/// the failed write is dropped, as everywhere else in this program (`out`).
 fn log(line: &str) {
     log_to(&out_dir(), line);
 }
@@ -403,7 +404,7 @@ fn log_to(dir: &Path, line: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("log.txt")) {
         let _ = writeln!(file, "{line}");
     }
-    let _ = writeln!(std::io::stderr(), "Leonida: game actions: {line}");
+    say_err!("Leonida: game actions: {line}");
 }
 
 fn thread_id() -> u64 {
@@ -1194,10 +1195,10 @@ pub unsafe fn install(base: usize, info: &leonida_pe::ImageInfo) -> Option<Sites
 /// The rest of [`install`]: the actions, when the hook is in.
 fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result<(), String>) {
     for line in &sites.missing {
-        println!("game actions   not found: {line}");
+        say!("game actions   not found: {line}");
     }
     if let Err(why) = hooked {
-        println!("game actions   off: {why}");
+        say!("game actions   off: {why}");
         return;
     }
     let (Some(update), Some(defer)) = (sites.get(Site::CheatsUpdate), sites.get(Site::Defer)) else {
@@ -1216,7 +1217,7 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
         // SAFETY: `install`'s contract (the only caller): the mapped image, none of its code running yet.
         natives: unsafe { natives::find(base, info) },
     };
-    println!(
+    say!(
         "game actions   natives: {} found by their handlers ({} hashes at two handlers, {} shapes outside a function)",
         game.natives.len(),
         game.natives.repeated,
@@ -1226,7 +1227,7 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
         [PLAYER_PED_ID, GET_ENTITY_COORDS].iter().all(|&hash| game.natives.find(hash).is_some()),
         Ordering::Relaxed,
     );
-    println!(
+    say!(
         "game actions   on ({}=1): the title's cheat update is hooked; {} of {} things found; log in {}",
         places::ENV,
         game.sites.count(),
@@ -1240,7 +1241,7 @@ fn start(base: usize, info: &leonida_pe::ImageInfo, sites: Sites, hooked: Result
     if let Ok(text) = std::env::var("LEONIDA_GAME_ACTIONS_RUN") {
         match parse_script(&text) {
             Ok(script) => run_script(script),
-            Err(why) => println!("game actions   LEONIDA_GAME_ACTIONS_RUN not used: {why}"),
+            Err(why) => say!("game actions   LEONIDA_GAME_ACTIONS_RUN not used: {why}"),
         }
     }
 }

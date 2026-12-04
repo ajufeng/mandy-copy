@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::out::say_err;
+
 /// Reads and writes of the own process that fail instead of faulting.
 pub(crate) mod mem {
     unsafe extern "system" {
@@ -498,12 +500,12 @@ pub fn teleport(to: [f32; 3], hold_ms: u32) -> Result<String, String> {
         // Never a member that is all zeros or more than 5 m from the primary.
         let far = (0..3).map(|i| (m.pos[i] - from[i]).powi(2)).sum::<f32>().sqrt() > 5.0;
         if m.pos == [0.0; 3] || far {
-            eprintln!("Leonida: teleport: {address:#x} {} skipped: it reads ({:.2}, {:.2}, {:.2}), not near the primary", layout.name(), m.pos[0], m.pos[1], m.pos[2]);
+            say_err!("Leonida: teleport: {address:#x} {} skipped: it reads ({:.2}, {:.2}, {:.2}), not near the primary", layout.name(), m.pos[0], m.pos[1], m.pos[2]);
             continue;
         }
         let p = [m.pos[0] + shift[0], m.pos[1] + shift[1], m.pos[2] + shift[2]];
         let ok = write_pos(address, layout, p);
-        eprintln!(
+        say_err!(
             "Leonida: teleport: {address:#x} {} ({:.2}, {:.2}, {:.2}) -> ({:.2}, {:.2}, {:.2}): {}",
             layout.name(),
             m.pos[0],
@@ -632,10 +634,10 @@ pub fn install(base: usize, size: usize) {
     if let Ok(text) = std::fs::read_to_string(&file) {
         match Known::parse(&text, size) {
             Ok(k) => {
-                eprintln!("Leonida: player paths: {} group(s) from {}", k.groups.len(), file.display());
+                say_err!("Leonida: player paths: {} group(s) from {}", k.groups.len(), file.display());
                 set_known(k);
             }
-            Err(e) => eprintln!("Leonida: player paths in {} not used: {e}", file.display()),
+            Err(e) => say_err!("Leonida: player paths in {} not used: {e}", file.display()),
         }
     }
     leonida_menu::knobs::provide_player(leonida_menu::knobs::PlayerHook {
@@ -647,7 +649,7 @@ pub fn install(base: usize, size: usize) {
     });
     if let Ok(spec) = std::env::var("LEONIDA_TELEPORT") {
         let Some((delay, to, hold)) = parse_teleport(&spec) else {
-            eprintln!("Leonida: LEONIDA_TELEPORT={spec}: expected <delay s>,<x>,<y>,<z>[,<hold ms>]");
+            say_err!("Leonida: LEONIDA_TELEPORT={spec}: expected <delay s>,<x>,<y>,<z>[,<hold ms>]");
             return;
         };
         std::thread::Builder::new()
@@ -656,14 +658,14 @@ pub fn install(base: usize, size: usize) {
                 std::thread::sleep(delay);
                 // A finder in this run decides what is written to: wait until it says it is done.
                 if FINDING.load(Ordering::Acquire) {
-                    eprintln!("Leonida: teleport: waiting for the player finder (LEONIDA_FIND_PLAYER) to finish");
+                    say_err!("Leonida: teleport: waiting for the player finder (LEONIDA_FIND_PLAYER) to finish");
                     while FINDING.load(Ordering::Acquire) {
                         std::thread::sleep(Duration::from_millis(500));
                     }
                 }
                 match ready().and_then(|()| teleport(to, hold)) {
-                    Ok(line) => eprintln!("Leonida: teleport: {line}"),
-                    Err(e) => eprintln!("Leonida: teleport failed: {e}"),
+                    Ok(line) => say_err!("Leonida: teleport: {line}"),
+                    Err(e) => say_err!("Leonida: teleport failed: {e}"),
                 }
             })
             .ok();

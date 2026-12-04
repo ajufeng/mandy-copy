@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use leonida_hle::known_pipelines as known;
 
+use crate::out::say;
+
 /// Pipelines a process makes before another takes its place: the compiler's
 /// and the translations' memory goes with it.
 const AT_ONCE: usize = 40;
@@ -70,7 +72,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
-    println!(
+    say!(
         "{} pipelines known, {} made before ({mark}), {} bad; {} to make, {jobs} processes",
         keys.len(),
         done.len(),
@@ -100,7 +102,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.1 += usize::from(!there);
                             let count = state.0.len();
                             if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                                say!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
                             if there || done_all {
@@ -111,7 +113,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                         match (ended, rest.split_first()) {
                             (Some(why), Some((&n, after))) => {
                                 // The one it was at.
-                                println!("pipeline {n} {}: {why}", keys[n]);
+                                say!("pipeline {n} {}: {why}", keys[n]);
                                 let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
                                 lock(&state).2 += 1;
                                 rest = after;
@@ -126,7 +128,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
-    println!(
+    say!(
         "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
         times.len(),
         began.elapsed().as_secs_f64(),
@@ -233,17 +235,17 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
     let failed_file = dir.join("library-failed.txt");
     let failed = std::fs::read_to_string(&failed_file).unwrap_or_default();
     if failed.lines().filter(|l| *l == fingerprint).count() >= 2 {
-        println!("the pipeline library is not written for this translation (its store failed twice)");
+        say!("the pipeline library is not written for this translation (its store failed twice)");
         return;
     }
-    println!("{} pipelines through the pipeline library (put there, or loaded for this name's driver cache)", todo.len());
+    say!("{} pipelines through the pipeline library (put there, or loaded for this name's driver cache)", todo.len());
     let began = Instant::now();
     let mut there = Vec::new();
     let mut count = 0;
     let listed = dir.join("library-todo.txt");
     let list: Vec<String> = todo.iter().map(usize::to_string).collect();
     if let Err(e) = std::fs::write(&listed, list.join(",")) {
-        println!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
+        say!("the pipeline library was not written (its list: {e}): the game makes those pipelines itself");
         return;
     }
     let (_, ended) = child(todo, Some(&listed), |n, _, kept| {
@@ -252,7 +254,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
         }
         count += 1;
         if count % 1000 == 0 {
-            println!("{count} of {} into the pipeline library, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
+            say!("{count} of {} into the pipeline library, {:.0} s", todo.len(), began.elapsed().as_secs_f64());
         }
     });
     let _ = std::fs::remove_file(&listed);
@@ -267,10 +269,10 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
                     .open(&file)
                     .and_then(|mut f| f.write_all(lines.as_bytes()));
                 if let Err(e) = noted {
-                    println!("the pipeline library's lists could not be written: {e}");
+                    say!("the pipeline library's lists could not be written: {e}");
                 }
             }
-            println!(
+            say!(
                 "{} of {} in the pipeline library, written in {:.0} s",
                 there.len(),
                 todo.len(),
@@ -283,7 +285,7 @@ fn store_in_library(dir: &Path, fingerprint: &str, mark: &str, keys: &[String], 
                 .append(true)
                 .open(&failed_file)
                 .and_then(|mut f| writeln!(f, "{fingerprint}"));
-            println!("the pipeline library was not written ({why}): the game makes those pipelines itself");
+            say!("the pipeline library was not written ({why}): the game makes those pipelines itself");
         }
     }
 }
