@@ -58,7 +58,7 @@ fn patches_waits() -> bool {
 }
 
 /// `LEONIDA_MWAITX_WAIT=1`: an emulated `mwaitx` sleeps on the address `monitorx` armed, 1 ms at most, instead of
-/// spinning; off by default. Whether `mwaitx` really waits: `monitorx` notes the address (and the 4 or 8 bytes there)
+/// spinning (`=2`: in steps, and the waits are not replaced by `pause`, see [`wait_mode`]); off by default. Whether `mwaitx` really waits: `monitorx` notes the address (and the 4 or 8 bytes there)
 /// and `mwaitx` sleeps on it with `WaitOnAddress` for at most [`WAIT_MAX_MS`] (less when the
 /// instruction's own timer, `ecx` bit 1 and `ebx`, is shorter: then the thread only yields),
 /// and returns at once if the value changed since `monitorx`, so a wake-up is not missed. A
@@ -267,7 +267,7 @@ fn adaptive_wait(at: usize, value: u64, size: usize, plan: Option<u32>) {
         std::hint::spin_loop();
         spins += 1;
         // the clock is read every 16th pass: it costs more than a `pause`
-        if spins % 16 == 0 && start.elapsed() >= burst {
+        if spins.is_multiple_of(16) && start.elapsed() >= burst {
             break;
         }
     }
