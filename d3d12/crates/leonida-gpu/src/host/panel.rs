@@ -177,6 +177,14 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
         format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
         format!("THIS PANEL {:.0} US A FRAME", cost),
     ];
+    // FidelityFX frame generation: AMD's version of the generator in use (4.0.2: FSR 4; 3.1.x: FSR 3.1).
+    if crate::fsr::live_swap_chain() {
+        let on = if crate::fsr::shown_per_frame().is_some() { "ON" } else { "OFF" };
+        lines.push(match crate::fsr::generator_version() {
+            Some(v) => format!("FSR FRAME GEN {on}  PROVIDER {v}"),
+            None => format!("FSR FRAME GEN {on}"),
+        });
+    }
     if let Some(s) = stalls {
         lines.extend(super::frametime::panel_lines(&s, c[11] / 1e3));
     }
