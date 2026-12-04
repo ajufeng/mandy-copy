@@ -730,6 +730,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_CVT_SATURATE` | see the code |  |  |  | `leonida-shader/emit/lower.rs` | `LEONIDA_CVT_SATURATE=0` restores the old lowering. |
 | `LEONIDA_DESC_WHY` | see the code |  |  |  | `leonida-shader/emit/lower.rs` |  |
 | `LEONIDA_DIV_FIXUP_ZERO_FIRST` | see the code |  |  |  | `leonida-shader/emit/lower.rs` | `LEONIDA_DIV_FIXUP_ZERO_FIRST=0` restores the old lowering. |
+| `LEONIDA_GFX_SPILL_PTR` | see the code |  |  |  | `leonida-shader/spill.rs` | `LEONIDA_GFX_SPILL_PTR=&lt;sgpr&gt;`: arms the graphics rewrite ([`graphics_user_data`]); the SGPR number (`s&lt;n&gt;`, `s&lt;n+1&gt;`) where a graphics program finds the address of its overflow memory. |
 | `LEONIDA_GROUP_SYNC` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | `LEONIDA_GROUP_SYNC`: - unset or `2`: every barrier waits, as before. - `1`: the title's `s_barrier` waits only in a block every lane runs, in a program no lane can be cut out of at the iteration limit. - `0`: no barrier... |
 | `LEONIDA_HDR_CLAMP` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | Whether the float colours a pixel program writes are held to what every HDR format of the console can hold, [-65024, 65024] (on; `LEONIDA_HDR_CLAMP=0`: written as they are, as before). |
 | `LEONIDA_HOST_FLOAT` | see the code |  |  | yes | `leonida-shader/emit/mod.rs` | `LEONIDA_HOST_FLOAT`: a set of those bits (decimal or `0x` hex); unset: [`HOST_FLOAT_DEFAULT`], `0` none (the forms spelled out for every host, as before). |
