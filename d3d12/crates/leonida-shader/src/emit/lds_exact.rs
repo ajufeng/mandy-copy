@@ -69,10 +69,23 @@ pub(super) fn on() -> bool {
 /// only a program nothing else took gets here, but for the first kind before the split form
 /// without skips ([`with_exact_first`]).
 pub(super) fn with_exact<R>(f: impl FnOnce() -> R) -> R {
-    let was = ACTIVE.replace(true);
-    let r = f();
-    ACTIVE.set(was);
-    r
+    let _restore = Restore { active: ACTIVE.replace(true), early: EARLY.get() };
+    f()
+}
+
+/// What [`ACTIVE`] and [`EARLY`] were before [`with_exact`] or [`with_exact_first`] set them, put
+/// back when it drops: on the way out and also when the translation panics, which the pipeline
+/// workers catch before they go on with the next shader on the same thread.
+struct Restore {
+    active: bool,
+    early: bool,
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        ACTIVE.set(self.active);
+        EARLY.set(self.early);
+    }
 }
 
 #[cfg(test)]
@@ -94,10 +107,8 @@ thread_local! {
 pub(super) fn with_exact_first<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(test)]
     TEST_FIRST_TRIED.set(TEST_FIRST_TRIED.get() + 1);
-    let was = EARLY.replace(true);
-    let r = with_exact(f);
-    EARLY.set(was);
-    r
+    let _restore = Restore { active: ACTIVE.replace(true), early: EARLY.replace(true) };
+    f()
 }
 
 /// Whether [`with_exact_first`] is running, the regions taken ([`on`]) and [`first`] on.
@@ -268,6 +279,43 @@ pub(super) fn single_thread_blocks(p: &Program, st: &Structured, threads: [u32; 
         }
     }
     s
+}
+
+/// Whether the scalars `made` (what a first-lane read in a block one thread runs writes), and
+/// every scalar made from them, are read only in blocks `single` marks: not by the code after the
+/// region, directly or through a join's phi, where the rest of the console wave would see the one
+/// thread's value and the other host wave its own (`lower.rs`, the first-lane rule of
+/// [`with_exact_first`]). That the split form took the program says so of the skips it left out;
+/// this says it of the region the read is in. A vector register made from them is the lane's own
+/// and may leave the region.
+pub(super) fn stays_inside(p: &Program, single: &[bool], made: &[Value]) -> bool {
+    let mut seen: HashSet<Value> = made.iter().copied().collect();
+    let inside = |b: usize| single.get(b).copied().unwrap_or(false);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, block) in p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                if phi.args.iter().any(|a| seen.contains(a)) {
+                    if !inside(b) {
+                        return false;
+                    }
+                    changed |= seen.insert(phi.value);
+                }
+            }
+            for inst in &block.insts {
+                if inst.reads.iter().any(|r| seen.contains(&r.1)) {
+                    if !inside(b) {
+                        return false;
+                    }
+                    for w in inst.writes.iter().filter(|w| !matches!(w.0, Reg::V(_))) {
+                        changed |= seen.insert(w.1);
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 /// A byte range of LDS, both ends included.

@@ -2191,6 +2191,14 @@ fn one_wave_scan_expected([start, who]: [u32; 2]) -> Vec<u32> {
 /// keeps the split form without skips (the one-thread LDS regions, `first` as
 /// `LEONIDA_LDS_EXACT_FIRST`): the wave size it lowers to.
 fn exact_wave(native: &NativeProgram, first: bool) -> Result<Option<u32>, ShaderError> {
+    lowered_wave(native, first, true)
+}
+
+/// `native` as it is, lowered for a host of 32-lane waves with the lane-branch LDS regions taken
+/// (`LEONIDA_LDS_EXACT_FIRST` as `first`): in the attempt before the split form without skips
+/// when `early` ([`super::lds_exact::with_exact_first`]), else as the last forms `emit` tries
+/// ([`super::lds_exact::with_exact`]). The wave size it lowers to.
+fn lowered_wave(native: &NativeProgram, first: bool, early: bool) -> Result<Option<u32>, ShaderError> {
     let p = crate::spill::build(native).expect("build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
@@ -2198,7 +2206,7 @@ fn exact_wave(native: &NativeProgram, first: bool) -> Result<Option<u32>, Shader
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let was_exact = super::lds_exact::TEST_EXACT.replace(Some(true));
     let was_first = super::lds_exact::TEST_EXACT_FIRST.replace(Some(first));
-    let lowered = super::lds_exact::with_exact_first(|| {
+    let run = || {
         lower::lower(&lower::Parts {
             native,
             p: &p,
@@ -2210,7 +2218,12 @@ fn exact_wave(native: &NativeProgram, first: bool) -> Result<Option<u32>, Shader
             prims: Vec::new(),
             mesh_stride: 0,
         })
-    });
+    };
+    let lowered = if early {
+        super::lds_exact::with_exact_first(run)
+    } else {
+        super::lds_exact::with_exact(run)
+    };
     super::lds_exact::TEST_EXACT_FIRST.set(was_first);
     super::lds_exact::TEST_EXACT.set(was_exact);
     lower::TEST_HOST_WAVE.set(was);
@@ -2476,9 +2489,108 @@ fn a_first_lane_read_whose_value_leaves_its_region_is_not_taken_as_one_threads()
     // The forms after the split form are as before: thread 0's first-lane read seen by the whole
     // console wave after the region is no one thread's.
     let native = first_lane_read_after_its_region();
-    let on = chain_result(&native, true).0.map(|(s, _)| s.dxil).map_err(|e| e.to_string());
+    let (on, tried) = chain_result(&native, true);
+    // The premise the one-thread rule leans on: the join after the region merges the s5 the
+    // region made, so the form without skips keeps that skip (`ir::without_skips`) and, with no
+    // early-out either, takes nothing; the attempt before it is never made. A form without skips
+    // that dropped such a skip, or an attempt made without it, shows here.
+    assert_eq!(tried, 0, "a program whose first lane leaves its region reached the attempt before the split form");
+    let on = on.map(|(s, _)| s.dxil).map_err(|e| e.to_string());
     let off = chain_result(&native, false).0.map(|(s, _)| s.dxil).map_err(|e| e.to_string());
     assert!(on == off, "the switch changed a program whose first lane leaves its region");
+}
+
+#[test]
+fn a_first_lane_read_whose_scalar_is_read_past_its_region_keeps_the_exchange_in_the_attempt() {
+    // The same program lowered straight in the attempt, as if the split form had taken it: the
+    // one-thread rule is checked where it is used, not only through the form without skips. s5
+    // reaches the code after the region through the join, where the console wave's other lanes
+    // see thread 0's value and the other host wave would see its own 0.
+    let error = exact_wave(&first_lane_read_after_its_region(), true).expect_err("the read keeps the exchange");
+    assert!(error.to_string().contains("a first-lane read where not every lane runs"), "{error}");
+}
+
+#[test]
+fn a_first_lane_read_where_one_thread_runs_is_refused_in_the_last_forms() {
+    // The rule is the attempt's only (`lds_exact::early`): the last forms `emit` tries, with the
+    // lane-branch regions taken but not as the attempt before the split form, keep the exchange.
+    let error = lowered_wave(&one_wave_scan(false), true, false).expect_err("the last forms refuse the read");
+    assert!(error.to_string().contains("a first-lane read where not every lane runs"), "{error}");
+    // and the attempt itself takes it
+    assert_eq!(lowered_wave(&one_wave_scan(false), true, true).map_err(|e| e.to_string()), Ok(Some(32)));
+}
+
+#[test]
+fn a_panic_inside_the_lds_regions_leaves_them_off_on_its_thread() {
+    // The pipeline workers catch a translation's panic and go on with the next shader on the same
+    // thread: neither the regions nor the attempt's first-lane rule may stay on after it.
+    let was_exact = super::lds_exact::TEST_EXACT.replace(Some(true));
+    let was_first = super::lds_exact::TEST_EXACT_FIRST.replace(Some(true));
+    let first = std::panic::catch_unwind(|| super::lds_exact::with_exact_first::<()>(|| panic!("a translation that panics (expected)")));
+    let after_first = (super::lds_exact::on(), super::lds_exact::with_exact(super::lds_exact::early));
+    let last = std::panic::catch_unwind(|| super::lds_exact::with_exact::<()>(|| panic!("a translation that panics (expected)")));
+    let after_last = super::lds_exact::on();
+    super::lds_exact::TEST_EXACT_FIRST.set(was_first);
+    super::lds_exact::TEST_EXACT.set(was_exact);
+    assert!(first.is_err() && last.is_err(), "the closures panic");
+    assert_eq!(after_first, (false, false), "(regions on, attempt's rule on) after a panic in the attempt");
+    assert!(!after_last, "the regions stayed on after a panic in the last forms");
+}
+
+/// One console wave (64 threads), 512 bytes of LDS: `v_mbcnt_lo` (the halves exchange); every
+/// thread t stores t + 1 at LDS dword t and sets v6 to 0; thread s1 alone reads its dword, adds s0,
+/// and takes the first lane of that into s17 and on into v6, the value leaving its region in a
+/// vector register (no scalar it makes is read past it); every thread stores v6 at out[t] and its
+/// `v_mbcnt_lo` at out[64 + t].
+fn first_lane_into_a_vector() -> NativeProgram {
+    let mut region = ds2(OP_DS_READ_B32, 4, 1, 0, 0, 0, 0).to_vec(); // ds_read_b32 v4, v1
+    region.extend([
+        WAITCNT_LGKM0,
+        0x4A08_0800, // v_add_nc_u32 v4, s0, v4
+        0x7E22_0504, // v_readfirstlane_b32 s17, v4
+        0x7E0C_0211, // v_mov_b32 v6, s17
+    ]);
+    let mut body: Vec<u32> = Vec::new();
+    body.extend(MBCNT_LO_V10);
+    body.extend([
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0x4A04_0081, // v_add_nc_u32 v2, 1, v0
+        0x7E0C_0280, // v_mov_b32 v6, 0
+    ]);
+    body.extend(ds2(OP_DS_WRITE_B32, 0, 1, 2, 0, 0, 0)); // ds_write_b32 v1, v2
+    body.push(WAITCNT_LGKM0);
+    body.extend(thread_region(CMP_TID_S1, &region));
+    body.extend(store_at(6, 1, 0));
+    body.extend(store_at(10, 1, 256));
+    let mut native = native_of(&body, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// What the console stores for [`first_lane_into_a_vector`] with s0 = `add` and s1 = `who`: 128
+/// dwords.
+fn first_lane_into_a_vector_expected([add, who]: [u32; 2]) -> Vec<u32> {
+    let mut out = vec![0u32; 128];
+    for t in 0..64u32 {
+        out[t as usize] = if t == who { (t + 1).wrapping_add(add) } else { 0 };
+        out[64 + t as usize] = t.min(32);
+    }
+    out
+}
+
+#[test]
+fn a_first_lane_value_that_leaves_its_region_in_a_vector_register_reaches_the_attempt() {
+    // No scalar the region makes is read past it, so the form without skips takes the program and
+    // the attempt before it keeps the one-thread region (the card checks its bytes below, in
+    // `one_thread_regions_store_the_consoles_bytes_and_every_group_ends`).
+    let native = first_lane_into_a_vector();
+    let (on, tried) = chain_result(&native, true);
+    let on = on.expect("emit").0;
+    let (off, _) = chain(&native, false);
+    assert!(tried > 0, "not a program the split form without skips takes");
+    assert!(on.dxil != off.dxil, "the attempt did not keep the one-thread region");
 }
 
 /// `shader` dispatched once (one group) with root constants s0, s1 = `constants` on WARP or on
@@ -2557,6 +2669,13 @@ fn one_thread_regions_store_the_consoles_bytes_and_every_group_ends() {
             vec![[0, 0], [7, 31], [7, 32], [0xFFFF_FFF0, 63]],
             128,
             one_wave_scan_expected,
+        ),
+        (
+            "first lane into a vector",
+            first_lane_into_a_vector(),
+            vec![[0, 0], [5, 31], [5, 32], [0xFFFF_FFF0, 63], [9, 64]],
+            128,
+            first_lane_into_a_vector_expected,
         ),
     ];
     let mut ran = Vec::new();

@@ -6550,6 +6550,14 @@ impl<'a> Lower<'a> {
             .unwrap_or(false)
     }
 
+    /// Whether the scalars `inst` writes, a first-lane read in a block [`Self::one_thread_block`]
+    /// holds, are read only in the blocks one thread runs ([`super::lds_exact::stays_inside`]): the
+    /// split form's premise, checked for the region the read is in.
+    fn stays_in_one_thread(&self, inst: &Inst) -> bool {
+        let made: Vec<_> = inst.writes.iter().map(|w| w.1).collect();
+        self.one_thread.as_deref().is_some_and(|single| super::lds_exact::stays_inside(self.x.p, single, &made))
+    }
+
     /// Whether IR block `b` lies outside every per-lane branch region (`all_lane_blocks`), cached.
     fn every_lane_block(&mut self, b: usize) -> bool {
         self.all_blocks
@@ -11610,8 +11618,9 @@ impl<'a> Lower<'a> {
                         // A block one thread of the group runs (`lds_exact`): the console wave's
                         // first lane is that thread, the one lane of its host wave, and the other
                         // host wave has none here. Not under a guard of the instruction's own,
-                        // which may leave no lane (the console then reads lane 0).
-                        if guard.is_none() && self.one_thread_block(self.cur_ir) {
+                        // which may leave no lane (the console then reads lane 0). Nor when what it
+                        // reads is seen past the region, where the console wave's other lanes have it.
+                        if guard.is_none() && self.one_thread_block(self.cur_ir) && self.stays_in_one_thread(inst) {
                             return int(self, mine);
                         }
                         need(self.cur_ir);
