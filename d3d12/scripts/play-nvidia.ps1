@@ -694,6 +694,14 @@ if (-not $NoPrecompile) { $settings.LEONIDA_PIPELINE_BOOK = '1' }
 # -More wins over the menu, except on a SAVE AND RESTART: there it is the start before's -More again, and a value
 # the menu saved for the same setting was chosen after it.
 foreach ($k in $More.Keys) { if (-not ($MenuRestart -and $menu.Contains($k))) { $settings[$k] = $More[$k] } }
+# Beta branch only (BETA.md): beta-defaults.txt at the repository's root turns on the switches of the pull requests
+# under test, each only where this start does not set it already (-More, the launcher's Advanced mode, the F1 menu's
+# file, this script): a value set there wins, `=0` turns one off.
+$betaApplied = @()
+foreach ($entry in (Read-SettingsFile (Join-Path (Split-Path $root) 'beta-defaults.txt')).GetEnumerator()) {
+    if (-not $settings.ContainsKey($entry.Key)) { $settings[$entry.Key] = $entry.Value; $betaApplied += "$($entry.Key)=$($entry.Value)" }
+}
+if ($betaApplied) { Write-Host "Beta defaults (beta-defaults.txt; a value you set yourself wins): $($betaApplied -join ', ')" }
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
