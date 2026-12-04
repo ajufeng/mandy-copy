@@ -37,6 +37,9 @@ a loop is not lifted; `LEONIDA_HW_RT_LIFT=0` keeps the structure work and lifts 
 `LEONIDA_HW_RT_COPY_BACK=1` copies every shader write back to title memory, as VIctory-NVIDIA does with it (there,
 with writes left on the card, the lighting swapped between two states). Off here: with it on, textures stretched
 and flickered and the frame spent 30 to 45 ms copying back (below).
+`LEONIDA_HWRT_FREED_GATHERED=0` walks the structure tables once per view a page-mapping copy unmaps, as before; by
+default the copy's ranges are gathered and the tables walked once at its end (after Darner commit 7a9d3fd, which
+measured the per-view walk at 97% of those copies' time while driving; not yet measured here).
 
 Gaps, as written:
 

@@ -4257,6 +4257,68 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
+/// Runs `f`, a page-mapping copy of the runtime's (`xmem::map_aliases`, the
+/// second step of `xmem::map_aliases_later`): the ranges
+/// [`title_memory_unmapping`] is told in it leave the hardware ray tracing's
+/// tables once, at its end, before the call returns to the title, rather
+/// than a walk of every table per view (`LEONIDA_HWRT_FREED_GATHERED`, on
+/// unless `0`: `crate::hwrt::freed_gathered`). After Darner
+/// (TrustNo1/Darner, GPL-3.0-or-later) commit 7a9d3fd by f41.
+pub fn title_memory_freed_gathered<R>(f: impl FnOnce() -> R) -> R {
+    let _freed = FreedGathered::begin();
+    f()
+}
+
+thread_local! {
+    /// While [`title_memory_freed_gathered`] runs on this thread (how deep),
+    /// the ranges [`title_memory_unmapping`] was told, for the ray tracing's
+    /// tables at its end at once.
+    static FREED: std::cell::RefCell<(usize, Vec<(u64, u64)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// Whether `[at, at + len)` waits for the end of the page-mapping copy this
+/// thread is in (kept in [`FREED`]); false outside one.
+fn freed_later(at: usize, len: usize) -> bool {
+    FREED.with(|f| {
+        let mut f = f.borrow_mut();
+        let inside = f.0 > 0;
+        if inside {
+            f.1.push((at as u64, len as u64));
+        }
+        inside
+    })
+}
+
+/// [`FREED`] for the time it lives; the outermost hands the ranges to the ray
+/// tracing as it goes, after the copy's changes and before its call returns.
+struct FreedGathered(bool);
+
+impl FreedGathered {
+    fn begin() -> Self {
+        let on = crate::hwrt::freed_gathered();
+        if on {
+            FREED.with(|f| f.borrow_mut().0 += 1);
+        }
+        Self(on)
+    }
+}
+
+impl Drop for FreedGathered {
+    fn drop(&mut self) {
+        if !self.0 {
+            return;
+        }
+        let freed = FREED.with(|f| {
+            let mut f = f.borrow_mut();
+            f.0 -= 1;
+            if f.0 == 0 { std::mem::take(&mut f.1) } else { Vec::new() }
+        });
+        if !freed.is_empty() {
+            crate::hwrt::title_memory_freed_many(&freed);
+        }
+    }
+}
+
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
 /// nothing of ours any more. Its protection goes with it. Until the change
 /// is done ([`Remapping`]) no refresh guards what is there: one that did
@@ -4264,8 +4326,12 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // Inside a page-mapping copy ([`title_memory_freed_gathered`]): at its
+    // end, with the rest of its ranges.
     #[cfg(windows)]
-    crate::hwrt::title_memory_freed(at, len);
+    if len != 0 && !freed_later(at, len) {
+        crate::hwrt::title_memory_freed(at, len);
+    }
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -5258,6 +5324,24 @@ mod tests {
                 VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
             }
         }
+    }
+
+    /// In a page-mapping copy (nested or not) the views unmapped wait for
+    /// its end, and the outermost hands them on and leaves nothing behind;
+    /// outside one each goes at once, as before.
+    #[test]
+    fn a_page_mapping_copys_unmapped_views_wait_for_its_end() {
+        assert!(!freed_later(0x1000, 0x1000), "outside a copy: at once");
+        let held = title_memory_freed_gathered(|| {
+            assert!(freed_later(0x1000, 0x1000));
+            title_memory_freed_gathered(|| assert!(freed_later(0x3000, 0x2000)));
+            FREED.with(|f| f.borrow().clone())
+        });
+        if crate::hwrt::freed_gathered() {
+            assert_eq!(held, (1, vec![(0x1000, 0x1000), (0x3000, 0x2000)]), "the inner copy's end hands nothing on");
+        }
+        assert_eq!(FREED.with(|f| f.borrow().clone()), (0, Vec::new()), "the outermost took them");
+        assert!(!freed_later(0x1000, 0x1000));
     }
 
     /// Memory the title frees leaves no note of its blocks, whether it names

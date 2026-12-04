@@ -1838,6 +1838,12 @@ fn views_of(physical: &Physical, pages: impl Iterator<Item = usize>) -> Vec<(usi
 /// ([`alias_chunk`]) under one taking of the locks: the second step of [`map_aliases_later`].
 fn alias_pages(pages: &[(usize, Option<Slice>)]) -> bool {
     let _costed = Costed::begin(None);
+    // What is unmapped leaves the ray tracing's tables once, at the end.
+    leonida_gpu::title_memory_freed_gathered(|| alias_pages_gathered(pages))
+}
+
+/// [`alias_pages`], within `leonida_gpu::title_memory_freed_gathered`.
+fn alias_pages_gathered(pages: &[(usize, Option<Slice>)]) -> bool {
     let chunk = match alias_chunk() {
         0 => pages.len().max(1),
         n => n,
@@ -1886,6 +1892,12 @@ fn alias_pages(pages: &[(usize, Option<Slice>)]) -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
+    // What is unmapped leaves the ray tracing's tables once, at the end.
+    leonida_gpu::title_memory_freed_gathered(|| map_aliases_gathered(ranges))
+}
+
+/// [`map_aliases`], within `leonida_gpu::title_memory_freed_gathered`.
+fn map_aliases_gathered(ranges: &[(u64, u64, u64)]) -> bool {
     if side_by_side() <= 1 {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
     }
