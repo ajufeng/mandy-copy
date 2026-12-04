@@ -1385,11 +1385,15 @@ fn the_example_mod_ships_disabled_and_runs_when_enabled() {
 }
 
 /// Runs `mods/gate_driver`'s logic (driver.lua) on a stub: a simulated clock of 0.1 s steps and 3 frames a
-/// step, a player whose position is known from `ready_at` and who walks only while W is held.
+/// step, a player whose position is known from `ready_at` and who walks only while W is held. Its
+/// `teleport` records its calls (made-up places only) and moves the player there, or, when the scenario
+/// sets `teleport_fails`, refuses with that reason as `leonida.teleport` does (nil and why).
 const GATE_HARNESS: &str = r#"
 local driver = require("driver")
+teleport_fails = nil
 function run(config, seconds, ready_at, moves, jump_until)
   local t, f, held, pos = 0, 0, {}, { 0, 0, 0 }
+  local calls = {}
   local d = driver.new({
     time = function() return t end,
     frame = function() return f end,
@@ -1400,6 +1404,12 @@ function run(config, seconds, ready_at, moves, jump_until)
     hold = function(list) held = {} for _, k in ipairs(list) do held[k] = true end end,
     release = function() held = {} end,
     shot = function() return "shot.png" end,
+    teleport = function(x, y, z, hold)
+      calls[#calls + 1] = table.concat({ x, y, z, tostring(hold) }, ",")
+      if teleport_fails then return nil, teleport_fails end
+      pos = { x, y, z }
+      return string.format("from (0.0, 0.0, 0.0) to (%.1f, %.1f, %.1f)", x, y, z)
+    end,
     log = function(...) leonida.log(...) end,
   }, config)
   while t < seconds and d.state ~= "done" do
@@ -1410,6 +1420,7 @@ function run(config, seconds, ready_at, moves, jump_until)
     if jump_until and t < jump_until and t >= ready_at then pos[2] = pos[2] + 100 end
     d:step()
   end
+  leonida.log("CALLS", #calls, table.concat(calls, ";"))
   leonida.log("END", d.state)
 end
 "#;
@@ -1552,6 +1563,101 @@ fn a_jump_of_the_player_is_not_control() {
             .all(|l| seconds_of(l) < 60.0),
         "{log:?}"
     );
+}
+
+#[test]
+fn the_gate_driver_teleports_to_its_start_once_and_never_logs_the_place() {
+    // Made-up coordinates, as in every test: the real ones stay in a local gate.txt.
+    let log = gate_driver_logs(r#"run({ mode = "idle", start = { 1, 2, 3 }, start_hold = 2 }, 200, 50, true)"#);
+    assert!(log.contains(&"CALLS 1 1,2,3,2".to_owned()), "{log:?}");
+    assert_eq!(log.iter().filter(|l| *l == "GATE TELEPORT ok").count(), 1, "{log:?}");
+    // After the probe showed control, and before the marks.
+    let control = log.iter().position(|l| l.starts_with("GATE CONTROL")).expect("no control");
+    let teleport = log.iter().position(|l| l == "GATE TELEPORT ok").unwrap();
+    let first_mark = log.iter().position(|l| l.starts_with("GATE MARK")).expect("no mark");
+    assert!(control < teleport && teleport < first_mark, "{log:?}");
+    // The driver goes on from there: still, and the marks measure from where it went on.
+    assert!(
+        log.iter()
+            .filter(|l| l.starts_with("GATE MARK"))
+            .all(|l| l.ends_with("from_control_m=0.0")),
+        "{log:?}"
+    );
+    assert_eq!(log.last().unwrap(), "END idle");
+    // No GATE line carries the place, or the line the title answers with.
+    assert!(
+        log.iter()
+            .filter(|l| l.starts_with("GATE"))
+            .all(|l| !l.contains("1,2,3") && !l.contains("to (")),
+        "{log:?}"
+    );
+    // In roam the first leg waits for the hold: no key while the teleport holds the player.
+    let log = gate_driver_logs(r#"run({ mode = "roam", start = { 1, 2, 3 } }, 200, 50, true)"#);
+    assert!(log.contains(&"CALLS 1 1,2,3,3".to_owned()), "{log:?}");
+    assert_eq!(log.last().unwrap(), "END roam");
+}
+
+#[test]
+fn a_failed_teleport_is_logged_with_its_reason_and_the_run_goes_on() {
+    let log = gate_driver_logs(
+        r#"teleport_fails = "Not available at 12.5, -7.25: not loaded"
+run({ mode = "idle", start = { 1, 2, 3 } }, 200, 50, true)"#,
+    );
+    // The reason, with no number left in it; the call was made once.
+    assert!(
+        log.contains(&"GATE TELEPORT failed Not available at #, #: not loaded".to_owned()),
+        "{log:?}"
+    );
+    assert!(log.contains(&"CALLS 1 1,2,3,3".to_owned()), "{log:?}");
+    // It is not the end: control, marks, and the run's own end.
+    assert!(log.iter().any(|l| l.starts_with("GATE CONTROL")), "{log:?}");
+    assert!(log.iter().filter(|l| l.starts_with("GATE MARK")).count() >= 10, "{log:?}");
+    assert!(!log.iter().any(|l| l.starts_with("GATE FAIL")), "{log:?}");
+    assert_eq!(log.last().unwrap(), "END idle");
+}
+
+#[test]
+fn without_a_start_the_gate_driver_never_teleports() {
+    for mode in ["idle", "roam"] {
+        let log = gate_driver_logs(&format!(r#"run({{ mode = "{mode}" }}, 200, 50, true)"#));
+        assert!(log.iter().any(|l| l.starts_with("CALLS 0")), "{log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("GATE TELEPORT")), "{log:?}");
+        assert!(log.iter().any(|l| l.starts_with("GATE CONTROL")), "{log:?}");
+    }
+}
+
+#[test]
+fn the_gate_driver_reads_start_from_gate_txt_and_ignores_a_bad_one() {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mods/gate_driver");
+    let manifest = std::fs::read_to_string(source.join("mod.json")).unwrap();
+    for (text, extra) in [
+        ("start = 1,2,3\nstart_hold = 1.5\n", None),
+        ("start = 1, 2, 3\n", None),
+        ("start = 1,2\n", Some("GATE start ignored: expected x,y,z")),
+        ("start = a,b,c\n", Some("GATE start ignored: expected x,y,z")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("gate_driver");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("mod.json"), manifest.replace("false", "true")).unwrap();
+        for file in ["main.lua", "driver.lua"] {
+            std::fs::copy(source.join(file), at.join(file)).unwrap();
+        }
+        std::fs::write(at.join("gate.txt"), text).unwrap();
+        let fake = Fake::new();
+        let mut rt = Runtime::new(fake.clone(), Config::default());
+        assert_eq!(
+            rt.load_dir(dir.path()),
+            [("Gate driver".to_owned(), Status::Running)],
+            "{text:?}"
+        );
+        let mut want: Vec<&str> = extra.into_iter().collect();
+        want.push("GATE loaded mode=idle");
+        assert_eq!(fake.of("Gate driver"), want, "{text:?}");
+        // Frames before any position: it waits, and no teleport is asked for.
+        pass(&mut rt, 1);
+        assert_eq!(status(&rt, "Gate driver"), Status::Running);
+    }
 }
 
 #[test]

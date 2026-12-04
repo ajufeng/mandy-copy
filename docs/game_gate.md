@@ -104,7 +104,7 @@ A crash after the stop request is a warning, except a device loss or a panic, wh
 ## Not in this version
 
 - A fixed route from a saved place. The driver mod (`mods/gate_driver`, docs/lua-modding.md) gets through the menus
-  and walks a loop from wherever control comes. The ABBA runner over gate runs is `scripts/game-abba.ps1`
+  and walks a loop from wherever control comes, or from a `start` place that a local `gate.txt` gives it (one teleport; the place stays on that machine). The ABBA runner over gate runs is `scripts/game-abba.ps1`
   (docs/measuring_fps.md, section 3).
 - A "memory rising" warning.
 - The distance walked.

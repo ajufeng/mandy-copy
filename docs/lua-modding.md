@@ -211,11 +211,21 @@ ships disabled: a run enables a copy of it in a mods folder of its own (`LEONIDA
 - **Limits.** In `idle`, a mark at 0.0 m does not tell a player standing still from one the title holds (a cutscene
   can start after control and hold the player); `roam` shows it. With a cold pipeline cache the world can take
   minutes, and the player can stay held: `GATE CONTROL` then comes late, or `GATE FAIL no control` at 900 s.
+- **Start place (optional).** With `start = x,y,z` in `gate.txt`, once the probe has shown control the driver calls
+  `leonida.teleport(x, y, z, start_hold)` once (`start_hold` in seconds, 3 when not given, the call's own default),
+  then goes on in `idle` or `roam` from there. In `roam` the first leg waits for the hold, so no key is down while the
+  teleport holds the player. It logs `GATE TELEPORT ok`, or `GATE TELEPORT failed <reason>` and carries on where the
+  player stands: a teleport that does not work is not a failed run. Never the coordinates, nor the line the call
+  returns (it holds them); the reason has its numbers replaced by `#`. A `start` that is not three numbers is logged as
+  `GATE start ignored` and left out. Without `start`, `leonida.teleport` is never called and the run is as it was.
+  The marks (`from_control_m`) then measure from where the run goes on. Teleport by memory is not offered everywhere
+  (`docs/mod-menu.md`, "Teleport by memory", status): where it is not, that is the `failed` line.
 - **Then.** `idle` (the default) stands still, for measuring. `roam` walks a fixed loop: W, with short J and L turns
   (the stand-in pad's right stick turns the camera).
 - **Its log lines.** Through `leonida.log`, the log is also its heartbeat:
   - `GATE PRESS`, and `GATE PROBE ... placed` or `still` when holding W showed no control;
-  - `GATE CONTROL t=... frame=... moved=... mode=...`;
+  - `GATE CONTROL t=... frame=... moved=... mode=...`, then with a `start` `GATE TELEPORT ok` or
+    `GATE TELEPORT failed <reason>`;
   - `GATE MARK t=... frame=... <mode> from_control_m=...`, every 10 s. A cutscene can still follow control: the
     title moves the player for it, kilometres away, and puts them back after, to 0.0 again in `idle`;
   - `GATE SHOT`, two screenshots at 10 s and 120 s after control (diagnostics builds), in `LEONIDA_SCREENSHOTS`
@@ -223,12 +233,16 @@ ships disabled: a run enables a copy of it in a mods folder of its own (`LEONIDA
   - `GATE FAIL no position` or `GATE FAIL no control`, after 900 s.
 
   Distances only: never a position.
-- **Its settings.** A `gate.txt` beside the copy sets `mode = roam` and any number of `driver.lua`'s defaults
-  (`give_up = 600`, ...), one a line.
+- **Its settings.** A `gate.txt` beside the copy sets `mode = roam`, `start = x,y,z` and any number of
+  `driver.lua`'s defaults (`give_up = 600`, `start_hold = 5`, ...), one a line.
+- **Coordinates are game data.** A `start` place is a place in the title's world: it stays in your local `gate.txt`,
+  and never goes in a commit, a fixture, a test, an issue or a log you share. The tests use made-up places such as
+  `1,2,3`.
 
-The logic is in `driver.lua`, which takes the calls it uses as an argument. `crates/leonida-lua` tests it on a stub
-with a simulated clock. A route of your own, a saved place to start from and the run's screenshots are game data:
-keep them on your machine.
+The logic is in `driver.lua`, which takes the calls it uses as an argument (`teleport` too, from `main.lua`).
+`crates/leonida-lua` tests it on a stub with a simulated clock: the teleport is called once with a `start`, a refusal
+is logged with its reason and the run goes on, and without a `start` it is never called. A route of your own, a saved
+place to start from and the run's screenshots are game data: keep them on your machine.
 
 ## What is not here, and why
 

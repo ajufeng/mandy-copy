@@ -4,7 +4,12 @@
 -- States: boot (frames must be coming) -> menus (Enter now and then, only once frames have moved on since the last
 -- press, until the player's position is known) -> probe (W held: the player must move) -> idle or roam.
 -- It writes, through api.log, "GATE PRESS", "GATE PROBE", "GATE CONTROL", "GATE MARK" every mark_every seconds,
--- "GATE SHOT" and "GATE FAIL <why>": distances only, never a position.
+-- "GATE SHOT", "GATE FAIL <why>" and, with a `start`, "GATE TELEPORT ok" or "GATE TELEPORT failed <why>":
+-- distances only, never a position.
+--
+-- With `start = { x, y, z }` in the config, the driver calls api.teleport(x, y, z, start_hold) once, as soon as the
+-- probe has shown control, and goes on in idle or roam from there. A teleport that fails is not the end of the run:
+-- it goes on where it stands. Without `start`, api.teleport is never called.
 
 local M = {}
 
@@ -19,6 +24,7 @@ M.defaults = {
   probe_metres = 1.0,  -- the least it must move
   -- The most: more is not a walk but the title placing the player (a load, a cutscene), which shows no control.
   probe_max_metres = 30,
+  start_hold = 3,      -- seconds the teleport to `start` holds the player there (the API's own default)
   mark_every = 10,
   shots = { 10, 120 }, -- seconds after control (screenshots exist in diagnostics builds)
   -- The roam loop: seconds, keys held. J and L turn the camera (the stand-in pad's right stick), W walks.
@@ -45,6 +51,36 @@ end
 
 function M:say(...)
   self.api.log("GATE", ...)
+end
+
+-- A reason from the title, for the log: no digit is kept, so no coordinate can come through it, and a runtime's
+-- long message is cut.
+local function plain(why)
+  why = tostring(why):gsub("%-?%d[%d%.]*", "#"):gsub("%s+", " ")
+  if #why > 120 then why = why:sub(1, 120) end
+  return why
+end
+
+-- The one teleport to `cfg.start`, once control is shown. Returns the seconds the player is held there.
+function M:teleport_to_start()
+  local start = self.cfg.start
+  if self.teleported or type(start) ~= "table" then return 0 end
+  self.teleported = true
+  local hold = self.cfg.start_hold
+  local called, moved, why
+  if type(self.api.teleport) == "function" then
+    called, moved, why = pcall(self.api.teleport, start[1], start[2], start[3], hold)
+  else
+    called, moved, why = false, nil, "no teleport in the api"
+  end
+  if called and moved then
+    self:say("TELEPORT", "ok")
+    -- The marks measure from where the run goes on, and it is read once the title has moved the player.
+    self.home = nil
+    return hold
+  end
+  self:say("TELEPORT", "failed", plain(called and why or moved))
+  return 0
 end
 
 function M:fail(why, now)
@@ -106,6 +142,9 @@ function M:step()
       self.state = self.cfg.mode == "roam" and "roam" or "idle"
       self:say("CONTROL", string.format("t=%.1f", now), "frame=" .. frame, string.format("moved=%.2f", moved),
         "mode=" .. self.state)
+      local held = self:teleport_to_start()
+      -- Keys held while the teleport holds the player would be fighting it: the first leg waits.
+      if held > 0 then self.roam_until = now + held end
     elseif moved > self.cfg.probe_max_metres then
       -- The title placed the player itself (a load, a cutscene): no screen to press through, show control again.
       self:say("PROBE", string.format("t=%.1f", now), string.format("moved=%.1f", moved), "placed")
@@ -116,6 +155,7 @@ function M:step()
       self.state, self.want_press = "menus", true
     end
   else
+    if self.home == nil then self.home = self:position() end
     if self.state == "roam" and (self.roam_until == nil or now >= self.roam_until) then
       local leg = self.cfg.roam[self.roam_step]
       self.api.hold(leg[2])
@@ -132,7 +172,7 @@ function M:step()
       self.last_mark = now
       local at = self:position()
       self:say("MARK", string.format("t=%.1f", now), "frame=" .. frame, self.state,
-        string.format("from_control_m=%.1f", at and distance(at, self.home) or -1))
+        string.format("from_control_m=%.1f", at and self.home and distance(at, self.home) or -1))
     end
   end
 end
