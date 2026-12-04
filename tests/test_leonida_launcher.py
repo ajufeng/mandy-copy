@@ -21,6 +21,29 @@ sys.path.insert(0, str(ROOT / "tools"))
 import leonida_launcher as launcher  # noqa: E402
 
 
+# The launcher saves its settings to %APPDATA%\Leonida\launcher.json (config_path) and writes logs and copies under
+# %LOCALAPPDATA%. Tests that open the real window with load_settings patched used to save their fake settings
+# (data_dir a temp folder, game_dir "") into the real file of whoever ran them; every test of this module now sees a
+# throw-away APPDATA, LOCALAPPDATA and XDG_CONFIG_HOME.
+_HOME = tempfile.mkdtemp(prefix="leonida-test-home-")
+_SAVED_ENV = {}
+
+
+def setUpModule():
+    for name in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"):
+        _SAVED_ENV[name] = os.environ.get(name)
+        os.environ[name] = os.path.join(_HOME, name)
+
+
+def tearDownModule():
+    for name, value in _SAVED_ENV.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    shutil.rmtree(_HOME, ignore_errors=True)
+
+
 def settings(**changes):
     value = dict(launcher.DEFAULTS, game_dir="D:/Games/TheGame")
     value.update(changes)
@@ -28,6 +51,9 @@ def settings(**changes):
 
 
 class SettingsTests(unittest.TestCase):
+    def test_the_settings_file_is_not_the_real_one(self):
+        self.assertTrue(os.path.abspath(launcher.config_path()).startswith(os.path.abspath(_HOME)), launcher.config_path())
+
     def test_round_trip_and_line_endings(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "sub", "launcher.json")
@@ -4491,7 +4517,9 @@ class BranchMenuTests(unittest.TestCase):
         from_beta = launcher.branch_menu_plan(custom, "beta", "main", beta_present=True)
         self.assertEqual(from_beta["then"], "restart")
         own = launcher.branch_menu_plan(custom, "beta", "feature/x", beta_present=True)
-        self.assertEqual((own["action"], own["changes"]), ("main", {"channel": "main"}))
+        # The custom branch picked from beta: the restarted main copy is moved to it (start_update_due).
+        self.assertEqual((own["action"], own["changes"]),
+                         ("main", {"channel": "main", "update_on_start": "feature/x"}))
 
     def test_choosing_runs_the_existing_update_path(self):
         calls = []

@@ -1259,7 +1259,7 @@ try {
     if ($Log) {
         $logs = Join-Path $env:LOCALAPPDATA 'Leonida\logs'
         New-Item -ItemType Directory -Force $logs | Out-Null
-        Get-ChildItem $logs -Filter 'play-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -Skip 4 | Remove-Item -ErrorAction SilentlyContinue
+        Get-ChildItem $logs -Filter 'play-*.log' | Where-Object { $_.Name -notlike 'play-launcher-*' } | Sort-Object LastWriteTime -Descending | Select-Object -Skip 4 | Remove-Item -ErrorAction SilentlyContinue
         Write-Host "log: $logs\play-$stamp.log"
         $start.RedirectStandardError = "$logs\play-$stamp.log"
     }

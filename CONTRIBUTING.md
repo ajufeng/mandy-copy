@@ -110,6 +110,10 @@ How maintainers review and merge pull requests.
 **Then**
 
 - Ready: merge it (one pull request at a time) with a short comment saying what you tested and on which GPU.
+  Then add one line to [CHANGELOG.md](CHANGELOG.md) under today's heading (UTC, written as "December 4, 2026";
+  start the day's section if it is not there yet): what changes for players, in plain words, and the pull request
+  number. A merge into `main` reaches players at their next *Update Mandy*, so the
+  changelog goes by day, not by version.
 - Not ready: comment with each blocker, one line each.
 - A duplicate, or already in `main`: close it with a kind comment that links what landed.
 

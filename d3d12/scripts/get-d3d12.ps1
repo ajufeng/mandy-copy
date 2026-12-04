@@ -16,16 +16,32 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 # Keep the default D3D12Core.dll hash first for launchers that read it from this script.
+# The launcher's Direct3D 12 menu offers only the versions marked on their first line: "# tested in game: PASS",
+# "# experimental:" (listed after the tested ones) or "# preview:" (one at most, needs Windows Developer Mode).
 switch ($Version) {
     '1.614.1' {
+        # tested in game: PASS (the Windows 10 runtime since the start, d3d12/README.md; control of #3330's A/B)
         $core = '8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D'
         $package = '9880AA91602DD51DD6CF7911A2BCA7A2323513B15338573CDE014B3356EEAFF2'
     }
     '1.621.0' {
+        # experimental: present_gap FAIL on RTX 3090 (#3330); no fps gain on RTX 4070 Laptop
         $core = '156098A8827828F378FC62D1A148B44CD062429E7DEC14F109540F7B5B2048DF'
         $package = '560FB6B1904812529FB505A71840674EC1F34BBE48FBA47729170370CDAF0141'
     }
-    default { throw "Unsupported Agility SDK version '$Version'. Choose 1.614.1 or 1.621.0." }
+    '1.620.2' {
+        # tested in game: PASS (RTX 3090, driver 621.40, 300 s in the world: 0 device lost, 0 crash; enlighted, 2026-12-04)
+        # Hashes checked by enlighted against nuget.org's catalog (SHA-512 = packageHash, Microsoft signature) on 2026-12-04.
+        $core = '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0'
+        $package = '70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC'
+    }
+    '1.722.1-preview' {
+        # preview: needs Windows Developer Mode; hashes checked by enlighted against nuget.org's catalog on 2026-12-04
+        # In game: PASS on RTX 3090, driver 621.40, 300 s in the world, 0 device lost, 0 crash (enlighted, 2026-12-04)
+        $core = 'D8F34ED4BFEBE26F2DF1680E88AD95E25AAC43F79152EDB0E7F263D8F0E89EED'
+        $package = 'FB20DCBE0FE51E489B0C3985FD8F7E4010E493153BBD99725C466A4B4932DA16'
+    }
+    default { throw "Unsupported Agility SDK version '$Version'. Choose 1.614.1, 1.620.2, 1.621.0 or 1.722.1-preview." }
 }
 $dir = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'target\diag\D3D12' }
 $url = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$Version/microsoft.direct3d.d3d12.$Version.nupkg"

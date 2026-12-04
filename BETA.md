@@ -36,6 +36,7 @@ its commit), plus the build below.
 - Updated on 2026-12-04: `main` at `00e245be5` merged in (#3291: an opt-in ceiling on a frame's texture passes, LEONIDA_TEXTURE_FRAME_MS; #3480 LEONIDA_DSTORAGE_THREADS and #3481 an indirect census, both off by default; nothing changes for players).
 - Updated on 2026-12-04: `main` at `f22b9fa64` merged in (#3482: the texture frame ceiling's review follow-ups, off by default, nothing changes for players).
 - Updated on 2026-12-04: `main` at `6491bc1a1` merged in (#3486: LEONIDA_AB phases report CPU time; #3487: the gate ignores crashes.log entries older than the run, LEONIDA_SUSPEND_DEADLINE_MS; nothing changes for players by default).
+- Updated on 2026-12-04: `main` at `0036195a7` merged in (#3455: the launcher's What's new page, Direct3D 12 runtime menu, play log, F1/launcher sync, game file checks, mod manager fixes for the installed app).
   the upscale record now (#3378's "motion vectors jittered" keeps bit 2, #3404's FSR 4 moved to bit 3, the field of view
   in the high half), and FSR 4's context takes the title's flags, its jitter flag included, as DLSS does. Whichever of
   the two is merged into `main` second needs the same fit.

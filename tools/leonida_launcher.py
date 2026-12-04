@@ -18,6 +18,7 @@ The pure parts (settings, the command line, the mod list) have no Tkinter in the
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -29,6 +30,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -168,10 +170,18 @@ DEFAULTS: dict = {
     "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
     "channel": "",           # the copy in use: "" or "main" = the one above (or this file's), "beta" = beta_folder's
     "beta_dir": "",          # the beta copy's folder, "" = the main copy's folder + "-beta" (beta_folder)
+    "update_on_start": "",   # a custom branch set on beta (beta_custom_plan): the main copy's next start updates to
+                             # it once (start_update_due), then this is cleared
     "shortcut_offered": False,   # from source: the "Mandy" desktop shortcut was offered once (Add or No thanks)
                              # while a runtime is built (without one, PLAY always says what is missing)
     "auto_offered": False,   # the Auto preset was applied once at the first start (auto_first_start); a file
                              # from before it counts as done (load_settings), so a player's own choices stay
+    "d3d12_runtime": "",     # the Direct3D 12 runtime per copy, as JSON (d3d12_saved): "windows" or an Agility
+                             # SDK version of d3d12/scripts/get-d3d12.ps1; the D3D12 folder on disk is the truth
+    "whats_new": "",         # the What's new page per copy, as JSON (news_state): the commit last seen, the
+                             # update shown, the rail's badge and the "Mandy updated" banner still to show
+    "menu_sync": "",         # when each setting the F1 menu shares was last changed in the launcher, as JSON
+                             # {group: seconds since 1970} (menu_sync_times): the F1 sync's newest-wins rule
 }
 # The remembered answer to "Install the build tools?".
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
@@ -322,6 +332,338 @@ def game_exe_present(folder: str) -> bool:
     return bool(folder) and os.path.isfile(os.path.join(folder, EXPECTED_EXE))
 
 
+# ---------------------------------------------------------------- the game's files before PLAY (LAUNCHER-FILE-CHECK)
+# A game folder without some of the files the package holds (a player's lacked all 46 data/ttdb/*.ttpf) starts, then
+# stops at the title's own breakpoint (0x80000003 at image+0x3e42541) as the intro loads, with nothing to say why.
+# PLAY first compares the folder with the manifest's sizes (game/xbox-1.0.2.1.json, 108 files: one stat each, no
+# hashing) and refuses a copy that differs. Ported from Darner (their issue/PR #421, DARNER_SKIP_FILE_CHECK): the
+# idea, not its code. Names and sizes only: no game file is opened.
+GAME_MANIFEST = os.path.join("game", "xbox-1.0.2.1.json")
+FILE_CHECK_SKIP = "LEONIDA_SKIP_FILE_CHECK"
+FILE_CHECK_SHOWN = 10   # the dialog and the Output panel name this many files, then "and N more"
+
+
+def manifest_sizes(path: str) -> dict | None:
+    """The manifest's files (relative path with "/" -> size, None when it gives none), read as
+    manifest_verifier.load_manifest reads the same file (`{"files": {...}}` or flat), with the standard library alone
+    (the installed app's frozen Python). None when there is no manifest; ValueError when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:   # strerror alone: the full text names the folder, which can carry the user's name
+        raise ValueError(f"{os.path.basename(path)} could not be read: {exc.strerror or type(exc).__name__}") from None
+    except ValueError as exc:
+        raise ValueError(f"{os.path.basename(path)} could not be read: {exc}") from None
+    if not isinstance(doc, dict):
+        raise ValueError(f"{os.path.basename(path)} is not a JSON object")
+    files = doc.get("files")
+    if not (isinstance(files, dict) and "sha256" not in files):
+        files = {k: v for k, v in doc.items()
+                 if k not in ("created", "title", "version", "note") or (isinstance(v, dict) and "sha256" in v)}
+    sizes: dict = {}
+    for name, entry in files.items():
+        size = entry.get("size") if isinstance(entry, dict) else None
+        ok = isinstance(size, int) and not isinstance(size, bool) and size >= 0
+        sizes[str(name).replace("\\", "/")] = size if ok else None
+    return sizes
+
+
+def game_file_problems(folder: str, sizes: dict) -> list:
+    """The manifest's files the game folder lacks or holds with another size, in the manifest's order:
+    (name, "missing") or (name, "<n> bytes, expected <m>"). One stat per file, nothing opened."""
+    problems = []
+    for name, size in sizes.items():
+        try:
+            st = os.stat(os.path.join(folder, *name.split("/")))
+        except OSError:
+            problems.append((name, "missing"))
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            problems.append((name, "missing"))
+        elif size is not None and st.st_size != size:
+            problems.append((name, f"{st.st_size} bytes, expected {size}"))
+    return problems
+
+
+def file_check_skipped(settings: dict, environ=None) -> bool:
+    """LEONIDA_SKIP_FILE_CHECK set to anything but "" or 0, in the advanced options or the launcher's own environment
+    (a developer with another packaging on purpose)."""
+    env = os.environ if environ is None else environ
+    value = extra_variables(settings).get(FILE_CHECK_SKIP) or env.get(FILE_CHECK_SKIP, "")
+    return str(value).strip() not in ("", "0")
+
+
+def check_game_files(settings: dict, repo: str | None = None, environ=None) -> dict:
+    """The game folder against the manifest of the copy in use: {"state": "ok" | "bad" | "skipped" | "no_manifest" |
+    "no_folder" | "unreadable", "total": the files listed, "problems": game_file_problems, "note": a line for the play
+    log and Copy info}. Only "bad" stops PLAY."""
+    folder = settings.get("game_dir", "")
+    result = {"state": "ok", "total": 0, "problems": [], "note": ""}
+    if file_check_skipped(settings, environ):
+        return dict(result, state="skipped", note=f"Game files: not checked ({FILE_CHECK_SKIP} is set)")
+    if not game_exe_present(folder):
+        return dict(result, state="no_folder", note="Game files: not checked (no game folder)")
+    try:
+        sizes = manifest_sizes(os.path.join(repo or REPO, GAME_MANIFEST))
+    except ValueError as exc:
+        return dict(result, state="unreadable", note=f"Game files: not checked ({exc})")
+    if sizes is None:
+        return dict(result, state="no_manifest", note="Game files: not checked (game/xbox-1.0.2.1.json is not in this copy)")
+    problems = game_file_problems(folder, sizes)
+    if not problems:
+        return dict(result, total=len(sizes), note=f"Game files: all {len(sizes)} there with the expected sizes")
+    return dict(result, state="bad", total=len(sizes), problems=problems,
+                note=f"Game files: {len(problems)} of {len(sizes)} missing or of another size")
+
+
+def file_check_list(problems: list, limit: int | None = FILE_CHECK_SHOWN, translate: bool = False) -> list:
+    """The files as lines ("  data/ttdb/x.ttpf (missing)"): the first `limit`, then "  and N more" (None: all), in
+    the window's language with `translate` (English otherwise: Copy info and the play log)."""
+    shown = problems if limit is None else problems[:limit]
+    lines = [f"  {name} ({why})" for name, why in shown]
+    rest = len(problems) - len(shown)
+    if rest:
+        lines.append("  " + (t("and {n} more", n=rest) if translate else f"and {rest} more"))
+    return lines
+
+
+def file_check_message(check: dict) -> str:
+    """What the dialog and the Output panel say when PLAY refuses the game folder (in the window's language)."""
+    problems = check["problems"]
+    return "\n".join([
+        t("The game's files are incomplete, or from another packaging than the one Mandy is made for: {n} of the "
+          "{total} files are missing or have another size:", n=len(problems), total=check["total"]),
+        *file_check_list(problems, translate=True),
+        "",
+        t("Without them the game stops while loading, at its own breakpoint +0x3e42541. Copy the whole game again "
+          "from your own Xbox, then press PLAY."),
+        t("A full check of every file's SHA-256: {command}",
+          command='python -I tools/manifest_verifier.py "<game folder>" --manifest game/xbox-1.0.2.1.json'),
+        t("Developers: {name}=1 in the advanced options starts without this check.", name=FILE_CHECK_SKIP),
+    ])
+
+
+FILE_CHECK_REASON = "the game's files are incomplete or from another packaging"
+
+
+def play_file_gate(settings: dict, log=None, repo: str | None = None, environ=None) -> str:
+    """PLAY's check (check_game_files): its line in the play log `log` (a LaunchLog) and, when the folder differs,
+    every file there too; returns the message to show ("" when the start goes on)."""
+    check = check_game_files(settings, repo, environ)
+    if log is not None and check["note"]:
+        log.note(check["note"])
+    if check["state"] != "bad":
+        return ""
+    if log is not None:
+        for line in file_check_list(check["problems"], None):
+            log.note(line)
+    return file_check_message(check)
+
+
+def file_check_info_lines(check: dict) -> list:
+    """Copy info's lines on the check (English): its note, then every file that differs."""
+    if not check.get("note"):
+        return []
+    return [check["note"] + (":" if check["problems"] else ""), *file_check_list(check["problems"], None)]
+
+
+# ---------------------------------------------------------------- the full check of the game's files (LAUNCHER-FULL-CHECK)
+# Tools > Check game files: every file's SHA-256 against the manifest of the copy in use, the check PLAY's size-only
+# gate points at, so support can ask a player to press a button instead of pasting a command. tools/manifest_verifier.py
+# runs in the launcher's own process (loaded by path like the mod manager, one file at a time, which also works on an
+# installed app's Python without concurrent.futures) on a worker thread; the window gets its progress through the
+# output queue. The result goes to the logs folder (FULL_CHECK_FILE, names relative to the game folder) for Copy info.
+FULL_CHECK_FILE = "game-files-check.txt"
+FULL_CHECK_LABELS = {"MISSING": "missing", "SIZE": "changed (size)", "CHANGED": "changed", "UNREADABLE": "unreadable"}
+
+
+class FullCheckCancelled(Exception):
+    """Raised from the verifier's hooks when Cancel was pressed: the read stops within one chunk (8 MiB)."""
+
+
+def _verifier_module(repo: str | None = None):
+    """tools/manifest_verifier.py of the copy (resource_path: beside this file from source, the copy's tools/ in the
+    installed app), loaded by path; its own folder goes on sys.path for its sibling modules."""
+    path = resource_path("manifest_verifier.py", repo=repo)
+    spec = importlib.util.spec_from_file_location("manifest_verifier", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("manifest_verifier", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def full_check_game_files(settings: dict, repo: str | None = None, progress=None, cancel=None,
+                          verifier=None) -> dict:
+    """The full check of the game folder: {"state": "ok" | "bad" | "cancelled" | "no_folder" | "no_manifest" |
+    "error", "total": the manifest's files, "problems": [(name, MISSING | SIZE | CHANGED | UNREADABLE)], "new": the
+    folder's files the manifest does not list (caches, logs: informational), "bytes", "seconds", "error"}.
+    `progress(dict)` gets files done / to hash, bytes done / to hash and MiB/s after every chunk; `cancel` (a
+    threading.Event) stops the run within one chunk. Names are relative to the game folder; `error` may name the
+    folder, so it is shown in the window only, never written to the result file."""
+    result = {"state": "ok", "total": 0, "problems": [], "new": [], "bytes": 0, "seconds": 0.0, "error": ""}
+    folder = settings.get("game_dir", "")
+    if not game_exe_present(folder):
+        return dict(result, state="no_folder")
+    manifest = os.path.join(repo or REPO, GAME_MANIFEST)
+    try:
+        sizes = manifest_sizes(manifest)
+    except ValueError as exc:
+        return dict(result, state="error", error=str(exc))
+    if sizes is None:
+        return dict(result, state="no_manifest")
+    bad = dict(game_file_problems(folder, sizes))
+    todo_files = len(sizes) - len(bad)
+    todo_bytes = sum(size or 0 for name, size in sizes.items() if name not in bad)
+    done = {"files": 0, "bytes": 0}
+    start = time.monotonic()
+
+    def report():
+        if cancel is not None and cancel.is_set():
+            raise FullCheckCancelled()
+        if progress is not None:
+            elapsed = max(time.monotonic() - start, 1e-6)
+            progress({"files": done["files"], "total_files": todo_files, "bytes": done["bytes"],
+                      "total_bytes": todo_bytes, "mib_s": done["bytes"] / elapsed / (1024 * 1024)})
+
+    def on_chunk(count):
+        done["bytes"] += count
+        report()
+
+    def on_file(info):
+        done["files"] = info.completed_files
+        report()
+
+    try:
+        module = verifier or _verifier_module(repo)
+        extra = {"on_chunk": on_chunk} if "on_chunk" in module.verify_manifest.__code__.co_varnames else {}
+        report()
+        found = module.verify_manifest(folder, manifest, jobs=1, progress_callback=on_file, **extra)
+    except FullCheckCancelled:
+        return dict(result, state="cancelled", total=len(sizes), seconds=time.monotonic() - start)
+    except Exception as exc:   # ManifestError, OSError, an old copy's module: shown, not raised in the window
+        return dict(result, state="error", total=len(sizes), error=f"{type(exc).__name__}: {exc}")
+    problems = sorted(found.problems.items())
+    return dict(result, state="bad" if problems else "ok", total=found.total_manifest_files, problems=problems,
+                new=list(found.untracked), bytes=found.bytes_verified, seconds=time.monotonic() - start)
+
+
+def full_check_progress_text(p: dict) -> str:
+    """The Output panel's progress line: files and GiB done of those to hash, and the read speed."""
+    return t("Checking: {files} / {total} files, {done:.1f} / {size:.1f} GiB, {speed:.0f} MiB/s",
+             files=p["files"], total=p["total_files"], done=p["bytes"] / 2**30, size=p["total_bytes"] / 2**30,
+             speed=p["mib_s"])
+
+
+def full_check_counts(result: dict) -> dict:
+    counts = {"missing": 0, "changed": 0, "unreadable": 0}
+    for _, kind in result["problems"]:
+        counts["missing" if kind == "MISSING" else "unreadable" if kind == "UNREADABLE" else "changed"] += 1
+    return counts
+
+
+def full_check_summary(result: dict, translate: bool = True) -> str:
+    """One line: "OK - all 108 files match" or "3 problems: 1 missing, 2 changed" (", 1 unreadable" when any);
+    in the window's language with `translate`, English otherwise (the result file and Copy info)."""
+    if result["state"] == "ok":
+        n = result["total"]
+        return t("OK - all {n} files match", n=n) if translate else f"OK - all {n} files match"
+    counts = full_check_counts(result)
+    n, unreadable = len(result["problems"]), counts["unreadable"]
+    if translate:
+        line = t("{n} problems: {missing} missing, {changed} changed", n=n, **counts)
+        return line + (t(", {n} unreadable", n=unreadable) if unreadable else "")
+    line = f"{n} problems: {counts['missing']} missing, {counts['changed']} changed"
+    return line + (f", {unreadable} unreadable" if unreadable else "")
+
+
+def full_check_list(result: dict, limit: int | None = FILE_CHECK_SHOWN, translate: bool = False) -> list:
+    """The files that differ as lines ("  data/x.rpf (changed)"), the first `limit`, then "  and N more"."""
+    return file_check_list([(name, FULL_CHECK_LABELS.get(kind, kind.lower())) for name, kind in result["problems"]],
+                           limit, translate)
+
+
+def full_check_message(result: dict) -> str:
+    """The dialog's and the Output panel's text at the end (in the window's language)."""
+    if result["state"] == "cancelled":
+        return t("The file check was cancelled.")
+    if result["state"] == "no_folder":
+        return t("{exe} is not in the game folder: choose it in Settings first.", exe=EXPECTED_EXE)
+    if result["state"] == "no_manifest":
+        return t("This copy has no game/xbox-1.0.2.1.json: the files cannot be checked.")
+    if result["state"] == "error":
+        return t("The file check could not run: {error}", error=result["error"])
+    lines = [full_check_summary(result)]
+    if result["problems"]:
+        lines += [*full_check_list(result, translate=True), "",
+                  t("Copy the whole game again from your own Xbox, then check again.")]
+    if result["new"]:
+        lines.append(t("{n} other files in the folder (caches, logs) are not in the list: that is fine.",
+                       n=len(result["new"])))
+    return "\n".join(lines)
+
+
+def full_check_file_text(result: dict, channel: str | None = None, now: float | None = None) -> str:
+    """The result file (English, names relative to the game folder, no folder path): when, which copy, the summary,
+    every file that differs, then the files the manifest does not list."""
+    lines = ["Mandy full game file check (SHA-256 of every file against game/xbox-1.0.2.1.json)",
+             "Checked: " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() if now is None else now)),
+             f"Channel: {CHANNEL if channel is None else channel}",
+             "Result: " + full_check_summary(result, translate=False),
+             f"Read: {result['bytes'] / 2**30:.1f} GiB in {result['seconds']:.0f} s"]
+    if result["problems"]:
+        lines.append("Files that differ:")
+        lines += [f"  {kind:<10} {name}" for name, kind in result["problems"]]
+    lines.append(f"Other files in the folder (not in the manifest, not a problem): {len(result['new'])}")
+    lines += [f"  {name}" for name in result["new"]]
+    return "\n".join(lines) + "\n"
+
+
+def write_full_check(result: dict, folder: str | None = None, channel: str | None = None) -> str:
+    """Writes full_check_file_text to the logs folder; its path, "" when it could not be written."""
+    folder = folder or logs_dir()
+    path = os.path.join(folder, FULL_CHECK_FILE)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(full_check_file_text(result, channel))
+    except OSError:
+        return ""
+    return path
+
+
+def full_check_info_lines(folder: str | None = None, limit: int | None = None) -> list:
+    """Copy info's lines on the last full check (the result file): its time and result, then the files that differ
+    (every one, or the first `limit` then "and N more"); the other files only as their count. [] without one."""
+    try:
+        with open(os.path.join(folder or logs_dir(), FULL_CHECK_FILE), encoding="utf-8") as f:
+            text = f.read(1024 * 1024)
+    except OSError:
+        return []
+    checked = result = ""
+    files, others = [], ""
+    for line in text.splitlines():
+        if line.startswith("Checked: "):
+            checked = line[len("Checked: "):]
+        elif line.startswith("Result: "):
+            result = line[len("Result: "):]
+        elif line.startswith("Other files in the folder"):
+            others = line.rsplit(": ", 1)[-1]
+            break
+        elif line.startswith("  ") and result:
+            files.append(line.strip())
+    if not result:
+        return []
+    shown = files if limit is None else files[:limit]
+    lines = [f"Full game file check ({checked}): {result}" + (":" if files else ""), *(f"  {f}" for f in shown)]
+    if len(files) > len(shown):
+        lines.append(f"  and {len(files) - len(shown)} more")
+    if others and others != "0":
+        lines.append(f"  ({others} other files in the folder, not in the manifest)")
+    return lines
+
+
 def mods_dir_of(settings: dict) -> str:
     return settings.get("mods_dir") or os.path.join(REPO, "mods")
 
@@ -455,8 +797,13 @@ def parse_advanced(text: str) -> tuple[dict, list[str]]:
 def extra_variables(settings: dict, extra: dict | None = None) -> dict:
     """What PLAY passes to -More: the frame limit when one is chosen, the Controls page's binds, mouse speed and
     inverted look, the advanced options over them (a LEONIDA_KBM_BINDS typed there wins), crash tracing when it is on,
-    then `extra` (the diagnostic start's) over them."""
+    then `extra` (the diagnostic start's) over them. The launcher's Language goes first as LEONIDA_LANGUAGE (the game
+    follows the window's language); "" (the system's) sets nothing: the runtime reads Windows' language itself, with
+    the same table (WINDOWS_LANGUAGES). play-nvidia.ps1 clears the LEONIDA_* it does not set, so it goes through -More."""
     values = {}
+    language = settings.get("language", "")
+    if language and language in LANGUAGES:
+        values["LEONIDA_LANGUAGE"] = language
     if settings.get("fg_limit"):
         values["LEONIDA_FG_LIMIT_FPS"] = settings["fg_limit"]
     if settings.get("kbm_binds", "").strip():
@@ -993,7 +1340,8 @@ MENU_NAMED_VALUES = {"dlss": "DLSS", "series-s": "Series S", "series-x": "Series
 # The Settings controls whose choice a variable of the menu file also makes (play-nvidia.ps1's $switchSettings).
 MENU_FOR_OPTION = {"fg_mode": ("LEONIDA_FRAME_GEN", "LEONIDA_FSR_FRAMEGEN"), "dlss": ("LEONIDA_UPSCALE",),
                    "rt": ("LEONIDA_BVH_BUILDER", "LEONIDA_HW_RT"), "profile": ("LEONIDA_MENU_CONSOLE",),
-                   "smooth_motion": ("LEONIDA_MENU_SMOOTH_MOTION",)}
+                   "smooth_motion": ("LEONIDA_MENU_SMOOTH_MOTION",), "aspect": ("LEONIDA_ASPECT",),
+                   "present_scale": ("LEONIDA_PRESENT_SCALE",)}
 
 
 def menu_file(repo: str = REPO) -> str:
@@ -1048,10 +1396,15 @@ def menu_lines(values: dict) -> list[str]:
     return [t("{name}: {value}", name=menu_label(k), value=menu_value(k, v)) for k, v in values.items()]
 
 
-def menu_note(option: str, values: dict) -> str:
-    """The note beside a Settings control when the F1 menu file holds a value for the same setting; "" otherwise."""
+def menu_note(option: str, values: dict, settings: dict | None = None) -> str:
+    """The note beside a Settings control when the F1 menu file holds a value for the same setting; "" otherwise.
+    With `settings` (the launcher's), only while the two still disagree (menu_agrees): the sync (sync_menu) makes
+    them the same, so the note is left for a value it could not take over or write (an unknown value, a file it
+    could not write, a setting the card cannot run)."""
     names = [n for n in MENU_FOR_OPTION.get(option, ()) if n in values]
     if not names:
+        return ""
+    if settings is not None and option in MENU_SYNC_KEYS and menu_agrees(option, settings, values):
         return ""
     if len(MENU_FOR_OPTION[option]) == 1:
         shown = menu_value(names[0], values[names[0]])
@@ -1077,6 +1430,340 @@ def effective_console(settings: dict, menu: dict, windows: bool = WINDOWS) -> st
     saved = str(menu.get("LEONIDA_MENU_CONSOLE", "")).strip().lower()
     # An empty value leaves the command line's console (play-nvidia.ps1: `if ($v) { $console = $v }`).
     return saved if saved in ("series-x", "series-s") else own
+
+
+# ---------------------------------------------------------------- the F1 menu and Settings kept the same (sync_menu)
+#
+# THE RULE (one place; docs/launcher.md "The launcher and the F1 menu" says the same): the launcher and the F1 menu's
+# file show and use the same value for every setting both have (MENU_SYNC_KEYS: a Settings control, its launcher.json
+# keys and its menu variables, MENU_FOR_OPTION). When they disagree, the newest choice wins, one setting at a time:
+# - the menu file's modification time against the time the launcher last changed that setting (menu_sync in
+#   launcher.json, written when Save or PLAY changes it); the later one wins, the menu file on a tie;
+# - with no time kept for the setting (a launcher.json from before this), the start scripts' own rule: the launcher's
+#   if its switch changed since the last PLAY (chosen_switches, what -Chosen passes), the menu's otherwise.
+# The menu's value is taken into launcher.json and the controls; the launcher's is written into the menu file
+# (write_menu_settings: the file's other lines and order kept, its line ending, an atomic replace). The launcher reads
+# the file of the copy it runs (REPO: channel_repo, beta's own on beta). A value the launcher has no control for (a
+# software ray tracing, a render scale the menu holds) is not taken: the "F1 menu: ..." note stays beside the control.
+# Without an NVIDIA card the menu's DLSS, DLSS frame generation and Smooth Motion (MENU_CARD_MASKED, the -CardMask
+# settings) are neither taken nor written: they stay in the file for an NVIDIA card. play-nvidia.ps1's merge at every
+# start stays the safety net for a file changed while the launcher was closed. Windows only: play-linux.sh reads no
+# menu file.
+MENU_SYNC_KEYS = {
+    "profile": ("series_s", "series_x"),
+    "dlss": ("dlss",),
+    "smooth_motion": ("smooth_motion",),
+    "fg_mode": ("no_frame_gen", "fsr_frame_gen", "frame_gen"),
+    "rt": ("hardware_rt", "ray_tracing"),
+    "aspect": ("aspect",),
+    "present_scale": ("present_scale",),
+}
+# The switches (switch_values' names) of each setting, for the rule without a time.
+MENU_SYNC_SWITCHES = {
+    "profile": ("SeriesS", "SeriesX"),
+    "dlss": ("NoDlss", "Dlss"),
+    "smooth_motion": ("SmoothMotion",),
+    "fg_mode": ("FrameGen", "NoFrameGen", "FsrFrameGen"),
+    "rt": ("HardwareRT", "RayTracing"),
+    "aspect": ("Aspect",),
+    "present_scale": ("PresentScale",),
+}
+MENU_SYNC_NAMES = {n for names in MENU_FOR_OPTION.values() for n in names}
+# The menu variables of the -CardMask switches (CARD_MASK): what an AMD or Intel card cannot run.
+MENU_CARD_MASKED = ("LEONIDA_UPSCALE", "LEONIDA_FRAME_GEN", "LEONIDA_MENU_SMOOTH_MOTION")
+MENU_HEADER = "# Saved by the F1 menu; play.ps1 applies these after its own settings (an empty value: unset)."
+
+
+def menu_only(values: dict) -> dict:
+    """The menu file's values Settings has no control for: shown in Advanced mode's list, never taken over."""
+    return {k: v for k, v in values.items() if k not in MENU_SYNC_NAMES}
+
+
+def menu_for_card(values: dict, card: dict) -> dict:
+    """The menu's values the sync may use on `card`: without an NVIDIA card, not MENU_CARD_MASKED's."""
+    if card.get("nvidia", True):
+        return dict(values)
+    return {k: v for k, v in values.items() if k not in MENU_CARD_MASKED}
+
+
+def menu_to_launcher(option: str, menu: dict, settings: dict) -> dict | None:
+    """The launcher keys the menu's values of `option` (MENU_SYNC_KEYS) stand for, or None when the file says
+    nothing of it or holds a value the launcher has no choice for."""
+    names = MENU_FOR_OPTION[option]
+    if not any(n in menu for n in names):
+        return None
+    get = lambda n: None if menu.get(n) is None else str(menu[n]).strip()   # noqa: E731
+    if option == "profile":
+        value = (get("LEONIDA_MENU_CONSOLE") or "").lower()
+        if value == "series-s":
+            return {"series_s": True, "series_x": False}
+        if value == "series-x":
+            return {"series_s": False}
+        return None
+    if option == "dlss":
+        value = get("LEONIDA_UPSCALE")
+        value = value.lower() if value is not None else None
+        if value == "dlss":
+            return {"dlss": True}
+        if value == "stretch":
+            return {"dlss": False}
+        # The game's own upscaler: the launcher's DLSS on with Auto on Series X is that (its tooltip), nothing else.
+        if value == "" and not settings.get("series_s") and not settings.get("dlss_mode"):
+            return {"dlss": True}
+        return None
+    if option == "smooth_motion":
+        value = get("LEONIDA_MENU_SMOOTH_MOTION")
+        return {"smooth_motion": value == "1"} if value in ("0", "1") else None
+    if option == "fg_mode":
+        fg, fsr = get("LEONIDA_FRAME_GEN"), get("LEONIDA_FSR_FRAMEGEN")
+        if fsr == "1":
+            return {"fsr_frame_gen": True, "no_frame_gen": False}
+        if fg is not None and fg.isdigit() and int(fg) in FRAME_GEN and int(fg):
+            return {"fsr_frame_gen": False, "no_frame_gen": False, "frame_gen": int(fg)}
+        if fg in ("", "0"):   # the menu's OFF
+            return {"fsr_frame_gen": False, "no_frame_gen": True}
+        if fg is None and fsr in ("", "0"):   # not FSR 3; DLSS's multiplier left to the launcher (or the script)
+            return {"fsr_frame_gen": False}
+        return None
+    if option == "rt":
+        hw, bvh = get("LEONIDA_HW_RT"), get("LEONIDA_BVH_BUILDER")
+        if hw == "1":
+            return {"hardware_rt": True, "ray_tracing": False}
+        if bvh == "1":
+            return None   # software ray tracing: no longer a choice of Settings
+        if hw in ("", "0") or (hw is None and bvh in ("", "0")):
+            return {"hardware_rt": False, "ray_tracing": False}
+        return None
+    if option == "aspect":
+        value = get("LEONIDA_ASPECT")
+        return {"aspect": value} if value == "" or ASPECT.match(value) else None
+    if option == "present_scale":
+        value = (get("LEONIDA_PRESENT_SCALE") or "").lower()
+        return {"present_scale": value} if value in PRESENT_SCALES else None
+    raise KeyError(option)
+
+
+def launcher_to_menu(option: str, settings: dict, card: dict | None = None) -> dict:
+    """The menu file's lines for the launcher's value of `option`: NAME -> value, None to take the line out (the
+    script's own choice, which F1 then shows as the start set it). Without an NVIDIA card, MENU_CARD_MASKED's lines
+    are left as they are."""
+    if option == "profile":
+        out = {"LEONIDA_MENU_CONSOLE": "series-s" if settings.get("series_s") else "series-x"}
+    elif option == "dlss":
+        if not settings.get("dlss"):
+            value = "stretch"
+        elif settings.get("dlss_mode") or settings.get("series_s"):
+            value = "dlss"
+        else:
+            value = None   # DLSS with Auto on Series X: the game's own upscaler, as the script decides it
+        out = {"LEONIDA_UPSCALE": value}
+    elif option == "smooth_motion":
+        out = {"LEONIDA_MENU_SMOOTH_MOTION": "1" if settings.get("smooth_motion") else "0"}
+    elif option == "fg_mode":
+        mode = saved_fg_mode(settings)
+        if mode == "off":
+            out = {"LEONIDA_FRAME_GEN": "", "LEONIDA_FSR_FRAMEGEN": ""}
+        elif mode == "fsr":
+            out = {"LEONIDA_FRAME_GEN": "", "LEONIDA_FSR_FRAMEGEN": "1"}
+        else:   # DLSS's: the multiplier, or Auto (the script's own choice: the line out)
+            n = settings.get("frame_gen") or 0
+            out = {"LEONIDA_FRAME_GEN": str(n) if n else None, "LEONIDA_FSR_FRAMEGEN": ""}
+    elif option == "rt":
+        out = {"LEONIDA_HW_RT": "1" if settings.get("hardware_rt") else "", "LEONIDA_BVH_BUILDER": ""}
+    elif option == "aspect":
+        out = {"LEONIDA_ASPECT": settings.get("aspect", "")}
+    elif option == "present_scale":
+        out = {"LEONIDA_PRESENT_SCALE": settings.get("present_scale", "")}
+    else:
+        raise KeyError(option)
+    if card is not None and not card.get("nvidia", True):
+        out = {k: v for k, v in out.items() if k not in MENU_CARD_MASKED}
+    return out
+
+
+def menu_agrees(option: str, settings: dict, menu: dict) -> bool:
+    """Whether the menu file and the launcher say the same for `option`: the file holds nothing of it, or what it
+    holds stands for the launcher's values (menu_to_launcher)."""
+    if not any(n in menu for n in MENU_FOR_OPTION[option]):
+        return True
+    got = menu_to_launcher(option, menu, settings)
+    return got is not None and all(settings.get(k) == v for k, v in got.items())
+
+
+def menu_sync_times(settings: dict) -> dict:
+    """menu_sync of the settings: {option: when the launcher last changed it}, {} when unreadable."""
+    try:
+        data = json.loads(settings.get("menu_sync") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: float(v) for k, v in data.items() if k in MENU_SYNC_KEYS and isinstance(v, (int, float))
+            and not isinstance(v, bool)}
+
+
+def menu_sync_store(times: dict) -> str:
+    return json.dumps({k: round(float(v), 3) for k, v in sorted(times.items())}, separators=(",", ":"))
+
+
+def menu_changed_options(before: dict, after: dict) -> list[str]:
+    """The settings both have whose launcher keys differ between `before` and `after` (DLSS's line also follows its
+    mode and the profile: launcher_to_menu writes it from them)."""
+    return [o for o, keys in MENU_SYNC_KEYS.items()
+            if any(before.get(k) != after.get(k) for k in MENU_SYNC_DEPENDS.get(o, keys))]
+
+
+MENU_SYNC_DEPENDS = {"dlss": ("dlss", "dlss_mode", "series_s")}
+
+
+def decide_menu_sync(settings: dict, menu: dict, menu_mtime: float | None, card: dict | None = None
+                     ) -> tuple[dict, dict, list[str], list[str]]:
+    """THE RULE above, without touching a file: (the settings with what the menu wins taken over, the lines to write
+    into the menu file for what the launcher wins, the options taken, the options written). `menu_mtime` is the file's
+    modification time (None without a file)."""
+    card = card or {}
+    view = menu_for_card(menu, card)
+    times = menu_sync_times(settings)
+    chosen = set(chosen_switches(switch_args(settings), settings.get("last_switches", "")))
+    new = dict(settings)
+    writes: dict = {}
+    taken, written = [], []
+    for option in MENU_SYNC_KEYS:
+        if menu_agrees(option, new, view):
+            continue
+        when = times.get(option)
+        if when is None:
+            launcher_newer = bool(chosen & set(MENU_SYNC_SWITCHES[option]))
+        else:
+            launcher_newer = menu_mtime is None or when > menu_mtime
+        if launcher_newer:
+            lines = launcher_to_menu(option, new, card)
+            if lines:
+                writes.update(lines)
+                written.append(option)
+            continue
+        got = menu_to_launcher(option, view, new)
+        if got is None:
+            continue   # a value Settings has no choice for: the note says it
+        new.update(got)
+        times[option] = menu_mtime if menu_mtime is not None else time.time()
+        taken.append(option)
+    if taken:
+        new["menu_sync"] = menu_sync_store(times)
+        new = normalise(new)
+    return new, writes, taken, written
+
+
+def read_menu_file(repo: str = REPO) -> tuple[dict, float | None, str]:
+    """read_menu_settings with the file's modification time (None without a file) and the reason it could not be
+    read ("" when it was, or when there is none): a file that is there but cannot be opened (locked, a folder) is
+    not the same as no file."""
+    path = menu_file(repo)
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        return {}, None, ""
+    if not os.path.isfile(path):
+        return {}, None, "not a file"
+    values: dict = {}
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                match = MENU_LINE.match(line.rstrip("\r\n"))
+                if match:
+                    values[match.group(1).upper()] = match.group(2).strip()
+    except OSError as exc:
+        return {}, mtime, str(exc.strerror or exc)
+    return values, mtime, ""
+
+
+def write_menu_settings(edits: dict, repo: str = REPO) -> bool:
+    """Writes `edits` (NAME -> value; None takes the line out) into the F1 menu's file as menu.rs and play-nvidia.ps1
+    write it: each NAME=value line replaced where it stands (a later line of the same name dropped), new names at the
+    end, every other line (the # header, a setting the launcher does not know) kept as it was, in its order, with the
+    file's own line ending (CRLF, the menu's, for a new file) and byte order mark. Written to a file beside it and put
+    in place in one step (os.replace), so a reader never sees half of it. False when nothing had to change; raises
+    OSError when it cannot be read or written (the file is then left as it was)."""
+    path = menu_file(repo)
+    if os.path.islink(path) or (os.path.exists(path) and not os.path.isfile(path)):
+        raise OSError(f"{path} is not a file")
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        raw = None
+    if raw is None:
+        if not any(v is not None for v in edits.values()):
+            return False
+        bom, newline, lines, ends = b"", "\r\n", [MENU_HEADER], True
+    else:
+        bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+        text = raw[len(bom):].decode("utf-8", errors="surrogateescape")
+        newline = "\r\n" if "\r\n" in text or "\n" not in text else "\n"
+        lines = text.splitlines()
+        ends = text.endswith(("\n", "\r")) or not text
+    wanted = {k.upper(): v for k, v in edits.items()}
+    out, done = [], set()
+    for line in lines:
+        match = MENU_LINE.match(line)
+        name = match.group(1).upper() if match else None
+        if name in wanted:
+            if name not in done:
+                done.add(name)
+                if wanted[name] is not None:
+                    out.append(f"{name}={wanted[name]}")
+            continue
+        out.append(line)
+    for name, value in wanted.items():
+        if name not in done and value is not None:
+            out.append(f"{name}={value}")
+    new = newline.join(out) + (newline if out and ends else "")
+    if raw is not None and new == text:
+        return False
+    folder = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=MENU_FILE + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(bom + new.encode("utf-8", errors="surrogateescape"))
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+    return True
+
+
+def sync_menu(settings: dict, repo: str = REPO, card: dict | None = None, changed: list[str] | None = None,
+              now: float | None = None) -> dict:
+    """One pass of THE RULE above on the menu file of `repo` (the copy in use: channel_repo). `changed`: the options
+    the launcher changed just now (Save, PLAY): their time is set to `now` first, so they win and are written. Returns
+    {"settings": the launcher's settings after it (taken over, times kept), "taken": options taken from the menu,
+    "written": options written into it, "menu": the file's values after it, "error": why the file could not be read
+    or written ("" when it was)}. Never raises for the file: a locked or broken one leaves both sides as they were."""
+    settings = dict(settings)
+    if changed:
+        times = menu_sync_times(settings)
+        stamp = time.time() if now is None else now
+        for option in changed:
+            times[option] = stamp
+        settings["menu_sync"] = menu_sync_store(times)
+    values, mtime, error = read_menu_file(repo)
+    if error:
+        return {"settings": settings, "taken": [], "written": [], "menu": values, "error": error}
+    new, writes, taken, written = decide_menu_sync(settings, values, mtime, card)
+    if changed:   # what the launcher changed now is written even where the file says nothing of it yet
+        for option in changed:
+            lines = launcher_to_menu(option, new, card)
+            if lines and option not in written:
+                writes.update(lines)
+                written.append(option)
+    if writes:
+        try:
+            write_menu_settings(writes, repo)
+        except OSError as exc:
+            return {"settings": new, "taken": taken, "written": [], "menu": values, "error": str(exc.strerror or exc)}
+        values = read_menu_file(repo)[0]
+    return {"settings": new, "taken": taken, "written": written, "menu": values, "error": ""}
 
 
 def ps_quote(text: str) -> str:
@@ -1688,6 +2375,40 @@ def followed_branch(settings: dict, channel: str = "main") -> str | None:
     return BETA_BRANCH if channel == "beta" else chosen_branch(settings)
 
 
+def custom_branch(name: str) -> str | None:
+    """A branch typed in Settings that is neither main nor beta (a test branch support puts a player on), when valid;
+    None otherwise. Only the main copy follows one: the beta copy always follows beta."""
+    name = (name or "").strip()
+    return name if name and not branch_problem(name) and name not in (REPO_BRANCH, BETA_BRANCH) else None
+
+
+def beta_custom_plan(channel: str, name: str) -> dict | None:
+    """On beta, a custom branch typed in Settings (Save, or Update Mandy with the field changed): the launcher asks,
+    then switches to the main copy and moves it to that branch. `changes` are the saved settings: the main copy in
+    use, the branch it follows, and `update_on_start` so the restarted launcher runs the normal Update Mandy (backup
+    branch, refused over local changes). None when nothing is to switch (on main, empty, main, beta, invalid)."""
+    branch = custom_branch(name)
+    if channel != "beta" or not branch:
+        return None
+    return {"action": "main_custom", "confirm": True, "then": "restart",
+            "changes": {"channel": "main", "repo_branch": branch, "update_on_start": branch}}
+
+
+def custom_switch_text(branch: str) -> str:
+    """The question before beta_custom_plan's switch (one short paragraph)."""
+    return t("You are on beta, which always follows beta. To follow {branch}, Mandy switches to the main copy and "
+             "moves it to {branch} (the normal Update Mandy: a backup branch first, never over local changes). Your "
+             "saves are not touched. Pick main or beta in the branch menu (bottom left) to go back.\n\nContinue?",
+             branch=branch)
+
+
+def start_update_due(settings: dict, channel: str) -> str | None:
+    """The branch the launcher updates the main copy to once it started (beta_custom_plan's switch), or None: only
+    on the main copy, and only while Settings still names that branch."""
+    pending = (settings.get("update_on_start") or "").strip()
+    return pending if pending and channel != "beta" and chosen_branch(settings) == pending else None
+
+
 def main_label(settings: dict) -> str:
     """What the branch menu calls the main copy: main, or the other branch set in Settings for it (a custom setup)."""
     name = chosen_branch(settings)
@@ -1739,6 +2460,10 @@ def branch_menu_plan(settings: dict, channel: str, choice: str, beta_present: bo
                 "changes": {"channel": "main",
                             "repo_branch": stored_branch(settings.get("repo_branch", ""), REPO_BRANCH)},
                 "then": "update" if channel != "beta" else "restart"}
+    if choice == main_label(settings) != REPO_BRANCH:
+        # From beta to the main copy's custom branch: the restarted launcher moves the copy to it (start_update_due).
+        return {"action": "main", "confirm": False, "changes": {"channel": "main", "update_on_start": choice},
+                "then": "restart"}
     return {"action": "main", "confirm": False, "changes": {"channel": "main"}, "then": "restart"}
 
 
@@ -3491,11 +4216,13 @@ def channel_lines(channel: str, branch: str, built: str = "") -> list[str]:
 
 
 def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python: str, tk_version: str,
-              system: str, memory: tuple = (None, None), channel: list[str] | None = None) -> str:
+              system: str, memory: tuple = (None, None), channel: list[str] | None = None,
+              files: list[str] | None = None) -> str:
     """What "Copy my info" puts on the clipboard, to paste when asking for help: the Mandy commit, its branch and
     channel (`channel`: channel_lines), the cards and drivers, Windows, the RAM and commit limit (`memory`:
-    commit_limit_bytes, physical_memory_bytes), Python and the options PLAY passes. No folder names: they can carry
-    the user's name."""
+    commit_limit_bytes, physical_memory_bytes), Python and the options PLAY passes, then `files`
+    (file_check_info_lines: every game file missing or of another size, names relative to the game folder). No folder
+    names: they can carry the user's name."""
     lines = ["Mandy launcher info", f"Mandy: {version}", *(channel or [])]
     for name, driver in cards or [("unknown", "")]:
         shown = driver
@@ -3511,6 +4238,7 @@ def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python
     if extra:
         lines.append("Variables: " + "; ".join(f"{k}={v}" for k, v in extra.items()))
     lines.append("Game folder found: " + ("yes" if game_exe_present(settings.get("game_dir", "")) else "no"))
+    lines.extend(files or [])
     return "\n".join(lines) + "\n"
 
 
@@ -3531,22 +4259,32 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
     the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
     No game data, no folder names. Reads a log and runs git: not on the window's thread. `card` (card_facts of the
     chosen card) makes the switches the ones PLAY passes on it (for_card): no DLSS shown for an AMD or Intel card
-    (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read."""
+    (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read. With a game folder, the
+    game file check's line at the end, with the first files that differ (file_check_info_lines; all of them are in Copy
+    my info and the play log), then the last full check's (Tools > Check game files: full_check_info_lines)."""
     info = _bug_report_module()
     menu = read_menu_settings(repo) if windows else {}
     values = launch_values(settings, menu, windows)
     variables = {k: v for k, v in values.items() if k not in ("console", "from")}
     variables.update(extra_variables(settings))
-    path = info.newest_play_log(logs if logs is not None else logs_dir())
+    folder = logs if logs is not None else logs_dir()
+    path = info.newest_play_log(folder)
     head, tail = info.read_log_ends(path) if path else (None, None)
     if path and head == "" and tail == "":
         head = tail = None
-    return info.build_report(
+    text = info.build_report(
         leonida_version(repo, git),
         system or f"{platform.system()} {platform.release()} ({platform.version()})",
         values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
         nvidia=(card or {}).get("nvidia", True), branch=head_branch(repo, git),
-        beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None)
+        beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None,
+        launch=info.launch_result(info.newest_logs(folder)[1]))
+    full = full_check_info_lines(folder, FILE_CHECK_SHOWN)
+    if not game_exe_present(settings.get("game_dir", "")):
+        return text + "".join(line + "\n" for line in full)
+    check = check_game_files(settings, repo)
+    files = [check["note"] + (":" if check["problems"] else ""), *file_check_list(check["problems"]), *full]
+    return text + "".join(line + "\n" for line in files if line)
 
 
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
@@ -3562,6 +4300,632 @@ def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
             ctypes.windll.user32.SetProcessDPIAware()
     except (OSError, AttributeError, ImportError):
         pass
+
+
+# ---------------------------------------------------------------- What's new (CHANGELOG.md, LAUNCHER-WHATS-NEW)
+
+# CHANGELOG.md (docs: CHANGELOG-BY-DAY): one "## <Month D, YYYY>" section per UTC day, newest first, "### <category>"
+# subsections, "- " lines with their pull requests at the end, "  - " lines under one of them. The page shows the lines
+# an update brought: the file at the commit before it against the file after it, entry by entry (a rewrapped line is
+# the same entry; one moved to another day is not new). Nothing is fetched: the copy is already up to date.
+CHANGELOG_FILE = "CHANGELOG.md"
+KNOWN_ISSUES = "known issues"   # the category shown in the warning colour (compared lower-case)
+WHATS_NEW_KEY = "whats_new"     # the settings key: JSON, one record per copy ("main", "beta"), see news_state
+_REFS = re.compile(r"\s*\(([^()]*#\d+[^()]*)\)[.;:,]?\s*$")
+
+
+def changelog_plain(text: str) -> str:
+    """A changelog line as the page shows it: no Markdown marks (bold, code spans, links), spaces collapsed."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def changelog_item(raw: str) -> dict:
+    """One bullet's text (its wrapped lines joined) as {"text", "refs"}: the pull requests of a closing "(#N, ...)"
+    apart, to show them on the side."""
+    text = changelog_plain(raw)
+    m = _REFS.search(text)
+    if m and m.start() > 0:
+        return {"text": text[:m.start()].rstrip(" ;,"), "refs": m.group(1).strip()}
+    return {"text": text, "refs": ""}
+
+
+def parse_changelog(text: str) -> list[dict]:
+    """CHANGELOG.md as days, newest first as written: [{"day": "December 4, 2026", "categories": [{"name": "Graphics"
+    (or "" for lines before any ###), "entries": [{"text", "refs", "subs": [{"text", "refs"}], "key"}]}]}]. A day
+    heading is kept as written; "key" (the entry's Markdown with its sub-lines, spaces collapsed) is what
+    changelog_news compares. Text before the first day (the intro) is not an entry."""
+    days: list[dict] = []
+    entry = sub = None
+    raw_entry: list[str] = []
+
+    def close():
+        nonlocal entry, sub
+        if entry is not None:
+            entry["key"] = re.sub(r"\s+", " ", "\n".join(raw_entry)).strip()
+            first = changelog_item(entry.pop("_raw"))
+            entry.update(first)
+            entry["subs"] = [changelog_item(s) for s in entry["subs"]]
+        entry = sub = None
+
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if line.startswith("## "):
+            close()
+            days.append({"day": stripped[3:].strip(), "categories": []})
+            continue
+        if not days:
+            continue
+        day = days[-1]
+        if line.startswith("### "):
+            close()
+            day["categories"].append({"name": stripped[4:].strip(), "entries": []})
+            continue
+        if line.startswith("#"):
+            close()
+            continue
+        if not stripped:
+            continue   # a blank line inside a list: the next "- " starts the next entry
+        indent = len(line) - len(line.lstrip())
+        if indent == 0 and re.match(r"^[-*+] ", line):
+            close()
+            if not day["categories"]:
+                day["categories"].append({"name": "", "entries": []})
+            entry = {"_raw": stripped[2:], "subs": []}
+            raw_entry[:] = [stripped]
+            day["categories"][-1]["entries"].append(entry)
+            continue
+        if entry is None:
+            continue   # a paragraph under a day: not a change
+        raw_entry.append(stripped)
+        if re.match(r"^[-*+] ", stripped):
+            entry["subs"].append(stripped[2:])
+            sub = len(entry["subs"]) - 1
+        elif sub is not None:
+            entry["subs"][sub] += " " + stripped
+        else:
+            entry["_raw"] += " " + stripped
+    close()
+    for day in days:
+        day["categories"] = [c for c in day["categories"] if c["entries"]]
+    return days
+
+
+def changelog_count(days: list[dict]) -> int:
+    """How many changes `days` hold (an entry with its sub-lines counts once)."""
+    return sum(len(c["entries"]) for d in days for c in d["categories"])
+
+
+def changelog_categories(days: list[dict]) -> list[str]:
+    """The categories present in `days`, in their first order, once each (the page's filter row)."""
+    seen: list[str] = []
+    for day in days:
+        for category in day["categories"]:
+            if category["name"] and category["name"] not in seen:
+                seen.append(category["name"])
+    return seen
+
+
+def is_known_issues(name: str) -> bool:
+    return (name or "").strip().lower() == KNOWN_ISSUES
+
+
+def changelog_news(old_text: str | None, new_text: str) -> list[dict]:
+    """The entries of `new_text` that `old_text` (the file before the update) did not have, in parse_changelog's
+    shape, days and categories without new entries left out. Entries are compared whole (a rewrapped line is not new;
+    the same entry twice counts twice). Without a previous file (`old_text` None or without any day: a first start,
+    a copy from before CHANGELOG.md), the latest day."""
+    new = parse_changelog(new_text)
+    old = parse_changelog(old_text) if old_text else []
+    if not old:
+        return new[:1]
+    from collections import Counter
+    left = Counter(e["key"] for d in old for c in d["categories"] for e in c["entries"])
+    out = []
+    for day in new:
+        categories = []
+        for category in day["categories"]:
+            fresh = []
+            for entry in category["entries"]:
+                if left[entry["key"]] > 0:
+                    left[entry["key"]] -= 1
+                else:
+                    fresh.append(entry)
+            if fresh:
+                categories.append({"name": category["name"], "entries": fresh})
+        if categories:
+            out.append({"day": day["day"], "categories": categories})
+    return out
+
+
+def changelog_filter(days: list[dict], category: str) -> list[dict]:
+    """`days` with only `category` ("" = all of them)."""
+    if not category:
+        return days
+    out = []
+    for day in days:
+        kept = [c for c in day["categories"] if c["name"] == category]
+        if kept:
+            out.append({"day": day["day"], "categories": kept})
+    return out
+
+
+def read_changelog(repo: str) -> str | None:
+    """The copy's CHANGELOG.md as it is on disk; None when it has none (an old copy)."""
+    try:
+        with open(os.path.join(repo, CHANGELOG_FILE), encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def changelog_at(repo: str, commit: str, git=_git) -> str | None:
+    """CHANGELOG.md as it was at `commit` (git show); None when git cannot say (no such commit, no file then)."""
+    if not commit or not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit):
+        return None
+    try:
+        done = git(repo, "show", f"{commit}:{CHANGELOG_FILE}")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def repo_head(repo: str, git=_git) -> str:
+    """The copy's HEAD as a full hash; "" for a zip copy or when git does not run."""
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return ""
+    try:
+        done = git(repo, "rev-parse", "HEAD")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    head = done.stdout.strip() if done.returncode == 0 else ""
+    return head if re.fullmatch(r"[0-9a-f]{40,64}", head) else ""
+
+
+NEWS_BLANK = {"head": "", "from": "", "to": "", "unseen": 0, "toast": False}
+
+
+def news_state(settings: dict, channel: str) -> dict:
+    """The copy's What's new record from the settings: "head" (the commit the launcher last saw the copy at), "from"
+    and "to" (the update the page shows; "from" "" = the latest day), "unseen" (the rail's badge, 0 once the page was
+    opened) and "toast" (the "Mandy updated" banner still to show, after a restart too)."""
+    try:
+        data = json.loads(settings.get(WHATS_NEW_KEY) or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    record = data.get(channel) if isinstance(data, dict) else None
+    state = dict(NEWS_BLANK)
+    if isinstance(record, dict):
+        for key, default in NEWS_BLANK.items():
+            value = record.get(key, default)
+            if type(value) is type(default):
+                state[key] = value
+    state["unseen"] = max(0, state["unseen"])
+    return state
+
+
+def news_store(settings: dict, channel: str, state: dict) -> str:
+    """The settings' WHATS_NEW_KEY value with `channel`'s record set to `state` (the other copy's kept)."""
+    try:
+        data = json.loads(settings.get(WHATS_NEW_KEY) or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data[channel] = {key: state.get(key, default) for key, default in NEWS_BLANK.items()}
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def news_after(state: dict, head: str, changelog: str | None, old_changelog=None) -> dict:
+    """The record once the copy is at `head` (after Update Mandy, or found moved at a start). `changelog` is the file
+    now (None: the copy has none: no badge, no banner); old_changelog(commit) reads it at an earlier commit. The first
+    time (no "head" noted) only notes it. When HEAD moved, the update's new entries are counted from the commit before
+    it, or from the one before the update whose news the player has not opened yet (two updates, one page); entries
+    found -> the badge and the banner, none -> the record of the last news is left as it was."""
+    state = dict(state)
+    if not head:
+        return state
+    if changelog is None:
+        state.update(head=head, unseen=0, toast=False)
+        return state
+    before = state["head"]
+    state["head"] = head
+    if not before or before == head:
+        return state
+    base = state["from"] if state["unseen"] and state["from"] else before
+    old = old_changelog(base) if old_changelog else None
+    count = changelog_count(changelog_news(old, changelog)) if old is not None else 0
+    if count:
+        state.update({"from": base, "to": head, "unseen": count, "toast": True})
+    return state
+
+
+def news_page(state: dict, changelog: str | None, old_changelog=None) -> dict:
+    """What the What's new page shows: {"missing": no CHANGELOG.md, "days": the update's new entries (the latest day
+    without an update noted, or when the file before it cannot be read), "first": no update to compare,
+    "from"/"to": the update's commits}."""
+    if changelog is None:
+        return {"missing": True, "days": [], "first": True, "from": "", "to": ""}
+    old = old_changelog(state["from"]) if (old_changelog and state["from"]) else None
+    days = changelog_news(old, changelog)
+    first = old is None or not parse_changelog(old)
+    return {"missing": False, "days": days, "first": first, "from": "" if first else state["from"],
+            "to": "" if first else state["to"]}
+
+
+def news_toast_text(days: list[dict]) -> str:
+    """The banner's second line: the first new entry, and how many more."""
+    entries = [e for d in days for c in d["categories"] for e in c["entries"]]
+    if not entries:
+        return ""
+    first = entries[0]["text"].rstrip(":;,. ")
+    if len(first) > 90:
+        first = first[:87].rstrip() + "…"
+    return t("{first}, and {n} more.", first=first, n=len(entries) - 1) if len(entries) > 1 else first + "."
+
+
+# ---------------------------------------------------------------- the Direct3D 12 runtime (LAUNCHER-D3D12-RUNTIME)
+
+# leonida.exe asks Windows for the D3D12Core.dll in the D3D12 folder beside it, else for Windows' own
+# (d3d12/apps/leonida/src/agility.rs). Windows 11's own is enough; Windows 10's stops at shader model 6.5 and refuses
+# the translated pipelines (d3d12/README.md), so there an Agility SDK version is needed. The menu offers the versions
+# d3d12/scripts/get-d3d12.ps1 pins (its switch on $Version, each with the package's and the DLL's SHA-256) that carry a
+# marker on their block's first line: "# recommended" (the newest that passed in game, one at most, listed first),
+# "# tested in game: PASS" (passed an in-game run), "# experimental:" (listed after the tested ones, with a warning) or "# preview:" (one at most, last, only with Windows Developer Mode on). An
+# unmarked version stays usable from the command line and is not offered. The script downloads from nuget.org and
+# checks both hashes and Microsoft's signature; the launcher runs it as it is (Get-D3D12.cmd only adds a pause).
+D3D12_SCRIPT = ("d3d12", "scripts", "get-d3d12.ps1")
+D3D12_WINDOWS = "windows"        # the choice "Windows (built in)": no D3D12 folder beside leonida.exe
+D3D12_KEY = "d3d12_runtime"      # the settings key: JSON, the choice per copy ("main", "beta")
+D3D12_FALLBACK = "1.614.1"       # Windows 10's version when the script marks none as tested
+WINDOWS_11_BUILD = 22000
+_AGILITY_VERSION = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?"
+_MARKERS = (("recommended", re.compile(r"^#\s*recommended\b", re.I)),
+            ("tested", re.compile(r"^#\s*tested in game:\s*PASS\b", re.I)),
+            ("experimental", re.compile(r"^#\s*experimental:", re.I)),
+            ("preview", re.compile(r"^#\s*preview:", re.I)))
+# Windows Developer Mode, as d3d12 host.rs developer_mode() reads it (HKLM, DWORD AllowDevelopmentWithoutDevLicense = 1).
+DEVELOPER_MODE_KEYS = (r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
+                       r"SOFTWARE\Policies\Microsoft\Windows\Appx")
+
+
+def agility_entries(script: str) -> list[dict]:
+    """The Agility SDK versions get-d3d12.ps1 pins, as {"version", "kind"} ("tested", "experimental", "preview" or ""
+    for an unmarked one, from the first line of the version's block), the script's default
+    (`[string]$Version = '...'`) first, the others in the script's order."""
+    m = re.search(r"switch\s*\(\s*\$Version\s*\)\s*\{(.*?)\n\s*default\b", script or "", re.S | re.I)
+    entries = []
+    if m:
+        for case in re.finditer(r"^\s*'(" + _AGILITY_VERSION + r")'\s*\{[ \t]*\r?\n[ \t]*([^\r\n]*)", m.group(1),
+                                re.M):
+            first = case.group(2).strip()
+            kind = next((name for name, marker in _MARKERS if marker.match(first)), "")
+            entries.append({"version": case.group(1), "kind": kind})
+    default = re.search(r"\[string\]\s*\$Version\s*=\s*'(" + _AGILITY_VERSION + ")'", script or "", re.I)
+    if default:
+        entries.sort(key=lambda e: e["version"] != default.group(1))
+    return entries
+
+
+def agility_versions(script: str) -> list[str]:
+    """Every version the script pins, marked or not, its default first."""
+    return [e["version"] for e in agility_entries(script)]
+
+
+def d3d12_menu(entries: list[dict]) -> list[dict]:
+    """The versions the menu offers, in its order: the recommended one (the first marked so; another one marked so
+    counts as tested), the other tested ones (the script's default first), the experimental ones, then the first
+    preview; unmarked versions are left out."""
+    marked = [e for e in entries if e["kind"] == "recommended"]
+    recommended = marked[:1]
+    tested = [e if e["kind"] == "tested" else dict(e, kind="tested") for e in entries
+              if e["kind"] == "tested" or e in marked[1:]]
+    experimental = [e for e in entries if e["kind"] == "experimental"]
+    preview = [e for e in entries if e["kind"] == "preview"][:1]
+    return recommended + tested + experimental + preview
+
+
+def d3d12_default(build: int, entries: list[dict]) -> str:
+    """The choice with nothing chosen: Windows' own on Windows 11; on Windows 10 the first version that passed in game
+    in the script's order, its default first (never an experimental or preview one), D3D12_FALLBACK when the script
+    marks none."""
+    if build >= WINDOWS_11_BUILD:
+        return D3D12_WINDOWS
+    tested = [e["version"] for e in entries if e["kind"] in ("tested", "recommended")]
+    return tested[0] if tested else D3D12_FALLBACK
+
+
+def d3d12_choices(build: int, entries: list[dict], developer_mode: bool = False) -> list[dict]:
+    """The menu as {"value", "label", "kind", "enabled"}: "Windows (built in)" on Windows 11 only, then d3d12_menu's
+    versions. A preview needs Windows Developer Mode: without it, it is listed but cannot be picked."""
+    out = []
+    if build >= WINDOWS_11_BUILD:
+        out.append({"value": D3D12_WINDOWS, "label": t("Windows (built in)"), "kind": "", "enabled": True})
+    for entry in d3d12_menu(entries):
+        version, kind = entry["version"], entry["kind"]
+        label = t("Agility SDK {version}", version=version)
+        if kind == "recommended":
+            label += " " + t("(recommended)")
+        elif kind == "experimental":
+            label += " " + t("(experimental)")
+        elif kind == "preview":
+            label += " " + t("(preview, needs Developer Mode)")
+        out.append({"value": version, "label": label, "kind": kind,
+                    "enabled": kind != "preview" or developer_mode})
+    return out
+
+
+def d3d12_warning(kind: str) -> str:
+    """What the player reads when picking an experimental or preview version ("" for the others)."""
+    if kind == "experimental":
+        return t("Experimental: it stuttered on an RTX 3090. Go back if anything goes wrong.")
+    if kind == "preview":
+        return t("Preview: may break anything. Go back if needed.")
+    return ""
+
+
+def developer_mode(read=None) -> bool:
+    """Whether Windows Developer Mode is on (read only, never changed): AllowDevelopmentWithoutDevLicense = 1 under
+    either DEVELOPER_MODE_KEYS of HKLM. `read(key, name)` returns the value or raises OSError (winreg by default)."""
+    if read is None:
+        if not WINDOWS:
+            return False
+        import winreg
+
+        def read(key, name):
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as handle:
+                return winreg.QueryValueEx(handle, name)[0]
+    for key in DEVELOPER_MODE_KEYS:
+        try:
+            if read(key, "AllowDevelopmentWithoutDevLicense") == 1:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def d3d12_action(choice: str) -> tuple[str, str]:
+    """What a choice does to the copy's D3D12 folder: ("remove", "") for Windows' own, ("fetch", version)."""
+    return ("remove", "") if choice == D3D12_WINDOWS else ("fetch", choice)
+
+
+def d3d12_folder(repo: str) -> str:
+    """The D3D12 folder beside the copy's leonida.exe (target\\diag, the build play-nvidia.ps1 runs)."""
+    return os.path.join(repo, "d3d12", "target", "diag", "D3D12")
+
+
+def d3d12_command(repo: str, version: str) -> list[str]:
+    """get-d3d12.ps1 for `version` into the copy's D3D12 folder (its own default folder)."""
+    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(repo, *D3D12_SCRIPT),
+            "-Version", version]
+
+
+def dll_file_version(data: bytes) -> str:
+    """A DLL's file version from its VS_FIXEDFILEINFO ("1.614.1", "10.0.26100.1"), "" without one. Agility SDK files
+    are 1.<sdk>.<patch>.0: the trailing .0 is dropped for them."""
+    at = data.find(b"\xbd\x04\xef\xfe")
+    if at < 0 or len(data) < at + 16:
+        return ""
+    most, least = int.from_bytes(data[at + 8:at + 12], "little"), int.from_bytes(data[at + 12:at + 16], "little")
+    parts = [most >> 16, most & 0xFFFF, least >> 16, least & 0xFFFF]
+    if parts[0] == 1 and parts[3] == 0:
+        parts = parts[:3]
+    return ".".join(str(p) for p in parts)
+
+
+def file_version(path: str) -> str:
+    try:
+        with open(path, "rb") as f:
+            return dll_file_version(f.read())
+    except OSError:
+        return ""
+
+
+def d3d12_from_log(text: str) -> str:
+    """The Agility SDK version leonida.exe said it asked Windows for ("1.621"), "" when the log does not say: it
+    writes the line only for a D3D12 folder whose version is not the one it was tested with (agility.rs)."""
+    m = re.search(r"is the D3D12 Agility SDK 1\.(\d+): asking Windows", text or "")
+    return f"1.{m.group(1)}" if m else ""
+
+
+def d3d12_on_disk(folder_version: str, versions: list[str]) -> str:
+    """The choice the copy's folder holds: its version's (the closest pinned one, by 1.<sdk>), or Windows' own."""
+    if not folder_version:
+        return D3D12_WINDOWS
+    for version in versions:
+        if folder_version == version or folder_version.split(".")[:2] == version.split(".")[:2]:
+            return version
+    return folder_version
+
+
+def d3d12_status(folder_version: str, log_version: str, windows_version: str, build: int) -> str:
+    """The line beside the menu: the last start's runtime when its log names one, else what is in the D3D12 folder
+    (or Windows' own runtime where there is none)."""
+    if log_version:
+        head = t("Last start: Agility {version}", version=log_version)
+    elif folder_version:
+        head = t("D3D12 folder: Agility {version} (the runtime logs this only for test versions)",
+                 version=folder_version)
+    elif build and build < WINDOWS_11_BUILD:
+        return t("No D3D12 folder: Windows 10 needs an Agility SDK version, choose one.")
+    else:
+        head = t("No D3D12 folder: Windows' own runtime")
+        if windows_version:
+            head += " " + t("(built in {version})", version=windows_version)
+    return head
+
+
+def d3d12_saved(settings: dict, channel: str) -> str:
+    try:
+        data = json.loads(settings.get(D3D12_KEY) or "{}")
+    except (TypeError, ValueError):
+        return ""
+    value = data.get(channel, "") if isinstance(data, dict) else ""
+    return value if isinstance(value, str) else ""
+
+
+def d3d12_store(settings: dict, channel: str, choice: str) -> str:
+    try:
+        data = json.loads(settings.get(D3D12_KEY) or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data[channel] = choice
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def windows_build_number() -> int:
+    if not WINDOWS:
+        return 0
+    try:
+        return int(sys.getwindowsversion().build)
+    except (AttributeError, ValueError):
+        return 0
+
+
+def newest_play_log(folder: str) -> str:
+    """The start of the newest play log (leonida.exe writes the runtime line first thing), "" without one: the
+    runtime's own -Log file of the last start when it wrote one, else the launcher's log of it (bug_report_info's
+    newest_play_log, the same choice as Copy info)."""
+    try:
+        newest = _bug_report_module().newest_play_log(folder)
+        if not newest:
+            return ""
+        with open(newest, "rb") as f:
+            return f.read(256 * 1024).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+# ---------------------------------------------------------------- the launcher's play log (LAUNCHER-PLAY-LOG)
+
+# Every PLAY writes %LOCALAPPDATA%\Leonida\logs\play-launcher-<date>-<time>-<pid>.log from its first step, before the
+# scripts run: the time, the copy (channel, branch, commit), the switches and LEONIDA_* values, the command, the
+# scripts' and the game's output (the runtime's stderr when -Log is off) and how it ended ("Result:" lines: the exit
+# code, or why it never started). A start that fails before the runtime logs anything (no game folder, a missing
+# build, a script error, a fetch that cannot start) still leaves a file for Copy info. The idea, a log written for a
+# start that fails while it is prepared, is Darner's (apps/darner/src/play.rs record_startup_error and log_file:
+# the process id in the name, the newest ten kept); written again here for the Python launcher and its scripts.
+LAUNCH_LOG_PREFIX = "play-launcher-"
+LAUNCH_LOGS_KEPT = 10
+LAUNCH_LOG_OUTPUT_BYTES = 32 * 1024 * 1024   # the output copied in at most; the Result line always comes after
+
+
+def launch_log_name(now: float | None = None, pid: int | None = None) -> str:
+    """play-launcher-<YYYYMMDD-HHMMSS>-<pid>.log in local time (bug_report_info.LAUNCH_LOG reads the time back): two
+    starts in one second (a launcher beside another) get two files."""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() if now is None else now))
+    return f"{LAUNCH_LOG_PREFIX}{stamp}-{os.getpid() if pid is None else pid}.log"
+
+
+def launch_log_header(settings: dict, repo: str = REPO, git=_git, channel: str | None = None,
+                      extra: dict | None = None, now: float | None = None) -> list[str]:
+    """The first lines of a launcher play log: when, which copy (channel, branch, commit), the switches PLAY passes
+    and the LEONIDA_* values it sets (extra_variables, with beta's saves folder). Home folders are scrubbed when the
+    lines are written (LaunchLog)."""
+    now = time.time() if now is None else now
+    channel = CHANNEL if channel is None else channel
+    variables = {**beta_saves_variable(settings, channel), **extra_variables(settings, extra)}
+    return [
+        "Mandy launcher play log",
+        "Started: " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+        + time.strftime(" (UTC %Y-%m-%dT%H:%M:%SZ)", time.gmtime(now)),
+        f"Channel: {channel}",
+        f"Branch: {head_branch(repo, git) or '(none)'}",
+        f"Commit: {leonida_version(repo, git)}",
+        f"System: {platform.system()} {platform.release()} ({platform.version()})",
+        "Options: " + (" ".join(switch_args(settings)) or "(defaults)"),
+        "Variables: " + ("; ".join(f"{k}={v}" for k, v in variables.items()) or "(none)"),
+    ]
+
+
+class LaunchLog:
+    """One PLAY's launcher log (LAUNCHER-PLAY-LOG). Every write goes to the file at once (flushed), with home folders
+    as %USERPROFILE%; the reader thread copies the output in while the window's thread notes the steps, hence the
+    lock. After `fail` or `exited` the file is closed and further writes do nothing."""
+
+    def __init__(self, path: str, handle):
+        self.path = path
+        self._file = handle
+        self._lock = threading.Lock()
+        self._copied = 0
+        self._cut = False
+        self._home = _bug_report_module()
+
+    @classmethod
+    def start(cls, folder: str, lines: list[str], now: float | None = None, pid: int | None = None):
+        """Makes `folder`, removes our older logs beyond LAUNCH_LOGS_KEPT (the runtime's play-*.log are
+        play-nvidia.ps1's to prune) and opens a new one with `lines`; None when the folder cannot be written."""
+        try:
+            os.makedirs(folder, exist_ok=True)
+            ours = sorted(n for n in os.listdir(folder) if n.startswith(LAUNCH_LOG_PREFIX) and n.endswith(".log"))
+            for gone in ours[:max(0, len(ours) - (LAUNCH_LOGS_KEPT - 1))]:
+                try:
+                    os.remove(os.path.join(folder, gone))
+                except OSError:
+                    pass
+            path = os.path.join(folder, launch_log_name(now, pid))
+            handle = open(path, "a", encoding="utf-8", newline="\n")
+        except OSError:
+            return None
+        log = cls(path, handle)
+        for line in lines:
+            log.note(line)
+        return log
+
+    @property
+    def closed(self) -> bool:
+        return self._file is None
+
+    def _write(self, text: str) -> None:
+        with self._lock:
+            if self._file is None:
+                return
+            try:
+                self._file.write(self._home.HOME_FOLDER.sub(self._home.HOME, text))
+                self._file.flush()
+            except (OSError, ValueError):
+                pass
+
+    def note(self, line: str) -> None:
+        """A line of the launcher's own (a step, the command)."""
+        self._write(line.rstrip("\r\n") + "\n")
+
+    def output(self, text: str) -> None:
+        """A line of the scripts' or the game's output, up to LAUNCH_LOG_OUTPUT_BYTES in all."""
+        if self._cut:
+            return
+        self._copied += len(text)
+        if self._copied > LAUNCH_LOG_OUTPUT_BYTES:
+            self._cut = True
+            self.note(f"(output cut here: more than {LAUNCH_LOG_OUTPUT_BYTES // (1024 * 1024)} MB)")
+            return
+        self._write(text if text.endswith("\n") else text + "\n")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._file is not None:
+                try:
+                    self._file.close()
+                except OSError:
+                    pass
+                self._file = None
+
+    def fail(self, reason: str) -> None:
+        """The start ended before the game ran: why, then the file is closed."""
+        self.note(f"Result: error: the game did not start: {reason}")
+        self.close()
+
+    def exited(self, code: int) -> None:
+        """The game's script ended with `code`: 0 is a normal end; any other is an error (with its hex form, an
+        NTSTATUS such as 0xC0000409 reads there)."""
+        if code == 0:
+            self.note("Result: exit code 0")
+        else:
+            self.note(f"Result: error: exit code {code} (0x{code & 0xFFFFFFFF:08X})")
+        self.close()
 
 
 # ---------------------------------------------------------------- mods
@@ -3939,7 +5303,7 @@ Licence: GPL-3.0-or-later (the LICENSE file in the repository). The launcher is 
 # The states the bar under PLAY shows (state_for_line and the buttons), translated when shown.
 STATE_TEXTS = ("Ready", "Starting", "Running", "Preparing shaders", "Building the runtime", "Updating",
                "Fetching the DLSS files", "Fetching the FidelityFX files", "Fetching the files your card needs",
-               "Rebuilding the runtime", "Could not start")
+               "Rebuilding the runtime", "Could not start", "Checking the game files")
 
 
 def help_steps() -> list[tuple[str, str]]:
@@ -4889,6 +6253,7 @@ def run_gui() -> int:
             tk.Frame(row, bg=ROW_LINE, height=1).grid(row=1, column=0, columnspan=3, sticky="ew")
             row.paint = [row, body, line, row.title, row.meta, row.desc, control, row.switch, row.toggle, row.state]
             row.name = row.key = row.mode = None
+            row.meta_base = ""
             row.cut = False
             row.placed = False
             row.text_var.trace_add("write", lambda *_: self.typed(row))
@@ -4973,7 +6338,7 @@ def run_gui() -> int:
                     meta.append(t("set by the launcher script"))
                 if switch["findings"]:
                     meta.append(t("in findings.md"))
-                row.meta.configure(text="  ·  ".join(meta))
+                row.meta_base = "  ·  ".join(meta)
                 text, row.cut = self.fit(plain_description(switch["text"]) or t("No comment in the code."))
                 row.desc.configure(text=text)
                 mode = "switch" if switch["kind"] in (KIND_OFF_UNLESS_SET, KIND_ON_UNLESS_ZERO) else "entry"
@@ -4985,6 +6350,14 @@ def run_gui() -> int:
                     else:
                         row.switch.pack(side="right")
                     row.mode = mode
+            # A value only the F1 menu's file holds (no Settings control has it: menu_only), shown on its row; the
+            # menu file keeps it, the Advanced field does not take it.
+            held = menu_only(getattr(self.app, "menu_shown", None) or {})
+            meta = row.meta_base
+            if name in held:
+                meta += "  ·  " + t("F1 menu: {value}", value=menu_value(name, held[name]))
+            if row.meta.cget("text") != meta:
+                row.meta.configure(text=meta)
             if row.mode == "entry":
                 if row.text_var.get() != value:
                     row.text_var.set(value)
@@ -5141,12 +6514,13 @@ def run_gui() -> int:
                 self.tip_window = None
 
     class Launcher:
-        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "Help", "About")
+        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "News", "Help", "About")
 
         def __init__(self, root, settings):
             self.root = root
             self.settings = settings
             self.process: subprocess.Popen | None = None
+            self.play_log: LaunchLog | None = None   # this PLAY's launcher log, from its first step to its end
             self.kind = ""          # what runs: "game", "update" or "tool"
             self.what = ""          # the same, as the dialogs name it (translated)
             self.diagnostic = False
@@ -5156,6 +6530,10 @@ def run_gui() -> int:
             self.checking = False            # an update check is running
             self.last_check: float | None = None
             self.rail_seen = ""
+            self.news = None        # the What's new record (news_state) and page (news_page), read off the thread
+            self.news_shown: dict | None = None
+            self.news_all = False   # the page shows the whole CHANGELOG.md ("Earlier changes")
+            self.news_filter = ""   # the category the page shows, "" = all
             # Tk sizes fonts in points, which follow the screen's scale; sizes in pixels go through px().
             self.k = max(1.0, root.winfo_fpixels("1i") / 96.0)
             root.title("Mandy Launcher")
@@ -5177,11 +6555,13 @@ def run_gui() -> int:
             self.read_rail()
             self.deps_missing, self.deps_prompted = [], False
             self.check_deps()   # from source too: Launcher.bat players and old zip copies never ran Mandy Setup
+            self.read_news()   # What's new: the copy's CHANGELOG.md, and whether an update brought new lines
             self.root.after(1500, self.offer_shortcut)
             self.pump()
             # At every start, whatever an older launcher saved: players with the old "Check for updates at start"
             # unticked never saw an update. The check runs off the window's thread; without git or network the
             # Updates card says so.
+            self.take_start_update()
             self.check_updates()
             self.tick_updates()
             # Then every 30 minutes while the window is open, and when it comes back to the front 10 minutes or
@@ -5233,10 +6613,12 @@ def run_gui() -> int:
             self.build_mods()
             self.build_saves()
             self.build_tools()
+            self.build_news()
             self.build_help()
             self.build_about()
             self.render_updates()
             self.show(page)
+            self.render_news()
 
         # ---- look
         def style(self):
@@ -5288,7 +6670,8 @@ def run_gui() -> int:
             tk.Label(nav, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
                      anchor="w").pack(fill="x", padx=px(16), pady=(0, px(16)))
             names = {"Play": t("Play"), "Settings": t("Settings"), "Controls": t("Controls"), "Mods": t("Mods"),
-                     "Saves": t("Saves"), "Tools": t("Tools"), "Help": t("Help"), "About": t("About")}
+                     "Saves": t("Saves"), "Tools": t("Tools"), "News": t("What's new"), "Help": t("Help"),
+                     "About": t("About")}
             for name in self.PAGES:
                 row = tk.Frame(nav, bg=NAV, cursor="hand2")
                 row.pack(fill="x", pady=(0, px(2)))
@@ -5297,6 +6680,11 @@ def run_gui() -> int:
                 label = tk.Label(row, text=names[name], bg=NAV, fg=MUTED, font=("Segoe UI", 10), anchor="w",
                                  padx=px(13), pady=px(6), cursor="hand2")
                 label.pack(side="left", fill="x", expand=True)
+                if name == "News":
+                    # The count of changes the last update brought and the page has not shown yet (news_state).
+                    self.news_badge = tk.Label(row, text="", bg=PINK, fg=ON_ACCENT, font=("Segoe UI Semibold", 8),
+                                               padx=px(6), pady=0, cursor="hand2")
+                    self.news_badge.bind("<Button-1>", lambda _e: self.show("News"))
                 for widget in (row, label):
                     widget.bind("<Button-1>", lambda _e, n=name: self.show(n))
                     widget.bind("<Enter>", lambda _e, n=name: self.nav_hover(n, True))
@@ -5442,6 +6830,8 @@ def run_gui() -> int:
                 self.refresh_saves()
             if name == "Controls":
                 self.refresh_controls_note()
+            if name == "News":
+                self.news_opened()
 
         def title(self, parent, text, row=0, note=None):
             ttk.Label(parent, text=text, font=("Segoe UI Semibold", 20)).grid(row=row, column=0, columnspan=3,
@@ -5597,12 +6987,20 @@ def run_gui() -> int:
 
         def render_menu_settings(self, force=False):
             """The Play card's "Saved in the F1 menu" section and the F1 notes of Settings, from the menu file as it
-            is now. Built again only when what the file says changed (the window's focus calls this often)."""
-            values = read_menu_settings(REPO)
-            if values == self.menu_shown and not force:
+            is now. Built again only when what the file says changed (the window's focus calls this often). The sync
+            runs first (sync_menu_now: what F1 saved taken into Settings, the launcher's changes written there)."""
+            synced = self.sync_menu_now()
+            values, _mtime, error = read_menu_file(REPO)
+            taken = bool(synced and synced["taken"])
+            if values == self.menu_shown and error == getattr(self, "menu_error", "") and not force and not taken:
                 return
             self.menu_shown = values
+            self.menu_error = error
             self.render_menu_notes(values)
+            window = getattr(self, "advanced_window", None)
+            if window is not None:
+                with contextlib.suppress(tk.TclError, AttributeError):
+                    window.render()   # its rows show what only the F1 menu holds (menu_only)
             # The F1 menu's console can be the one the next PLAY runs: Play's commit-limit line follows it, and so
             # does frame generation with ray tracing on Settings (apply_rules), as the menu's ray tracing and frame
             # generation do (launch_values).
@@ -5669,10 +7067,114 @@ def run_gui() -> int:
                 messagebox.showwarning(t("Clear F1 settings"), t("Could not delete it: {error}", error=exc))
             self.render_menu_settings()
 
+        def sync_card(self):
+            """The card the sync judges the masked settings by (card_facts of the saved Graphics card)."""
+            try:
+                if getattr(self, "card_read", None) is None:
+                    self.card_read = read_entries()
+                return card_facts(self.card_read, self.settings.get("adapter", ""))
+            except (AttributeError, OSError):
+                return {}
+
+        def sync_menu_now(self, force=False):
+            """The F1 sync (sync_menu, THE RULE there) for the window, on the menu file of the copy in use (REPO):
+            what the launcher changed since the last pass (Save, PLAY: menu_base) wins and is written; otherwise the
+            newer of the file and the launcher wins. What the menu wins goes into launcher.json (only those keys and
+            the times: other unsaved choices stay unsaved) and into the controls that hold no edit of the player's.
+            Skipped while neither the file (time, size) nor the launcher's settings changed. None when skipped."""
+            if not WINDOWS:
+                return None
+            base = getattr(self, "menu_base", None)
+            changed = menu_changed_options(base, self.settings) if base is not None else []
+            try:
+                info = os.stat(menu_file(REPO))
+                stamp = (info.st_mtime_ns, info.st_size)
+            except OSError:
+                stamp = None
+            if base is not None and not changed and not force and stamp == getattr(self, "menu_stamp", None):
+                return None
+            before = dict(self.settings)
+            result = sync_menu(self.settings, REPO, self.sync_card(), changed=changed)
+            new = result["settings"]
+            keys = {k for option in result["taken"] for k in MENU_SYNC_KEYS[option]}
+            if new.get("menu_sync") != before.get("menu_sync"):
+                keys.add("menu_sync")
+            if keys:
+                edited = self.edited_options(before) if result["taken"] else set()
+                update = {k: new[k] for k in keys}
+                self.settings.update(update)
+                try:
+                    saved = load_settings()
+                    saved.update(update)
+                    save_settings(saved)
+                except OSError as exc:
+                    self.append(t("Could not save: {error}", error=exc) + "\n")
+                for option in result["taken"]:
+                    if option not in edited:
+                        self.show_option(option)
+            if result["error"] and changed:
+                self.append(t("The F1 menu file was not updated: {error}", error=result["error"]) + "\n")
+            self.menu_base = {k: self.settings.get(k) for o, ks in MENU_SYNC_KEYS.items()
+                              for k in MENU_SYNC_DEPENDS.get(o, ks) + ks}
+            try:
+                info = os.stat(menu_file(REPO))
+                self.menu_stamp = (info.st_mtime_ns, info.st_size)
+            except OSError:
+                self.menu_stamp = None
+            return result
+
+        def edited_options(self, saved):
+            """The settings shared with F1 whose Settings control holds a value not saved yet (`saved`): the sync
+            leaves those controls as the player set them."""
+            if "rt" not in getattr(self, "vars", {}):
+                return set()
+            try:
+                now = self.settings_now()
+            except (tk.TclError, KeyError, ValueError):
+                return set(MENU_SYNC_KEYS)
+            return {o for o, keys in MENU_SYNC_KEYS.items() if any(now.get(k) != saved.get(k) for k in keys)}
+
+        def show_option(self, option):
+            """The Settings control of `option` set to the saved value (after the F1 sync took it over)."""
+            v, s = getattr(self, "vars", {}), self.settings
+            if option == "profile" and "profile" in v:
+                v["profile"].set(("s" if s["series_s"] else "x") if WINDOWS else ("x" if s["series_x"] else "s"))
+            elif option in ("dlss", "smooth_motion") and option in v:
+                v[option].set(bool(s[option]))
+            elif option == "fg_mode" and "fg_mode" in v:
+                v["fg_mode"].set(saved_fg_mode(s))
+                self.set_choice_value("frame_gen", str(s["frame_gen"]))
+            elif option == "rt" and "rt" in v:
+                v["rt"].set("hw" if s["hardware_rt"] else "off")
+            elif option in ("aspect", "present_scale"):
+                self.set_choice_value(option, s[option])
+
+        def set_choice_value(self, key, value):
+            """set_choice, adding `value` to the list when it is not one of its entries (a shape the menu saved);
+            the Fit button of Picture in the window stands for "" and "fit" alike."""
+            choices = self.choices.get(key)
+            if choices is None or key not in self.vars:
+                return
+            if value not in choices.values():
+                if key == "present_scale" and value in ("", "fit"):
+                    label = next((text for text, v in choices.items() if v in ("", "fit")), None)
+                    if label is not None:
+                        choices[label] = value
+                else:
+                    choices[value] = value
+                    control = self.controls.get(key)
+                    if isinstance(control, ttk.Combobox):
+                        control.configure(values=list(control.cget("values")) + [value])
+            self.set_choice(key, value)
+
         def render_menu_notes(self, values):
-            """The muted "F1 menu: <value>" under a Settings control whose setting the menu file also holds."""
+            """The muted "F1 menu: <value>" under a Settings control whose setting the menu file also holds, while
+            the two still disagree (menu_note with the launcher's settings); every one says so when the file is there
+            but could not be read."""
+            error = getattr(self, "menu_error", "")
             for key, label in getattr(self, "menu_notes", {}).items():
-                text = menu_note(key, values)
+                text = (t("F1 menu file not read: {error}", error=error) if error
+                        else menu_note(key, values, self.settings))
                 label.configure(text=text)
                 if text:
                     label.pack(fill="x")
@@ -5875,6 +7377,7 @@ def run_gui() -> int:
             round corners. No shadow: a stippled one shows as dots."""
             canvas, px = self.play_canvas, self.px
             canvas.delete("button")
+            self.sync_full_check_button()   # greyed while the game runs: every start and end comes through here
             running = self.process is not None
             text = ("\u25a0  " + t("Stop")) if running else t("PLAY")
             w, h = px(250), px(60)
@@ -6017,11 +7520,21 @@ def run_gui() -> int:
         def play(self, diagnostic=False, checked=False):
             if self.process is not None:
                 return
+            if getattr(self, "full_check_cancel", None) is not None:   # the full file check reads the game's files
+                messagebox.showinfo(t("Play"), t("The game files are being checked: wait until the check ends, or "
+                                                 "cancel it in Tools."))
+                return
             if not checked:   # the build tools first (with_build_tools), then this start
+                self.open_play_log(diagnostic)
                 self.with_build_tools(lambda: self.play(diagnostic, checked=True))
                 return
             self.collect_settings()
+            # A change made in Settings without Save goes into the F1 menu's file before the script reads it.
+            self.render_menu_settings()
             if not game_exe_present(self.settings["game_dir"]) and not self.choose_game_folder():
+                self.play_log_failed("no game folder holding " + EXPECTED_EXE + " was chosen")
+                return
+            if not self.game_files_ok():
                 return
             card = self.card_now()
             settings, extra = for_card(dict(self.settings), card), None
@@ -6035,8 +7548,11 @@ def run_gui() -> int:
                 command = play_command(settings, extra=extra, mask=card_mask(card),
                                        chosen=chosen_switches(switch_args(own), self.settings["last_switches"]))
             except ValueError as exc:
+                self.play_log_failed(str(exc))
                 messagebox.showwarning(t("Play"), str(exc))
                 return
+            if self.play_log is not None:
+                self.play_log.note("Command: " + " ".join(f'"{c}"' if " " in c else c for c in command))
             snapshot = launch_snapshot(dict(self.settings))   # the player's switches at this start, recorded once it runs
             # The files the card needs and lacks are always fetched first (no switch: needed_files is empty once
             # they are there); fetch_chain names the step in the Output panel.
@@ -6047,6 +7563,40 @@ def run_gui() -> int:
                 self.fetch_chain(fetches, lambda: self.start_game(command, card, diagnostic, snapshot, clear=False))
                 return
             self.start_game(command, card, diagnostic, snapshot)
+
+        def game_files_ok(self):
+            """PLAY's check of the game folder against the manifest's sizes (check_game_files, LAUNCHER-FILE-CHECK):
+            its line goes into the play log; a folder that differs is refused with a dialog and the same text in the
+            Output panel, every file named in the play log. True when the start may go on."""
+            message = play_file_gate(self.settings, self.play_log)
+            if not message:
+                return True
+            self.play_log_failed(FILE_CHECK_REASON)
+            self.append(message + "\n")
+            messagebox.showerror(t("Play"), message)
+            return False
+
+        def open_play_log(self, diagnostic):
+            """The launcher's log of this PLAY (LaunchLog), opened before anything else is checked; a log a start
+            before left open (a fetch stopped before the game) is closed first."""
+            if self.play_log is not None:
+                self.play_log.fail("a new start began before this one ended")
+            self.collect_settings()
+            extra = {"LEONIDA_D3D12_DRED": "1"} if diagnostic else None
+            settings = dict(self.settings, log=True) if diagnostic else dict(self.settings)
+            try:
+                lines = launch_log_header(settings, extra=extra)
+            except Exception as exc:   # git or the settings must not stop PLAY: the log says what it could not read
+                lines = ["Mandy launcher play log", f"(header not read: {type(exc).__name__})"]
+            if diagnostic:
+                lines.append("Run in diagnostic mode")
+            self.play_log = LaunchLog.start(logs_dir(), lines)
+
+        def play_log_failed(self, reason):
+            """The start ended before the game ran: the reason goes into the launcher's log, which is closed."""
+            if self.play_log is not None:
+                self.play_log.fail(reason)
+                self.play_log = None
 
         def offer_shortcut(self):
             """From source, once: "Add a Mandy shortcut to your desktop?" (never made without asking)."""
@@ -6131,6 +7681,7 @@ def run_gui() -> int:
             """PLAY or Update Mandy cannot run: the banner names what is missing, the Output panel and the status say
             why, and the install is offered (one question first)."""
             self.show_deps(missing)
+            self.play_log_failed(DEPS_REASON + " (missing: " + ", ".join(missing) + ")")
             self.append(t(DEPS_REASON) + "\n")
             self.status_var.set(t(DEPS_REASON))
             self.install_deps()
@@ -6251,7 +7802,7 @@ def run_gui() -> int:
             chain["then"]()
 
         def run(self, command, kind, what, state, clear=True):
-            if self.process is not None:
+            if self.process is not None or getattr(self, "full_check_cancel", None) is not None:
                 messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
                 return
             if clear:
@@ -6268,12 +7819,19 @@ def run_gui() -> int:
                     self.update_before = launcher_fingerprint(REPO)
                 except Exception:   # a broken git must not stop the update: the printed line still counts
                     self.update_before = None
+            log = self.play_log if kind in ("game", "fetch") else None
             try:
                 self.process = spawn(command, REPO)
             except OSError as exc:
                 self.append(t("Could not start: {error}", error=exc) + "\n")
                 self.set_state("Could not start")
+                if kind == "game":
+                    self.play_log_failed(f"could not start the script: {exc}")
+                elif log is not None:
+                    log.note(f"{what}: could not start: {exc}")
                 return
+            if kind == "game":   # the log is the reader thread's from here: it writes the exit code and closes it
+                self.play_log = None
             self.kind, self.what = kind, what
             self.started = time.monotonic()
             self.diagnostic = False
@@ -6282,12 +7840,22 @@ def run_gui() -> int:
             self.draw_button()
             self.hint_var.set("")
             process = self.process
-            threading.Thread(target=self.read_output, args=(process,), daemon=True).start()
+            threading.Thread(target=self.read_output, args=(process, log, kind, what), daemon=True).start()
 
-        def read_output(self, process):
+        def read_output(self, process, log=None, kind="", what=""):
+            """The run's output into the window's queue, and into PLAY's launcher log (`log`) when it is a fetch or
+            the game: then the game's exit code ends the log."""
             for raw in iter(process.stdout.readline, b""):
-                self.lines.put(("line", process, raw.decode("utf-8", errors="replace")))
+                text = raw.decode("utf-8", errors="replace")
+                if log is not None:
+                    log.output(text)
+                self.lines.put(("line", process, text))
             code = process.wait()
+            if log is not None:
+                if kind == "game":
+                    log.exited(code)
+                else:
+                    log.note(f"{what}: exit code {code}")
             self.lines.put(("exit", process, code))
 
         def pump(self):
@@ -6307,6 +7875,12 @@ def run_gui() -> int:
                     continue
                 if kind == "deps":
                     self.show_deps(value)
+                    continue
+                if kind == "fullcheck":
+                    self.full_check_update(*value)
+                    continue
+                if kind == "news":
+                    self.apply_news(*value)
                     continue
                 if kind in ("rail", "rail_version"):
                     # read_rail: (version, card); read_rail_version: the version alone, the card kept.
@@ -6349,6 +7923,8 @@ def run_gui() -> int:
             restart_ask = self.after_update(code) == "ask" if self.kind == "update" else False
             if self.kind == "beta_clone":
                 self.finish_beta_clone(code)
+            if self.kind == "d3d12":
+                self.finish_d3d12(code)
             if self.kind == "deps":
                 # A new git or cargo is found without starting again: PATH as Windows now has it, then the probes.
                 deps.refresh_path()
@@ -6389,7 +7965,12 @@ def run_gui() -> int:
             except Exception:   # a broken git must not take the launcher down: the printed line still counts
                 pass
             self.launcher_updated = False
+            before = getattr(self, "update_before", None) or {}
             self.update_before = None
+            try:   # What's new: noted now, so a restart below finds the banner to show (news_after)
+                self.note_news(before.get("head", ""))
+            except Exception:
+                pass
             if not updated:
                 return ""
             need = needed_bootstrap(os.path.join(REPO, "tools", "leonida_launcher.py"))
@@ -6430,6 +8011,400 @@ def run_gui() -> int:
             else:
                 self.append(t("The launcher's files are new: close it and start it again to use them.") + "\n")
 
+        # ---- the Direct3D 12 runtime (Settings): applied at once, for this copy only
+        def d3d12_facts(self):
+            """What the row shows: the pinned versions, the menu, the choice on disk and the status line."""
+            try:
+                with open(os.path.join(REPO, *D3D12_SCRIPT), encoding="utf-8", errors="replace") as f:
+                    entries = agility_entries(f.read())
+            except OSError:
+                entries = []
+            versions = [e["version"] for e in entries]
+            build = windows_build_number()
+            folder_version = file_version(os.path.join(d3d12_folder(REPO), "D3D12Core.dll"))
+            system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "D3D12Core.dll")
+            status = d3d12_status(folder_version, d3d12_from_log(newest_play_log(logs_dir())),
+                                  file_version(system) if not folder_version else "", build)
+            on_disk = d3d12_on_disk(folder_version, versions) if folder_version else (
+                D3D12_WINDOWS if build >= WINDOWS_11_BUILD else d3d12_saved(self.settings, CHANNEL) or
+                d3d12_default(build, entries))
+            return {"versions": versions, "build": build,
+                    "choices": d3d12_choices(build, entries, developer_mode()), "current": on_disk, "status": status}
+
+        def d3d12_label(self, value):
+            return next((c["label"] for c in self.d3d12_choices if c["value"] == value), value)
+
+        def build_d3d12_row(self, card):
+            px = self.px
+            facts = self.d3d12_facts()
+            if not WINDOWS or not facts["choices"]:
+                return
+            self.d3d12_choices = facts["choices"]
+            self.d3d12_var = tk.StringVar(value=self.d3d12_label(facts["current"]))
+            self.d3d12_current = facts["current"]
+
+            def make(parent):
+                box = ttk.Combobox(parent, textvariable=self.d3d12_var, state="readonly", width=30,
+                                   values=[c["label"] for c in facts["choices"]])
+                box.bind("<<ComboboxSelected>>", lambda _e: self.pick_d3d12())
+                return box
+            self.d3d12_box = self.option(card, t("Direct3D 12 runtime"), t("For this copy (main or beta)"), make,
+                                         tip=t("Which Direct3D 12 runtime leonida.exe uses: Windows' own, or "
+                                               "Microsoft's Agility SDK downloaded beside it from nuget.org (checked "
+                                               "against its SHA-256 and Microsoft's signature)."))
+            self.d3d12_status = tk.StringVar(value=facts["status"])
+            tk.Label(card, textvariable=self.d3d12_status, bg=PANEL, fg=MUTED, anchor="w", justify="left",
+                     font=("Segoe UI", 8), wraplength=px(700), padx=0).grid(row=card.next_row, column=0,
+                                                                          columnspan=2, sticky="w", padx=px(16))
+            card.next_row += 1
+            self.d3d12_hint = tk.StringVar(value=t("Agility SDK versions appear here once they pass an in-game run; "
+                                                   "go back to Windows if anything goes wrong."))
+            tk.Label(card, textvariable=self.d3d12_hint, bg=PANEL, fg=FAINT, anchor="w", justify="left",
+                     font=("Segoe UI", 8), wraplength=px(700), padx=0).grid(row=card.next_row, column=0,
+                                                                          columnspan=2, sticky="w", padx=px(16),
+                                                                          pady=(0, px(6)))
+            card.next_row += 1
+
+        def refresh_d3d12(self):
+            if getattr(self, "d3d12_var", None) is None:
+                return
+            facts = self.d3d12_facts()
+            self.d3d12_choices = facts["choices"]
+            self.d3d12_current = facts["current"]
+            self.d3d12_var.set(self.d3d12_label(facts["current"]))
+            self.d3d12_status.set(facts["status"])
+
+        def pick_d3d12(self):
+            """A choice in the menu: Windows' own removes the copy's D3D12 folder; a version runs get-d3d12.ps1 (output
+            in the Play page's box). A failed download keeps the previous runtime (the script replaces the file only
+            once both hashes and the signature are checked). A preview needs Windows Developer Mode, which the
+            launcher only reads; an experimental or preview version is picked after its warning."""
+            picked = next((c for c in self.d3d12_choices if c["label"] == self.d3d12_var.get()), None)
+            if picked is None:
+                return
+            choice = picked["value"]
+            previous = self.d3d12_current
+            folder = d3d12_folder(REPO)
+            action, version = d3d12_action(choice)
+            if not picked["enabled"]:
+                messagebox.showinfo(t("Direct3D 12 runtime"), t("This preview needs Windows Developer Mode (Settings "
+                                                                "\u2192 System \u2192 For developers)."))
+                self.refresh_d3d12()
+                return
+            warning = d3d12_warning(picked["kind"])
+            if warning and choice != previous and not messagebox.askokcancel(t("Direct3D 12 runtime"), warning):
+                self.refresh_d3d12()
+                return
+            self.d3d12_hint.set(warning or t("Agility SDK versions appear here once they pass an in-game run; go "
+                                             "back to Windows if anything goes wrong."))
+            if self.process is not None:
+                messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
+                self.refresh_d3d12()
+                return
+            if action == "remove":
+                try:
+                    if os.path.isdir(folder) and os.path.basename(folder) == "D3D12":
+                        shutil.rmtree(folder)
+                except OSError as exc:
+                    messagebox.showerror("Mandy", t("Could not remove {path}: {error}", path=folder, error=exc))
+                    self.refresh_d3d12()
+                    return
+                self.save_d3d12(choice)
+                self.refresh_d3d12()
+                return
+            if choice == previous and os.path.isfile(os.path.join(folder, "D3D12Core.dll")):
+                return
+            self.d3d12_previous, self.d3d12_wanted = previous, choice
+            self.show("Play")
+            self.run(d3d12_command(REPO, version), "d3d12", t("the Direct3D 12 runtime download"), "Updating")
+            if self.process is None:   # it could not start
+                self.refresh_d3d12()
+
+        def save_d3d12(self, choice):
+            saved = load_settings()
+            saved[D3D12_KEY] = self.settings[D3D12_KEY] = d3d12_store(saved, CHANNEL, choice)
+            try:
+                save_settings(saved)
+            except OSError as exc:
+                self.append(t("Could not save: {error}", error=exc) + "\n")
+
+        def finish_d3d12(self, code):
+            wanted = getattr(self, "d3d12_wanted", "")
+            if code == 0:
+                self.save_d3d12(wanted)
+            else:
+                previous = self.d3d12_label(getattr(self, "d3d12_previous", ""))
+                self.append(t("The Direct3D 12 runtime could not be downloaded (see above): you keep {previous}.",
+                              previous=previous or t("the previous one")) + "\n")
+            self.refresh_d3d12()
+
+        # ---- What's new (CHANGELOG.md): the page, the rail's badge and the banner after Update Mandy
+        def news_compute(self, before_head=""):
+            """The record and the page from the copy as it is now (git and the file; no network). `before_head`: the
+            commit Update Mandy started from, when the launcher had none noted (its first start was this one)."""
+            saved = news_state(load_settings(), CHANNEL)
+            if before_head and not saved["head"]:
+                saved["head"] = before_head
+            changelog = read_changelog(REPO)
+            older = lambda commit: changelog_at(REPO, commit)   # noqa: E731
+            state = news_after(saved, repo_head(REPO), changelog, older)
+            return state, news_page(state, changelog, older), saved
+
+        def read_news(self):
+            """At the start, off the window's thread: the copy may have moved since the last start (an update that
+            restarted the launcher, a git pull of the player's own)."""
+            def work():
+                try:
+                    state, page, saved = self.news_compute()
+                except Exception:
+                    return
+                self.lines.put(("news", None, (state, page, saved)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def note_news(self, before_head=""):
+            """The end of Update Mandy, on the window's thread so the record is saved before a restart."""
+            self.apply_news(*self.news_compute(before_head))
+
+        def apply_news(self, state, page, saved=None):
+            if state != saved:
+                self.write_news(state)
+            self.news = {"state": state, "page": page}
+            self.render_news()
+            if state["toast"] and state["unseen"] and not getattr(self, "restart_pending", False):
+                self.show_news_toast()
+
+        def write_news(self, state):
+            """The record into the saved settings (this key only, as write_channel: an unsaved edit on the Settings page
+            stays unsaved) and into the window's own."""
+            saved = load_settings()
+            value = news_store(saved, CHANNEL, state)
+            saved[WHATS_NEW_KEY] = self.settings[WHATS_NEW_KEY] = value
+            try:
+                save_settings(saved)
+            except OSError:
+                pass
+
+        def news_opened(self):
+            """The page was shown: the badge and the banner go."""
+            self.hide_news_toast()
+            news = self.news
+            if not news or not (news["state"]["unseen"] or news["state"]["toast"]):
+                return
+            news["state"] = dict(news["state"], unseen=0, toast=False)
+            self.write_news(news["state"])
+            self.render_news_badge()
+
+        def build_news(self):
+            px = self.px
+            page = self.pages["News"]
+            page.columnconfigure(0, weight=1)
+            page.rowconfigure(0, weight=1)
+            inner = ttk.Frame(page, padding=(px(28), px(22)))
+            inner.grid(row=0, column=0, sticky="nsew")
+            inner.columnconfigure(0, weight=1)
+            inner.rowconfigure(3, weight=1)
+            self.news_title = tk.StringVar(value=t("What's new"))
+            ttk.Label(inner, textvariable=self.news_title, font=("Segoe UI Semibold", 20)).grid(row=0, column=0,
+                                                                                               sticky="w")
+            self.news_lead = tk.StringVar(value="")
+            ttk.Label(inner, textvariable=self.news_lead, style="Muted.TLabel", wraplength=px(760),
+                      justify="left").grid(row=1, column=0, sticky="w", pady=(px(2), px(12)))
+            self.news_chips = tk.Frame(inner, bg=BG)
+            self.news_chips.grid(row=2, column=0, sticky="w", pady=(0, px(12)))
+            box = tk.Frame(inner, bg=BG)
+            box.grid(row=3, column=0, sticky="nsew")
+            box.columnconfigure(0, weight=1)
+            box.rowconfigure(0, weight=1)
+            text = tk.Text(box, bg=PANEL, fg=TEXT, relief="flat", wrap="word", font=("Segoe UI", 10),
+                           highlightthickness=1, highlightbackground=LINE, padx=px(18), pady=px(14), cursor="arrow",
+                           spacing1=px(2), spacing3=px(2), height=8, state="disabled", takefocus=0)
+            scroll = ttk.Scrollbar(box, orient="vertical", command=text.yview)
+            text.configure(yscrollcommand=scroll.set)
+            text.grid(row=0, column=0, sticky="nsew")
+            scroll.grid(row=0, column=1, sticky="ns")
+            indent, sub = px(18), px(36)
+            text.tag_configure("day", font=("Segoe UI Semibold", 12), foreground=TEXT, spacing1=px(10),
+                               spacing3=px(4))
+            text.tag_configure("cat", font=("Segoe UI Semibold", 9), foreground=blend(VIOLET, "#ffffff", 0.35),
+                               spacing1=px(8))
+            text.tag_configure("known", font=("Segoe UI Semibold", 9), foreground=WARN, spacing1=px(8))
+            text.tag_configure("entry", lmargin1=0, lmargin2=indent)
+            text.tag_configure("sub", lmargin1=indent, lmargin2=sub, foreground=MUTED)
+            text.tag_configure("dot", foreground=PINK)
+            text.tag_configure("warn_dot", foreground=WARN)
+            text.tag_configure("refs", foreground=FAINT, font=("Segoe UI", 9))
+            text.tag_configure("note", foreground=MUTED)
+            self.news_text = text
+            foot = tk.Frame(inner, bg=BG)
+            foot.grid(row=4, column=0, sticky="ew", pady=(px(10), 0))
+            self.news_more = tk.Label(foot, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9), cursor="hand2")
+            self.news_more.pack(side="left")
+            self.news_more.bind("<Button-1>", lambda _e: self.toggle_news_all())
+            self.news_more.bind("<Enter>", lambda _e: self.news_more.configure(fg=TEXT))
+            self.news_more.bind("<Leave>", lambda _e: self.news_more.configure(fg=MUTED))
+            self.news_beta = None
+            if CHANNEL == BETA_BRANCH:
+                # The beta copy reads its own CHANGELOG.md; what beta adds over main is in BETA.md.
+                self.news_beta = tk.Label(foot, text=t("Beta copy: the changes under test are listed in BETA.md ›"),
+                                          bg=BG, fg=BETA_TEXT, font=("Segoe UI", 9), cursor="hand2")
+                self.news_beta.pack(side="right")
+                self.news_beta.bind("<Button-1>", lambda _e: self.open_file(os.path.join(REPO, BETA_FILE)))
+
+        def open_file(self, path):
+            try:
+                if WINDOWS:
+                    os.startfile(path)  # noqa: S606 (a file of the player's copy they asked to read)
+                else:
+                    subprocess.Popen(["xdg-open", path])
+            except OSError as exc:
+                messagebox.showerror("Mandy", t("Could not open {path}: {error}", path=path, error=exc))
+
+        def toggle_news_all(self):
+            self.news_all = not self.news_all
+            self.news_filter = ""
+            self.render_news()
+
+        def pick_news_filter(self, name):
+            self.news_filter = name
+            self.render_news()
+
+        def render_news_badge(self):
+            badge = getattr(self, "news_badge", None)
+            if badge is None:
+                return
+            news = self.news
+            count = news["state"]["unseen"] if news and not news["page"]["missing"] else 0
+            if count and self.current != "News":
+                badge.configure(text=str(count) if count < 100 else "99+")
+                badge.pack(side="right", padx=(0, self.px(12)))
+            else:
+                badge.pack_forget()
+
+        def render_news(self):
+            """The What's new page from self.news: the update's new entries (or the latest day), or the whole file."""
+            if getattr(self, "news_text", None) is None:
+                return
+            self.render_news_badge()
+            news = self.news
+            text = self.news_text
+            for child in self.news_chips.winfo_children():
+                child.destroy()
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            if news is None:
+                self.news_lead.set(t("Reading the changelog…"))
+                self.news_more.configure(text="")
+                text.configure(state="disabled")
+                return
+            page, state = news["page"], news["state"]
+            if page["missing"]:
+                self.news_title.set(t("What's new"))
+                self.news_lead.set(t("This copy has no CHANGELOG.md yet: Update Mandy brings it."))
+                self.news_more.configure(text="")
+                text.configure(state="disabled")
+                return
+            if self.news_all:
+                days = parse_changelog(read_changelog(REPO) or "")
+                self.news_title.set(t("What's new"))
+                self.news_lead.set(t("Every change, newest first."))
+                self.news_more.configure(text=t("‹ Back to the latest changes"))
+            else:
+                days = page["days"]
+                count = changelog_count(days)
+                if page["first"]:
+                    self.news_title.set(t("What's new"))
+                    self.news_lead.set(t("The latest day of the changelog. After your next Update Mandy, this page "
+                                         "shows what it brought."))
+                else:
+                    self.news_title.set(t("What's new since your last update"))
+                    self.news_lead.set(t("You were on {old}, you're now on {new}: {n} change(s).",
+                                         old=page["from"][:9], new=page["to"][:9], n=count))
+                self.news_more.configure(text=t("Earlier changes ›"))
+            categories = changelog_categories(days)
+            if self.news_filter not in categories:
+                self.news_filter = ""
+            if len(categories) > 1:
+                for name in [""] + categories:
+                    chosen = name == self.news_filter
+                    known = is_known_issues(name)
+                    chip = tk.Label(self.news_chips, text=name or t("All"), font=("Segoe UI", 9), cursor="hand2",
+                                    bg=VIOLET_DEEP if chosen else RAISED,
+                                    fg=ON_ACCENT if chosen else (WARN if known else TEXT),
+                                    padx=self.px(12), pady=self.px(3))
+                    chip.pack(side="left", padx=(0, self.px(6)))
+                    chip.bind("<Button-1>", lambda _e, n=name: self.pick_news_filter(n))
+            shown = changelog_filter(days, self.news_filter)
+            if not shown:
+                text.insert("end", t("Nothing in the changelog yet."), ("note",))
+            for d, day in enumerate(shown):
+                text.insert("end", ("\n" if d else "") + day["day"] + "\n", ("day",))
+                for category in day["categories"]:
+                    known = is_known_issues(category["name"])
+                    if category["name"]:
+                        text.insert("end", category["name"] + "\n", ("known" if known else "cat",))
+                    for entry in category["entries"]:
+                        text.insert("end", "•  ", ("entry", "warn_dot" if known else "dot"),
+                                    entry["text"], ("entry",))
+                        if entry["refs"]:
+                            text.insert("end", "   " + entry["refs"], ("entry", "refs"))
+                        text.insert("end", "\n", ("entry",))
+                        for sub in entry["subs"]:
+                            text.insert("end", "–  " + sub["text"], ("sub",))
+                            if sub["refs"]:
+                                text.insert("end", "   " + sub["refs"], ("sub", "refs"))
+                            text.insert("end", "\n", ("sub",))
+            text.configure(state="disabled")
+            text.yview_moveto(0)
+
+        def show_news_toast(self):
+            """The "Mandy updated" banner at the bottom of the window: See what's new, or Later (the badge stays)."""
+            self.hide_news_toast()
+            news = self.news
+            if not news or getattr(self, "content", None) is None:
+                return
+            px = self.px
+            count = news["state"]["unseen"]
+            toast = tk.Frame(self.content, bg=PANEL2, highlightthickness=1, highlightbackground=VIOLET)
+            title = (t("Mandy updated: 1 change") if count == 1 else
+                     t("Mandy updated: {n} changes", n=count))
+            tk.Label(toast, text=title, bg=PANEL2, fg=TEXT, font=("Segoe UI Semibold", 11),
+                     anchor="w").pack(fill="x", padx=px(16), pady=(px(12), 0))
+            line = news_toast_text(news["page"]["days"])
+            if line:
+                tk.Label(toast, text=line, bg=PANEL2, fg=MUTED, font=("Segoe UI", 9), anchor="w", justify="left",
+                         wraplength=px(420)).pack(fill="x", padx=px(16), pady=(px(2), 0))
+            buttons = tk.Frame(toast, bg=PANEL2)
+            buttons.pack(fill="x", padx=px(16), pady=(px(10), px(12)))
+            see = tk.Label(buttons, text=t("See what's new"), bg=VIOLET_DEEP, fg=ON_ACCENT, font=("Segoe UI", 9),
+                           cursor="hand2", padx=px(14), pady=px(5))
+            see.pack(side="left")
+            see.bind("<Button-1>", lambda _e: self.show("News"))
+            see.bind("<Enter>", lambda _e: see.configure(bg=VIOLET))
+            see.bind("<Leave>", lambda _e: see.configure(bg=VIOLET_DEEP))
+            later = tk.Label(buttons, text=t("Later"), bg=RAISED, fg=TEXT, font=("Segoe UI", 9), cursor="hand2",
+                             padx=px(14), pady=px(5))
+            later.pack(side="left", padx=(px(8), 0))
+            later.bind("<Button-1>", lambda _e: self.news_later())
+            toast.place(relx=0.5, rely=1.0, anchor="s", y=-px(18))
+            toast.lift()
+            self.news_toast = toast
+
+        def hide_news_toast(self):
+            toast = getattr(self, "news_toast", None)
+            self.news_toast = None
+            if toast is not None:
+                try:
+                    toast.destroy()
+                except tk.TclError:
+                    pass
+
+        def news_later(self):
+            """The banner goes for good; the badge stays until the page is opened."""
+            self.hide_news_toast()
+            if self.news and self.news["state"]["toast"]:
+                self.news["state"] = dict(self.news["state"], toast=False)
+                self.write_news(self.news["state"])
+
         # ---- what to send when asking for help
         def copy_info(self):
             self.collect_settings()
@@ -6442,7 +8417,8 @@ def run_gui() -> int:
                                      f"{platform.python_version()} ({platform.architecture()[0]})", tk_version,
                                      f"{platform.system()} {platform.release()} ({platform.version()})",
                                      (commit_limit_bytes(), physical_memory_bytes()),
-                                     channel_lines(CHANNEL, head_branch(), beta_built_line(REPO)))
+                                     channel_lines(CHANNEL, head_branch(), beta_built_line(REPO)),
+                                     file_check_info_lines(check_game_files(settings)) + full_check_info_lines())
                 except Exception as exc:
                     text = f"Mandy launcher info\n(could not be read: {exc})\n"
                 self.lines.put(("info", None, text))
@@ -6541,8 +8517,61 @@ def run_gui() -> int:
             self.last_check = time.time()
             self.render_updates()
             self.read_rail_version()   # every check: the corner follows the copy (moved by an update, git, a branch)
+            due, self.start_update = getattr(self, "start_update", None), None
+            if due and self.process is None:   # after the first check, so two gits never run in the copy at once
+                self.append(t("Moving this copy to {branch} (set in Settings while on beta).", branch=due) + "\n")
+                self.root.after(0, self.update)
+
+        def take_start_update(self):
+            """A custom branch set on beta (beta_custom_plan) restarted the launcher on the main copy: its Update Mandy
+            runs once the first update check is over. The saved request is cleared at once, used or not."""
+            self.start_update = start_update_due(self.settings, CHANNEL)
+            if not (self.settings.get("update_on_start") or ""):
+                return
+            self.settings["update_on_start"] = ""
+            saved = load_settings()
+            saved["update_on_start"] = ""
+            try:
+                save_settings(saved)
+            except OSError as exc:
+                self.append(t("Could not save: {error}", error=exc) + "\n")
+
+        def switch_to_custom(self, plan):
+            """beta_custom_plan's switch, after its question: the settings written (the branch menu's way), a line in
+            the output, then the restart on the main copy, whose first update check is followed by Update Mandy."""
+            branch = plan["changes"]["repo_branch"]
+            self.write_channel(plan["changes"])
+            self.append(t("Switching to the main copy to follow {branch}: the launcher restarts, then updates it.",
+                          branch=branch) + "\n")
+            self.restart_launcher()
+
+        def offer_custom_switch(self, name) -> bool:
+            """On beta with a custom branch in Settings: asks, then switches (True); False when nothing to switch or
+            the player said no (then the output says how to get there later)."""
+            plan = beta_custom_plan(CHANNEL, name)
+            if plan is None:
+                return False
+            if self.process is not None:
+                messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
+                return True
+            branch = plan["changes"]["repo_branch"]
+            if not messagebox.askokcancel(t("Follow {branch}", branch=branch), custom_switch_text(branch)):
+                self.append(t("The beta copy keeps following beta. Pick {branch} in the branch menu (bottom left) "
+                              "to switch to it later.", branch=branch) + "\n")
+                return True
+            self.switch_to_custom(plan)
+            return True
+
+        def typed_custom_switch(self) -> bool:
+            """On beta, a custom branch typed but not saved yet in Settings: the switch it stands for (True), not
+            beta's own update."""
+            field = getattr(self, "vars", {}).get("repo_branch")
+            typed = field.get().strip() if field is not None else ""
+            return typed != (self.settings.get("repo_branch") or "").strip() and self.offer_custom_switch(typed)
 
         def update(self):
+            if self.typed_custom_switch():
+                return
             missing = self.missing_now()
             if update_gate(missing) == "locked":   # every tool is required, Git first of all
                 self.locked(missing)
@@ -6593,6 +8622,8 @@ def run_gui() -> int:
                 return
             if messagebox.askyesno(t("Stop"), t("Stop {what}? Everything it started is ended.", what=self.what)):
                 self.chain = None   # a fetch PLAY started: the game does not start after it either
+                if self.kind == "fetch":
+                    self.play_log_failed("stopped by the player during the downloads")
                 stop_tree(self.process)
                 self.append("\n" + t("Stopping ...") + "\n")
 
@@ -6783,7 +8814,8 @@ def run_gui() -> int:
                                                "Codeberg or any git server, and its branch. Saved with Save."), self.k)
             if CHANNEL == "beta":   # the branch menu's choice, said where the branch is set
                 tk.Label(card, text=t("In use: the beta copy in {folder} (branch beta). The branch above is the main "
-                                      "copy's; switch in the window's bottom-left corner.", folder=REPO),
+                                      "copy's: another branch there (Save or Update Mandy) offers to switch to the "
+                                      "main copy and move it to that branch.", folder=REPO),
                          bg=PANEL, fg=MUTED, anchor="w", justify="left", wraplength=px(700), font=("Segoe UI", 8),
                          padx=0).grid(row=card.next_row, column=0, columnspan=2, sticky="w", padx=px(16),
                                       pady=(0, px(4)))
@@ -6970,6 +9002,7 @@ def run_gui() -> int:
             # The card chosen there is the one DLSS, Smooth Motion and the card notes are judged by; frame generation
             # with ray tracing is not: the script's 20 GB rule reads the largest card of the registry (card_facts).
             self.vars["adapter"].trace_add("write", lambda *_: self.apply_rules())
+            self.build_d3d12_row(diag)   # the Direct3D 12 runtime of this copy (LAUNCHER-D3D12-RUNTIME)
             self.toggle(diag, "log", t("Log to a file"), tip=t("Writes the game's output to the logs folder (-Log)."))
             self.toggle(diag, "dred", t("Crash tracing (DRED)"), t("Names what the GPU was doing when it stopped"),
                         t("When the graphics card stops the game, the log says what it was doing."))
@@ -7290,6 +9323,8 @@ def run_gui() -> int:
                                      else config_path()))
             except OSError as exc:
                 self.saved_var.set(t("Could not save: {error}", error=exc))
+            # What Save changed of the settings F1 has too goes into the F1 menu's file (sync_menu_now).
+            self.render_menu_settings()
             self.refresh_hint()
             if self.settings["language"] != self.language_shown:
                 if self.process is None:
@@ -7298,6 +9333,9 @@ def run_gui() -> int:
                     self.build_all("Settings")
                 else:
                     messagebox.showinfo(t("Language"), t("The new language shows at the next start of the launcher."))
+            # On beta, a new custom branch is for the main copy: the switch to it is offered (beta_custom_plan).
+            if self.settings.get("repo_branch", "") != old_branch:
+                self.offer_custom_switch(self.settings.get("repo_branch", ""))
 
         # ---- Mods
         def build_mods(self):
@@ -8449,14 +10487,112 @@ def run_gui() -> int:
                       self.copy_report),
                      (t("Clear shader cache"), t("Deletes the shaders and pipelines made so far; your saves stay"),
                       self.clear_cache),
+                     (t("Check game files (full, a few minutes)"),
+                      t("Reads every game file and compares its SHA-256 with the list; the result goes in Copy info"),
+                      self.full_check),
                      (t("Open the logs folder"), t("The files -Log and the diagnostic mode write"),
                       lambda: self.open(logs_dir())),
                      (t("Open the screenshots folder"), t("The F4 menu's screenshots, else the F9 captures"),
                       self.open_screenshots))
             for row, (title, note, command) in enumerate(items, start=1):
-                ttk.Button(inner, text=title, command=command).grid(row=row, column=0, sticky="ew", pady=(0, px(8)))
+                button = ttk.Button(inner, text=title, command=command)
+                button.grid(row=row, column=0, sticky="ew", pady=(0, px(8)))
                 ttk.Label(inner, text=note, style="Muted.TLabel").grid(row=row, column=1, sticky="w", padx=(px(16), 0),
                                                                        pady=(0, px(8)))
+                if command == self.full_check:
+                    self.full_check_button = button
+            self.sync_full_check_button()
+
+        # Tools > Check game files (LAUNCHER-FULL-CHECK): full_check_game_files on a worker thread, its progress and
+        # result through the output queue ("fullcheck" items); the same button cancels it.
+        def sync_full_check_button(self):
+            """The button's text and state: Cancel while the check runs, greyed while the game runs."""
+            button = getattr(self, "full_check_button", None)
+            if button is None or not button.winfo_exists():   # pages rebuilt (language, update card): made again
+                return
+            if getattr(self, "full_check_cancel", None) is not None:
+                button.configure(text=t("Cancel the file check"), state="normal")
+            else:
+                game = self.process is not None and getattr(self, "kind", "") == "game"
+                button.configure(text=t("Check game files (full, a few minutes)"),
+                                 state="disabled" if game else "normal")
+
+        def full_check(self):
+            cancel = getattr(self, "full_check_cancel", None)
+            if cancel is not None:
+                cancel.set()
+                self.set_status_note(t("Cancelling the file check ..."))
+                return
+            title = t("Check game files (full, a few minutes)")
+            self.collect_settings()
+            if self.process is not None:
+                messagebox.showinfo(title, t("Close the game first: its files are in use.")
+                                    if getattr(self, "kind", "") == "game" else
+                                    t("Something is already running. Stop it first."))
+                return
+            if game_running():
+                messagebox.showinfo(title, t("Close the game first: its files are in use."))
+                return
+            if not game_exe_present(self.settings["game_dir"]) and not self.choose_game_folder():
+                return
+            settings = dict(self.settings)
+            cancel = threading.Event()
+            self.full_check_cancel = cancel
+            self.sync_full_check_button()
+            self.show("Play")
+            self.append("\n" + t("Checking every game file against the list (SHA-256). This takes a few minutes; "
+                                 "PLAY waits until it is done.") + "\n")
+            self.log.mark_set("fullcheck", "end-1c")
+            self.log.mark_gravity("fullcheck", "left")
+            self.set_state("Checking the game files")
+
+            def work():
+                last = [0.0]
+
+                def progress(p):
+                    now = time.monotonic()
+                    if now - last[0] >= 0.5:
+                        last[0] = now
+                        self.lines.put(("fullcheck", None, ("progress", p)))
+                try:
+                    result = full_check_game_files(settings, progress=progress, cancel=cancel)
+                except Exception as exc:   # never left running: the window must get its button back
+                    result = {"state": "error", "total": 0, "problems": [], "new": [], "bytes": 0, "seconds": 0.0,
+                              "error": f"{type(exc).__name__}: {exc}"}
+                if result["state"] in ("ok", "bad"):
+                    result["file"] = write_full_check(result)
+                self.lines.put(("fullcheck", None, ("done", result)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def full_check_update(self, what, value):
+            """A "fullcheck" item of the output queue: the progress line rewritten in place, or the end."""
+            if what == "progress":
+                self.log.configure(state="normal")
+                if "fullcheck" not in self.log.mark_names():   # the Output panel was built again meanwhile
+                    self.log.mark_set("fullcheck", "end-1c")
+                    self.log.mark_gravity("fullcheck", "left")
+                self.log.delete("fullcheck", "fullcheck lineend")
+                self.log.insert("fullcheck", full_check_progress_text(value))
+                self.log.see("end")
+                self.log.configure(state="disabled")
+                return
+            self.full_check_cancel = None
+            self.sync_full_check_button()
+            message = full_check_message(value)
+            if value.get("file"):
+                message += "\n\n" + t("Full list: {path}", path=value["file"])
+            self.append("\n" + message + "\n")
+            self.state = "Ready"
+            self.status_var.set(full_check_summary(value) if value["state"] in ("ok", "bad") else message)
+            title = t("Check game files (full, a few minutes)")
+            if value["state"] == "ok":
+                messagebox.showinfo(title, message)
+            elif value["state"] == "cancelled":
+                return
+            elif value["state"] == "bad":
+                messagebox.showerror(title, message)
+            else:
+                messagebox.showwarning(title, message)
 
         def fetch_dlss(self):
             if not messagebox.askokcancel(t("Fetch NVIDIA DLSS files"), t(

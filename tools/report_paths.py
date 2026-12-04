@@ -22,7 +22,10 @@ import os
 import posixpath
 import sys
 import tempfile
-import unicodedata
+try:   # the installed app's frozen Python may lack it (an app built before it was a hidden import)
+    import unicodedata
+except ImportError:
+    unicodedata = None
 
 _PC_CASE_SENSITIVE = 11  # <sys/unistd.h> on macOS; os.pathconf_names doesn't list it
 
@@ -56,7 +59,7 @@ def _resolved_key(path):
     path = posixpath.normcase(path) if sys.platform == "darwin" else os.path.normcase(path)
     if case_insensitive_volume(path):
         # APFS and HFS+ also treat composed and decomposed accents as one name.
-        return unicodedata.normalize("NFD", path.casefold())
+        return unicodedata.normalize("NFD", path.casefold()) if unicodedata else path.casefold()
     return path
 
 

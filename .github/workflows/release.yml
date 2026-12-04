@@ -87,6 +87,7 @@ jobs:
             --hidden-import argparse \
             --hidden-import collections \
             --hidden-import concurrent.futures \
+            --hidden-import unicodedata \
             --hidden-import dataclasses \
             --hidden-import hashlib \
             --hidden-import locale \

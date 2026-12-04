@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 
 MAX_LINES = 25
 MAX_LINE = 200
@@ -29,6 +30,8 @@ MAX_ERROR_LINES = 10
 HOME = "%USERPROFILE%"
 NOT_IN_LOG = "not in the log"
 PLAY_LOG = re.compile(r"^play-.*\.log$", re.IGNORECASE)
+# The launcher's own log of a start (leonida_launcher.LaunchLog, written from PLAY's first step): its local start time.
+LAUNCH_LOG = re.compile(r"^play-launcher-(\d{8}-\d{6})-\d+\.log$", re.IGNORECASE)
 
 # ---------------------------------------------------------------- scrubbing
 
@@ -179,13 +182,14 @@ def gpu_from_log(text: str) -> dict:
     return info
 
 
-def newest_play_log(folder: str) -> str | None:
-    """The newest play-*.log of `folder` (by modification time), or None."""
+def newest_logs(folder: str) -> tuple[str | None, str | None]:
+    """The newest runtime play-*.log of `folder` and the newest launcher log (play-launcher-*.log, LAUNCH_LOG), each
+    by modification time, None when there is none."""
     try:
         names = [n for n in os.listdir(folder) if PLAY_LOG.match(n)]
     except OSError:
-        return None
-    best, best_time = None, -1.0
+        return None, None
+    best = {True: (None, -1.0), False: (None, -1.0)}
     for name in names:
         path = os.path.join(folder, name)
         try:
@@ -194,9 +198,55 @@ def newest_play_log(folder: str) -> str | None:
             stamp = os.path.getmtime(path)
         except OSError:
             continue
-        if stamp > best_time:
-            best, best_time = path, stamp
-    return best
+        ours = bool(LAUNCH_LOG.match(name))
+        if stamp > best[ours][1]:
+            best[ours] = (path, stamp)
+    return best[False][0], best[True][0]
+
+
+def launch_started(path: str) -> float | None:
+    """The local start time a launcher log's name holds (play-launcher-YYYYMMDD-HHMMSS-<pid>.log), None otherwise."""
+    m = LAUNCH_LOG.match(os.path.basename(path))
+    if not m:
+        return None
+    try:
+        return time.mktime(time.strptime(m.group(1), "%Y%m%d-%H%M%S"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def newest_play_log(folder: str) -> str | None:
+    """The play log of the last start, or None: the runtime's own (-Log) when it was written at or after the newest
+    launcher log's start (the same start, its errors are there), else that launcher log (the start failed before the
+    runtime wrote a file, or -Log was off and the launcher kept the output), else the newest runtime log."""
+    runtime, launch = newest_logs(folder)
+    if launch is None or runtime is None:
+        return runtime or launch
+    started = launch_started(launch)
+    try:
+        if started is None:
+            started = os.path.getmtime(launch)
+        return runtime if os.path.getmtime(runtime) >= started else launch
+    except OSError:
+        return launch
+
+
+def launch_result(path: str | None) -> str | None:
+    """The last "Result:" line of a launcher log (how the start ended: an exit code, or why it never started),
+    scrubbed (scrub_line), without its "Result:" word; None without one."""
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - 64 * 1024))
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in reversed(text.splitlines()):
+        if line.startswith("Result:"):
+            return scrub_line(line[len("Result:"):]).strip() or None
+    return None
 
 
 def read_log_ends(path: str, head: int = 256 * 1024, tail: int = 2 * 1024 * 1024) -> tuple[str, str]:
@@ -289,12 +339,13 @@ def shown_args(args: list[str]) -> str:
 
 def build_report(version: str, system: str, console: str, args: list[str], variables: dict, log_head: str | None,
                  log_tail: str | None, driver: str | None = None, nvidia: bool = True, branch: str = "",
-                 beta: str | None = None) -> str:
+                 beta: str | None = None, launch: str | None = None) -> str:
     """The block, at most MAX_LINES lines. `version`: leonida_version(); `system`: Windows' name and build; `console`:
     the profile the next PLAY runs; `args`: the switches PLAY passes; `variables`: the LEONIDA_* values in effect;
     `log_head` and `log_tail`: the ends of the newest play log, None when there is none. `driver` is only for a caller
     that has it from elsewhere; otherwise it is the log's (#3325). `nvidia`: the start's card is an NVIDIA one.
-    `branch`: the copy's branch; `beta`: on the beta copy, BETA.md's build line ("" without one), None on main."""
+    `branch`: the copy's branch; `beta`: on the beta copy, BETA.md's build line ("" without one), None on main.
+    `launch`: how the last start ended, from the launcher's log (launch_result), None without one."""
     gpu = gpu_from_log((log_head or "") + "\n" + (log_tail or ""))
     driver = driver or gpu["driver"]
     options = describe_options(args, nvidia)
@@ -315,9 +366,10 @@ def build_report(version: str, system: str, console: str, args: list[str], varia
         f"Frame generation: {safe_text(options['frame_gen'])}",
         "Options: " + (shown_args(args) or "(defaults)"),
         "Variables: " + ("; ".join(shown)[:MAX_LINE] if shown else "(none)"),
+        *([f"Last start: {launch[:MAX_LINE]}"] if launch else []),
     ]
     if log_head is None and log_tail is None:
-        tail = ["Last errors: no play log found (turn on Log in Settings or use Run in diagnostic mode)"]
+        tail = ["Last errors: no play log found (start the game with PLAY, or use Run in diagnostic mode)"]
     else:
         errors = error_lines(log_tail or log_head or "", min(MAX_ERROR_LINES, MAX_LINES - len(head) - 1))
         tail = ["Last errors of the newest play log:" if errors else "Last errors of the newest play log: none"]

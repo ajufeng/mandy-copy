@@ -124,11 +124,57 @@ The same steps are on the launcher's **Help** page, each with its button where t
 6. A crash or "device removed": close overlays and recorders, lower the settings, try again.
 7. Still broken? **Copy info for a bug report** and paste it in the help channel.
 
+## The game's files before PLAY
+
+Before PLAY starts the game, the launcher compares the game folder with the manifest of the copy in use
+(`game/xbox-1.0.2.1.json`, 108 files): each file must be there with the size the manifest gives. Only names and sizes
+are read (one `stat` per file, milliseconds), no file is opened or hashed. A folder that lacks a file or holds one of
+another size is not started: a dialog and the Output panel say how many files differ and name the first 10 ("and N
+more"), that the copy is incomplete or from another packaging, and that a complete copy from the player's own Xbox
+is needed. The play log (`play-launcher-*.log`) names every file, and so does **Copy my info**; **Copy info for a
+bug report** ends with the count and the first 10. A player's folder without the 46 `data/ttdb/*.ttpf` files
+started, then stopped at the title's own breakpoint (`0x80000003` at image + `0x3e42541`) as the intro loaded, with
+nothing to say why; the check names that before the start. Ported from Darner (their issue/PR #421,
+`DARNER_SKIP_FILE_CHECK`), the idea only.
+
+- The full check of every file's SHA-256 stays a separate step: **Tools > Check game files** (below), or
+  `python -I tools/manifest_verifier.py "<game folder>" --manifest game/xbox-1.0.2.1.json`.
+- `LEONIDA_SKIP_FILE_CHECK=1`, in Settings' advanced options (Advanced mode, passed through `-More`) or in the
+  launcher's own environment, starts without the check, for a developer with another packaging on purpose; the play
+  log says it was skipped.
+- A copy without the manifest, or one that cannot be read, starts as before, with a line in the play log; without a
+  game folder the existing "Choose the game folder" message comes first.
+
+## The full check of the game's files
+
+**Tools > Check game files (full, a few minutes)** reads every file the manifest of the copy in use lists
+(`game/xbox-1.0.2.1.json` of the main, beta or custom branch's copy) and compares its SHA-256, so support can ask a
+player to press a button instead of pasting the `manifest_verifier.py` command. It catches what the size-only check
+before PLAY cannot: a file of the right size with other bytes. The launcher loads `tools/manifest_verifier.py` in its
+own process (by path, as the mod manager does: beside the launcher from source, the copy's `tools/` in the installed
+app, run by the app's own Python) and calls `verify_manifest` on a worker thread, one file at a time (no
+`concurrent.futures` needed), so the window stays free.
+
+- The Output panel shows files done / to hash, GiB done and the read speed in MiB/s, updated in place. The same
+  button then reads **Cancel the file check**: the read stops within one 8 MiB chunk (`manifest_verifier`'s
+  `on_chunk` hook).
+- PLAY and the other Tools that run something wait until the check ends; the button is greyed while the game runs
+  and refused while a game started elsewhere runs.
+- The end: a dialog and the Output panel say "OK - all 108 files match" or "N problems: X missing, Y changed" (and
+  "Z unreadable" when any) with the first 10 names and "and N more". Files the manifest does not list (caches, logs)
+  are counted as information, never as a problem.
+- The full result goes to `%LOCALAPPDATA%\Leonida\logs\game-files-check.txt` (the play-log folder): when, which
+  channel, the result, every file that differs and every file the manifest does not list, with names relative to the
+  game folder only. **Copy my info** adds the last result with every file that differs; **Copy info for a bug
+  report** the result and the first 10.
+
 ## Languages
 
 English, French, Spanish, Portuguese and German. The launcher follows Windows' display language
 (`GetUserDefaultUILanguage`; on Linux the `LANG`-style variables) and falls back to English; **Language** in
-Settings overrides it. The translations are `tools/launcher_i18n/<code>.json`, each mapping the English text in
+Settings overrides it, and PLAY passes that choice to the game as `LEONIDA_LANGUAGE=<code>` (through `-More`, which
+`play-nvidia.ps1` keeps when it clears the other `LEONIDA_*`); following the system passes nothing and the runtime reads
+Windows' language itself. The translations are `tools/launcher_i18n/<code>.json`, each mapping the English text in
 `tools/leonida_launcher.py` to its translation: a text without one shows in English. A new text in the launcher
 needs its line in every file, which `tests/test_leonida_launcher.py` checks (same keys, same `{fields}`).
 
@@ -162,10 +208,39 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   short lines of plain text on the clipboard, to paste in Discord or in a GitHub issue: the commit and date, Windows'
   version, the card the newest `%LOCALAPPDATA%\Leonida\logs\play-*.log` names (the runtime logs no driver version,
   and the video memory only with `LEONIDA_ADAPTER`: those read "not in the log"), the profile, resolution, upscaler,
-  frame generation, switches and `LEONIDA_*` values PLAY runs with, and up to 10 error lines of that log. Each log
+  frame generation, switches and `LEONIDA_*` values PLAY runs with, how the last start ended (`Last start:`, from the
+  launcher's play log below) and up to 10 error lines of that log. Each log
   line is scrubbed: home folders become `%USERPROFILE%`, hex runs of 8 digits or more, `0x` values, hex-like names
   after a shader stage word and the values of `program=`, `shader=`, `pipeline=`, `pso=` and `hash=` are removed,
   and lines are cut at 200 characters. It holds no game data and no paths; read it before pasting anyway.
+- **The launcher's play log** (every PLAY, `LaunchLog`): `%LOCALAPPDATA%\Leonida\logs\play-launcher-<date>-<time>-<pid>.log`
+  is opened at PLAY's first step, before the build tools, the game folder and the scripts are checked, and holds the
+  time, the channel, branch and commit, the switches and `LEONIDA_*` values, the command, the scripts' and the game's
+  output (the runtime's stderr when `-Log` is off; at most 32 MB) and a `Result:` line: the exit code, or why the game
+  never started (no game folder, missing build tools, a script that could not start, downloads stopped). Home folders
+  are written as `%USERPROFILE%`; the newest ten are kept (`play-nvidia.ps1` prunes only its own `play-*.log`). Copy info
+  reads the runtime's `-Log` file when it was written for the same start, else this one. The idea is Darner's
+  (`record_startup_error`, a log for a start that fails while it is prepared), written again for this launcher.
+- **Direct3D 12 runtime** (Settings, under Graphics card; applied at once, for the copy in use): **Windows (built
+  in)** on Windows 11 (no `D3D12\` folder beside `leonida.exe`, so it asks Windows for its own runtime), or an Agility
+  SDK version, which runs `d3d12\scripts\get-d3d12.ps1 -Version <v>` (nuget.org, package and DLL SHA-256 and
+  Microsoft's signature checked; a failed download keeps the previous runtime). Windows 10 has no Windows choice and
+  defaults to 1.614.1. The menu lists only the versions of the script's `switch ($Version)` marked on their block's
+  first line: `# recommended` (one at most, first), `# tested in game: PASS`, `# experimental:` (after the tested
+  ones, with a warning) and `# preview:` (one at most, last, only with Windows Developer Mode on, read from HKLM and
+  never changed). Adding a version to the menu takes its verified hashes in the script, one PASS run in game and the
+  marker line. Beside it: the Agility version the newest `play-*.log` names (`leonida.exe` logs it only for a
+  version other than 1.614), else the `D3D12Core.dll` version in the folder, or Windows' own.
+- **What's new** (in the rail before Help): the lines of `CHANGELOG.md` the last **Update Mandy** brought, by day
+  (headings as written) and category, with a filter row (All and the categories present), **Known issues** in the
+  warning colour and **Earlier changes** for the whole file. New lines are found by reading the file at the commit
+  before the update (`git show <old>:CHANGELOG.md`) and after it and comparing whole entries (a bullet with its
+  sub-lines; a rewrapped or moved entry is not new), so nothing is fetched. Before any update is noted (a first
+  start, a zip copy) it shows the latest day. After an update that brings lines, a **Mandy updated: N changes**
+  banner offers **See what's new** or **Later**, and the rail shows the count until the page is opened; both are kept
+  in the settings' `whats_new` (per copy: the commit last seen, the update shown, the count, the banner), so they
+  survive the restart after an update of the launcher. Each copy reads its own file; the beta copy links `BETA.md`.
+  A copy without `CHANGELOG.md` says so and shows no count. `tests/test_launcher_whats_new.py` covers the reading.
 - **Settings**: the page of the launcher mockup OreoFR chose: cards in two columns
   with switches, segmented choices and lists, a short line under some options and the longer text when the pointer
   rests on one; saved with **Save** (PLAY saves too):
@@ -289,8 +364,10 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   choices are kept and come back when an NVIDIA card is chosen. Off
   Windows, or when no card is read, nothing is greyed for the card.
   On Linux only the game folder and Series X are used.
-  Under frame generation, DLSS, ray tracing, the profile and Smooth Motion a muted line "F1 menu: <value>" says that
-  the F1 menu's file holds a value for the same setting.
+  Under frame generation, DLSS, ray tracing, the profile, Smooth Motion, the window shape and the picture in the
+  window a muted line "F1 menu: <value>" says that the F1 menu's file still holds another value for the same setting
+  (one the sync below could not take over or write); "F1 menu file not read: ..." when the file is there but cannot
+  be read.
 - **Run in diagnostic mode** (Play, Settings and Tools): PLAY with `-Log` and `LEONIDA_D3D12_DRED=1`; when the game
   ends the logs folder opens, for the newest file to go with a report.
 - **Copy my info** (the same three places): puts on the clipboard what a report needs and shows it first: the
@@ -396,7 +473,13 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   name the branch and the commit, and on beta add `Channel: beta` and `BETA.md`'s "Built on ..." line. A custom
   repository or branch set in Settings stays the main copy's: the menu shows that branch as its value, with main and
   beta as the other choices (main makes the main copy follow `main` again, through the normal *Update Mandy*). The
-  list is fixed: no network call fills it.
+  list is fixed: no network call fills it. **A custom branch typed on beta** (a valid name other than `main` and
+  `beta`, for example a test branch support puts a player on) is never ignored: *Save*, or *Update Mandy* with the
+  field changed, asks, then switches to the main copy and moves it to that branch (`beta_custom_plan`: the settings
+  get `channel` main, the branch and `update_on_start`; the restarted launcher runs the normal *Update Mandy* once its
+  first update check is over, with its backup branch and its refusal over local changes, and says so in the output).
+  No answers it with an output line and leaves beta as it is. Picking that branch in the menu from beta does the same
+  switch. An empty field is `main` again; an invalid name is refused with the usual message.
 - **A copy downloaded as a zip** has no `.git`. Its Updates card says so, with **Update Mandy**, which makes the
   folder a clone in place (`zip_to_clone`): `git init`, `origin` set to `https://git.leonida.now/leonida/mandy.git`,
   a fetch of `main`, a local `main` following it, and the index set to it with the files left as they are. Every
@@ -453,7 +536,32 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
 
 The in-game F1 menu saves its choices in `d3d12\leonida-settings.txt` (`LEONIDA_*=value` lines;
 `d3d12/scripts/play-nvidia.ps1` reads it at every start), and the launcher keeps its own options in `launcher.json`
-and passes them as switches at every PLAY. For one setting, the newest choice wins:
+and passes them as switches at every PLAY.
+
+**The launcher keeps the two the same** (`sync_menu`; the rule is written once, above it in
+`tools/leonida_launcher.py`). The settings both have are the profile (`LEONIDA_MENU_CONSOLE`), DLSS
+(`LEONIDA_UPSCALE`), Smooth Motion (`LEONIDA_MENU_SMOOTH_MOTION`), frame generation (`LEONIDA_FRAME_GEN`,
+`LEONIDA_FSR_FRAMEGEN`), ray tracing (`LEONIDA_HW_RT`, `LEONIDA_BVH_BUILDER`), the window shape (`LEONIDA_ASPECT`)
+and the picture in the window (`LEONIDA_PRESENT_SCALE`):
+
+- when the window opens and every time it comes back to the front, it reads the menu file of the copy in use (beta's
+  own on beta) and, for each of those settings where the two disagree, the **newest** wins: the file's modification
+  time against the time the launcher last changed that setting (kept in `launcher.json` as `menu_sync`; the file wins
+  a tie). With no time kept yet, the scripts' rule below decides. What the menu wins is saved into `launcher.json` and
+  shown by the controls (a control holding a change not saved yet is left as it is);
+- a change to one of them saved in Settings (Save, or PLAY with a change not saved) is written into the menu file
+  too: its line is replaced where it stands, the file's other lines, their order and its line ending are kept, and the
+  new file is put in place in one step. DLSS with Auto on Series X, and frame generation's Auto, take the line out
+  (the script's own choice, which F1 then shows as the start set it). The next F1 shows the launcher's value;
+- the menu's values the launcher has no control for (the FPS cap, a render scale, the A/B switches) stay in the file
+  and show on their rows in **Advanced mode** ("F1 menu: <value>"); they are never copied into the Advanced field;
+- without an NVIDIA card, the menu's DLSS, DLSS frame generation and Smooth Motion are neither taken nor written
+  (they stay in the file for an NVIDIA card, as `-CardMask` keeps them);
+- a menu file that cannot be read or written leaves both sides as they were: the notes say so, the output says the
+  file was not updated, and the next pass writes it.
+
+At every start `play-nvidia.ps1` still merges the two as below; it is the safety net for a file changed while the
+launcher was closed, and with the sync both usually say the same. For one setting, the newest choice wins:
 
 - an option you **changed in the launcher since the last PLAY** is passed as chosen (`-Chosen`): it wins over the F1
   menu's value for the same setting, and the script drops that value from the menu file;
@@ -461,7 +569,8 @@ and passes them as switches at every PLAY. For one setting, the newest choice wi
   is one, wins;
 - the **advanced options**, the frame limit and crash tracing (`-More`) always win at a normal start.
 
-So the launcher can show one value while the game starts with the F1 menu's. The Play card lists what the F1 menu
+Before the sync the launcher could show one value while the game started with the F1 menu's; now that is left for a
+value the sync could not take (the note beside the control says it). The Play card lists what the F1 menu
 saved ("Saved in the F1 menu", read again when the window comes back to the front and when a run ends), and
 **Clear F1 settings** deletes that file, after a confirmation and only while the game is not running: the next start
 then uses the launcher's options and the game's defaults. With no file or nothing in it the card says "Nothing saved
@@ -490,6 +599,10 @@ edges, the 16 GB RAM and laptop caps, AMD, Intel and GTX without DLSS, RTX 20 / 
 start applied once and never over saved settings), the output pump's batches (`take_output`: 10 001 lines are one insert a turn), the
 translations (every text of the window in every language), the language choice, the driver number, Copy my info, the
 mod list, what is new upstream (the pull requests' titles) and the Python offer of `Launcher.bat`.
+`python -I tests/test_launcher_file_check.py` covers the game file check on fake folders and a tiny fake manifest
+(all there, one missing, another size, the skip switch, no manifest, the play log and Copy info naming every file).
+`python -I tests/test_launcher_full_check.py` covers Tools > Check game files on the same kind of fake folder (all
+match, one missing, one of the same size with other bytes, other files, Cancel, the result file and both Copy infos).
 
 ## Saves: what the bytes are, and what is not edited
 
