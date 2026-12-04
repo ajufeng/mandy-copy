@@ -2171,3 +2171,21 @@ refusal whatever the sizes.
 - **In-game test to do** (not run): Series S, DLSS performance, FG 2x, on an RTX 50 card if possible, 300 s in the
   world with no device loss. The log must show whether the fallback serves: "upscale context: a stand-in context" or "upscale
   jitter: the phase count is made here" means it did (and the cause); neither means the crash comes from elsewhere.
+
+## The breakable glass's alpha prepass left out on AMD cards (2026-12-04, LEONIDA_AMD_GLASS_PREPASS)
+
+Ported from TrustNo1/Darner 8796899ef (trustno1-coder, GPL-3.0-or-later); the measurements are Darner's, not
+re-measured here (no AMD card on this side).
+
+- **What**: every AMD crash report of Darner's v2026.12.03.01 that named a pipeline (8 logs: RX 9060 XT, RX 7900
+  XTX and others, drivers 26.6.2 and 26.10.44) faulted inside AMD's shader compiler (`amdxc64.dll`+0xd7d464,
+  +0xd7d274, +0xcde82c) building the pipeline of vertex `4afb138ba2e54313` with pixel `cad3ecfdcdcf2a7d`
+  (`BreakableGlass_AlphaPrepass`), at start, about a minute into loading, with the loss guard on or off. Both shaders
+  translated byte for byte as in the build before, so the fault is the driver's compile, not a translation the
+  translator rejects.
+- **Here**: `pipeline/make.rs` `left_out()` leaves out every pipeline with that pixel shader when the host adapter's
+  PCI vendor is AMD (0x1002), as it leaves out the ray-tracing resolve without a builder: the pipeline is never
+  handed to the driver and its draws are counted as left out. The breakable glass's alpha prepass is then not drawn
+  on AMD cards. `LEONIDA_AMD_GLASS_PREPASS=1` builds it again (for a driver that no longer crashes on it). Other
+  vendors are unchanged.
+- **Not known**: whether the glass looks wrong without its prepass, and which AMD driver, if any, builds it.
