@@ -204,6 +204,8 @@ pub(crate) fn refresh() {
     }
     LEAST[0].fetch_min(physical, Ordering::Relaxed);
     LEAST[1].fetch_min(commit, Ordering::Relaxed);
+    // The player's warning when commit is almost gone, from the same figure.
+    crate::low_commit::look(commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {

@@ -28,6 +28,13 @@ Get-CimInstance Win32_PageFileUsage | Select-Object Name, AllocatedBaseSize
 Repeat the same load after restarting. Keep the first and second run's commit
 and GPU memory readings so the effect can be checked.
 
+The runtime warns on screen when Windows has less than 2 GB left to commit
+(`LEONIDA_LOW_COMMIT_MB`, in MB; `0` turns it off): a box at the top left for
+30 seconds, again every 5 minutes while commit stays low, and a
+`Windows is almost out of commit` line in the log. It clears once commit is
+512 MB above the floor again. After Darner (TrustNo1/Darner, GPL-3.0-or-later)
+commit 8f19e38.
+
 ## Fixed page file sizing for the Series X profile (48 GB RAM)
 
 On a PC with less physical memory than the game commits (about 59 GB at the

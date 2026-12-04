@@ -199,11 +199,61 @@ static CURRENT: Mutex<Current> = Mutex::new(Current {
 });
 static PAINTER: Mutex<Option<Painter>> = Mutex::new(None);
 
+/// What the mods drew last ([`publish`]) and the renderer's own notice
+/// ([`notice`]), laid over them: the overlay shows both.
+struct Lists {
+    mods: Vec<Cmd>,
+    notice: Vec<Cmd>,
+}
+
+static LISTS: Mutex<Lists> = Mutex::new(Lists {
+    mods: Vec::new(),
+    notice: Vec::new(),
+});
+
 /// Sets what the overlay shows from the next present on: `cmds` (an empty
-/// list: nothing). Called by the mods' thread once a frame, and only paints
-/// when the list or the picture's height changed.
+/// list: nothing), with the renderer's notice ([`notice`]) over them.
+/// Called by the mods' thread once a frame, and only paints when the list
+/// or the picture's height changed.
 pub fn publish(cmds: &[Cmd]) {
-    publish_with(cmds, height(), || system_fonts());
+    publish_lists(cmds, height(), || system_fonts());
+}
+
+fn publish_lists(cmds: &[Cmd], height: u32, source: impl FnOnce() -> Box<dyn FontSource + Send>) {
+    let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    if lists.mods != cmds {
+        lists.mods = cmds.to_vec();
+    }
+    show(&lists, height, source);
+}
+
+/// Sets the renderer's own notice (`leonida-gpu`: a warning for the player,
+/// such as Windows running low on memory), shown over what the mods draw
+/// until it is set again; an empty list takes it away. Called again with
+/// the same list it only paints if the picture's height changed.
+pub fn notice(cmds: &[Cmd]) {
+    notice_with(cmds, height(), || system_fonts());
+}
+
+fn notice_with(cmds: &[Cmd], height: u32, source: impl FnOnce() -> Box<dyn FontSource + Send>) {
+    let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    if lists.notice != cmds {
+        lists.notice = cmds.to_vec();
+    }
+    show(&lists, height, source);
+}
+
+/// Paints the mods' list and the notice as one (the notice last: on top).
+fn show(lists: &Lists, height: u32, source: impl FnOnce() -> Box<dyn FontSource + Send>) {
+    if lists.notice.is_empty() {
+        publish_with(&lists.mods, height, source);
+    } else {
+        // The notice is kept whole: the mods' list gives way to it at the cap.
+        let room = MAX_COMMANDS.saturating_sub(lists.notice.len());
+        let mut all = lists.mods[..lists.mods.len().min(room)].to_vec();
+        all.extend_from_slice(&lists.notice);
+        publish_with(&all, height, source);
+    }
 }
 
 fn publish_with(cmds: &[Cmd], height: u32, source: impl FnOnce() -> Box<dyn FontSource + Send>) {
@@ -362,6 +412,47 @@ mod tests {
         assert_eq!(second.layers.width, 20);
         publish_with(&[], 1080, || Box::new(Dots));
         assert_eq!(knobs::work() & knobs::LUA_DRAW, 0);
+        assert!(frame().is_none());
+    }
+
+    #[test]
+    fn the_notice_shows_alone_and_over_the_mods_and_outlives_their_lists() {
+        let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        publish_lists(&[], 1080, || Box::new(Dots));
+        notice_with(&[], 1080, || Box::new(Dots));
+        assert!(frame().is_none());
+        // No mod draws: the notice alone.
+        let warn = [rect(100.0, 10.0, 50.0, 10.0)];
+        notice_with(&warn, 1080, || Box::new(Dots));
+        assert_eq!(knobs::work() & knobs::LUA_DRAW, knobs::LUA_DRAW);
+        let alone = frame().unwrap();
+        assert_eq!((alone.origin, alone.layers.width), (Some((100, 10)), 50));
+        // Set again unchanged: not painted again.
+        notice_with(&warn, 1080, || Box::new(Dots));
+        assert_eq!(frame().unwrap().version, alone.version);
+        // A mod draws: both, in one picture.
+        publish_lists(&[rect(0.0, 0.0, 10.0, 10.0)], 1080, || Box::new(Dots));
+        let both = frame().unwrap();
+        assert_eq!((both.origin, both.layers.width, both.layers.height), (Some((0, 0)), 150, 20));
+        // The mod stops drawing: the notice stays.
+        publish_lists(&[], 1080, || Box::new(Dots));
+        assert_eq!(frame().unwrap().origin, Some((100, 10)));
+        // The notice is taken away: nothing, and the work bit is down.
+        notice_with(&[], 1080, || Box::new(Dots));
+        assert!(frame().is_none());
+        assert_eq!(knobs::work() & knobs::LUA_DRAW, 0);
+    }
+
+    #[test]
+    fn a_full_mod_list_gives_way_to_the_notice() {
+        let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mods = vec![rect(0.0, 0.0, 1.0, 1.0); MAX_COMMANDS];
+        publish_lists(&mods, 1080, || Box::new(Dots));
+        notice_with(&[rect(500.0, 500.0, 10.0, 10.0)], 1080, || Box::new(Dots));
+        let f = frame().unwrap();
+        assert_eq!((f.layers.width, f.layers.height), (510, 510));
+        publish_lists(&[], 1080, || Box::new(Dots));
+        notice_with(&[], 1080, || Box::new(Dots));
         assert!(frame().is_none());
     }
 }
