@@ -461,9 +461,8 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         // Ranges of the heap to look at, and whether a range holds a page the
         // fallback of renderer port #2 looks at whole; the slots its marks told of.
-        let parts: Vec<(usize, usize, bool)>;
         let mut told: Vec<(u32, u32)> = Vec::new();
-        if crate::port_descriptors::adopted(start) {
+        let parts: Vec<(usize, usize, bool)> = if crate::port_descriptors::adopted(start) {
             // Renderer port #2: the slots the title's patched stores and our
             // calls marked, in place of the changed pages; and a few of the
             // pages the watch says were written (asked now and then), whole.
@@ -472,11 +471,11 @@ pub(crate) fn sync_heaps() {
                 crate::port_descriptors::asked(&written.take(start as usize, end as usize));
             }
             let pages = crate::port_descriptors::to_check(frame);
-            parts = crate::port_descriptors::plan_parts(start, end, step, mirrored_count, &told, &pages, crate::watch::PAGE);
+            crate::port_descriptors::plan_parts(start, end, step, mirrored_count, &told, &pages, crate::watch::PAGE)
         } else {
             // Whole records, each in one part only.
-            parts = sync_record_parts(written.take(start as usize, end as usize), start as usize, step, mirrored_count);
-        }
+            sync_record_parts(written.take(start as usize, end as usize), start as usize, step, mirrored_count)
+        };
         spent[0] += since(began);
         // The marks' runs are short: more of them a job.
         let per_job = if told.is_empty() { SYNC_PAGES } else { SYNC_PAGES.max(parts.len() / 48) };

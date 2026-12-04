@@ -3047,11 +3047,6 @@ impl ValueWait {
         Self { address, comparison, reference, wide, mask, engine: engine.min(3) as u8 }
     }
 
-    /// The engine that waits, 3 for one not known.
-    pub(crate) fn engine(&self) -> u8 {
-        self.engine
-    }
-
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
@@ -3172,10 +3167,25 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-/// `mask` and `engine` are the call's own arguments; with `LEONIDA_LIST_VALUE_PRODUCERS=0` they are not read
-/// (no mask, engine unknown).
+/// A value wait as the list method that records it gives it: the address, the comparison and its
+/// reference, whether it is 64 bits wide, the 32-bit wait's mask (all ones when there is none), the
+/// engine that waits (see [`values::ENGINES`]) and the method's own address, for the measure of a long
+/// call.
+struct ValueWaitCall {
+    address: u64,
+    comparison: u32,
+    reference: u64,
+    wide: bool,
+    mask: u32,
+    engine: u32,
+    entry: usize,
+}
+
+/// `call.mask` and `call.engine` are the call's own arguments; with `LEONIDA_LIST_VALUE_PRODUCERS=0` they are
+/// not read (no mask, engine unknown).
 #[inline(always)]
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, mask: u32, engine: u32, entry: usize) {
+fn wait_for(this: This, call: ValueWaitCall) {
+    let ValueWaitCall { address, comparison, reference, wide, mask, engine, entry } = call;
     let (mask, engine) = if values::extended() { (mask, engine) } else { (u32::MAX, 3) };
     let wait = ValueWait::new(address, comparison, reference, wide, mask, engine);
     if values::extended() {
@@ -3240,29 +3250,13 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
 }
 /// The 32-bit wait: `(address, comparison, reference, mask, engine)`; the last two are on the stack.
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64, mask: u32, engine: u32) {
-    wait_for(
-        this,
-        address,
-        comparison,
-        reference,
-        false,
-        mask,
-        engine,
-        wait_value as *const () as usize,
-    );
+    let entry = wait_value as *const () as usize;
+    wait_for(this, ValueWaitCall { address, comparison, reference, wide: false, mask, engine, entry });
 }
 /// The 64-bit wait: `(address, comparison, reference, engine)`, the engine on the stack; no mask.
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64, engine: u32) {
-    wait_for(
-        this,
-        address,
-        comparison,
-        reference,
-        true,
-        u32::MAX,
-        engine,
-        wait_value64 as *const () as usize,
-    );
+    let entry = wait_value64 as *const () as usize;
+    wait_for(this, ValueWaitCall { address, comparison, reference, wide: true, mask: u32::MAX, engine, entry });
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
