@@ -42,6 +42,7 @@ use crate::host::{HostList, host, transition};
 
 pub(crate) mod amplify;
 pub(crate) mod batch;
+pub(crate) mod census;
 
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"

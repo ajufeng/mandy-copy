@@ -251,6 +251,236 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+/// The most milliseconds all of a frame's texture passes
+/// ([`State::heap_textures`]) may take together (`LEONIDA_TEXTURE_FRAME_MS`,
+/// 1 to 1000; unset or 0: off, as before). Each pass has its own time
+/// (`LEONIDA_TEXTURE_STAGE_MS`, 250) and the frame a budget of bytes, but
+/// the pass runs once per list, so while the world streams the passes of
+/// one frame could together take far more than any one of them; with this,
+/// what does not fit waits for the next frame, as it does past the bytes. A
+/// soft limit, checked at slot boundaries: a pass reserves its slice of the
+/// frame before its queue is prepared (that preparation counts), passes
+/// running at once share the frame's time ([`FrameTime`]), and a pass that
+/// finds the frame's time used up skips its queue's scan and sort. A
+/// backlog (catch-up, as the last pass found it) gets three times the
+/// ceiling, as it gets three times the span. Early runs and bakes keep their
+/// own budgets.
+///
+/// After TrustNo1/Darner `DARNER_TEXSPK_PASS_MS` (draw.rs `texspk_pass_ms`,
+/// GPL-3.0-or-later; 8 ms in its launcher), which measured 39.4 to 47.0 fps
+/// walking through the world on an RTX 4090. Not measured on this tree.
+fn texture_frame_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| parse_texture_frame_ms(std::env::var("LEONIDA_TEXTURE_FRAME_MS").ok().as_deref()))
+}
+
+/// [`texture_frame_ms`]'s value from the variable's text: a whole number of
+/// milliseconds above 0, at most 1000.
+fn parse_texture_frame_ms(text: Option<&str>) -> Option<u64> {
+    text.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0).map(|ms| ms.min(1000))
+}
+
+/// The frame's time for its texture passes together (`LEONIDA_TEXTURE_FRAME_MS`):
+/// one word, the frame's number (its low 32 bits) and the microseconds its
+/// passes reserved or took (the high 32). A pass reserves its slice before it
+/// starts, so passes of the frame running at once on several list workers
+/// share one budget instead of each reading the same remainder; it settles
+/// against the frame it reserved from when it ends (what it did not use goes
+/// back, what it took past its slice, at most one slot, is charged), and a
+/// settle for a frame that has ended is dropped, so a late pass of frame N
+/// takes nothing from frame N+1. The frame in the word only moves forward: a
+/// reservation that reaches it with an older frame (its worker paused between
+/// reading the frame and reserving) gets nothing and leaves the newer frame's
+/// reservations alone. Lock-free: a compare-and-swap loop on the word. (Review
+/// of #3291.)
+struct FrameTime {
+    word: AtomicU64,
+}
+
+/// A slice of a frame's texture time, reserved by [`FrameTime::reserve`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimeSlice {
+    frame: u32,
+    granted_us: u32,
+}
+
+impl FrameTime {
+    const fn new() -> Self {
+        Self { word: AtomicU64::new(u64::MAX) }
+    }
+
+    fn unpack(word: u64) -> (u32, u32) {
+        (word as u32, (word >> 32) as u32)
+    }
+
+    fn pack(frame: u32, spent_us: u32) -> u64 {
+        u64::from(frame) | (u64::from(spent_us) << 32)
+    }
+
+    /// Whether frame `tag` comes before frame `seen` (32-bit frame numbers,
+    /// compared across their wrap). The empty word's `u32::MAX` is one before
+    /// frame 0, so every first frame is newer.
+    fn older(tag: u32, seen: u32) -> bool {
+        (tag.wrapping_sub(seen) as i32) < 0
+    }
+
+    /// Takes up to `want_us` of frame `frame`'s `cap_us`; None when the
+    /// frame has nothing left (its passes stop before any work).
+    fn reserve(&self, frame: u64, cap_us: u32, want_us: u32) -> Option<TimeSlice> {
+        let tag = frame as u32;
+        let mut now = self.word.load(Ordering::Relaxed);
+        loop {
+            let (seen, spent) = Self::unpack(now);
+            if Self::older(tag, seen) {
+                return None; // a frame that has ended: it neither resets nor takes the newer frame's time
+            }
+            let spent = if seen == tag { spent } else { 0 };
+            let granted = want_us.min(cap_us.saturating_sub(spent));
+            if granted == 0 {
+                return None;
+            }
+            match self.word.compare_exchange_weak(
+                now,
+                Self::pack(tag, spent.saturating_add(granted)),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(TimeSlice { frame: tag, granted_us: granted }),
+                Err(actual) => now = actual,
+            }
+        }
+    }
+
+    /// Settles `slice` with the microseconds the pass took: the rest goes
+    /// back, any excess is charged, to the frame it came from only.
+    fn settle(&self, slice: TimeSlice, used_us: u32) {
+        let mut now = self.word.load(Ordering::Relaxed);
+        loop {
+            let (seen, spent) = Self::unpack(now);
+            if seen != slice.frame {
+                return; // the frame ended: nothing of it to give back or charge
+            }
+            let spent = if used_us >= slice.granted_us {
+                spent.saturating_add(used_us - slice.granted_us)
+            } else {
+                spent.saturating_sub(slice.granted_us - used_us)
+            };
+            match self.word.compare_exchange_weak(now, Self::pack(seen, spent), Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => now = actual,
+            }
+        }
+    }
+}
+
+/// The texture passes' shared frame time.
+static FRAME_TIME: FrameTime = FrameTime::new();
+
+/// Microseconds of a [`std::time::Duration`], at most `u32::MAX`.
+fn duration_us(d: std::time::Duration) -> u32 {
+    u32::try_from(d.as_micros()).unwrap_or(u32::MAX)
+}
+
+/// A reserved slice of [`FRAME_TIME`], settled when the pass ends, however
+/// it ends.
+struct FrameTimeGuard {
+    slice: TimeSlice,
+    began: std::time::Instant,
+}
+
+impl FrameTimeGuard {
+    fn granted(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(u64::from(self.slice.granted_us))
+    }
+}
+
+impl Drop for FrameTimeGuard {
+    fn drop(&mut self) {
+        FRAME_TIME.settle(self.slice, duration_us(self.began.elapsed()));
+    }
+}
+
+#[cfg(test)]
+mod texture_frame_tests {
+    use super::{parse_texture_frame_ms, FrameTime, TimeSlice};
+
+    #[test]
+    fn the_ceiling_is_read_as_said() {
+        assert_eq!(parse_texture_frame_ms(None), None);
+        assert_eq!(parse_texture_frame_ms(Some("0")), None);
+        assert_eq!(parse_texture_frame_ms(Some("x")), None);
+        assert_eq!(parse_texture_frame_ms(Some(" 8 ")), Some(8));
+        assert_eq!(parse_texture_frame_ms(Some("5000")), Some(1000));
+    }
+
+    #[test]
+    fn passes_at_once_share_one_budget() {
+        // Two passes of frame 7 start before either ends (two list workers):
+        // the second gets what the first left, not the full 8 ms again.
+        let t = FrameTime::new();
+        let a = t.reserve(7, 8_000, 250_000).unwrap();
+        assert_eq!(a.granted_us, 8_000);
+        assert_eq!(t.reserve(7, 8_000, 250_000), None);
+        // The first ends early: what it did not use goes to the next pass.
+        t.settle(a, 5_000);
+        assert_eq!(t.reserve(7, 8_000, 250_000).unwrap().granted_us, 3_000);
+        // Many threads at once never take more than the cap together.
+        let t = std::sync::Arc::new(FrameTime::new());
+        let granted: u32 = (0..8)
+            .map(|_| {
+                let t = t.clone();
+                std::thread::spawn(move || (0..100).filter_map(|_| t.reserve(1, 8_000, 300)).map(|s| s.granted_us).sum::<u32>())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .sum();
+        assert_eq!(granted, 8_000);
+    }
+
+    #[test]
+    fn a_late_pass_charges_its_own_frame_only() {
+        let t = FrameTime::new();
+        let late = t.reserve(10, 8_000, 250_000).unwrap();
+        // Frame 11 begins while frame 10's pass still runs.
+        let first = t.reserve(11, 8_000, 3_000).unwrap();
+        assert_eq!(first, TimeSlice { frame: 11, granted_us: 3_000 });
+        // Frame 10's pass ends having taken 12 ms: frame 11 is not charged.
+        t.settle(late, 12_000);
+        assert_eq!(t.reserve(11, 8_000, 250_000).unwrap().granted_us, 5_000);
+    }
+
+    #[test]
+    fn a_pass_past_its_slice_is_charged_and_an_exhausted_frame_skips_the_work() {
+        let t = FrameTime::new();
+        let a = t.reserve(3, 8_000, 8_000).unwrap();
+        // Over by one slot: charged to the frame (a soft limit at slot boundaries).
+        t.settle(a, 9_500);
+        // Nothing left: the next pass gets no slice, so it skips its queue's
+        // preparation (heap_textures returns before texture_slots_due).
+        assert_eq!(t.reserve(3, 8_000, 250_000), None);
+        // A catch-up pass's larger ceiling still has room in the same frame.
+        assert_eq!(t.reserve(3, 24_000, 250_000).unwrap().granted_us, 14_500);
+        // The next frame starts afresh.
+        assert_eq!(t.reserve(4, 8_000, 250_000).unwrap().granted_us, 8_000);
+    }
+
+    #[test]
+    fn a_late_reservation_of_an_ended_frame_gets_nothing() {
+        // Frame 11 holds 3 ms; a worker that read frame 10 before pausing
+        // reserves now: it gets nothing, and frame 11 keeps its 5 ms.
+        let t = FrameTime::new();
+        assert_eq!(t.reserve(11, 8_000, 3_000).unwrap().granted_us, 3_000);
+        assert_eq!(t.reserve(10, 8_000, 250_000), None);
+        assert_eq!(t.reserve(11, 8_000, 250_000).unwrap().granted_us, 5_000);
+        // Across the 32-bit wrap the order holds: u32::MAX comes before 0.
+        let t = FrameTime::new();
+        assert_eq!(t.reserve(u64::from(u32::MAX) + 1, 8_000, 2_000).unwrap().granted_us, 2_000); // frame 0 of the next lap
+        assert_eq!(t.reserve(u64::from(u32::MAX), 8_000, 250_000), None);
+        assert!(FrameTime::older(u32::MAX, 0) && !FrameTime::older(0, u32::MAX) && !FrameTime::older(7, 7));
+    }
+}
+
 /// Whether `frame` is new to `seen`, which then holds it. With `peek` the
 /// shared word is read first and written only when the frame changed
 /// (`LEONIDA_FRAME_PEEK=0`: swapped at every ask, as before).
@@ -2243,6 +2473,9 @@ pub(crate) static HEAP_TEXTURES_AWAY: AtomicU64 = AtomicU64::new(0);
 /// Slots the pass found up to date already: their texture is uploaded by
 /// the draws that read it through a table (it has a staging buffer).
 pub(crate) static HEAP_TEXTURES_TABLED: AtomicU64 = AtomicU64::new(0);
+/// Texture passes that found their frame's time (`LEONIDA_TEXTURE_FRAME_MS`)
+/// used up and stopped before their queue's scan and sort.
+pub(crate) static HEAP_TEXTURES_FRAME_SPENT: AtomicU64 = AtomicU64::new(0);
 /// The queue of textures picked by index at the last pass
 /// (`TextureQueue::census`): slots in it, due, waiting for their memory,
 /// uploaded in part, and the frames the oldest due one has waited.
@@ -4224,6 +4457,42 @@ impl State {
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
         }
+        // The frame's ceiling on the time of all its passes together
+        // (`LEONIDA_TEXTURE_FRAME_MS`), for the plain passes of the lists
+        // (early runs and bakes keep their own budgets): this pass's slice is
+        // reserved now, before its queue is prepared, so the preparation
+        // counts and passes running at once share it ([`FrameTime`]). The
+        // catch-up ceiling follows the backlog the last pass found.
+        static LAST_ON_TIME: AtomicU64 = AtomicU64::new(0);
+        static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let catchup = *CATCHUP.get_or_init(|| std::env::var_os("LEONIDA_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
+        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let span_ms = *SPAN_MS.get_or_init(|| {
+            std::env::var("LEONIDA_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
+        });
+        let mut time_spent = false;
+        let frame_time = match texture_frame_ms() {
+            Some(cap) if PASS_BUDGET.get().is_none() => {
+                let backlog = catchup && LAST_ON_TIME.load(Ordering::Relaxed) >= 1024;
+                let (cap, own) = if backlog { (cap.saturating_mul(3), span_ms.saturating_mul(3)) } else { (cap, span_ms) };
+                let ms_us = |ms: u64| u32::try_from(ms.saturating_mul(1000)).unwrap_or(u32::MAX);
+                // One pass asks for half of the ceiling at most (review: the
+                // frame's first pass took all of it, and the passes running at
+                // once found none left): what it does not use goes back when it
+                // ends (`settle`).
+                match FRAME_TIME.reserve(frame, ms_us(cap), ms_us(own).min(ms_us(cap) / 2).max(1)) {
+                    Some(slice) => Some(FrameTimeGuard { slice, began: std::time::Instant::now() }),
+                    // The frame's time is used up: the slots' bookkeeping below
+                    // still runs (it notes what changed), but the pass stops
+                    // before its queue's scan and sort; the slots stay due.
+                    None => {
+                        time_spent = true;
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
         // staged (4 GB in all, after which later textures stayed empty for
@@ -4267,9 +4536,14 @@ impl State {
             host.texture_slots_waiting(frame);
         }
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        if time_spent {
+            HEAP_TEXTURES_FRAME_SPENT.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
         // (Those that are due later after all that are due.)
         let on_time = due.len();
+        LAST_ON_TIME.store(on_time as u64, Ordering::Relaxed);
         if baking {
             let known: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
             static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -4321,15 +4595,10 @@ impl State {
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
-        static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("LEONIDA_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
-        }));
+        let span = std::time::Duration::from_millis(span_ms);
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `LEONIDA_TEXTURE_CATCHUP=0` keeps the plain budget.
-        static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let catchup = *CATCHUP.get_or_init(|| std::env::var_os("LEONIDA_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
         let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
@@ -4360,7 +4629,10 @@ impl State {
         }
         let mut served = true;
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            if SPENT.load(Ordering::Relaxed) >= bytes_at_most
+                || began.elapsed() > span
+                || frame_time.as_ref().is_some_and(|t| t.began.elapsed() > t.granted())
+            {
                 served = false;
                 break;
             }
@@ -4815,6 +5087,7 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
+        drop(frame_time); // settled against the frame it was reserved from
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
@@ -6605,7 +6878,7 @@ impl State {
         kind: u32,
         pack: u32,
         len: u64,
-    ) -> Option<(ID3D12Resource, u64)> {
+    ) -> Result<(ID3D12Resource, u64), crate::indirect::census::Why> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
@@ -6644,7 +6917,7 @@ impl State {
                     if batch_why() {
                         BATCH_WHY[6].fetch_add(1, Ordering::Relaxed);
                     }
-                    return Some((scratch.clone(), at));
+                    return Ok((scratch.clone(), at));
                 }
                 #[cfg(feature = "diagnostics")]
                 if batch_why() {
@@ -6660,14 +6933,16 @@ impl State {
         if batch_spans() {
             list.batch_opened();
         }
-        let (mut table, scratch) = opened?;
-        let at = table.place_packed(id, offset, kind, pack)?;
+        let opened = opened.ok_or(crate::indirect::census::Why::NoBatch)?;
+        crate::indirect::census::batched(kind);
+        let (mut table, scratch) = opened;
+        let at = table.place_packed(id, offset, kind, pack).ok_or(crate::indirect::census::Why::NoRoom)?;
         #[cfg(feature = "diagnostics")]
         if batch_why() {
             BATCH_WHY[0].fetch_add(1, Ordering::Relaxed);
         }
         self.batch = Some(Batch { clamp: Some((table, scratch.clone())), wrote: false });
-        Some((scratch, at))
+        Ok((scratch, at))
     }
 
     /// Leonida: before an execution the amplification stage launches (`crate::indirect::amplify`):
@@ -6953,10 +7228,18 @@ impl State {
                 return self.amplified_mesh(list, p, (&args.buffer, at), *root_at, (arguments, len), mode);
             }
         }
-        // One record without a count: clamped in a batch (`batches`).
+        // One record without a count: clamped in a batch (`batches`); a batch that refuses it
+        // keeps why, for the census.
+        let mut refused = None;
         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind, pack_k, len)
+            match self.batched(list, &args, arguments, kind, pack_k, len) {
+                Ok(hit) => Some(hit),
+                Err(why) => {
+                    refused = Some(why);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -7033,6 +7316,14 @@ impl State {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
+                // (A clamp of no record records barriers but no dispatch: not a pass counted.)
+                if records > 0 {
+                    crate::indirect::census::single(kind, count.is_some(), || {
+                        crate::indirect::census::why(alone, batches(), max, count.is_some())
+                            .or(refused)
+                            .expect("a single pass has a reason: a condition, or the batch that refused it")
+                    });
+                }
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
