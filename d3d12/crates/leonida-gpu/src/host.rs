@@ -8010,8 +8010,10 @@ impl Host {
         RELAY_MOVED.notify_one();
         if told && !late_writes() {
             self.settle(&mut submitted, WHY_WRITES);
-        } else if sizes {
+        } else if sizes || crate::memory::sizes_open() {
             self.settle(&mut submitted, WHY_READ);
+            // What it asked is read again now that it landed.
+            crate::memory::sizes_landed();
         } else if most && relay_exact() {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());

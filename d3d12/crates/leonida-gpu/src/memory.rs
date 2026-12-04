@@ -823,26 +823,121 @@ impl Memory {
 const SIZES: usize = usize::MAX - (9 << 33);
 
 /// Whether a submission that asks for the sizes of structures is waited for,
-/// and landed, before the title goes on (`LEONIDA_BVH_SIZES_WAIT=1`; off).
+/// and landed, before the title goes on, and whether the slots it asked are
+/// checked afterwards ([`SizeSlots`]). On unless `LEONIDA_BVH_SIZES_WAIT=0`,
+/// which is how it was before (off: the wait was a plain settle, unchecked).
+/// Only the builder's own program of a size is concerned
+/// (`LEONIDA_BVH_BUILDER=1`).
 ///
-/// Off: it does not help. In run light-15, with it, 33 of 154 copies had the
-/// slot's old size still (all of them recorded one frame after the size was
-/// asked for) against 53 of 230 in light-11, 48 of 275 dynamic structures
-/// were good, and the title asks in every frame, so every frame waits (109 ms
-/// against 90). The title reads the slot before our submission of the asking
-/// list is through, or reads it for another purpose; not known.
+/// The old wait did not help: in run light-15, with it, 33 of 154 copies had
+/// the slot's old size still (all of them recorded one frame after the size
+/// was asked for) against 53 of 230 in light-11, and the title asks in every
+/// frame, so every frame waited (109 ms against 90). A settle ends when the
+/// flights it waited for have landed, and nothing said that the slot had
+/// changed: the small buffer's copy back to the title may be left out of
+/// what the settle covers (a range that is not declared, a buffer in place,
+/// one that is not written back), and the title does not look whether the
+/// size is there before it takes memory of that size and copies into it.
 ///
-/// The title asks for a new structure's compacted size (a program of one
-/// thread stores it into a small buffer), reads it a frame or two later
-/// without looking whether it is there, takes memory of that size and copies
-/// the structure into it. With submissions that land up to two frames late it
-/// read what the slot held before, some other structure's size, and the copy
-/// wrote over its neighbours: of 230 such copies of run light-11, 99 were
-/// asked for two frames earlier and landed in that frame, none of those with
-/// the right size.
+/// What is done now: the slot and what it held when the size was asked for
+/// are noted, and when the submission has landed the title's memory is
+/// looked at. A slot that changed is ready. One that did not stays open, and
+/// every submission after it settles the flights in the air first
+/// ([`sizes_open`]) until it changed or two frames went by, so the title's
+/// next barrier does not pass before the value (and the count of what stayed
+/// stale, in the log line "sizes asked", says which case it was). Nothing
+/// is waited for when no slot is open.
 fn sizes_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LEONIDA_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
+    crate::toggled!("LEONIDA_BVH_SIZES_WAIT")
+}
+
+/// The bytes of a structure that is compacted: its header counts its nodes of
+/// 64 bytes without the last one (the dword at +4), and the builder's program
+/// of a structure's size stores one more; an empty structure is 0 bytes, not
+/// a node.
+fn compacted_bytes(nodes: u64, empty: bool) -> u64 {
+    if empty { 0 } else { (nodes + 1) * 64 }
+}
+
+/// How a slot asked for a size stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    /// Asked: the title's memory held this and the submission is not landed.
+    Asked,
+    /// The submission landed and the slot still held it.
+    Stale,
+}
+
+/// What the title's memory held at the slots the builder was asked to store a
+/// size into, until it changed. No GPU needed: the title's memory is read
+/// through a function it is given.
+#[derive(Default)]
+struct SizeSlots {
+    open: Vec<(u64, u32, u64, Slot)>,
+    /// Asked, changed when landed, changed later, still the same after two
+    /// frames.
+    counts: [u64; 4],
+}
+
+/// A slot that still held its old value this many frames after the ask is
+/// given up (its size may be the same one).
+const GIVEN_UP: u64 = 2;
+
+impl SizeSlots {
+    /// `at` was asked for a size in `frame`, and held `was`.
+    fn ask(&mut self, at: u64, was: u32, frame: u64) {
+        self.counts[0] += 1;
+        self.open.retain(|s| s.0 != at);
+        self.open.push((at, was, frame, Slot::Asked));
+    }
+
+    /// The submissions are landed in `frame`: each slot is read once more
+    /// (`read`). How many are open.
+    fn landed(&mut self, frame: u64, read: impl Fn(u64) -> u32) -> usize {
+        let counts = &mut self.counts;
+        self.open.retain_mut(|(at, was, since, slot)| {
+            if read(*at) != *was {
+                counts[if *slot == Slot::Asked { 1 } else { 2 }] += 1;
+                return false;
+            }
+            if frame.wrapping_sub(*since) >= GIVEN_UP {
+                counts[3] += 1;
+                return false;
+            }
+            *slot = Slot::Stale;
+            true
+        });
+        self.open.len()
+    }
+}
+
+static SLOTS: Mutex<SizeSlots> = Mutex::new(SizeSlots { open: Vec::new(), counts: [0; 4] });
+
+/// Whether a slot asked for a size has not changed yet: flights in the air
+/// are settled before the next submission goes on.
+pub(crate) fn sizes_open() -> bool {
+    sizes_wait() && !SLOTS.lock().unwrap_or_else(|e| e.into_inner()).open.is_empty()
+}
+
+/// The submissions that asked are landed (and the slots they asked read once
+/// more): how many are still the old ones.
+pub(crate) fn sizes_landed() -> usize {
+    let frame = crate::frame::current();
+    let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if slots.open.is_empty() {
+        return 0;
+    }
+    let open = slots.landed(frame, |at| {
+        let mut b = [0u8; 4];
+        crate::host::copy_mapped(b.as_mut_ptr(), at as *const u8, 4, false);
+        u32::from_le_bytes(b)
+    });
+    let n = slots.counts[0];
+    if n.is_power_of_two() || n.is_multiple_of(100) {
+        let [asked, ready, late, stale] = slots.counts;
+        tracing::info!(asked, ready, late, stale, open, frame, "sizes asked: ready when landed, ready later, still the old value after two frames");
+    }
+    open
 }
 
 /// Whether a dispatch of the builder is its program of a structure's size:
@@ -890,7 +985,7 @@ fn packed_len(header: u64) -> Option<u64> {
     let marks = version >> 16;
     // The header counts its nodes of 64 bytes without the last one: the
     // builder's own program of a structure's size stores one more.
-    let len = (nodes + 1) * 64;
+    let len = compacted_bytes(nodes, false);
     (version & 0xFFFF == 6 && marks & 0x8100 == 0x8100 && nodes > 0 && len <= PACKED).then_some(len)
 }
 
@@ -951,6 +1046,10 @@ pub(crate) fn ready(
     let builds = use_ != Use::Reads;
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
+        let at = written[0];
+        let mut b = [0u8; 4];
+        crate::host::copy_mapped(b.as_mut_ptr(), at as *const u8, 4, false);
+        SLOTS.lock().unwrap_or_else(|e| e.into_inner()).ask(at, u32::from_le_bytes(b), frame);
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
@@ -1314,6 +1413,48 @@ mod tests {
         title[41] = 8;
         assert_eq!(merge(&title, &mut ours, false), 1);
         assert_eq!(ours, title);
+    }
+
+    #[test]
+    fn a_compacted_size_is_one_node_more_than_the_header_counts_and_empty_is_none() {
+        assert_eq!(compacted_bytes(0x9a1a, false), 0x9a1b * 64);
+        assert_eq!(compacted_bytes(0, false), 64);
+        assert_eq!(compacted_bytes(0x9a1a, true), 0);
+    }
+
+    #[test]
+    fn a_slot_is_ready_once_it_changed_and_not_before() {
+        let mut slots = SizeSlots::default();
+        slots.ask(0x100, 7, 10);
+        // Landed, and the title's memory still has the slot's old value.
+        assert_eq!(slots.landed(10, |_| 7), 1);
+        assert_eq!(slots.counts, [1, 0, 0, 0]);
+        // Landed later: the value came after the barrier.
+        assert_eq!(slots.landed(11, |_| 640), 0);
+        assert_eq!(slots.counts, [1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn a_slot_that_changed_when_landed_is_not_kept() {
+        let mut slots = SizeSlots::default();
+        slots.ask(0x100, 7, 10);
+        slots.ask(0x200, 9, 10);
+        assert_eq!(slots.landed(10, |at| if at == 0x100 { 64 } else { 9 }), 1);
+        assert_eq!(slots.counts, [2, 1, 0, 0]);
+    }
+
+    #[test]
+    fn a_slot_asked_again_is_the_new_ask_and_one_that_never_changes_is_given_up() {
+        let mut slots = SizeSlots::default();
+        slots.ask(0x100, 7, 10);
+        slots.ask(0x100, 8, 11);
+        assert_eq!(slots.open.len(), 1);
+        assert_eq!(slots.landed(11, |_| 8), 1);
+        assert_eq!(slots.landed(12, |_| 8), 1);
+        assert_eq!(slots.landed(13, |_| 8), 0);
+        assert_eq!(slots.counts, [2, 0, 0, 1]);
+        // Nothing open, nothing to wait for.
+        assert_eq!(slots.landed(14, |_| 0), 0);
     }
 
     #[test]

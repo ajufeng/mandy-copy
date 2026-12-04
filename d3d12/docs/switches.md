@@ -169,7 +169,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_BVH_FENCES` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | Whether buffer atomics of the ray-tracing structure builder stand between two fences (`LEONIDA_BVH_FENCES=0`: they do not). |
 | `LEONIDA_BVH_MISS` | see the code |  | yes |  | `leonida-gpu/hwrt.rs` +6 | The tests' way to translate as with `LEONIDA_BVH_MISS=1` ([`bvh_miss`]). |
 | `LEONIDA_BVH_QUARANTINE` | see the code |  |  |  | `leonida-gpu/pipeline.rs` | `LEONIDA_BVH_QUARANTINE=1`: what the structure builder's stages store stays in the host's copies and is not copied back into title memory. |
-| `LEONIDA_BVH_SIZES_WAIT` | see the code |  |  |  | `leonida-gpu/memory.rs` | Whether a submission that asks for the sizes of structures is waited for, and landed, before the title goes on (`LEONIDA_BVH_SIZES_WAIT=1`; off). |
+| `LEONIDA_BVH_SIZES_WAIT` | on, `0` turns it off | yes |  |  | `leonida-gpu/memory.rs` | On unless `LEONIDA_BVH_SIZES_WAIT=0`, which is how it was before (off: the wait was a plain settle, unchecked). |
 | `LEONIDA_BVH_TRACE` | see the code |  |  |  | `leonida-gpu/memory.rs` | `LEONIDA_BVH_TRACE=1`: the sizes the builder is asked for (its program of one thread that stores a structure's compacted size) and when title memory has them, and the copies to a place of that size. |
 | `LEONIDA_CAPTURE_ALL` | see the code |  |  |  | `leonida-gpu/capture.rs` +1 | `LEONIDA_CAPTURE_ALL=1`: every frame for as long as the title runs. |
 | `LEONIDA_CAPTURE_FRAMES` | see the code |  |  |  | `leonida-gpu/capture.rs` | Frames listed in `LEONIDA_CAPTURE_FRAMES` (comma-separated): saved too, and their draws traced at debug level. |
