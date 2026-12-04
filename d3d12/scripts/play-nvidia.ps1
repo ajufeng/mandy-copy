@@ -713,6 +713,28 @@ foreach ($entry in (Read-SettingsFile (Join-Path (Split-Path $root) 'beta-defaul
     if (-not $settings.ContainsKey($entry.Key)) { $settings[$entry.Key] = $entry.Value; $betaApplied += "$($entry.Key)=$($entry.Value)" }
 }
 if ($betaApplied) { Write-Host "Beta defaults (beta-defaults.txt; a value you set yourself wins): $($betaApplied -join ', ')" }
+# Beta branch only (BETA.md, #3403): the relay off on AMD cards. The play set above says LEONIDA_RELAY=2 on every card,
+# and a value set always wins in the runtime (shadow.rs, relay_wanted), so #3403's AMD default could never act: when an
+# AMD card is among the cards the title may run on (-Adapter's, else all) and nobody chose the relay (-Quality, -More or
+# the launcher's Advanced mode, the F1 menu's file), LEONIDA_RELAY is left unset and the runtime decides by the card it
+# makes its device on: off on AMD, stage 2 on any other card (the same as LEONIDA_RELAY=2). LEONIDA_RELAY=2 turns it
+# back on (Darner's players: fewer frames a second with it off, and fewer device losses).
+if ($null -eq $betaVideoCards) {
+    $betaVideoCards = @(try { Get-CimInstance Win32_VideoController -ErrorAction Stop | ForEach-Object {
+        [pscustomobject]@{ Name = "$($_.Name)"; Pnp = "$($_.PNPDeviceID)"; Maker = "$($_.AdapterCompatibility)" } } } catch { })
+}
+$betaCards = @($betaVideoCards)
+if ($Adapter) {
+    $betaPicked = @($betaCards | Where-Object { $_.Name.IndexOf($Adapter, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    if ($betaPicked.Count) { $betaCards = $betaPicked }
+}
+$betaAmd = @($betaCards | Where-Object { $_.Pnp -match 'VEN_1002' -or $_.Maker -match 'Advanced Micro Devices' -or $_.Name -match '\b(AMD|Radeon)\b' })
+$relayChosen = $Quality -or $More.ContainsKey('LEONIDA_RELAY') -or $menu.Contains('LEONIDA_RELAY')
+if ($betaAmd.Count -and -not $relayChosen -and $settings.ContainsKey('LEONIDA_RELAY')) {
+    $settings.Remove('LEONIDA_RELAY')
+    Write-Host "Beta (#3403): AMD card ($($betaAmd[0].Name)): LEONIDA_RELAY left unset, the relay is off on AMD (fewer device losses, fewer frames a second); -More @{LEONIDA_RELAY='2'} turns it back on."
+}
+# End of the beta relay block.
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {

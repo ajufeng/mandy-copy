@@ -17,6 +17,9 @@ its commit), plus the build below.
 - Only pull requests that compiled, passed their tests and were accepted by a separate reviewer are in it.
 - Updated on 2026-12-04: #3415 and #3416 added on top (no rebuild).
 - Updated on 2026-12-04: `main` at `4d9e4d05d` merged in (the launcher's main/beta menu and Auto preset; no rebuild).
+- Updated on 2026-12-04: #3401, #3403, #3406, #3407, #3408, #3412 added on top (no rebuild). #3404 (FSR 4 on AMD) is
+  left out: it conflicts in code with #3378 (both add a field to the upscale record and take the same bit of
+  it, `list.rs` and `ffx.rs`); it comes in once one of them is moved onto the other.
 
 | Pull request | Head | What it does | On by default here? | How to turn it off |
 |---|---|---|---|---|
@@ -25,6 +28,12 @@ its commit), plus the build below.
 | #3400 | `404daa462` | keeps 512 MB under Windows' video memory budget on cards under 7.5 GB | yes, on those cards only | `LEONIDA_VRAM_MARGIN_MB=0` |
 | #3415 | `6e80a61d1` | DLSS mip bias: the title's textures pick sharper mip levels to match the output size when DLSS upscales | yes (beta default), while DLSS upscales | `LEONIDA_MIP_BIAS=0` (`auto-soft` is milder); takes full effect from the next start |
 | #3416 | `61f33457c` | diagnostics only, nothing drawn changes: a freeze report in the log after 15 s without a frame, the crash report shows the code around a fault without any of the game's bytes, repeated Streamline messages are logged once then every 1000th | the freeze report yes; the other two always | `LEONIDA_STALL_REPORT=0` turns the freeze report off; the other two have no switch |
+| #3406 | `2f1ff310e` | hardware ray tracing: after the runtime answers a DXR postbuild query in the title's buffer, that buffer is set back to its common state, so a later copy from it in the same list is valid | yes (it is the fix; only with hardware ray tracing) | no switch |
+| #3407 | `42668568f` | objects the card is done with are released even when one submission's number finishes out of order behind them (they waited for it before) | yes (it is the fix) | no switch |
+| #3401 | `ca67a50c7` | hardware ray tracing: a page-mapping copy walks the ray tracing tables once for all the ranges it frees, not once per range | yes (runtime default); only with hardware ray tracing | `LEONIDA_HWRT_FREED_GATHERED=0` |
+| #3408 | `41e56ebff` | a short notice on screen when Windows has less than 2 GB of commit memory left (the page file is nearly full) | yes (runtime default, 2048 MB) | `LEONIDA_LOW_COMMIT_MB=0` (another number moves the threshold) |
+| #3412 | `402eefcca` | Series S profile with its picture output at 2560x1440 or 3840x2160 through DLSS, instead of 1920x1080 | no: a player's choice (below) | it is off unless asked for |
+| #3403 | `a079dd5cf` | the relay is off on AMD cards when `LEONIDA_RELAY` is not set (Darner's players saw fewer device losses on AMD with it off) | yes on AMD cards (see below); unchanged on NVIDIA and Intel | `LEONIDA_RELAY=2` turns the relay back on |
 
 Switches are set in the launcher's Advanced mode (Settings) or with `-More @{NAME='value'}` on the play scripts.
 
@@ -37,6 +46,29 @@ when the start does not set it already, and says at the start which it set ("Bet
 yourself always wins: in the launcher's Advanced mode, with `-More`, or in the F1 menu's file; `NAME=0` turns one
 off. A variable set in your own PowerShell window does not count: the script clears the `LEONIDA_*` variables it does
 not set before the start. `scripts/play-linux.sh` does not read the file.
+
+### Try it yourself
+
+- **#3412, Series S at 1440p or 4K:** `-SeriesSOutput 1440` or `-SeriesSOutput 2160` with `-SeriesS` on
+  `scripts\play-d3d12.ps1`, or `LEONIDA_SERIES_S_OUTPUT=1440` (or `2160`) in the launcher's Advanced mode. It needs DLSS
+  (an NVIDIA RTX card and its files) and more video memory (the script warns under 10 GB for 2160); without DLSS the
+  start is refused. It is not on for everyone for those reasons.
+
+### AMD cards
+
+- **#3403, the relay:** every start used to set `LEONIDA_RELAY=2` on every card, so #3403's AMD default could not act.
+  On this branch only, `play-nvidia.ps1` leaves `LEONIDA_RELAY` unset when an AMD card is among the cards the game may
+  run on (the `-Adapter` one, else all) and you did not choose the relay yourself (`-Quality`, `-More`, the launcher's
+  Advanced mode, the F1 menu's file); it prints "Beta (#3403): AMD card ...". The runtime then decides by the card it
+  really runs on: relay off on AMD, stage 2 on any other card (the same as before). Expect fewer frames a second on AMD
+  with it off (Darner's players measured about half) in exchange for fewer device losses; `LEONIDA_RELAY=2` brings the
+  relay back. On NVIDIA and Intel nothing changes.
+- **#3404, FSR 4:** not in this build (see above). AMD cards keep the stretch to the screen as before.
+
+### Heap twin (#3399): a caution
+
+It has not run in game yet. If you see flickering, objects drawn a frame ahead, or stretched faces or bodies, turn it
+off with `LEONIDA_HEAP_TWIN=0` and report it (say you are on beta, with the launcher's "Copy info").
 
 ## How it is made
 
