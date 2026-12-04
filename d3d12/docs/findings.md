@@ -1827,3 +1827,18 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+## The shadow buffer after a DXR postbuild answer (2026-12-04)
+
+Not measured in game yet; read from the code and from Darner `2519633` (Ondra97, GPL-3.0), ported.
+
+- **`HwRtManager::emit_postbuild` left the title's shadow buffer in copy-destination state.** The buffer sits in common
+  state and is promoted by the write (`WriteBufferImmediate` for a size answer, `CopyBufferRegion` for a serialization
+  answer). A buffer promoted to a write state keeps it until the command list ends, so a later command of the same list
+  that reads those bytes as a copy source (the title copies the size answer on) finds it in the wrong state, which the
+  D3D12 promotion rules do not allow (what a driver does then is not defined; not seen here yet).
+- **Now each answer that writes the shadow ends with a barrier from copy destination back to common** (`postbuild_steps`,
+  `shadow_to_common`; in the copy path it shares the `ResourceBarrier` that sets the scratch back to unordered access).
+  The unit test `a_postbuild_write_leaves_the_shadow_in_common_state` checks, for every info type, that the barrier comes
+  after the last write and ends the steps. To confirm in game: a run with hardware ray tracing on (an RTX 4070 drives it),
+  300 s without device loss, and the debug layer quiet about the shadow's state.
