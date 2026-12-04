@@ -1877,3 +1877,28 @@ Not measured here yet: this note says what changed and what has to be measured b
   `LEONIDA_VRAM_MARGIN_MB=0`, B: unset), same save; count device losses (`crashes.log`, 0x887A0005 / 0x8007000E),
   read DXGI use against budget and shared use from the memory lines, frame-time median per phase. Expect stability
   more than average fps; watch for more blur or more small copies (less room for textures).
+
+## Texture LOD bias for the title's samplers (`LEONIDA_MIP_BIAS`, off by default; from Darner `1b45773`, 2026-12-04)
+
+- **Why.** Under DLSS the scene is drawn at a fraction of the output size, so the title's mip levels are chosen for the
+  small picture. NVIDIA's DLSS Programming Guide (3.5) asks for `NativeBias + log2(render width / display width) - 1.0`:
+  -1.585 for 720 lines to 1080, -2.0 to 1440, -2.585 to 2160. If that flickers the guide says to go no further than
+  `log2(render/display)` (-0.585, -1.0, -1.585). Those numbers are NVIDIA's, not measured here.
+- **The switch.** `LEONIDA_MIP_BIAS` unset, empty or `0`: the title's own bias, descriptors untouched. `1` or `auto`: the
+  guide's formula, from the render and output widths of the last DLSS upscale (`dlss::record`), and nothing before one
+  or with the stretch (no DLSS, no offset). `auto-soft`: `log2` only. Any other number: that offset, DLSS or not
+  (`1` alone is the on switch; a +1 offset is written `1.0`). The offset is added to the title's bias and the sum clamped to the D3D12 range.
+- **What it touches.** The samplers the title makes with `CreateSamplerX` (`sampler::console`, written by
+  `descriptor/host.rs`); comparison, min/max reduction, flat-LOD-range and point-filtered samplers keep the title's bias.
+  Static samplers of root signatures and the immediate samplers of translated shaders are not touched, and the plain
+  D3D12 `CreateSampler` form (`View::Sampler`) is not either (as in Darner). A descriptor is written once, so a sampler
+  made before the first DLSS upscale keeps its bias until the title makes it again: the full effect is at the next start
+  with the switch set in the environment, not mid-run.
+- **Log lines.** `LEONIDA_MIP_BIAS: <mode>; offset now ...` at the first sampler, and one summary after 30 s or 256
+  samplers: a histogram of the title's own biases and how many samplers were changed or kept, by reason (it tells whether
+  the title already biases for its own upscaler).
+- **Under `LEONIDA_AB`** (diagnostics build) the switch follows the phase: on is its own mode, `auto` where it was unset.
+- **Status.** Unit tests cover the parsing, the formula, the kept kinds and the histogram. Not played: nothing says yet
+  what it does to the picture or to the frame time (a larger minus is sharper and can shimmer; a lower mip level costs
+  some memory bandwidth). The run to make is an A/B by `LEONIDA_AB` (it compares what it means to only if the title makes its samplers again in each phase: a descriptor is written once, so read the 256-sampler summary first, or start twice, with and without the switch) on Series S at 720 lines with DLSS, looking at fine
+  texture detail (road markings, fences, text) and at shimmer in motion.

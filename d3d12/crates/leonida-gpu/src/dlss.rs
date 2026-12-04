@@ -347,6 +347,8 @@ pub(crate) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, in
         TOLD.call_once(|| tracing::warn!(result = format_args!("{r:#x}"), "DLSS: an evaluation failed; that upscale is a stretch"));
         return false;
     }
+    // The sampler bias of `LEONIDA_MIP_BIAS` follows the render over the output width.
+    crate::mip_bias::note_upscale(render[0].min(in_w), out.Width as u32);
     // LOCAL (11/26): DLSS Frame Generation's inputs (`LEONIDA_FRAME_GEN`), in the state the
     // upscale read them in.
     if crate::fg::collecting() {

@@ -115,6 +115,8 @@ mod dlss;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
+mod mip_bias;
+#[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
