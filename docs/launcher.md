@@ -363,7 +363,8 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   folder and moved in with one rename; a ZIP's entries are checked as Restore checks them (no `..`, drive or absolute
   path).
 - **Updates**: at every start the launcher runs `git fetch` in
-  its own folder and, when the clone is behind the branch it follows, lists the new commits in the Play page's
+  the copy in use (the beta copy and its `beta` branch on beta) and, when the clone is behind the branch it follows,
+  lists the new commits in the Play page's
   Updates card (`git log --first-parent HEAD..@{u}`) with an **Update Mandy** button. Update runs `git pull --ff-only`
   (it stops, changing nothing, if local changes or another branch are in the way). When the clone's branch is no
   longer an ancestor of the server's (its history was rewritten, as `git.leonida.now`'s after 2026-11-23), it first
@@ -372,6 +373,12 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   rebuilds the runtime when `d3d12/` changed; on Linux it only says that `d3d12/` changed, and the rebuild is yours
   to run ([linux.md](linux.md#the-runtime-under-wine-or-proton)). A missing git, a failed check (with git's reason) or a
   branch that follows no upstream is shown in the Updates card and the rail instead of an update.
+  While the window is open it checks again by itself (`auto_check_due`): every 30 minutes, and when the window comes
+  back to the front 10 minutes or more after the last check; never while a game or an update runs, never against a
+  source that is gone, and only every 2 hours after a failed check (no connection, server busy, an error). An update
+  it finds shows in the Updates card and the rail; nothing is installed until *Update Mandy* is pressed. The
+  `check_updates` setting of `launcher.json` set to `false` turns these automatic checks off (the one at start still
+  runs).
 - **main or beta**: the pill at the top of the rail's bottom-left corner (a dot, the branch's name, a chevron; a
   click, Enter or Down opens its list above it: Up/Down/Enter, Escape or a click outside closes it) picks the copy
   the launcher uses. `beta` is

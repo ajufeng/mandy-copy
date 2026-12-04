@@ -4409,5 +4409,130 @@ class BranchMenuTests(unittest.TestCase):
             self.assertEqual(launcher.head_branch(tmp, Git("HEAD")), "")
 
 
+class AutoUpdateCheckTests(unittest.TestCase):
+    """The window's automatic update checks (auto_check_due) on a fake clock: every 30 minutes, on focus after
+    10 minutes, 2 hours after a failure, never while a game runs or against a gone source, off with check_updates."""
+    T0 = 1_000_000.0
+    CURRENT = {"kind": "current", "behind": 0}
+
+    def due(self, minutes, seen=None, **kw):
+        kw.setdefault("running", False)
+        kw.setdefault("checking", False)
+        return launcher.auto_check_due(self.T0 + minutes * 60, self.T0, self.CURRENT if seen is None else seen, **kw)
+
+    def test_every_30_minutes_while_open(self):
+        self.assertFalse(self.due(29))
+        self.assertTrue(self.due(30))
+        self.assertTrue(self.due(31))
+
+    def test_focus_back_after_10_minutes(self):
+        self.assertFalse(self.due(9, focus=True))
+        self.assertTrue(self.due(10, focus=True))
+        self.assertFalse(self.due(10))   # the timer alone still waits for 30 minutes
+
+    def test_never_while_a_game_or_a_check_runs(self):
+        self.assertFalse(self.due(60, running=True))
+        self.assertFalse(self.due(60, running=True, focus=True))
+        self.assertFalse(self.due(60, checking=True))
+
+    def test_backs_off_to_2_hours_after_a_failure(self):
+        for kind in ("offline", "busy", "error"):
+            failed = {"kind": kind, "behind": 0, "detail": "x"}
+            self.assertFalse(self.due(30, failed), kind)
+            self.assertFalse(self.due(119, failed, focus=True), kind)
+            self.assertTrue(self.due(120, failed), kind)
+        # Back to every 30 minutes once a check answers again.
+        self.assertTrue(self.due(30, {"kind": "behind", "behind": 2}))
+
+    def test_a_gone_source_is_never_asked_again_by_itself(self):
+        gone = {"kind": "gone", "behind": 0}
+        self.assertFalse(self.due(24 * 60, gone))
+        self.assertFalse(self.due(24 * 60, gone, focus=True))
+
+    def test_the_setting_turns_it_off(self):
+        self.assertFalse(self.due(24 * 60, enabled=False))
+        self.assertFalse(self.due(24 * 60, enabled=False, focus=True))
+
+    def test_not_checked_yet(self):
+        self.assertTrue(launcher.auto_check_due(self.T0, None, None, running=False, checking=False))
+
+    def test_the_window_runs_it_and_never_updates_by_itself(self):
+        source = Path(launcher.__file__).read_text(encoding="utf-8")
+        body = source[source.index("        def auto_check(self, focus=False):"):]
+        body = body[:body.index("        def open_repo_setting(self):")]
+        self.assertIn("auto_check_due(time.time(), self.last_check, self.update_seen, self.process is not None,", body)
+        self.assertIn("self.check_updates(fetch=True)", body)
+        self.assertNotIn("self.update()", body)
+        self.assertIn("self.root.after(AUTO_CHECK_TICK_MS, self.auto_check_tick)", source)
+        self.assertIn('root.bind("<FocusIn>", lambda _e: self.auto_check(focus=True), add="+")', source)
+
+
+@unittest.skipIf(shutil.which("git") is None, "git is not installed")
+class BetaCopyUpdateTests(unittest.TestCase):
+    """The beta copy (git clone --branch beta, as clone_beta makes it) against a real origin whose beta moves ahead:
+    the check sees the new commits of origin/beta, Update Mandy moves the beta copy, and a rewritten beta is reached
+    through the backup branch (move_to_server_history)."""
+    run_git = staticmethod(ZipToCloneTests.run_git)
+    write = staticmethod(ZipToCloneTests.write)
+
+    def origin(self, tmp):
+        work = os.path.join(tmp, "work")
+        os.mkdir(work)
+        self.run_git(work, "init", "-q")
+        self.run_git(work, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.write(work, {"a.txt": "main\n"})
+        self.run_git(work, "add", "-A")
+        self.run_git(work, "commit", "-q", "-m", "main one")
+        self.run_git(work, "checkout", "-q", "-b", "beta")
+        self.write(work, {"b.txt": "beta one\n"})
+        self.run_git(work, "add", "-A")
+        self.run_git(work, "commit", "-q", "-m", "beta one")
+        bare = os.path.join(tmp, "origin.git")
+        subprocess.run(["git", "clone", "-q", "--bare", work, bare], capture_output=True, check=True)
+        beta = os.path.join(tmp, "repo-beta")
+        clone = launcher.clone_command("git", beta, bare, launcher.BETA_BRANCH)
+        subprocess.run(clone, capture_output=True, check=True)
+        return work, bare, beta
+
+    def push_beta(self, work, bare, text, force=False):
+        self.write(work, {"b.txt": text})
+        self.run_git(work, "add", "-A")
+        self.run_git(work, "commit", "-q", "-m", text.strip())
+        self.run_git(work, "push", "-q", *(["--force"] if force else []), bare, "beta")
+
+    def test_the_check_follows_origin_beta_in_the_beta_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, bare, beta = self.origin(tmp)
+            self.assertEqual(self.run_git(beta, "rev-parse", "--abbrev-ref", "@{u}"), "origin/beta")
+            branch = launcher.followed_branch({"channel": "beta"}, "beta")
+            self.assertEqual(launcher.update_status(beta, branch=branch)["kind"], "current")
+            self.push_beta(work, bare, "beta two\n")
+            self.push_beta(work, bare, "beta three\n")
+            status = launcher.update_status(beta, branch=branch)
+            self.assertEqual((status["kind"], status["behind"]), ("behind", 2))
+            self.assertEqual([c["title"] for c in status["changes"]], ["beta three", "beta two"])
+            # The same again (no cached answer), then Update Mandy on the beta copy fast-forwards it.
+            self.assertEqual(launcher.update_status(beta, branch=branch)["behind"], 2)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(launcher.run_update(beta, windows=False, branch=branch), 0)
+            self.assertEqual(self.run_git(beta, "rev-parse", "HEAD"), self.run_git(work, "rev-parse", "HEAD"))
+            self.assertEqual(self.run_git(beta, "rev-parse", "--abbrev-ref", "HEAD"), "beta")
+            self.assertEqual(launcher.update_status(beta, branch=branch)["kind"], "current")
+
+    def test_a_rewritten_beta_is_reached_through_a_backup_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, bare, beta = self.origin(tmp)
+            old = self.run_git(beta, "rev-parse", "HEAD")
+            self.run_git(work, "reset", "-q", "--hard", "main")
+            self.push_beta(work, bare, "beta rebuilt\n", force=True)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(launcher.run_update(beta, windows=False, branch="beta"), 0, out.getvalue())
+            self.assertEqual(self.run_git(beta, "rev-parse", "HEAD"), self.run_git(work, "rev-parse", "HEAD"))
+            self.assertEqual(self.run_git(beta, "rev-parse", "--abbrev-ref", "@{u}"), "origin/beta")
+            backups = self.run_git(beta, "branch", "--list", "backup/before-update-*", "--format=%(objectname)")
+            self.assertIn(old, backups.split())
+
+
 if __name__ == "__main__":
     unittest.main()

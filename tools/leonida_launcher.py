@@ -155,7 +155,8 @@ DEFAULTS: dict = {
     "adapter": "",           # -Adapter <part of the card's name, or #index>
     "last_switches": "",     # switch_args at the last PLAY, as JSON: only the ones changed since are -Chosen
     "background": "",        # the picture behind PLAY in launcher/; "" = background.* in config_dir()
-    "check_updates": True,   # kept for older files; the check runs at every start whatever it says
+    "check_updates": True,   # False: no automatic check while the window is open (auto_check_due); the one at
+                             # every start runs whatever it says (older launchers saved False for some players)
     "language": "",          # the window's language, "" = the system's (system_language)
     "dred": False,           # crash tracing: LEONIDA_D3D12_DRED=1 (names what the card was doing when it stopped)
     "advanced": "",          # LEONIDA_* variables for -More, "NAME=value" separated by ; or new lines
@@ -1302,6 +1303,33 @@ def check_due(seen: dict | None, manual: bool) -> bool:
     """Whether an update check runs: always when the player pressed Check now; an automatic one (at start, after an
     update) not while the last answer was a source that is gone, so the launcher never retries it in a loop."""
     return manual or (seen or {}).get("kind") != "gone"
+
+
+# The automatic checks while the window is open (auto_check_due): every 30 minutes, 2 hours after a failed one (no
+# connection, server busy, any error), and when the window comes back to the front 10 minutes or more after the
+# last one. Never while a game or an update runs, never against a source that is gone; none of them updates.
+AUTO_CHECK_EVERY = 30 * 60
+AUTO_CHECK_AFTER_FAILURE = 2 * 60 * 60
+AUTO_CHECK_ON_FOCUS = 10 * 60
+AUTO_CHECK_TICK_MS = 60 * 1000   # how often the window asks auto_check_due
+FAILED_CHECKS = ("error", "offline", "busy")
+
+
+def auto_check_due(now: float, last_check: float | None, seen: dict | None, running: bool, checking: bool,
+                   enabled: bool = True, focus: bool = False) -> bool:
+    """Whether an automatic update check runs now (the window's timer, or `focus`: it came back to the front).
+    `last_check` is when the last answer came (time.time(), None before the first); `seen` that answer. Off with the
+    check_updates setting, while a game or an update runs (`running`) or a check runs, and while the source is gone
+    (check_due); after a failed check the next waits AUTO_CHECK_AFTER_FAILURE, so a PC offline is not asked every
+    30 minutes."""
+    if not enabled or running or checking or not check_due(seen, False):
+        return False
+    if last_check is None:
+        return True
+    elapsed = now - last_check
+    if (seen or {}).get("kind") in FAILED_CHECKS:
+        return elapsed >= AUTO_CHECK_AFTER_FAILURE
+    return elapsed >= (AUTO_CHECK_ON_FOCUS if focus else AUTO_CHECK_EVERY)
 
 
 class GitCloneFailed(OSError):
@@ -5094,6 +5122,11 @@ def run_gui() -> int:
             # Updates card says so.
             self.check_updates()
             self.tick_updates()
+            # Then every 30 minutes while the window is open, and when it comes back to the front 10 minutes or
+            # more after the last check (auto_check_due): an update shows in the Updates card and the rail, never
+            # installed without the player's Update Mandy.
+            root.bind("<FocusIn>", lambda _e: self.auto_check(focus=True), add="+")
+            self.root.after(AUTO_CHECK_TICK_MS, self.auto_check_tick)
 
         def px(self, n):
             return int(n * self.k)
@@ -6346,6 +6379,19 @@ def run_gui() -> int:
                     status = {"kind": "error", "behind": 0, "detail": str(exc)[:300]}
                 self.lines.put(("update", None, status))
             threading.Thread(target=work, daemon=True).start()
+
+        def auto_check(self, focus=False):
+            """An automatic update check when auto_check_due says it is time (the timer, or the window back to the
+            front): off with the check_updates setting, never while a game or an update runs."""
+            if auto_check_due(time.time(), self.last_check, self.update_seen, self.process is not None,
+                              self.checking, bool(self.settings.get("check_updates", True)), focus=focus):
+                self.check_updates(fetch=True)
+
+        def auto_check_tick(self):
+            try:
+                self.auto_check()
+            finally:
+                self.root.after(AUTO_CHECK_TICK_MS, self.auto_check_tick)
 
         def open_repo_setting(self):
             """Settings, scrolled to Mandy repository (update source), its field focused."""
