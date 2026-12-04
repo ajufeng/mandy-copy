@@ -86,9 +86,100 @@ unsafe impl Sync for Host {}
 /// thread that finds the lock taken sleeps until it is woken.
 /// `LEONIDA_RETIRE_QUEUES=0`: every thread takes the first, as before.
 /// (After KyleS98/VIctory-Neo 9165dd0.)
-static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; RETIRED_QUEUES] =
-    [const { Mutex::new(std::collections::VecDeque::new()) }; RETIRED_QUEUES];
+static RETIRED: [Mutex<RetiredQueue<Retired>>; RETIRED_QUEUES] = [const { Mutex::new(RetiredQueue::new()) }; RETIRED_QUEUES];
 const RETIRED_QUEUES: usize = 32;
+
+/// One queue of [`RETIRED`], in the order it was pushed to. A thread takes
+/// its submission number before the queue's lock, so another thread of the
+/// same queue can push a lower number after a higher one: the numbers are
+/// then not in order, and taking only the front as far as the numbers allow
+/// would keep what is ready behind a later number. While the numbers are in
+/// order the front is taken; once one comes in below the one before it, the
+/// whole queue is looked through until it is in order again.
+/// (Ported from Darner 412a0ec, ALeCs1080, GPL-3.0-or-later.)
+struct RetiredQueue<T> {
+    entries: std::collections::VecDeque<(u64, T)>,
+    ordered: bool,
+}
+
+impl<T> RetiredQueue<T> {
+    const fn new() -> Self {
+        Self { entries: std::collections::VecDeque::new(), ordered: true }
+    }
+
+    /// Puts `entry` at the end; true when its number is below the last one's
+    /// (an inversion, counted in [`RETIRE_INVERSIONS`] by [`retired_push`]).
+    fn push_back(&mut self, entry: (u64, T)) -> bool {
+        let inverted = self.entries.back().is_some_and(|(at, _)| *at > entry.0);
+        if inverted {
+            self.ordered = false;
+        }
+        self.entries.push_back(entry);
+        inverted
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Moves what waited for submissions up to `finished` to `done`, without
+    /// dropping it here; both keep the order things were pushed in.
+    fn select_ready(&mut self, finished: u64, done: &mut Vec<(u64, T)>) {
+        if self.ordered {
+            let n = self.entries.iter().take_while(|(at, _)| *at <= finished).count();
+            if n != 0 {
+                done.extend(self.entries.drain(..n));
+            }
+            return;
+        }
+        self.ordered = true;
+        RETIRE_SCANNED[0].fetch_add(self.entries.len() as u64, Ordering::Relaxed);
+        let mut last_kept = None;
+        // Each entry once: those kept go to the back, after the last one looked at.
+        for _ in 0..self.entries.len() {
+            let Some(entry) = self.entries.pop_front() else { break };
+            if entry.0 <= finished {
+                done.push(entry);
+            } else {
+                if last_kept.is_some_and(|at| at > entry.0) {
+                    self.ordered = false;
+                }
+                last_kept = Some(entry.0);
+                self.entries.push_back(entry);
+            }
+        }
+    }
+}
+
+/// Pushes to [`RETIRED`] whose number was below the one before it in its
+/// queue, since the start and as of the last line ([`retire_order_line`]).
+static RETIRE_INVERSIONS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Entries the whole-queue look of [`RetiredQueue::select_ready`] went
+/// through (under the queue's lock), since the start and as of the last
+/// line: what an inversion costs.
+static RETIRE_SCANNED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A line, every fifth second of the frame meter, when pushes came in out
+/// of order since the last one: whether the whole-queue look of
+/// [`RetiredQueue::select_ready`] is needed in game.
+fn retire_order_line() {
+    let [(total, new), (scanned_total, scanned)] = [&RETIRE_INVERSIONS, &RETIRE_SCANNED].map(|c| {
+        let total = c[0].load(Ordering::Relaxed);
+        (total, total - c[1].swap(total, Ordering::Relaxed))
+    });
+    if new != 0 || scanned != 0 {
+        tracing::info!(
+            "objects let go out of order in their queue (a lower submission number after a higher one): {new} since the last line, {total} since the start; entries looked through for them under a queue's lock: {scanned} since the last line, {scanned_total} since the start"
+        );
+    }
+}
 
 /// The queue of [`RETIRED`] the calling thread pushes to.
 fn retired_queue() -> usize {
@@ -134,7 +225,9 @@ fn retired_push(entry: (u64, Retired)) {
     };
     #[cfg(not(feature = "diagnostics"))]
     let mut retired = RETIRED[queue].lock().unwrap_or_else(|e| e.into_inner());
-    retired.push_back(entry);
+    if retired.push_back(entry) {
+        RETIRE_INVERSIONS[0].fetch_add(1, Ordering::Relaxed);
+    }
     #[cfg(feature = "diagnostics")]
     RETIRE_WAITS[0].fetch_add(1, Ordering::Relaxed);
 }
@@ -586,11 +679,10 @@ fn bury_lag() -> u64 {
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers of a queue come in order, but for threads that overtake each
-/// other: one of those is dropped a little later than it could be. Of every
-/// queue only what has its own number behind it is taken, so with several
-/// queues nothing goes sooner than with one; between objects of two queues
-/// the order of dropping is not that of their retiring (it never was for
-/// threads that overtook each other).
+/// other ([`RetiredQueue`]): what is ready is taken even behind a later
+/// number. Of every queue only what has its own number behind it is taken,
+/// so with several queues nothing goes sooner than with one; between objects
+/// of two queues the order of dropping is not that of their retiring.
 fn bury(finished: u64) {
     let done = retired_take(&RETIRED, finished.saturating_sub(bury_lag()));
     if done.is_empty() {
@@ -601,26 +693,112 @@ fn bury(finished: u64) {
     reap(Reaped::Objects(done), drop);
 }
 
-/// Takes out of `queues` what waited for submissions up to `finished`: of
-/// each queue its front, as far as the numbers there are not above
-/// `finished`. No queue's lock is held when what is returned is dropped.
-fn retired_take(queues: &[Mutex<std::collections::VecDeque<(u64, Retired)>>], finished: u64) -> Vec<(u64, Retired)> {
+/// Takes out of `queues` what waited for submissions up to `finished`
+/// ([`RetiredQueue::select_ready`]). No queue's lock is held when what is
+/// returned is dropped.
+fn retired_take(queues: &[Mutex<RetiredQueue<Retired>>], finished: u64) -> Vec<(u64, Retired)> {
     let mut done = Vec::new();
     for queue in queues {
-        let mut retired = queue.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n != 0 {
-            done.extend(retired.drain(..n));
-        }
+        queue.lock().unwrap_or_else(|e| e.into_inner()).select_ready(finished, &mut done);
     }
     done
 }
 
 #[cfg(test)]
 mod retired_tests {
-    use super::{Retired, retired_queue, retired_take};
-    use std::collections::VecDeque;
+    use super::{Retired, RetiredQueue, retired_queue, retired_take};
     use std::sync::{Arc, Mutex};
+
+    fn numbers<T>(queue: &RetiredQueue<T>) -> Vec<u64> {
+        queue.entries.iter().map(|(at, _)| *at).collect()
+    }
+
+    /// In order, only the front is taken, as before: up to and with the
+    /// numbers equal to `finished`, and nothing else moves.
+    #[test]
+    fn a_queue_in_order_gives_its_front() {
+        let mut queue = RetiredQueue::new();
+        let mut done = Vec::new();
+        queue.select_ready(0, &mut done);
+        for (at, name) in [(100, 'a'), (110, 'b'), (110, 'c'), (120, 'd')] {
+            assert!(!queue.push_back((at, name)), "{at}: in order");
+        }
+        assert!(queue.ordered);
+        queue.select_ready(99, &mut done);
+        assert!(done.is_empty());
+        queue.select_ready(110, &mut done);
+        assert_eq!(done, [(100, 'a'), (110, 'b'), (110, 'c')]);
+        assert_eq!(numbers(&queue), [120]);
+        assert!(queue.ordered);
+    }
+
+    /// A lower number pushed after a higher one is counted, and no longer
+    /// waits for the higher one; the queue takes its front again once what
+    /// is left is in order.
+    #[test]
+    fn one_out_of_order_does_not_hold_back_those_behind_it() {
+        let mut queue = RetiredQueue::new();
+        let mut inversions = 0;
+        for (at, name) in [(120, 'a'), (100, 'b'), (140, 'c'), (110, 'd'), (130, 'e'), (110, 'f')] {
+            inversions += usize::from(queue.push_back((at, name)));
+        }
+        assert_eq!(inversions, 3, "100 after 120, 110 after 140, 110 after 130");
+        let mut done = Vec::new();
+        queue.select_ready(99, &mut done);
+        assert!(done.is_empty());
+        queue.select_ready(110, &mut done);
+        assert_eq!(done, [(100, 'b'), (110, 'd'), (110, 'f')], "ready although behind 120");
+        assert_eq!(numbers(&queue), [120, 140, 130]);
+        assert!(!queue.ordered, "130 after 140");
+        queue.select_ready(130, &mut done);
+        assert_eq!(&done[3..], [(120, 'a'), (130, 'e')]);
+        assert!(queue.ordered);
+        assert!(queue.push_back((139, 'g')));
+        queue.select_ready(140, &mut done);
+        assert_eq!(&done[5..], [(140, 'c'), (139, 'g')]);
+        assert!(queue.entries.is_empty() && queue.ordered);
+    }
+
+    /// What is taken is moved, not dropped: it goes when the caller lets go.
+    #[test]
+    fn what_is_taken_is_dropped_by_the_caller() {
+        let gone = Arc::new(Mutex::new(Vec::new()));
+        let mut queue = RetiredQueue::new();
+        queue.push_back((2, Told("later", gone.clone())));
+        queue.push_back((1, Told("ready", gone.clone())));
+        let mut done = Vec::new();
+        queue.select_ready(1, &mut done);
+        assert_eq!((done.len(), queue.len()), (1, 1));
+        assert!(gone.lock().unwrap().is_empty());
+        drop(done);
+        assert_eq!(*gone.lock().unwrap(), ["ready"]);
+        drop(queue);
+        assert_eq!(*gone.lock().unwrap(), ["ready", "later"]);
+    }
+
+    /// Every queue of five pushes from four numbers (ties too), against a
+    /// plain partition, at each `finished` in turn.
+    #[test]
+    fn a_queue_takes_what_a_partition_takes() {
+        for code in 0usize..4usize.pow(5) {
+            let mut queue = RetiredQueue::new();
+            let mut expected = Vec::new();
+            for i in 0..5 {
+                let at = ((code >> (2 * i)) & 3) as u64;
+                queue.push_back((at, i));
+                expected.push((at, i));
+            }
+            for finished in 0..4 {
+                let (ready, waiting): (Vec<_>, Vec<_>) = expected.into_iter().partition(|(at, _)| *at <= finished);
+                let mut done = Vec::new();
+                queue.select_ready(finished, &mut done);
+                assert_eq!(done, ready, "{code} at {finished}");
+                assert!(queue.entries.iter().eq(waiting.iter()), "{code} at {finished}");
+                assert_eq!(queue.ordered, waiting.windows(2).all(|w| w[0].0 <= w[1].0), "{code} at {finished}");
+                expected = waiting;
+            }
+        }
+    }
 
     /// Says its name when it is dropped.
     struct Told(&'static str, Arc<Mutex<Vec<&'static str>>>);
@@ -631,12 +809,12 @@ mod retired_tests {
     }
 
     /// Whatever queue an object waits in, it goes when the submission it
-    /// waited for is behind it and not before; one behind a later number in
-    /// its queue (a thread overtaken) goes with that one, later than it could.
+    /// waited for is behind it and not before, even behind a later number in
+    /// its queue (a thread overtaken).
     #[test]
     fn what_is_retired_in_several_queues_goes_after_its_own_submission() {
         let gone = Arc::new(Mutex::new(Vec::new()));
-        let queues: [Mutex<VecDeque<(u64, Retired)>>; 3] = [const { Mutex::new(VecDeque::new()) }; 3];
+        let queues: [Mutex<RetiredQueue<Retired>>; 3] = [const { Mutex::new(RetiredQueue::new()) }; 3];
         let put = |queue: usize, at: u64, name: &'static str| {
             queues[queue].lock().unwrap().push_back((at, Retired::Any(Box::new(Told(name, gone.clone())))));
         };
@@ -650,8 +828,8 @@ mod retired_tests {
             std::mem::take(&mut *gone.lock().unwrap())
         };
         assert!(names(retired_take(&queues, 3)).is_empty());
-        assert_eq!(names(retired_take(&queues, 5)), ["a5"]);
-        assert_eq!(names(retired_take(&queues, 6)), ["b6", "b4 behind b6"]);
+        assert_eq!(names(retired_take(&queues, 5)), ["a5", "b4 behind b6"]);
+        assert_eq!(names(retired_take(&queues, 6)), ["b6"]);
         assert!(names(retired_take(&queues, 8)) == ["a7"]);
         assert_eq!(names(retired_take(&queues, 9)), ["c9"]);
         assert!(queues.iter().all(|q| q.lock().unwrap().is_empty()));
@@ -13600,6 +13778,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
         if five {
+            retire_order_line();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)

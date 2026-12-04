@@ -1924,3 +1924,23 @@ Not measured in game yet; read from the code and from Darner `2519633` (Ondra97,
   The unit test `a_postbuild_write_leaves_the_shadow_in_common_state` checks, for every info type, that the barrier comes
   after the last write and ends the steps. To confirm in game: a run with hardware ray tracing on (an RTX 4070 drives it),
   300 s without device loss, and the debug layer quiet about the shadow's state.
+## Retired objects pushed out of order (2026-12-04)
+
+Not measured in game yet; read from the code and from Darner `412a0ec` (ALeCs1080, GPL-3.0), ported.
+
+- **A retired object could wait behind a later number in its queue.** `retire` takes the submission number before the
+  lock of its thread's queue of `RETIRED`; threads share a queue (32 queues, `retired_queue`), so a thread can push a
+  lower number after another thread's higher one. `bury` took only each queue's front while the numbers there were
+  not above the finished one, so what was ready behind that higher number waited for it: freed later than it could be,
+  never sooner.
+- **`RetiredQueue` (host.rs) remembers whether its numbers are in order.** In order, the front is taken as before; after
+  a push below the one before it, the next take looks through the whole queue once and keeps the waiting entries in
+  their order, and the queue takes its front again once what is left is in order. Unit tests in `retired_tests`: the
+  front in order, one out of order no longer holding back those behind it, what is taken dropped by the caller and not
+  under the lock, and every queue of five pushes from four numbers against a plain partition.
+- **Counted in game:** every fifth second the frame meter writes "objects let go out of order in their queue" when such
+  pushes happened since its last line (`retire_order_line`, `RETIRE_INVERSIONS`), with the count since the start, and
+  how many entries the whole-queue look went through under a queue's lock (`RETIRE_SCANNED`): what an inversion costs.
+  With `LEONIDA_RETIRE_QUEUES=0` every thread shares one queue, so inversions are expected to be frequent there. To
+  learn whether it happens: a run on an 8 GB card (memory is short there, so retired memory freed late counts most), and
+  the line's numbers. No line in a whole run means no inversion, and the whole-queue look never ran.
