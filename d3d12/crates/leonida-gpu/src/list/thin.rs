@@ -694,8 +694,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+/// The count and, if they are asked for (`enhanced::read_asked`), the words of the groups, read here where the
+/// title's memory is valid: the replay has no pointer.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // SAFETY: the title's groups, valid for the call.
+    let census = if count > 0 { unsafe { super::enhanced::read_asked(groups, count) } } else { None };
+    let mut args = [0u64; 1 + super::enhanced::PACKED];
+    args[0] = u64::from(count);
+    args[1..].copy_from_slice(&super::enhanced::pack(census));
+    front(this).put(BARRIER_GROUPS, &args);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -875,7 +882,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => super::barrier_groups_with(list, n as u32, super::enhanced::unpack(&w[1..])),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
@@ -1068,6 +1075,37 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    /// The words of the title's barrier groups are in the stream and come back at the replay, which then has
+    /// them where a direct call has the groups.
+    #[test]
+    fn barrier_group_words_survive_the_stream() {
+        use super::super::enhanced::{PACKED, Words, pack, unpack, Census};
+        let c = Census {
+            words: Words { sync_before: 0x80, sync_after: 0x90, access_before: 0x10, access_after: 0x82 },
+            groups: 3,
+            compute_to_compute: 2,
+            barriers: 4,
+        };
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        for census in [Some(c), None] {
+            let mut args = [0u64; 1 + PACKED];
+            args[0] = 3;
+            args[1..].copy_from_slice(&pack(census));
+            f.put(BARRIER_GROUPS, &args);
+        }
+        let s = std::mem::take(&mut f.words);
+        let n = 1 + 1 + PACKED;
+        for (i, census) in [Some(c), None].into_iter().enumerate() {
+            let w = &s[i * n..(i + 1) * n];
+            assert_eq!((w[0] & 0xffff, w[0] >> 16), (BARRIER_GROUPS, 1 + PACKED as u64));
+            assert_eq!(w[1], 3);
+            assert_eq!(unpack(&w[2..]), census);
+        }
+        // What the replay emits is what a direct call would.
+        assert_eq!(unpack(&s[2..]).unwrap().words.with_host_passes(), c.words.with_host_passes());
     }
 
     /// A view's record is the one at the call, also if its slot is written

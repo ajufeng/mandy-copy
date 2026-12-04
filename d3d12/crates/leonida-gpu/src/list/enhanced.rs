@@ -155,6 +155,11 @@ pub(crate) unsafe fn read(groups: *const u8, count: u32) -> Option<Census> {
                 let at = barriers.add(j * stride).cast::<u32>();
                 [0, 1, 2, 3].map(|k| at.add(k).read_unaligned())
             };
+            // An access of 0 (common: any access that fits) next to a stage is the worst case, which the words
+            // cannot say: the null barrier stays.
+            if (w[0] != 0 && w[2] == 0) || (w[1] != 0 && w[3] == 0) {
+                return None;
+            }
             group = group.merge(Words::of(w[0], w[1], w[2], w[3]));
         }
         census.words = census.words.merge(group);
@@ -163,6 +168,62 @@ pub(crate) unsafe fn read(groups: *const u8, count: u32) -> Option<Census> {
         census.compute_to_compute += u32::from(group.compute_to_compute());
     }
     (census.groups > 0).then_some(census)
+}
+
+/// The groups of a call, if they are to be read: with the switch on, or `LEONIDA_BARRIER_CENSUS=1` (off unless
+/// set and not `0`; `LEONIDA_AB` can name it) for the count alone. Not read otherwise: the title's memory is
+/// left alone.
+///
+/// # Safety
+/// As [`read`].
+pub(crate) unsafe fn read_asked(groups: *const u8, count: u32) -> Option<Census> {
+    if !(wanted() || census_asked()) {
+        return None;
+    }
+    // SAFETY: the caller's.
+    unsafe { read(groups, count) }
+}
+
+/// Whether the groups are counted with the switch off.
+fn census_asked() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("LEONIDA_BARRIER_CENSUS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("LEONIDA_BARRIER_CENSUS"))
+}
+
+/// What a census is in a list's stream (`thin`): `[present, sync words, access words, groups and compute to
+/// compute, barriers]`, so that the replay has the words the title wrote and not its memory.
+pub(crate) const PACKED: usize = 5;
+
+/// The census as words of the stream.
+pub(crate) fn pack(census: Option<Census>) -> [u64; PACKED] {
+    let Some(c) = census else { return [0; PACKED] };
+    let w = c.words;
+    [
+        1,
+        u64::from(w.sync_before) | u64::from(w.sync_after) << 32,
+        u64::from(w.access_before) | u64::from(w.access_after) << 32,
+        u64::from(c.groups) | u64::from(c.compute_to_compute) << 32,
+        u64::from(c.barriers),
+    ]
+}
+
+/// The census from [`pack`]'s words.
+pub(crate) fn unpack(w: &[u64]) -> Option<Census> {
+    if w.len() < PACKED || w[0] == 0 {
+        return None;
+    }
+    let low = |v: u64| v as u32;
+    let high = |v: u64| (v >> 32) as u32;
+    Some(Census {
+        words: Words { sync_before: low(w[1]), sync_after: high(w[1]), access_before: low(w[2]), access_after: high(w[2]) },
+        groups: low(w[3]),
+        compute_to_compute: high(w[3]),
+        barriers: low(w[4]),
+    })
 }
 
 /// Whether the switch is on: off unless set and not `0`; `LEONIDA_AB` can name it.
@@ -405,7 +466,7 @@ mod tests {
     fn groups_are_counted_each_and_merged_into_one_word_set() {
         let c = read_groups(&[
             (KIND_GLOBAL, vec![[0x80, 0x80, 0x10, 0x80], [0x80, 0x80, 0x10, 0x10]]),
-            (KIND_GLOBAL, vec![[ALL, ALL, 0, 0]]),
+            (KIND_GLOBAL, vec![[ALL, ALL, 0x10, 0x10]]),
             (KIND_GLOBAL, vec![[0x80, 0x80, 0x10, 0x2]]),
         ])
         .unwrap();
@@ -416,7 +477,7 @@ mod tests {
 
     #[test]
     fn a_group_without_barriers_counts_for_nothing() {
-        let c = read_groups(&[(KIND_GLOBAL, vec![]), (KIND_GLOBAL, vec![[0x80, 0x80, 0, 0]])]).unwrap();
+        let c = read_groups(&[(KIND_GLOBAL, vec![]), (KIND_GLOBAL, vec![[0x80, 0x80, 0x10, 0x10]])]).unwrap();
         assert_eq!(c.groups, 1);
         assert!(read_groups(&[(KIND_GLOBAL, vec![])]).is_none());
     }
@@ -431,11 +492,38 @@ mod tests {
         }
         // A kind that is not in the header, and a group that names barriers without a pointer.
         assert!(read_groups(&[(7, vec![[0, 0, 0, 0]])]).is_none());
+        assert!(read_groups(&[(KIND_GLOBAL, vec![[0x80, 0x80, 0x10, 0x10]]), (KIND_GLOBAL, vec![[0x80, 0x80, 0x10, 0]])]).is_none());
         let mut bad = Vec::new();
         bad.extend_from_slice(&KIND_GLOBAL.to_le_bytes());
         bad.extend_from_slice(&2_u32.to_le_bytes());
         bad.extend_from_slice(&0_u64.to_le_bytes());
         // SAFETY: the null pointer is refused before it is read.
         assert!(unsafe { read(bad.as_ptr(), 1) }.is_none());
+    }
+
+    #[test]
+    fn an_access_of_zero_next_to_a_stage_is_the_worst_case() {
+        // Before or after, in any kind: the null barrier stays.
+        for kind in [KIND_GLOBAL, KIND_BUFFER, KIND_TEXTURE] {
+            assert!(read_groups(&[(kind, vec![[0x80, 0x80, 0, 0x10]])]).is_none());
+            assert!(read_groups(&[(kind, vec![[0x80, 0x80, 0x10, 0]])]).is_none());
+            // Among others that are fine.
+            assert!(read_groups(&[(kind, vec![[0x80, 0x80, 0x10, 0x10], [0x80, 0x80, 0, 0x10]])]).is_none());
+        }
+        // No stage, no access: nothing to order on that side.
+        assert!(read_groups(&[(KIND_GLOBAL, vec![[0, 0x80, 0, 0x10]])]).is_some());
+        assert!(read_groups(&[(KIND_GLOBAL, vec![[0x80, 0, 0x10, 0]])]).is_some());
+    }
+
+    #[test]
+    fn the_words_go_through_a_stream_and_come_back() {
+        let c = read_groups(&[
+            (KIND_GLOBAL, vec![[SYNC_COMPUTE_SHADING | SYNC_SPLIT, SYNC_COMPUTE_SHADING, 0x10, 0x80]]),
+            (KIND_BUFFER, vec![[PIXEL, ALL, 0x8, 0x2], [0x200, 0x80, 0x400, 0x80]]),
+        ])
+        .unwrap();
+        assert_eq!(unpack(&pack(Some(c))), Some(c));
+        assert_eq!(unpack(&pack(None)), None);
+        assert_eq!(unpack(&[]), None);
     }
 }

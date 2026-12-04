@@ -6582,6 +6582,12 @@ impl State {
         needed
     }
 
+    /// The wait just recorded was an enhanced barrier of the title's words, not one for every write: the next
+    /// wait is recorded even with [`barrier_merge`], whatever stages it names.
+    pub(crate) fn wait_not_for_all(&mut self) {
+        self.waited = false;
+    }
+
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
         // (Not with 3 and 4: there an execution's own record says whether the batch has it.)
@@ -8508,5 +8514,18 @@ mod wait_tests {
         state.waited = true;
         state.reset(std::ptr::null());
         assert!(!state.waited);
+    }
+
+    /// With the merge on, a wait after an enhanced barrier is not left out: a compute to compute barrier does
+    /// not order what a pixel to vertex one after it does.
+    #[test]
+    fn a_wait_after_an_enhanced_barrier_is_not_merged_away() {
+        let mut state = State::default();
+        state.waited = true; // as `wait_for_writes` leaves it after the enhanced barrier is recorded
+        state.wait_not_for_all();
+        assert!(wait_needed(state.waited, true));
+        // After a null barrier it still is left out.
+        state.waited = true;
+        assert!(!wait_needed(state.waited, true));
     }
 }
