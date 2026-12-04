@@ -549,7 +549,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_TEXBACK_LIGHT` | on, `0` turns it off | yes |  |  | `leonida-gpu/texback.rs` | Whether read-backs go the light way (`LEONIDA_TEXBACK_LIGHT=0`: as before): a read-back is tiled outside the tickets' lock, which is taken for the write into title memory alone, into memory its thread keeps; and of a lis... |
 | `LEONIDA_TEXTURE_AWAY_MS` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | Only when it is still away `AWAY_MS` after it was first found away (`LEONIDA_TEXTURE_AWAY_MS`; 0: at once, as before). |
 | `LEONIDA_TEXTURE_BACK` | see the code |  |  |  | `leonida-gpu/texback.rs` | For textures of the kinds in `LEONIDA_TEXTURE_BACK` (comma-separated `&lt;width&gt;x&lt;height&gt;f&lt;format&gt;`; unset or `1`: the four water formats found by the upstream trace; `0`: none), a list in which shaders write one copies it... |
-| `LEONIDA_TEXTURE_BUDGET_MB` | see the code |  |  |  | `leonida-gpu/resource.rs` | The limit `LEONIDA_TEXTURE_BUDGET_MB` sets on the bytes of host copies of the title's textures, if it is set. |
+| `LEONIDA_TEXTURE_BUDGET_MB` | see the code |  |  | yes | `leonida-gpu/resource.rs` | The limit `LEONIDA_TEXTURE_BUDGET_MB` sets on the bytes of host copies of the title's textures, if it is set. |
 | `LEONIDA_TEXTURE_CATCHUP` | see the code |  |  |  | `leonida-gpu/draw.rs` | `LEONIDA_TEXTURE_CATCHUP=0` keeps the plain budget. |
 | `LEONIDA_TEXTURE_COPY` | see the code |  |  |  | `leonida-gpu/texture.rs` | Whether a texture all of whose memory is mapped is read through the kernel's copy instead of in place (`LEONIDA_TEXTURE_COPY=1`; off by default). |
 | `LEONIDA_TEXTURE_FAVOR_REUSED` | off unless set and not `0` | yes |  |  | `leonida-gpu/resource.rs` | ...idle ([`let_go_idle`], where the card's room sets a limit; `LEONIDA_TEXTURE_FAVOR_REUSED=1`; off by default; `LEONIDA_AB` can name it).... |
@@ -605,6 +605,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_VIEW_THREADS_WIDE` | see the code | yes |  | yes | `leonida-gpu/land.rs` | Threads of the pool for the views picked by index ([`each_view`]): as before, and with `LEONIDA_VIEW_THREADS_WIDE=1`. |
 | `LEONIDA_VIPATCH_NO_VIGNETTE` | see the code |  |  |  | `leonida-gpu/host/menu.rs` +1 |  |
 | `LEONIDA_VOLUME_VIEWS` | see the code |  |  |  | `leonida-gpu/descriptor/host.rs` | ...ead as a volume, levels that are not there), this says so. `LEONIDA_VOLUME_VIEWS=0`: not.... |
+| `LEONIDA_VRAM_MARGIN_MB` | see the code |  |  | yes | `leonida-gpu/host.rs` | The card memory taken off a card's budget under 7,680 MB before the planners use it, in bytes (`LEONIDA_VRAM_MARGIN_MB`: 512 when not given, 0 turns it off, at most 2048; larger cards as before). |
 | `LEONIDA_WAIT_ASK` | see the code |  |  |  | `leonida-gpu/list.rs` | `LEONIDA_WAIT_ASK=1` asks first, as before. |
 | `LEONIDA_WAIT_FORCE` | see the code |  |  |  | `leonida-gpu/queue.rs` | `LEONIDA_WAIT_FORCE=0` keeps it held: for finding out whether the title's waits reach across its presents; a wait nothing ever meets then stops the title for good. |
 | `LEONIDA_WAIT_RESIDENT` | see the code |  |  |  | `leonida-gpu/host.rs` | Whether new memory is made resident, and waited for, before anything can name it (on by default; `LEONIDA_WAIT_RESIDENT=0`: as before). |

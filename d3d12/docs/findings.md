@@ -1851,3 +1851,29 @@ behind the title's), a CPU-written 4 KiB part holding bytes shaders wrote and la
 a point), a CPU step of ours reading what shaders wrote there. Needs a resizable BAR; without one the heap stays
 private memory and is copied as any other. To measure: in-game A/B, A without the variable and B with it, in the
 order A B B A, 600 s each, same save, BAR on, and the recordings looked at for those faults.
+
+## Card memory margin on small cards (`LEONIDA_VRAM_MARGIN_MB`, 2026-12-04)
+
+Not measured here yet: this note says what changed and what has to be measured before anyone leans on it.
+
+- **What**: `Host::video_memory` gives its callers DXGI's budget for the card's own memory less 512 MB when that budget
+  is under 7,680 MB (8 GB cards and smaller), never under 2 GiB. Every planner that weighs use against the budget goes
+  through it: texture copies' room (`resource::room`, 90 % of the budget), card copies of title buffers (`shadow.rs`),
+  the room kept for render targets, `vram_idle_ms`, the panel's figure. The log lines of the card's memory
+  (`log_video_memory`, the "budget changed" line) keep the system's numbers; one line at the first reading says the
+  margin applied (`card memory margin: N MB off a budget of B MB, planned with P MB`). The periodic memory line
+  (`card: X MB in use of a budget of Y MB`, `copystat.rs`) and the panel show the planned budget, so they differ from
+  `log_video_memory` by the margin. Whether the card is small is decided once, at the first budget read: a card whose
+  first budget is 7,680 MB or more stays unchanged even if the budget falls under the line later.
+  `LEONIDA_VRAM_MARGIN_MB=0`: as before.
+- **Why**: the planners count what they make; the upscaler, the driver and the swap chain take card memory they do not
+  see. Players' crash #1 is 0x887A0005 (device removed, 18 reports), often on 8 GB cards near their budget.
+- **Where from**: Darner (GPL-3.0-or-later), `crates/darner-gpu/src/host.rs`, `small_card_headroom` and
+  `planned_budget`. Their figures (one card, a player's report, not ours): RTX 4050 Laptop 6 GB, budget 5,116 MB,
+  419-436 MB unaccounted, use over budget for the rest of the run and shared memory 1.1 -> 4.9 GB in ten seconds;
+  with 512 MB off, 10-18 fps instead of 3-13. Darner's separate cap (`DARNER_VRAM_BUDGET_MB`) is not ported:
+  `LEONIDA_TEXTURE_BUDGET_MB` already caps texture copies.
+- **To measure before merging**: an 8 GB card and a Series S profile, A B B A runs of 600 s each (A:
+  `LEONIDA_VRAM_MARGIN_MB=0`, B: unset), same save; count device losses (`crashes.log`, 0x887A0005 / 0x8007000E),
+  read DXGI use against budget and shared use from the memory lines, frame-time median per phase. Expect stability
+  more than average fps; watch for more blur or more small copies (less room for textures).
