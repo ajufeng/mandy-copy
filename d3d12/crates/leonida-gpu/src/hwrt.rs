@@ -3962,9 +3962,18 @@ impl HwRtManager {
                     let words = [(0u64, size as u32), (4, (size >> 32) as u32)].map(|(k, v)| {
                         D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + k, Value: v }
                     });
-                    // SAFETY: open list; the shadow buffer is written by
-                    // copies here as below (common state, promoted).
-                    unsafe { list4.WriteBufferImmediate(2, words.as_ptr(), None) };
+                    for step in postbuild_steps(PostbuildAnswer::Size(size)) {
+                        // SAFETY: open list; the shadow buffer is written by
+                        // copies here as below (common state, promoted), then
+                        // set back to common (see [`PostbuildStep::ShadowToCommon`]).
+                        unsafe {
+                            match step {
+                                PostbuildStep::WriteImmediate => list4.WriteBufferImmediate(2, words.as_ptr(), None),
+                                PostbuildStep::ShadowToCommon => list4.ResourceBarrier(&[shadow_to_common(&sh.buffer)]),
+                                _ => unreachable!("a size is written, not copied"),
+                            }
+                        }
+                    }
                     continue;
                 }
                 PostbuildAnswer::Host(t, bytes) => (t, bytes),
@@ -4004,12 +4013,24 @@ impl HwRtManager {
                     }),
                 },
             };
-            // SAFETY: open list, live buffers kept on list.
-            unsafe {
-                list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va]);
-                list4.ResourceBarrier(&[to_src]);
-                list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), &pb_buf, 0, bytes);
-                list4.ResourceBarrier(&[to_uav]);
+            let after_copy = [to_uav, shadow_to_common(&sh.buffer)];
+            for step in postbuild_steps(PostbuildAnswer::Host(pc_type, bytes)) {
+                // SAFETY: open list, live buffers kept on list.
+                unsafe {
+                    match step {
+                        PostbuildStep::Emit => {
+                            list4.EmitRaytracingAccelerationStructurePostbuildInfo(&pb_desc, &[as_gpu_va])
+                        }
+                        PostbuildStep::ScratchToSource => list4.ResourceBarrier(std::slice::from_ref(&to_src)),
+                        PostbuildStep::Copy => {
+                            list4.CopyBufferRegion(&sh.buffer, sh.offset(dest_va), &pb_buf, 0, bytes)
+                        }
+                        PostbuildStep::ScratchToUavShadowToCommon => {
+                            list4.ResourceBarrier(&after_copy)
+                        }
+                        _ => unreachable!("a host answer is copied, not written"),
+                    }
+                }
             }
         }
     }
@@ -4278,6 +4299,45 @@ fn postbuild_answer(info_type: u32, told: u64) -> PostbuildAnswer {
     }
 }
 
+/// One command [`HwRtManager::emit_postbuild`] records for an answer, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostbuildStep {
+    /// `WriteBufferImmediate` of the size into the shadow buffer.
+    WriteImmediate,
+    /// `EmitRaytracingAccelerationStructurePostbuildInfo` into the scratch.
+    Emit,
+    /// The scratch from unordered access to copy source.
+    ScratchToSource,
+    /// `CopyBufferRegion` from the scratch into the shadow buffer.
+    Copy,
+    /// The shadow buffer from copy destination back to common.
+    ShadowToCommon,
+    /// The scratch back to unordered access and the shadow buffer back to
+    /// common, in one `ResourceBarrier`.
+    ScratchToUavShadowToCommon,
+}
+
+/// The commands that answer a postbuild request. The shadow buffer is in
+/// common state and promoted to copy destination by the write; a buffer
+/// promoted to a write state keeps it until the list ends, so a later
+/// command of the same list that reads it (the title copies the size
+/// answer on, and a copy source is a different state) would find it in
+/// the wrong state. Each answer that writes the shadow ends by setting it
+/// back to common. Ported from Darner 2519633 (Ondra97, GPL-3.0).
+fn postbuild_steps(answer: PostbuildAnswer) -> &'static [PostbuildStep] {
+    use PostbuildStep::*;
+    match answer {
+        PostbuildAnswer::Size(_) => &[WriteImmediate, ShadowToCommon],
+        PostbuildAnswer::Host(..) => &[Emit, ScratchToSource, Copy, ScratchToUavShadowToCommon],
+        PostbuildAnswer::Skip => &[],
+    }
+}
+
+/// The shadow buffer back from copy destination to common.
+fn shadow_to_common(buffer: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    crate::host::transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
+}
+
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`.
 pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuildDesc2) {
     if list.is_null() || descs.is_null() || num_descs == 0 {
@@ -4512,6 +4572,33 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_postbuild_write_leaves_the_shadow_in_common_state() {
+        use super::{PostbuildAnswer, PostbuildStep::*, postbuild_answer, postbuild_steps};
+        let writes = |s: &super::PostbuildStep| matches!(s, WriteImmediate | Copy);
+        let back = |s: &super::PostbuildStep| matches!(s, ShadowToCommon | ScratchToUavShadowToCommon);
+        for info_type in 0..8u32 {
+            let steps = postbuild_steps(postbuild_answer(info_type, 4096));
+            let last_write = steps.iter().rposition(writes);
+            let last_back = steps.iter().rposition(back);
+            match last_write {
+                None => assert_eq!(last_back, None, "type {info_type}: nothing written, nothing to restore"),
+                Some(w) => {
+                    // The barrier comes after the last write and ends the steps.
+                    assert_eq!(last_back, Some(steps.len() - 1), "type {info_type}: {steps:?}");
+                    assert!(w < steps.len() - 1, "type {info_type}: {steps:?}");
+                }
+            }
+        }
+        assert_eq!(postbuild_steps(PostbuildAnswer::Size(256)), &[WriteImmediate, ShadowToCommon]);
+        assert_eq!(
+            postbuild_steps(postbuild_answer(2, 0)),
+            &[Emit, ScratchToSource, Copy, ScratchToUavShadowToCommon],
+            "the scratch is a copy source only around the copy"
+        );
+        assert!(postbuild_steps(PostbuildAnswer::Skip).is_empty());
+    }
+
     #[test]
     fn an_aabb_range_ends_with_its_last_box() {
         use super::aabb_span;
