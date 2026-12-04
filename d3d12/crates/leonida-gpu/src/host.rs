@@ -6847,6 +6847,10 @@ impl Host {
         if !crate::shadow::cards() {
             return None;
         }
+        // `LEONIDA_LAZY_COMPARE`, as it is for this whole submission (`LEONIDA_AB` can change it between two).
+        let lazy_on = lazy::enabled();
+        // Whether any copy is tracked (on, or off with pieces still pending): else nothing here asks about modes.
+        let lazy_active = lazy_on || lazy::tracking();
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
         let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
@@ -6881,6 +6885,8 @@ impl Host {
                 Some(before)
             }) {
                 whole.push(shadow.clone());
+                // Its hashes are all made again here: nothing of it is pending.
+                lazy::reset(shadow);
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
                     dirty.push((shadow.clone(), Vec::new()));
                 }
@@ -6989,7 +6995,11 @@ impl Host {
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
                         // Pending pieces keep their hashes (`lazy`).
-                        let runs = if lazy::on(shadow) && !whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                        // (Also while draining, after the switch went off: see `lazy::Mode::Drain`.)
+                        let runs = if lazy_active
+                            && !whole.iter().any(|s| Arc::ptr_eq(s, shadow))
+                            && lazy::mode(shadow, lazy_on) != lazy::Mode::Off
+                        {
                             lazy::hold_back(shadow, runs)
                         } else {
                             runs
@@ -7090,15 +7100,26 @@ impl Host {
                 }
             }
             // A copy brought up whole in this submission is compared whole.
-            let lazy_copy = lazy::on(shadow)
+            let mode = if lazy_active
                 && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
-                && !whole.iter().any(|s| Arc::ptr_eq(s, shadow));
+                && !whole.iter().any(|s| Arc::ptr_eq(s, shadow))
+            {
+                lazy::mode(shadow, lazy_on)
+            } else {
+                lazy::Mode::Off
+            };
             let start = shadow.span().0 as usize;
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                if lazy_copy {
+                if mode == lazy::Mode::Drain {
+                    // Every declared piece, its hash stored; none of them is pending after it.
+                    lazy::compared_whole(shadow, &span);
+                    add(&mut plan, shadow, from, to, span, true);
+                    continue;
+                }
+                if mode == lazy::Mode::Lazy {
                     // Only what `lazy` picks; the rest is left pending.
                     for (i0, i1) in lazy::select(shadow, &span) {
                         let (lo, hi) = (shadow.card_piece(&span, i0).0, shadow.card_piece(&span, i1 - 1).1);
@@ -7112,10 +7133,10 @@ impl Host {
             }
         }
         // `lazy`: the pieces forced by a send and the sweep's next ones, of the copies declared or sent up here.
-        if lazy::enabled() {
+        if lazy_active {
             let mut copies: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
             for shadow in declared.iter().map(|d| &d.0).chain(plan._synced.iter()) {
-                if lazy::on(shadow)
+                if lazy::mode(shadow, lazy_on) != lazy::Mode::Off
                     && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
                     && !whole.iter().any(|s| Arc::ptr_eq(s, shadow))
                     && !copies.iter().any(|s| Arc::ptr_eq(s, shadow))
@@ -7125,7 +7146,7 @@ impl Host {
             }
             for shadow in &copies {
                 let start = shadow.span().0 as usize;
-                for span in lazy::sweep(shadow) {
+                for span in lazy::sweep(shadow, lazy::mode(shadow, lazy_on)) {
                     add(&mut plan, shadow, start + span.from as usize, start + span.to as usize, span, true);
                 }
             }

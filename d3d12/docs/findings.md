@@ -1991,3 +1991,26 @@ refusal whatever the sizes.
 - **In-game test to do** (not run): Series S, DLSS performance, FG 2x, on an RTX 50 card if possible, 300 s in the
   world with no device loss. The log must show whether the fallback serves: "upscale context: a stand-in context" or "upscale
   jitter: the phase count is made here" means it did (and the cause); neither means the crash comes from elsewhere.
+
+## Big copies compared where written lately (2026-12-04, LEONIDA_LAZY_COMPARE)
+
+Port of Darner `host/lazy.rs` (commit a3c19c8651085b0e6b2415b10d6f6f5129a9a765), off by default, `LEONIDA_AB` can turn it.
+
+- **Cost today** (run `20261204-185939-lean2-off-6751df0`, counters of the log): 4 065 to 6 028 pieces of 64 KiB compared on
+  the card per frame (about 250 to 380 MB of reads), 241 to 307 fetched (8 to 10.6 MB), 9 to 17 ms of waits for the card; one
+  declared range of 100 MB is compared whole every frame (105 MB a frame, nothing written back in that window).
+- **What changes**: a copy of `LEONIDA_LAZY_COMPARE_MB` (64) or more is compared only in the pieces found written lately
+  (`LEONIDA_LAZY_HOT`, 64 compares), the pending pieces about to be sent up (not hashed again, forced into the compare) and a
+  sweep of `LEONIDA_LAZY_SWEEP` (128) pending pieces. Lazy compares store their hashes (mode 2). A copy brought up whole in a
+  submission is compared whole.
+- **Limits** (same as Darner): a piece written for the first time that is cold is found when the sweep or a send reaches it, up
+  to about 22 submissions for 174 MB (2 784 pieces, 128 a sweep), and never if the copy is no longer declared nor sent to; shader
+  bytes in a 4 KiB page that the title sends up before the piece's compare are lost.
+- **Switch turned off while running**: pending pieces keep hashes older than what the card wrote, and a send hashes whole pieces
+  again, which would lose the card's write for good. A copy with pieces pending or forced therefore keeps holding back the hashes
+  after sends, compares every declared piece, and takes all its pending and forced pieces in its next submission; then it is plain.
+  The switch is read once per submission.
+- **Prediction, not measured**: about 70 to 90 MB fewer reads a frame; time on the submitting thread within noise (under 1 ms).
+  Watch the `lazy compares` line and the fetched pieces of the card line. Not ported: `DARNER_LAZY_NARROW`.
+- **In-game test to do**: two runs of 300 s, `LEONIDA_AB=<s>,LEONIDA_LAZY_COMPARE`, no device loss, textures and constants as in the
+  off phases.

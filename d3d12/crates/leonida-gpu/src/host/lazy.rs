@@ -20,9 +20,19 @@
 //! costs a fetch and nothing else. Left out: shader bytes in a 4 KiB page that the CPU sends up before the
 //! piece's compare are lost.
 //!
-//! Turned off while the title runs (`LEONIDA_AB`), the compares go back to every declared piece; the hashes of
-//! pieces left out are old, and the first compare finds them differing and fetches them once, which a merge
-//! then finds nothing to change in.
+//! A piece left out keeps a hash older than what the card wrote there, and a send hashes whole pieces again: the
+//! card's write would be lost for good if a send of another page of the piece hashed it again before a compare
+//! saw it. So the choosing is driven by the copy's own state, not by the switch alone. Turned off while the title
+//! runs (`LEONIDA_AB`), a copy that still has pieces pending or forced goes on holding back the hashes of its
+//! pending pieces after a send, compares every declared piece, and in its next submission compares all its
+//! pending and forced pieces at once (the sweep without a limit); only when none is left does it go back to the
+//! plain way ([`Mode::Drain`], then [`Mode::Off`]).
+//!
+//! The delay: a piece written for the first time that is cold (not written lately) is found when the sweep or a
+//! send reaches it. The sweep takes `LEONIDA_LAZY_SWEEP` pending pieces of a copy in each submission that declares
+//! it or sends to it: for 174 MB (2 784 pieces) and 128 a sweep, up to about 22 such submissions. A cold piece of
+//! a copy that is neither declared nor sent to any more is never found. Its bytes are as the title had them
+//! until then. Darner has the same limit.
 //!
 //! The counters are a line every 5 s: pieces compared by kind, pieces left out (the hashing not done), found,
 //! the card's reads avoided and made per frame, and the time spent choosing on the submitting thread.
@@ -41,18 +51,16 @@ use crate::shadow::{CardSpan, Shadow};
 /// The bytes of a piece, as the compare cuts them.
 const PIECE: u64 = 64 << 10;
 
-/// Whether big copies are compared lazily now (`LEONIDA_AB` can change it while the title runs).
+/// Whether big copies are compared lazily now (`LEONIDA_AB` can change it while the title runs). A submission reads
+/// it once and gives the value to every step ([`mode`]).
 pub(super) fn enabled() -> bool {
     crate::asked!("LEONIDA_LAZY_COMPARE")
 }
 
-/// The smallest copy (bytes) taken this way, if on.
-pub(super) fn min() -> Option<u64> {
-    if !enabled() {
-        return None;
-    }
+/// The smallest copy (bytes) taken this way. Read, and logged, the first time the switch is seen on.
+fn min() -> u64 {
     static MIN: OnceLock<u64> = OnceLock::new();
-    Some(*MIN.get_or_init(|| {
+    *MIN.get_or_init(|| {
         let min = parse_mb(std::env::var("LEONIDA_LAZY_COMPARE_MB").ok().as_deref());
         tracing::info!(
             mb = min >> 20,
@@ -62,7 +70,7 @@ pub(super) fn min() -> Option<u64> {
              sweep (LEONIDA_LAZY_COMPARE)"
         );
         min
-    }))
+    })
 }
 
 /// `LEONIDA_LAZY_COMPARE_MB` as bytes: a whole number of MiB above 0, else 64.
@@ -90,9 +98,51 @@ fn parse_sweep(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(128)
 }
 
-/// Whether `shadow` is compared this way.
-pub(super) fn on(shadow: &Shadow) -> bool {
-    min().is_some_and(|min| shadow.span().1 >= min)
+/// How a copy is compared in a submission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// Every declared piece, as before; nothing is held back.
+    Off,
+    /// Only the pieces [`select`] and [`sweep`] pick.
+    Lazy,
+    /// The switch is off, but pieces are still pending or forced: sends still hold back their hashes, every
+    /// declared piece is compared, and [`sweep`] takes all that is left.
+    Drain,
+}
+
+/// The mode of a copy of `len` bytes with `tracker` (if any), `enabled` being the switch as the submission read it.
+fn mode_of(enabled: bool, len: u64, min: impl FnOnce() -> u64, tracker: Option<&Tracker>) -> Mode {
+    if enabled && len >= min() {
+        Mode::Lazy
+    } else if tracker.is_some_and(Tracker::has_work) {
+        Mode::Drain
+    } else {
+        Mode::Off
+    }
+}
+
+/// The mode of `shadow`; `enabled` is [`enabled`], read once by the submission.
+pub(super) fn mode(shadow: &Shadow, enabled: bool) -> Mode {
+    let states = STATES.lock().unwrap_or_else(|e| e.into_inner());
+    mode_of(enabled, shadow.span().1, min, states.as_ref().and_then(|s| s.get(&shadow.id())))
+}
+
+/// Whether any copy has a state: with the switch off, only then can a copy be draining.
+pub(super) fn tracking() -> bool {
+    STATES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| !s.is_empty())
+}
+
+/// The copy's hashes were all made again (its bytes from before, whole): nothing is pending any more.
+pub(super) fn reset(shadow: &Shadow) {
+    if let Some(state) = STATES.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|s| s.get_mut(&shadow.id())) {
+        state.pending.iter_mut().for_each(|p| *p = false);
+        state.forced.iter_mut().for_each(|p| *p = false);
+    }
+}
+
+/// Every piece of the declared `span` is compared (and its hash stored) here: none of them is pending.
+pub(super) fn compared_whole(shadow: &Shadow, span: &CardSpan) {
+    with(shadow, |state| state.compared_whole(span.first, span.pieces));
 }
 
 /// What is known of one copy's pieces. The choices are made here, apart from the copy, so that they can be tested
@@ -121,6 +171,21 @@ impl Tracker {
             self.hot.resize(pieces, 0);
             self.pending.resize(pieces, false);
             self.forced.resize(pieces, false);
+        }
+    }
+
+    /// Whether pieces are pending or forced: their hashes are old, and what the card wrote there is not found yet.
+    fn has_work(&self) -> bool {
+        self.pending.iter().chain(&self.forced).any(|&p| p)
+    }
+
+    /// Pieces `first..first + count` are all compared now.
+    fn compared_whole(&mut self, first: u32, count: u32) {
+        for p in first as usize..(first + count) as usize {
+            if let (Some(pending), Some(forced)) = (self.pending.get_mut(p), self.forced.get_mut(p)) {
+                *pending = false;
+                *forced = false;
+            }
         }
     }
 
@@ -168,7 +233,7 @@ impl Tracker {
     }
 
     /// After the declared spans: the forced pieces still pending, and the next `sweep` pending pieces of the
-    /// sweep (it goes round the copy), sorted and unique.
+    /// sweep (it goes round the copy), sorted and unique. `usize::MAX` takes all that are left.
     fn sweep(&mut self, sweep: usize) -> (Vec<u32>, Chosen) {
         let n = self.pending.len();
         let mut out = Vec::new();
@@ -289,11 +354,12 @@ pub(super) fn select(shadow: &Shadow, span: &CardSpan) -> Vec<(u32, u32)> {
     out
 }
 
-/// After the declared spans: the copy's forced pieces still pending, and the next pending pieces of the sweep, as
-/// spans to compare now.
-pub(super) fn sweep(shadow: &Shadow) -> Vec<CardSpan> {
+/// After the declared spans: the copy's forced pieces still pending, and the next pending pieces of the sweep (all
+/// that are left, in [`Mode::Drain`]), as spans to compare now.
+pub(super) fn sweep(shadow: &Shadow, mode: Mode) -> Vec<CardSpan> {
     let started = Instant::now();
-    let (pieces, chosen) = with(shadow, |state| state.sweep(sweep_len()));
+    let take = if mode == Mode::Drain { usize::MAX } else { sweep_len() };
+    let (pieces, chosen) = with(shadow, |state| state.sweep(take));
     STATS[1].fetch_add(chosen.forced, Ordering::Relaxed);
     STATS[2].fetch_add(chosen.swept, Ordering::Relaxed);
     let runs = runs_of(shadow, &pieces);
@@ -341,7 +407,7 @@ fn log() {
 
 #[cfg(test)]
 mod tests {
-    use super::{Chosen, Tracker, parse_hot, parse_mb, parse_sweep, stretches};
+    use super::{Chosen, Mode, Tracker, mode_of, parse_hot, parse_mb, parse_sweep, stretches};
 
     fn tracker(pieces: usize) -> Tracker {
         let mut t = Tracker::default();
@@ -458,6 +524,46 @@ mod tests {
         let (runs, now, _) = t.select(2, 4);
         assert_eq!(runs, vec![(2, 4)]); // the forced 4 and the hot 5, as one run
         assert_eq!(now, 2);
+    }
+
+    /// The switch turned off with pieces pending (`LEONIDA_AB`): a send of another page of a pending piece must not
+    /// hash the piece again before a compare saw what the card wrote there; the copy drains, then goes plain.
+    #[test]
+    fn a_send_after_the_switch_goes_off_still_holds_pending_pieces_back() {
+        const BIG: u64 = 100 << 20;
+        let min = || 64 << 20;
+        let mut t = tracker(10);
+        assert_eq!(mode_of(true, BIG, min, Some(&t)), Mode::Lazy);
+        t.select(0, 10); // all cold: pending, hashes old
+        // Off now. Without the state, the copy would be Off and its sends would hash whole pieces again.
+        assert_eq!(mode_of(false, BIG, min, Some(&t)), Mode::Drain);
+        let kept = t.hold_back([3, 4].into_iter());
+        assert!(kept.is_empty(), "pending pieces are not hashed again by a send");
+        assert!(t.forced[3] && t.forced[4]);
+        // A small copy, or one never tracked, is plain.
+        assert_eq!(mode_of(false, 1 << 20, min, None), Mode::Off);
+        assert_eq!(mode_of(false, BIG, min, Some(&tracker(10))), Mode::Off);
+        // The drain: all that is pending or forced comes in one sweep, and then the copy is plain.
+        let (pieces, chosen) = t.sweep(usize::MAX);
+        assert_eq!(pieces, (0..10).collect::<Vec<u32>>());
+        assert_eq!(chosen.forced + chosen.swept, 10);
+        assert!(!t.has_work());
+        assert_eq!(mode_of(false, BIG, min, Some(&t)), Mode::Off);
+        // Switched on again, it is lazy.
+        assert_eq!(mode_of(true, BIG, min, Some(&t)), Mode::Lazy);
+    }
+
+    /// Pieces compared whole (declared while draining, or the copy's hashes made again) are no longer pending.
+    #[test]
+    fn pieces_compared_whole_are_not_pending() {
+        let mut t = tracker(6);
+        t.select(0, 6);
+        t.forced[1] = true;
+        t.compared_whole(1, 3);
+        assert_eq!(t.pending, vec![true, false, false, false, true, true]);
+        assert!(!t.forced[1]);
+        t.compared_whole(4, 10); // past the end: ignored
+        assert_eq!(t.pending, vec![true, false, false, false, false, false]);
     }
 
     #[test]
