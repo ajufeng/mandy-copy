@@ -139,6 +139,7 @@ impl<T> RetiredQueue<T> {
             return;
         }
         self.ordered = true;
+        RETIRE_SCANNED[0].fetch_add(self.entries.len() as u64, Ordering::Relaxed);
         let mut last_kept = None;
         // Each entry once: those kept go to the back, after the last one looked at.
         for _ in 0..self.entries.len() {
@@ -160,16 +161,22 @@ impl<T> RetiredQueue<T> {
 /// queue, since the start and as of the last line ([`retire_order_line`]).
 static RETIRE_INVERSIONS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Entries the whole-queue look of [`RetiredQueue::select_ready`] went
+/// through (under the queue's lock), since the start and as of the last
+/// line: what an inversion costs.
+static RETIRE_SCANNED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// A line, every fifth second of the frame meter, when pushes came in out
 /// of order since the last one: whether the whole-queue look of
 /// [`RetiredQueue::select_ready`] is needed in game.
 fn retire_order_line() {
-    let total = RETIRE_INVERSIONS[0].load(Ordering::Relaxed);
-    let before = RETIRE_INVERSIONS[1].swap(total, Ordering::Relaxed);
-    if total != before {
+    let [(total, new), (scanned_total, scanned)] = [&RETIRE_INVERSIONS, &RETIRE_SCANNED].map(|c| {
+        let total = c[0].load(Ordering::Relaxed);
+        (total, total - c[1].swap(total, Ordering::Relaxed))
+    });
+    if new != 0 || scanned != 0 {
         tracing::info!(
-            "objects let go out of order in their queue (a lower submission number after a higher one): {} since the last line, {total} since the start",
-            total - before
+            "objects let go out of order in their queue (a lower submission number after a higher one): {new} since the last line, {total} since the start; entries looked through for them under a queue's lock: {scanned} since the last line, {scanned_total} since the start"
         );
     }
 }

@@ -1843,6 +1843,8 @@ Not measured in game yet; read from the code and from Darner `412a0ec` (ALeCs108
   front in order, one out of order no longer holding back those behind it, what is taken dropped by the caller and not
   under the lock, and every queue of five pushes from four numbers against a plain partition.
 - **Counted in game:** every fifth second the frame meter writes "objects let go out of order in their queue" when such
-  pushes happened since its last line (`retire_order_line`, `RETIRE_INVERSIONS`), with the count since the start. To
+  pushes happened since its last line (`retire_order_line`, `RETIRE_INVERSIONS`), with the count since the start, and
+  how many entries the whole-queue look went through under a queue's lock (`RETIRE_SCANNED`): what an inversion costs.
+  With `LEONIDA_RETIRE_QUEUES=0` every thread shares one queue, so inversions are expected to be frequent there. To
   learn whether it happens: a run on an 8 GB card (memory is short there, so retired memory freed late counts most), and
   the line's numbers. No line in a whole run means no inversion, and the whole-queue look never ran.
