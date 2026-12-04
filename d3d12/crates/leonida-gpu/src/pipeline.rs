@@ -1341,6 +1341,7 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+pub(crate) mod native;
 #[cfg(windows)]
 pub(crate) mod places;
 
