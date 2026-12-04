@@ -132,6 +132,7 @@ Useful switches of `scripts\play-d3d12.ps1` (the launcher's Settings page has th
 | `-MotionBlur` | the game's own motion blur (off by default: at this frame rate it smears in blocks on camera turns) |
 | `-FrameGen 2`…`6` with `-Dlss quality\|balanced\|performance\|ultra` | DLSS makes the output and frame generation shows 2 to 6 times the frames |
 | `-SeriesS` | the lighter Series S profile (720p rendered, DLSS to 1080p) |
+| `-SeriesS -SeriesSOutput 1440\|2160` | experimental, off by default: the Series S profile outputs 2560x1440 or 3840x2160 instead of 1920x1080 (`LEONIDA_SERIES_S_OUTPUT`), DLSS from a scene of 1280x720 at most. DLSS only: refused without it (the game stops at boot otherwise). 2160 needs more video memory (5.6 GB peak in Darner's one run). After Darner (Jesper-Andersson) |
 | `-RayTracing` | the game's real ray tracing: slower, shaders build for minutes the first time, not with frame generation |
 | `-HardwareRT` | a trial, in place of `-RayTracing`: the game's rays on the card's ray-tracing hardware (DXR 1.1). Not with frame generation ([details](d3d12/docs/fork-ray-tracing.md)) |
 | `-NoPrecompile` | skip shader translation and pipeline warming before starting |

@@ -227,6 +227,123 @@ unsafe fn series_s_budgets(base: usize, scale: f32) -> usize {
     unsafe { apply_all(base, &pair) }
 }
 
+// Leonida: the Series S profile's output at 2560x1440 or 3840x2160 (`LEONIDA_SERIES_S_OUTPUT`,
+// `crate::series_s_output`), after Darner (TrustNo1/Darner, GPL-3.0-or-later) commits f3080a5, d55c9fd, cb07682 by
+// Jesper-Andersson (`apps/darner/src/native_1440p.rs`: `UI_POOL_S`, `SETTINGS_COPY`, `SETTINGS_CAVE`,
+// `settings_cave_bytes`, `ui_pool_s_bytes`). Offsets and Darner's hash of the stock bytes only: the store is read from
+// the player's image at load time and checked against that hash before anything is written.
+
+/// `mov eax, 0x5200000`: Series S' size of the pool [`SCANOUT_RESERVATION`] sizes for the other consoles (the
+/// `cmovne` after it takes this one on Series S). Darner: two 3840x2160 legacy UI surfaces and two UI targets of the
+/// output's size, which Series S' 82 MiB holds at 1920x1080 only.
+const UI_POOL_S: usize = 0x247ad45;
+/// The settings collection's copy (the function at 0x1d70750), which every store of the title's settings goes
+/// through: its last store of the video block and the `vzeroupper` after it. The video settings start at the
+/// collection's +0x450: the legacy UI flag at +0x638 (byte), the legacy UI size at +0x63c/+0x640 and the output size
+/// at +0x654/+0x658 (Darner's reading).
+const SETTINGS_STORE: usize = 0x1d70b98;
+const SETTINGS_STORE_LEN: usize = 11;
+/// BLAKE3 (hex) of the [`SETTINGS_STORE_LEN`] stock bytes at [`SETTINGS_STORE`], Darner's `STOCK_SETTINGS_COPY`.
+const SETTINGS_STORE_STOCK: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+/// `int3` padding between two functions, inside the mapped code (60 bytes from 0x55ff284): the code the store jumps
+/// to.
+const SETTINGS_CAVE: usize = 0x55ff285;
+const SETTINGS_CAVE_LEN: usize = 59;
+
+/// The Series S UI pool for a `width` x `height` output: two 3840x2160 legacy surfaces and two targets of the output,
+/// each pair to 2 MiB ([`scanout_pool_bytes`]). 0x5200000 at 1920x1080 (Series S' own), 0x5E00000 at 2560x1440,
+/// 0x8000000 at 3840x2160 (Darner's `ui_pool_s_bytes`).
+fn series_s_ui_pool(width: u32, height: u32) -> u32 {
+    scanout_pool_bytes(3840, 2160) + scanout_pool_bytes(width, height)
+}
+
+/// The code at [`SETTINGS_CAVE`]: the store the jump replaced (as `vmovdqu`, the same store), then the three settings
+/// as Series S' preset has them with a `width` x `height` output (legacy UI flag 1, legacy UI size 3840x2160), the
+/// `vzeroupper`, and the jump back after the store. Darner's `settings_cave_bytes`.
+fn settings_cave_code(width: u32, height: u32) -> Vec<u8> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
+    cave.extend_from_slice(&[0xC5, 0xFE, 0x7F, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
+    cave.extend_from_slice(&[0xC6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
+    cave.extend_from_slice(&[0x48, 0xB8]); // mov rax, legacy UI size
+    cave.extend_from_slice(&pair(3840, 2160));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3C, 0x06, 0, 0]); // mov [rsi+0x63c], rax
+    cave.extend_from_slice(&[0x48, 0xB8]); // mov rax, output size
+    cave.extend_from_slice(&pair(width, height));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
+    cave.extend_from_slice(&[0xC5, 0xF8, 0x77]); // vzeroupper
+    let back = (SETTINGS_STORE + SETTINGS_STORE_LEN) as i64 - (SETTINGS_CAVE + cave.len() + 5) as i64;
+    cave.push(0xE9); // jmp back
+    cave.extend_from_slice(&(back as i32).to_le_bytes());
+    cave
+}
+
+/// `jmp` [`SETTINGS_CAVE`] and NOPs over the store.
+fn settings_store_jump() -> Vec<u8> {
+    let mut site = vec![0x90; SETTINGS_STORE_LEN];
+    site[0] = 0xE9;
+    let to = SETTINGS_CAVE as i64 - (SETTINGS_STORE + 5) as i64;
+    site[1..5].copy_from_slice(&(to as i32).to_le_bytes());
+    site
+}
+
+/// The patches for a Series S output of `width` x `height`, given the bytes `store` now at [`SETTINGS_STORE`]: `None`
+/// when they are not the stock ones (Darner's hash). The UI pool, the code in the padding (which must be all `int3`)
+/// and the jump to it; all or none ([`apply_all`]).
+fn series_s_output_patches(store: &[u8], width: u32, height: u32) -> Option<Vec<OwnedPatch>> {
+    if blake3::hash(store).to_hex().as_str() != SETTINGS_STORE_STOCK {
+        return None;
+    }
+    let pool = |bytes: u32| [&[0xB8][..], &bytes.to_le_bytes()].concat();
+    let mut code = settings_cave_code(width, height);
+    code.resize(SETTINGS_CAVE_LEN, 0xCC);
+    Some(vec![
+        OwnedPatch {
+            what: "Series S output: the UI pool for two targets of the output's size",
+            rva: UI_POOL_S,
+            expect: pool(series_s_ui_pool(1920, 1080)),
+            new: pool(series_s_ui_pool(width, height)),
+        },
+        OwnedPatch {
+            what: "Series S output: the settings code in the padding",
+            rva: SETTINGS_CAVE,
+            expect: vec![0xCC; SETTINGS_CAVE_LEN],
+            new: code,
+        },
+        OwnedPatch {
+            what: "Series S output: the settings store jumps to it",
+            rva: SETTINGS_STORE,
+            expect: store.to_vec(),
+            new: settings_store_jump(),
+        },
+    ])
+}
+
+/// Writes the Series S `output` into the image at `base`: its patches, and at 3840x2160 the other consoles' budgets
+/// ([`SERIES_S_LARGER`]), which Darner's 4K run needed past the title screen. Returns how many places were written;
+/// 0 when the output's own patches could not all be written (then nothing is).
+///
+/// # Safety
+/// As `disarm_watchdog`.
+unsafe fn series_s_output(base: usize, output: crate::series_s_output::Output) -> usize {
+    // SAFETY: the store is inside the mapped image of this build; only read here.
+    let store = unsafe { std::slice::from_raw_parts((base + SETTINGS_STORE) as *const u8, SETTINGS_STORE_LEN) }.to_vec();
+    let Some(mut patches) = series_s_output_patches(&store, output.width, output.height) else {
+        tracing::warn!("{}: the settings store is not the stock one; the game's 1920x1080 stays", crate::series_s_output::ENV);
+        return 0;
+    };
+    // At 3840x2160 the budgets go with the output: both or neither.
+    if output.height > 1440 {
+        patches.extend(
+            SERIES_S_LARGER
+                .iter()
+                .map(|p| OwnedPatch { what: p.what, rva: p.rva, expect: p.expect.to_vec(), new: p.new.to_vec() }),
+        );
+    }
+    // SAFETY: forwarded from this function's contract.
+    unsafe { apply_all(base, &patches) }
+}
+
 /// The upscaler choice: `mov eax, 6` (own upscaler) then `cmovne eax, ecx`
 /// (FSR when the profile asks for it). NOPing the cmovne keeps 6.
 const OWN_UPSCALER: Patch<'static> = Patch {
@@ -523,6 +640,8 @@ struct Levers {
     own: bool,
     fsr: bool,
     output: Option<String>,
+    /// Leonida: the Series S output `crate::series_s_output` decided on (`LEONIDA_SERIES_S_OUTPUT`).
+    series_s: Option<crate::series_s_output::Output>,
 }
 
 impl Levers {
@@ -536,11 +655,12 @@ impl Levers {
             output: set(OUTPUT_ENV).or_else(|| {
                 std::env::var_os(OUTPUT_1440_ENV).is_some_and(|v| v == "1").then(|| "2560x1440".to_owned())
             }),
+            series_s: crate::series_s_output::asked(),
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.scale.is_none() && self.min.is_none() && !self.own && !self.fsr && self.output.is_none()
+        self.scale.is_none() && self.min.is_none() && !self.own && !self.fsr && self.output.is_none() && self.series_s.is_none()
     }
 }
 
@@ -549,11 +669,30 @@ impl Levers {
 /// # Safety
 /// As `disarm_watchdog`.
 unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
-    let Levers { scale, min, own, fsr, output } = levers;
+    let Levers { scale, min, own, fsr, output, series_s } = levers;
     let (own, fsr) = (*own, *fsr);
+    let mut applied = 0;
+    // Leonida: the Series S output first. Written, its scene scale (at most 1280x720) is the pinned scale, in place of
+    // any asked for; not written, nothing of it is and the scale asked for stays.
+    let mut scale = scale.clone();
+    if let Some(out) = series_s {
+        // SAFETY: forwarded from this function's contract.
+        let done = unsafe { series_s_output(base, *out) };
+        if done > 0 {
+            let (w, h) = out.scene();
+            tracing::warn!(
+                width = out.width,
+                height = out.height,
+                scale = out.scale,
+                "Series S output: experimental, the title outputs this size from a scene of {w}x{h} ({})",
+                crate::series_s_output::ENV
+            );
+            scale = Some(out.scale.to_string());
+        }
+        applied += done;
+    }
     let pinned_scale = scale.as_deref().and_then(parse_scale);
     let pinned = pinned_scale.is_some();
-    let mut applied = 0;
     if let Some(text) = output {
         match parse_output(text) {
             // The title's own output.
@@ -576,7 +715,7 @@ unsafe fn apply_levers(base: usize, levers: &Levers) -> usize {
         // SAFETY: forwarded from this function's contract.
         applied += usize::from(unsafe { apply(base, &FSR_UPSCALER) });
     }
-    if let Some(text) = scale {
+    if let Some(text) = &scale {
         match parse_scale(text) {
             Some(scale) => {
                 // With the own upscaler forced, FSR is left as it is.
@@ -872,6 +1011,40 @@ mod tests {
         // The engine initializes the floor's destination before using it as a step.
         assert_eq!(at(0x2226196, 4), (1.0f32 / 3000.0).to_le_bytes());
 
+        // The Series S output's places (Darner's): the stock settings store by its hash, free padding, Series S' pool.
+        assert_eq!(blake3::hash(at(SETTINGS_STORE, SETTINGS_STORE_LEN)).to_hex().as_str(), SETTINGS_STORE_STOCK);
+        assert!(at(SETTINGS_CAVE, SETTINGS_CAVE_LEN).iter().all(|b| *b == 0xCC), "the padding is int3");
+        assert_eq!(at(UI_POOL_S, 5), [&[0xB8][..], &series_s_ui_pool(1920, 1080).to_le_bytes()].concat());
+        // Through the levers, on the image laid out as mapped: the output, its scene scale, and at 2160 the budgets.
+        let mapped = || {
+            let mut image = vec![0u8; info.size_of_image as usize];
+            for s in &info.sections {
+                let n = (s.file_size as usize).min(s.virtual_size as usize);
+                image[s.rva as usize..s.rva as usize + n].copy_from_slice(&data[s.file_offset as usize..s.file_offset as usize + n]);
+            }
+            image
+        };
+        for (w, h, scale, budgets) in [(2560, 1440, 0.5f32, false), (3840, 2160, 1.0 / 3.0, true)] {
+            let mut image = mapped();
+            let out = crate::series_s_output::Output { width: w, height: h, scale };
+            let levers = Levers { series_s: Some(out), ..Default::default() };
+            // SAFETY: a buffer of the image's size; only its bytes change.
+            let applied = unsafe { apply_levers(image.as_mut_ptr() as usize, &levers) };
+            assert!(applied >= 3 + 2 * usize::from(budgets), "{h}: {applied}");
+            let size = u64::from_le_bytes(image[SETTINGS_CAVE + 34..SETTINGS_CAVE + 42].try_into().unwrap());
+            assert_eq!((size as u32, (size >> 32) as u32), (w, h));
+            assert_eq!(image[SETTINGS_STORE..SETTINGS_STORE + SETTINGS_STORE_LEN], settings_store_jump()[..]);
+            assert_eq!(image[UI_POOL_S + 1..UI_POOL_S + 5], series_s_ui_pool(w, h).to_le_bytes());
+            assert_eq!(image[0x28f1e7e..0x28f1e82], scale.to_le_bytes(), "the scene scale");
+            let disp = i32::from_le_bytes(image[FSR_LOAD_S + 4..FSR_LOAD_S + 8].try_into().unwrap());
+            let loaded = (FSR_LOAD_S + 8).wrapping_add_signed(disp as isize);
+            assert!((f32::from_le_bytes(image[loaded..loaded + 4].try_into().unwrap()) - scale).abs() < 1e-3);
+            for p in SERIES_S_LARGER {
+                let now = &image[p.rva..p.rva + p.new.len()];
+                assert_eq!(now, if budgets { p.new } else { p.expect }, "{h}: {}", p.what);
+            }
+        }
+
         // The optional ceiling is still applied independently of the measured step.
         for (_, value, constant) in MAX_STEPS {
             for p in max_step_patches(value, constant) {
@@ -1154,6 +1327,52 @@ mod tests {
         // SAFETY: as above.
         let again = unsafe { game_patches(image.as_mut_ptr() as usize, &info) };
         assert_eq!(again, 0);
+    }
+
+    /// The Series S UI pool by the formula: Series S' own at 1920x1080 and Darner's two sizes.
+    #[test]
+    fn the_series_s_ui_pool_fits_two_targets_of_the_output() {
+        assert_eq!(series_s_ui_pool(1920, 1080), 0x520_0000);
+        assert_eq!(series_s_ui_pool(2560, 1440), 0x5E0_0000);
+        assert_eq!(series_s_ui_pool(3840, 2160), 0x800_0000);
+        // The address of the immediate Series S takes, right before the other consoles' one.
+        assert_eq!(UI_POOL_S + 5, SCANOUT_RESERVATION);
+    }
+
+    /// The store jumps into the padding, and the code there comes back right after the store, within the padding.
+    #[test]
+    fn the_settings_code_fits_its_padding_and_comes_back_after_the_store() {
+        for (w, h) in [(2560, 1440), (3840, 2160)] {
+            let code = settings_cave_code(w, h);
+            assert!(code.len() <= SETTINGS_CAVE_LEN, "{}", code.len());
+            let back = i32::from_le_bytes(code[code.len() - 4..].try_into().unwrap());
+            assert_eq!((SETTINGS_CAVE + code.len()).wrapping_add_signed(back as isize), SETTINGS_STORE + SETTINGS_STORE_LEN);
+            // The output size is the second 64-bit immediate: width low, height high.
+            let size = u64::from_le_bytes(code[34..42].try_into().unwrap());
+            assert_eq!((size as u32, (size >> 32) as u32), (w, h));
+        }
+        let jump = settings_store_jump();
+        assert_eq!((jump.len(), jump[0]), (SETTINGS_STORE_LEN, 0xE9));
+        let to = i32::from_le_bytes(jump[1..5].try_into().unwrap());
+        assert_eq!((SETTINGS_STORE + 5).wrapping_add_signed(to as isize), SETTINGS_CAVE);
+        assert!(jump[5..].iter().all(|b| *b == 0x90));
+    }
+
+    /// Bytes at the store that are not the stock ones (here zeros) give no patch at all, and through the levers
+    /// nothing is written and the scale asked for stays.
+    #[test]
+    fn the_series_s_output_needs_the_stock_settings_store() {
+        assert!(series_s_output_patches(&[0; SETTINGS_STORE_LEN], 2560, 1440).is_none());
+        let mut bytes = vec![0u8; 0x640_0000];
+        for p in SERIES_S_LARGER {
+            bytes[p.rva..p.rva + p.expect.len()].copy_from_slice(p.expect);
+        }
+        let stock = bytes.clone();
+        let out = crate::series_s_output::Output { width: 3840, height: 2160, scale: 1.0 / 3.0 };
+        let levers = Levers { series_s: Some(out), ..Default::default() };
+        // SAFETY: the buffer holds every place the levers read or write; only its bytes change.
+        assert_eq!(unsafe { apply_levers(bytes.as_mut_ptr() as usize, &levers) }, 0);
+        assert!(bytes == stock, "nothing written");
     }
 
     #[test]

@@ -40,6 +40,12 @@
 # -HardwareRT      a trial: the title's rays on the card's ray-tracing cores (DXR 1.1, LEONIDA_HW_RT=1), in place of
 #                  -RayTracing. The ray-tracing shaders are translated again the first time. Frame generation as with
 #                  -RayTracing.
+# -SeriesSOutput   1440 or 2160: the Series S profile outputs 2560x1440 or 3840x2160 instead of its own 1920x1080
+#                  (LEONIDA_SERIES_S_OUTPUT, the loader's hooks.rs; after Darner, TrustNo1/Darner, GPL-3.0-or-later,
+#                  commits f3080a5, d55c9fd, cb07682 by Jesper-Andersson). EXPERIMENTAL, off by default, DLSS only:
+#                  the scene is held to 1280x720 (performance at 1440, ultra performance at 2160); without DLSS the
+#                  title stops at boot with a scene of 1080 lines or more, so the start is refused. At 2160 the title
+#                  gets the Series X render-target pool and heap; Darner's one 4K run peaked at 5.6 GB of video memory.
 # -Resolution      the older path: the game renders at this height (2160, 1440, 1080, 720, 540 or 480) and the
 #                  title's own upscaler does the rest, without DLSS. The play-S-*.ps1 and play-X-*.ps1 scripts use it.
 # -Lowest          as -Resolution, but the title's own dynamic resolution picks the height as on the console, from
@@ -77,6 +83,7 @@ param(
     [ValidateSet('2160', '1440', '1080', '720', '540', '480')][string]$Resolution,
     [ValidateSet('1440', '1080', '720', '540', '480')][string]$Lowest,
     [ValidateSet('quality', 'balanced', 'performance', 'ultra')][string]$Dlss,
+    [ValidateSet('1440', '2160')][string]$SeriesSOutput,
     [ValidateRange(2, 6)][int]$FrameGen,
     [switch]$NoFrameGen,
     [switch]$MotionBlur,
@@ -113,6 +120,10 @@ if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
 if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render height by its mode: leave -Resolution and -Lowest out with it.'; return }
 if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; return }
 if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; return }
+# Leonida: the Series S output at 1440 or 2160 lines needs the Series S profile and DLSS (checked again below, after the
+# F1 menu's saved values).
+if ($SeriesSOutput -and $SeriesX) { Write-Host '-SeriesSOutput is for the Series S profile; Series X outputs 2560x1440 or 3840x2160 by itself.'; return }
+if ($SeriesSOutput -and ($NoDlss -or $Resolution -or $Lowest)) { Write-Host "-SeriesSOutput $SeriesSOutput needs DLSS: without it the Series S title stops at boot with a scene of 1080 lines or more. Leave -NoDlss, -Resolution and -Lowest out with it."; return }
 $Exe = (Resolve-Path $Exe).Path
 # The folders typed are read from where this start was made. The runtime runs from $root, and so does the F1 menu's
 # SAVE AND RESTART (LEONIDA_MENU_ARGS), so a relative one would point under it there: each is made whole here, both
@@ -716,6 +727,22 @@ if ($console -eq 'series-s' -and $menu['LEONIDA_UPSCALE'] -eq 'dlss' -and $setti
     $settings.Remove('LEONIDA_OWN_UPSCALER')
     $settings.Remove('LEONIDA_RENDER_SCALE')
 }
+# Leonida: -SeriesSOutput, once the console and the upscale are final (the F1 menu's values included): the Series S
+# profile with DLSS only, else nothing starts (the runtime refuses that combination too and keeps 1920x1080).
+if ($SeriesSOutput) {
+    $ownUpscaler = $settings.LEONIDA_OWN_UPSCALER -and $settings.LEONIDA_OWN_UPSCALER -ne '0'
+    if ($console -ne 'series-s') { Write-Host "-SeriesSOutput is for the Series S profile (the F1 menu's CONSOLE is Series X)."; return }
+    if ($settings.LEONIDA_UPSCALE -ne 'dlss' -or $ownUpscaler) {
+        Write-Host "-SeriesSOutput $SeriesSOutput needs DLSS (its files and a build with it, not the title's own upscaler): without it the Series S title stops at boot with a scene of 1080 lines or more. Nothing started."
+        return
+    }
+    $settings.LEONIDA_SERIES_S_OUTPUT = $SeriesSOutput
+    $outSize = if ($SeriesSOutput -eq '2160') { '3840x2160' } else { '2560x1440' }
+    Write-Host "Series S output ${outSize} through DLSS from a scene of 1280x720 at most (experimental)."
+    if ($SeriesSOutput -eq '2160' -and $vram -gt 0 -and $vram -lt 10GB) {
+        Write-Host "$([math]::Round($vram / 1GB, 1)) GB of video memory: 3840x2160 on Series S peaked at 5.6 GB in Darner's one run; it may run short, stutter or stop."
+    }
+}
 # Leonida: frame generation (DLSS's and FSR 3's) runs with ray tracing, software (LEONIDA_BVH_BUILDER) or on the
 # card's ray-tracing cores (LEONIDA_HW_RT), except on the Series X profile with under 20 GB of video memory, where it
 # is left off. It was left off with ray tracing everywhere ("0.1 frames a second", a measure of the software walk
@@ -811,7 +838,7 @@ foreach ($s in 'NoSmoothMotion', 'MotionBlur', 'NoDlss', 'NoFrameGen', 'SeriesX'
     if ($PSBoundParameters[$s]) { $again += "-$s" }
 }
 if ($precompileUsedOnly) { $again += '-PrecompileUsed' }
-foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
+foreach ($s in 'Resolution', 'Lowest', 'Dlss', 'SeriesSOutput', 'FrameGen', 'Aspect', 'PresentScale', 'Adapter', 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
     if ($PSBoundParameters[$s]) { $again += "-$s $(ConvertTo-Quoted $PSBoundParameters[$s])" }
 }
 if ($PSBoundParameters.ContainsKey('WindowsBarMB')) { $again += "-WindowsBarMB $WindowsBarMB" }

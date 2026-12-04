@@ -23,6 +23,35 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
     );
 }
 
+/// Leonida: `LEONIDA_SERIES_S_OUTPUT=1440|2160` (`leonida_loader::series_s_output`): on the Series S profile with
+/// DLSS, the output the loader writes into the title; said either way, and refused without DLSS. After Darner
+/// (TrustNo1/Darner, GPL-3.0-or-later) commits f3080a5, d55c9fd, cb07682 by Jesper-Andersson.
+#[cfg(windows)]
+fn series_s_output(console: Console) {
+    use leonida_loader::series_s_output::{ENV, Plan, ask, plan};
+    let var = |name: &str| std::env::var(name).ok();
+    let dlss = cfg!(feature = "dlss") && var("LEONIDA_UPSCALE").as_deref() == Some("dlss");
+    let own = var("LEONIDA_OWN_UPSCALER").is_some_and(|v| v != "0");
+    match plan(var(ENV).as_deref(), matches!(console, Console::SeriesS), dlss, own, var("LEONIDA_RENDER_SCALE").as_deref()) {
+        Plan::Off => {}
+        Plan::Refused(why) => println!("display        {why}"),
+        Plan::On(output) => {
+            let (w, h) = output.scene();
+            println!(
+                "display        Series S output {}x{} from a {w}x{h} scene through DLSS ({ENV}, experimental)",
+                output.width, output.height
+            );
+            if output.height > 1440 {
+                println!(
+                    "display        3840x2160 on Series S: the title gets the Series X render-target pool and heap; one \
+                     run elsewhere peaked at 5.6 GB of video memory, so a card under 10 GB may run short"
+                );
+            }
+            ask(output);
+        }
+    }
+}
+
 /// Pre-flight check before executing title code: Xbox Series binaries are
 /// compiled for Zen 2 and require AVX2.
 #[cfg(windows)]
@@ -63,6 +92,9 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     leonida_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // Leonida: the Series S profile's output at 1440p or 4K (`LEONIDA_SERIES_S_OUTPUT`, after Darner), decided here
+    // where the console and the DLSS build are known, before the loader patches the image. Refused without DLSS.
+    series_s_output(console);
     let image = leonida_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
