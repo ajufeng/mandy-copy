@@ -22,7 +22,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
-| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +41 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
+| `LEONIDA_AB` | see the code |  |  | yes | `leonida/leonida.rs` +43 | `LEONIDA_AB=&lt;seconds&gt;,&lt;switch&gt;[,&lt;switch&gt;..]`: every so many seconds, at a present, the next phase begins; switch number n is on in the phases whose number has bit n, so that all combinations come one after another, again... |
 | `LEONIDA_AUDIO_CAPTURE` | see the code |  |  |  | `leonida/main.rs` +1 | `LEONIDA_AUDIO_CAPTURE=&lt;file.wav&gt;` records what the title plays, 48 kHz stereo 16-bit, through process loopback: our own process tree only, never the rest of the host's mix. |
 | `LEONIDA_CAPTURE` | see the code |  | yes |  | `leonida/leonida.rs` +5 | Presented frames written to PNG files, to see what reaches the screen: with `LEONIDA_CAPTURE=&lt;folder&gt;`, every frame whose number is a power of two (the frames the log reports) is saved as `frame-&lt;n&gt;.png`, at half size. |
 | `LEONIDA_CARD_AWAKE` | see the code | yes | yes | yes | `leonida/replay.rs` +4 | Keeps the card's clocks up between submissions (`LEONIDA_CARD_AWAKE=1`; off by default). |
@@ -153,6 +153,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_BAKE_EXACT` | see the code |  |  |  | `leonida-gpu/draw.rs` | Whether a draw of the title's bake finds the textures it picks by index as title memory has them at that moment (`LEONIDA_BAKE_EXACT=0`: as the pass leaves them, as before). |
 | `LEONIDA_BAKE_TEXTURES_MS` | see the code |  |  |  | `leonida-gpu/draw.rs` | ...ay take just before a draw of the title's decoration bake (`LEONIDA_BAKE_TEXTURES_MS`, 1500; 0: nothing special).... |
 | `LEONIDA_BARRIER_CONSOLE_FLAGS` | on, `0` turns it off | yes |  |  | `leonida-gpu/list.rs` | `LEONIDA_BARRIER_CONSOLE_FLAGS=0` passes the flags on again (the earlier behaviour). |
+| `LEONIDA_BARRIER_ENHANCED` | off unless set and not `0` | yes |  |  | `leonida-gpu/list.rs` +1 | The title's enhanced barrier groups, read as words, and the one host barrier that replaces the null unordered access barrier (`LEONIDA_BARRIER_ENHANCED`). |
 | `LEONIDA_BARRIER_MERGE` | off unless set and not `0` | yes |  | yes | `leonida-gpu/draw.rs` +1 | ... no command since that can write through unordered access (`LEONIDA_BARRIER_MERGE=1`; off by default; `LEONIDA_AB` can name it).... |
 | `LEONIDA_BARRIER_TEST` | see the code |  |  |  | `leonida-gpu/copystat.rs` +2 | Whether an experiment on barriers is on (`LEONIDA_BARRIER_TEST`): bit 0 for `groups` (the title's barrier groups record no wait for earlier shader writes), bit 1 for `indirect` (the pass that bounds an indirect command r... |
 | `LEONIDA_BARRIER_WAITS` | on, `0` turns it off | yes |  | yes | `leonida-gpu/copystat.rs` | `LEONIDA_AB=&lt;s&gt;,LEONIDA_BARRIER_WAITS` (off: both kinds of waits left out, as `both`). |

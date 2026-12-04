@@ -19,6 +19,7 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+pub(crate) mod enhanced;
 pub(crate) mod thin;
 pub(crate) mod values;
 
@@ -3260,7 +3261,18 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+///
+/// Leonida: with `LEONIDA_BARRIER_ENHANCED=1` (off by default; `LEONIDA_AB` can name it), the groups are read
+/// ([`enhanced`]) and the null unordered access barrier gives way to one global enhanced barrier on the host
+/// whose stages and accesses, before and after, are the OR of those of every barrier of every group (the split
+/// bit of the stages taken out), with the stages and accesses of the host's own passes that follow added
+/// ([`enhanced::Words::with_host_passes`]): the clamp of an indirect execution's records and the copies behind alias views run
+/// after the title's barrier and read what it ordered, as a shader, a copy and indirect arguments, so a title's
+/// "compute to compute" must still reach them. The pixel and vertex stages are held only if the title says so.
+/// Where the groups cannot be read (no pointer, as in a list written down for later, or a kind that is not the
+/// public one) or the host has no enhanced barriers, the null barrier is recorded as before. The groups and the
+/// compute-to-compute ones among them are counted in the frame-rate line.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Diagnostics: counted, and left out under `LEONIDA_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -3273,6 +3285,18 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
+        // (Read when the switch is on, and in diagnostics builds for the count.)
+        let wanted = enhanced::wanted();
+        let census = if wanted || cfg!(feature = "diagnostics") {
+            // SAFETY: the title's groups, valid for the call.
+            unsafe { enhanced::read(groups, count) }
+        } else {
+            None
+        };
+        if let Some(census) = &census {
+            enhanced::count(census);
+        }
+        let census = census.filter(|_| wanted);
         measure_call!(
             this,
             "a long list call: BarrierGroups",
@@ -3283,6 +3307,12 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
                 // (Not where the list has nothing to wait for:
                 // `State::wait_for_writes`.)
                 if wait_for_writes(this) {
+                    // SAFETY: an open list.
+                    if let Some(census) = &census
+                        && unsafe { enhanced::emit(&list.list, census.words.with_host_passes()) }
+                    {
+                        return;
+                    }
                     // SAFETY: the same layout; no resource named.
                     let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                     // SAFETY: an open list.
@@ -3292,7 +3322,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         );
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

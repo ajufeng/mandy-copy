@@ -6131,6 +6131,7 @@ fn late_line(frames: f64) {
     allocator_trim_line();
     dynamic_wait_line(frames);
     crate::draw::waits_line(frames);
+    crate::list::enhanced::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::texture::alias_line(frames);
     #[cfg(feature = "diagnostics")]
