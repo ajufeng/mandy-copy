@@ -1827,3 +1827,30 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
+
+## FSR 4 frame generation on AMD cards (2026-12-04, LEONIDA_FSR_FRAMEGEN=4)
+
+Ported from TrustNo1/Darner 5b835457d, 1fda65f3b, b314ddb48 and a48bcd47a (trustno1-coder, GPL-3.0-or-later).
+The measurements below are Darner's; none were made here (no AMD card on this side), and no frame rate A/B exists.
+
+- **What**: `LEONIDA_FSR_FRAMEGEN=4` asks AMD's loader (`ffxQuery`, provider list) for the frame generation
+  provider 4.0.2 and the frame interpolation swap chain 4.0.0, makes both with an override description chained
+  before the version, and asks the provider behind each new context to confirm it. `auto` is FSR 4 on an AMD card
+  (PCI vendor 0x1002), FSR 3 elsewhere; `1` stays FSR 3.
+- **Fallback**: the 4.0.2 generator is RDNA 4's. A card not offered both (an RX 6900 XT under Proton, Darner
+  2026-12-01: "does not expose", generation off) now gets AMD's default generator and swap chain, FSR 3.1, from the
+  same inputs, as `1` does. So does a back buffer other than R8G8B8A8, and a loader without `ffxQuery`. A context
+  made with the override whose provider does not confirm (an RX 9070 once answered with something else while the
+  FSR 4.1.2 upscaler worked) is let go and the log names what answered; presents then stay plain.
+- **Measured (Darner)**: RX 9070, FSR 4 frame generation 2x, `RELAY=0`: 105-110 presents in 10 s with a generated
+  frame, 0 failed prepare dispatches.
+- **F3**: a `FSR FRAME GEN ON|OFF  PROVIDER <version>` line while FidelityFX's swap chain is in use (SDK 2.4.0 carries
+  4.0.2 and 3.1.6); the frame generation count line of the log names the generator too.
+- **Without the relay** (`LEONIDA_RELAY=0`, AMD's default in #3403): in Darner FSR frame generation made no frames
+  at relay stage 0, because the states it tracked for depth and motion at the present came from its line of
+  submissions, which did not start (Darner 4f7aa95d3, PR 139 there, fixed by snapshotting both at the upscale). Here
+  `fg::inputs_for_present` reads the host copies' states, which are set where each list is submitted
+  (`host.rs`, the prelude of a submission), with or without the relay, and the PC FSR 4 upscaler tags them as a
+  stretched upscale does (`list.rs`, `fg::tag_plain`). So the snapshot is not ported: a hypothesis from reading the
+  code, to confirm on an RDNA 2 or 3 card with `LEONIDA_RELAY=0 LEONIDA_FSR_FRAMEGEN=1` (the 600-present line's
+  `on` count above 0).

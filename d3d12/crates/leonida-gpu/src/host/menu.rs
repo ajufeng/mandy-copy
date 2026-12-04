@@ -67,7 +67,8 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_FRAME_GEN", label: "FRAME GEN (NOT WITH RAY TR.)", values: &[("", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // Leonida: AMD's FSR 3 frame generation (crate::fsr), 2X, for cards without DLSS frame generation (RTX 20 and 30).
     // Turned on, it applies at the next start (the swap chain is FidelityFX's); off and on again while it runs.
-    Item { var: "LEONIDA_FSR_FRAMEGEN", label: "FSR 3 FRAME GEN 2X (RTX 20/30)", values: UNSET_ON, live: false },
+    // `4`: FSR 4's generator where the card is offered it (RDNA 4), FSR 3.1's elsewhere; AUTO: FSR 4 on AMD cards.
+    Item { var: "LEONIDA_FSR_FRAMEGEN", label: "FSR FRAME GEN 2X (RTX 20/30, AMD)", values: &[("", "OFF"), ("1", "FSR 3"), ("4", "FSR 4 (AMD)"), ("auto", "AUTO (FSR 4 ON AMD)")], live: false },
     // The window's shape, and the game's 16:9 picture in a window of another shape (`crate::aspect`).
     Item { var: "LEONIDA_ASPECT", label: "WINDOW SHAPE", values: &[("", "16:9 (GAME)"), ("21:9", "21:9"), ("32:9", "32:9"), ("auto", "AS THE SCREEN")], live: false },
     Item { var: "LEONIDA_PRESENT_SCALE", label: "PICTURE IN ANOTHER SHAPE", values: &[("", "BY WINDOW SHAPE"), ("fit", "BARS"), ("stretch", "STRETCH")], live: true },

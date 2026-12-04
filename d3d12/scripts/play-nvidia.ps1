@@ -27,7 +27,7 @@
 # -FsrFrameGen     AMD's FSR 3 frame generation instead (twice the frames shown), for cards without DLSS frame
 #                  generation (RTX 20 and 30). It takes the same depth and motion vectors, and needs AMD's signed
 #                  amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll in amd-sdk\FidelityFX\bin
-#                  (or -FidelityFxDir). Also in the F1 menu (FSR 3 FRAME GEN), from the next start.
+#                  (or -FidelityFxDir). Also in the F1 menu (FSR FRAME GEN), from the next start.
 # -FidelityFxDir   the folder with AMD's two DLLs, if not amd-sdk\FidelityFX\bin
 #                  -More @{LEONIDA_UPSCALE='fsr4'}: AMD's FSR 4 upscaler for the title's upscale, AMD cards only (an
 #                  experiment: crates/leonida-gpu/src/fsr4.rs); needs amd_fidelityfx_upscaler_dx12.dll in that folder
@@ -739,7 +739,7 @@ if ($console -eq 'series-s' -and $menu['LEONIDA_UPSCALE'] -eq 'dlss' -and $setti
 # (fg.rs) to start it with ray tracing: -More @{LEONIDA_FG_WITH_RT='1'} keeps it on the Series X profile under
 # 20 GB too, '0' leaves it off.
 $rayTracing = $settings.LEONIDA_BVH_BUILDER -eq '1' -or $settings.LEONIDA_HW_RT -eq '1'
-$fgWanted = $settings.LEONIDA_FRAME_GEN -or $settings.LEONIDA_FSR_FRAMEGEN -eq '1'
+$fgWanted = $settings.LEONIDA_FRAME_GEN -or $settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto'
 if ($rayTracing -and $fgWanted) {
     if ($settings.LEONIDA_FG_WITH_RT -eq '0') {
         Write-Host 'Ray tracing is on and LEONIDA_FG_WITH_RT=0: frame generation is left off.'
@@ -755,9 +755,11 @@ if ($settings.LEONIDA_FRAME_GEN -and -not $StreamlineDir) {
     Write-Host 'Frame generation needs the Streamline files (Get-NVIDIA-DLSS.cmd): left off.'
     $settings.Remove('LEONIDA_FRAME_GEN')
 }
-# Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR 3 FRAME GEN), in place of DLSS's: never
+# Leonida: AMD's FSR 3 frame generation (-FsrFrameGen, or the F1 menu's FSR FRAME GEN), in place of DLSS's: never
 # both; with ray tracing as DLSS's (above). Its DLLs are checked for here; the layer checks their signatures.
-if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') {
+# -More @{LEONIDA_FSR_FRAMEGEN='4'}: FSR 4's generator where the card is offered it (RDNA 4), else FSR 3.1's; 'auto':
+# FSR 4 on an AMD card, FSR 3 on others (the layer reads the card, crates/leonida-gpu/src/fsr.rs).
+if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') {
     if (-not $FidelityFxDir) { $FidelityFxDir = $env:LEONIDA_FIDELITYFX_DIR }
     if (-not $FidelityFxDir) { $FidelityFxDir = Join-Path $root 'amd-sdk\FidelityFX\bin' }
     $fsrFiles = 'amd_fidelityfx_loader_dx12.dll', 'amd_fidelityfx_framegeneration_dx12.dll' | ForEach-Object { Join-Path $FidelityFxDir $_ }
@@ -809,7 +811,7 @@ if ($console -eq 'series-x') {
 }
 # Smooth Motion is a second frame generator: off while DLSS frame generation is on.
 if ($settings.LEONIDA_FRAME_GEN -and $settings.LEONIDA_FRAME_GEN -ne '1') { $smooth = $false }
-if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $smooth = $false }
+if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') { $smooth = $false }
 # For the menu: what it shows as the current values, where it saves, and how it starts the game again.
 $settings.LEONIDA_MENU_SMOOTH_MOTION = if ($smooth) { '1' } else { '0' }
 $settings.LEONIDA_MENU_CONSOLE = $console
@@ -859,7 +861,7 @@ $picture = if ($own -and $settings.LEONIDA_RENDER_SCALE) { "render scale $($sett
 $extras = ''
 if ($settings.LEONIDA_ASPECT) { $extras += ", window $($settings.LEONIDA_ASPECT)" }
 if ($settings.LEONIDA_FRAME_GEN) { $extras += ", frame generation $($settings.LEONIDA_FRAME_GEN)x" }
-if ($settings.LEONIDA_FSR_FRAMEGEN -eq '1') { $extras += ', FSR 3 frame generation 2x' }
+if ($settings.LEONIDA_FSR_FRAMEGEN -in '1', '4', 'auto') { $extras += ", FSR frame generation 2x ($($settings.LEONIDA_FSR_FRAMEGEN))" }
 if ($settings.LEONIDA_BVH_BUILDER -eq '1') { $extras += ', ray tracing' }
 if ($settings.LEONIDA_HW_RT -eq '1') { $extras += ', hardware ray tracing (trial)' }
 Write-Host "Series $(if ($console -eq 'series-x') { 'X' } else { 'S' }), $picture$extras. F1 in the game: settings."

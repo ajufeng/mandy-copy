@@ -8,6 +8,11 @@
 //!   renders. Not with Streamline's swap chain: where DLSS Frame Generation started, this stays off.
 //!   While running, the F1 menu turns generation off and on again (`LEONIDA_FSR_FRAMEGEN` unset or `1`); the swap
 //!   chain stays FidelityFX's until the next start.
+//! - `LEONIDA_FSR_FRAMEGEN=4`: FSR 4 frame generation, AMD's generator 4.0.2 and swap chain 4.0.0 (RDNA 4),
+//!   chosen by `ffxQuery` and an override and confirmed after each creation; on a card not offered both (RDNA 2
+//!   and 3) or with another back buffer format, AMD's default ones (FSR 3.1) instead. `auto`: FSR 4 on an AMD card,
+//!   FSR 3 on others. From TrustNo1/Darner 5b835457d, 1fda65f3b, b314ddb48 and a48bcd47a (trustno1-coder),
+//!   GPL-3.0-or-later.
 //! - `LEONIDA_FIDELITYFX_DIR`: the folder of AMD's signed `amd_fidelityfx_loader_dx12.dll` and
 //!   `amd_fidelityfx_framegeneration_dx12.dll` (the FidelityFX SDK's `bin`; default: a `fidelityfx` folder beside
 //!   our exe). Their signatures are checked before they are loaded.
@@ -48,6 +53,15 @@ const CREATE_SWAPCHAIN_VERSION_DX12: u64 = 0x0003_000b;
 /// The versions our structures are those of.
 const FRAMEGENERATION_VERSION: u32 = (4 << 22) | 2;
 const SWAPCHAIN_VERSION: u32 = 4 << 22;
+// Provider queries and the override (ffx_api.h of the FidelityFX SDK 2.4): `ffxQuery` with a null context lists a
+// kind of context's providers for a device, with a context it names the provider behind it; the override, chained
+// before a creation description, picks the provider by its id.
+const GET_VERSIONS: u64 = 4;
+const OVERRIDE_VERSION: u64 = 5;
+const GET_PROVIDER_VERSION: u64 = 6;
+/// FSR 4 frame generation: AMD's generator 4.0.2 (RDNA 4's) with its frame interpolation swap chain 4.0.0.
+const FSR4_GENERATOR: &str = "4.0.2";
+const FSR4_SWAP_CHAIN: &str = "4.0.0";
 
 // Context creation flags.
 const FG_DEPTH_INVERTED: u32 = 1 << 3;
@@ -188,6 +202,34 @@ struct Version {
     version: u32,
 }
 
+/// `ffxQueryDescGetVersions`: the providers of one kind of context (`create_type`) for `device`.
+#[repr(C)]
+struct GetVersions {
+    header: Header,
+    create_type: u64,
+    device: *mut c_void,
+    count: *mut u64,
+    ids: *mut u64,
+    names: *mut *const std::ffi::c_char,
+}
+
+/// `ffxOverrideVersion`: the provider a creation is to use.
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
+/// `ffxQueryGetProviderVersion`: the provider behind a context.
+#[repr(C)]
+struct ProviderVersion {
+    header: Header,
+    id: u64,
+    name: *const std::ffi::c_char,
+}
+
+const _: () = assert!(size_of::<GetVersions>() == 56 && size_of::<OverrideVersion>() == 24 && size_of::<ProviderVersion>() == 32);
+
 #[repr(C)]
 struct CreateFrameGeneration {
     header: Header,
@@ -250,6 +292,7 @@ pub(crate) type Create = unsafe extern "C" fn(context: *mut Context, desc: *mut 
 pub(crate) type Destroy = unsafe extern "C" fn(context: *mut Context, memory: *const c_void) -> u32;
 type Configure = unsafe extern "C" fn(context: *mut Context, desc: *const Header) -> u32;
 pub(crate) type Dispatch = unsafe extern "C" fn(context: *mut Context, desc: *const Header) -> u32;
+type Query = unsafe extern "C" fn(context: *mut Context, desc: *mut Header) -> u32;
 
 /// A loaded DLL, let go with its owner.
 pub(crate) struct Library(pub(crate) windows_sys::Win32::Foundation::HMODULE);
@@ -274,9 +317,14 @@ struct Ffx {
     destroy: Destroy,
     configure: Configure,
     dispatch: Dispatch,
+    /// `ffxQuery`, which an older loader may not export (then FSR 4 frame generation cannot be chosen).
+    query: Option<Query>,
 }
 
 static FFX: OnceLock<Ffx> = OnceLock::new();
+/// AMD's version name of the generator behind the last frame generation context made ("4.0.2", "3.1.5"), for the
+/// F3 panel.
+static GENERATOR: Mutex<Option<String>> = Mutex::new(None);
 /// The presenter's swap chain is FidelityFX's.
 static SWAP_CHAIN: AtomicBool = AtomicBool::new(false);
 /// Generation ran at the last present.
@@ -308,6 +356,8 @@ struct Live {
     refused: Option<([u32; 2], [u32; 2])>,
     /// When the last fresh inputs were handed over (for the frame time FidelityFX is told).
     last_fresh: Option<Instant>,
+    /// The FSR 4 providers the swap chain was made with (`None`: AMD's default ones, FSR 3).
+    fsr4: Option<Fsr4Providers>,
 }
 
 // SAFETY: FidelityFX contexts, used under the lock by one thread at a time.
@@ -326,20 +376,132 @@ macro_rules! once {
     }};
 }
 
-/// `LEONIDA_FSR_FRAMEGEN=1` at the start.
+/// Which FidelityFX frame generation `LEONIDA_FSR_FRAMEGEN` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Off,
+    /// `1`: AMD's default generator (FSR 3.1).
+    Fsr3,
+    /// `4`: FSR 4's generator (4.0.2, RDNA 4), else FSR 3.1 ([`fsr4_providers`]).
+    Fsr4,
+}
+
+/// `LEONIDA_FSR_FRAMEGEN`: `1` FSR 3, `4` FSR 4, `auto` FSR 4 on an AMD card (`amd`) and FSR 3 on others; anything
+/// else (unset, empty, `0`) off.
+fn kind_of(value: Option<&str>, amd: impl FnOnce() -> bool) -> Kind {
+    match value.map(str::trim) {
+        Some("1") => Kind::Fsr3,
+        Some("4") => Kind::Fsr4,
+        Some(v) if v.eq_ignore_ascii_case("auto") => {
+            if amd() {
+                Kind::Fsr4
+            } else {
+                Kind::Fsr3
+            }
+        }
+        _ => Kind::Off,
+    }
+}
+
+/// `LEONIDA_FSR_FRAMEGEN` asks for frame generation at the start (`1`, `4` or `auto`).
 fn asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LEONIDA_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1"))
+    *ASKED.get_or_init(|| kind_of(std::env::var("LEONIDA_FSR_FRAMEGEN").ok().as_deref(), || false) != Kind::Off)
 }
 
 /// Whether generation is wanted now: the F1 menu unsets `LEONIDA_FSR_FRAMEGEN` to turn it off while running. Read
-/// at the first present and every eighth after it.
+/// at the first present and every eighth after it. (The kind is the start's: the swap chain was made for it.)
 fn wanted_now() -> bool {
     let n = PRESENTS.fetch_add(1, Relaxed);
     if n.is_multiple_of(8) {
-        WANTED.store(std::env::var("LEONIDA_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1"), Relaxed);
+        let on = kind_of(std::env::var("LEONIDA_FSR_FRAMEGEN").ok().as_deref(), || false) != Kind::Off;
+        WANTED.store(on, Relaxed);
     }
     WANTED.load(Relaxed)
+}
+
+/// The providers FSR 4 frame generation is made with: their ids, as `ffxQuery` gave them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fsr4Providers {
+    generator: u64,
+    swap_chain: u64,
+}
+
+/// The id of the provider named `wanted` among those `offered` (id, AMD's version name).
+fn provider_named(offered: &[(u64, String)], wanted: &str) -> Option<u64> {
+    offered.iter().find(|(id, name)| *id != 0 && name == wanted).map(|(id, _)| *id)
+}
+
+/// FSR 4's generator and swap chain among those offered, both or neither: `None` (no 4.0.2 generator, which is
+/// RDNA 4's, or no 4.0.0 swap chain) makes AMD's default ones, FSR 3.1, from the same inputs, rather than no frame
+/// generation (an RX 6900 XT, Darner 2026-12-01: FSR 4's were not offered and generation stayed off).
+fn fsr4_providers(generators: &[(u64, String)], swap_chains: &[(u64, String)]) -> Option<Fsr4Providers> {
+    Some(Fsr4Providers {
+        generator: provider_named(generators, FSR4_GENERATOR)?,
+        swap_chain: provider_named(swap_chains, FSR4_SWAP_CHAIN)?,
+    })
+}
+
+/// Whether the provider behind a context made with an override (`active`: its id and version, if `ffxQuery` said)
+/// is the one asked for. Another one answering (a driver's own override) or none: not.
+fn confirms(active: Option<&(u64, String)>, id: u64, version: &str) -> bool {
+    active.is_some_and(|(a, v)| *a == id && v == version)
+}
+
+/// Back buffer formats FSR 4's swap chain is used with (the presenter's SDR one); with another, FSR 3.1's.
+fn fsr4_format(format: DXGI_FORMAT) -> bool {
+    format == DXGI_FORMAT_R8G8B8A8_UNORM
+}
+
+/// The providers `query` offers for `device` of the kind of context `create_type`: (id, version name).
+fn offered(query: Query, device: &ID3D12Device, create_type: u64) -> Vec<(u64, String)> {
+    let mut count = 0u64;
+    let mut versions = GetVersions {
+        header: Header::new(GET_VERSIONS),
+        create_type,
+        device: device.as_raw(),
+        count: &mut count,
+        ids: std::ptr::null_mut(),
+        names: std::ptr::null_mut(),
+    };
+    // SAFETY: a null context lists the providers for the device; first the count.
+    if unsafe { query(std::ptr::null_mut(), &mut versions.header) } != OK || count == 0 {
+        return Vec::new();
+    }
+    let n = count.min(64) as usize;
+    let mut ids = vec![0u64; n];
+    let mut names = vec![std::ptr::null::<std::ffi::c_char>(); n];
+    count = n as u64;
+    versions.ids = ids.as_mut_ptr();
+    versions.names = names.as_mut_ptr();
+    // SAFETY: arrays of the capacity `count` says.
+    if unsafe { query(std::ptr::null_mut(), &mut versions.header) } != OK {
+        return Vec::new();
+    }
+    ids.into_iter()
+        .zip(names)
+        .take((count as usize).min(n))
+        .filter(|(_, name)| !name.is_null())
+        // SAFETY: the SDK returns static NUL-terminated names.
+        .map(|(id, name)| (id, unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()))
+        .collect()
+}
+
+/// The provider behind a live context: its id and AMD's version name.
+fn provider_of(query: Query, context: &mut Context) -> Option<(u64, String)> {
+    let mut asked = ProviderVersion { header: Header::new(GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
+    // SAFETY: a live context and a writable description.
+    if unsafe { query(context, &mut asked.header) } != OK || asked.name.is_null() {
+        return None;
+    }
+    // SAFETY: a static NUL-terminated name.
+    Some((asked.id, unsafe { CStr::from_ptr(asked.name) }.to_string_lossy().into_owned()))
+}
+
+/// AMD's version name of the frame generation provider in use ("4.0.2", "3.1.5"), once a context was made and
+/// `ffxQuery` said; for the F3 panel.
+pub(crate) fn generator_version() -> Option<String> {
+    GENERATOR.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// `LEONIDA_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
@@ -430,6 +592,8 @@ fn load(dir: &Path) -> Result<Ffx, String> {
         destroy: get!(c"ffxDestroyContext", Destroy),
         configure: get!(c"ffxConfigure", Configure),
         dispatch: get!(c"ffxDispatch", Dispatch),
+        // SAFETY: the export of that name has the header's signature; optional.
+        query: find(c"ffxQuery").ok().map(|f| unsafe { std::mem::transmute::<*const c_void, Query>(f) }),
         _loader: loader,
         _framegen: framegen,
     })
@@ -478,6 +642,41 @@ pub(crate) fn swap_chain(
             }
         }
     };
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: a plain query of a live queue into a local.
+    if unsafe { queue.GetDevice(&mut device) }.is_err() {
+        device = None;
+    }
+    let kind = kind_of(std::env::var("LEONIDA_FSR_FRAMEGEN").ok().as_deref(), || device.as_ref().is_some_and(crate::indirect::amd));
+    // FSR 4 frame generation: its providers found by `ffxQuery` and asked for by an override at each creation.
+    // Without them (no 4.0.2 generator: it is RDNA 4's; no `ffxQuery`) or for another back buffer format, AMD's
+    // default generator and swap chain (FSR 3.1) from the same inputs, rather than none.
+    let fsr4 = match (kind, ffx.query, device.as_ref()) {
+        (Kind::Fsr4, Some(query), Some(device)) => {
+            let generators = offered(query, device, CREATE_FRAMEGENERATION);
+            let swap_chains = offered(query, device, CREATE_SWAPCHAIN_FOR_HWND_DX12);
+            let names = |o: &[(u64, String)]| o.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(",");
+            match fsr4_providers(&generators, &swap_chains) {
+                Some(_) if !fsr4_format(desc.Format) => {
+                    tracing::warn!(format = desc.Format.0, "FSR 4 frame generation: its swap chain is used with an R8G8B8A8 back buffer only; AMD's default frame generation (FSR 3.1) instead");
+                    None
+                }
+                Some(p) => {
+                    tracing::info!(generators = %names(&generators), swap_chains = %names(&swap_chains), "FSR 4 frame generation: generator {FSR4_GENERATOR} and swap chain {FSR4_SWAP_CHAIN} offered for this card");
+                    Some(p)
+                }
+                None => {
+                    tracing::warn!(generators = %names(&generators), swap_chains = %names(&swap_chains), "FSR 4 frame generation: this card is not offered both generator {FSR4_GENERATOR} (RDNA 4) and swap chain {FSR4_SWAP_CHAIN}; AMD's default frame generation (FSR 3.1) instead");
+                    None
+                }
+            }
+        }
+        (Kind::Fsr4, None, _) => {
+            tracing::warn!("FSR 4 frame generation: AMD's loader has no ffxQuery; AMD's default frame generation (FSR 3.1) instead");
+            None
+        }
+        _ => None,
+    };
     let mut made: *mut c_void = std::ptr::null_mut();
     let mut version = Version { header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12), version: SWAPCHAIN_VERSION };
     let mut create = CreateSwapChainForHwnd {
@@ -489,7 +688,11 @@ pub(crate) fn swap_chain(
         factory: factory.as_raw(),
         queue: queue.as_raw(),
     };
-    create.header.next = (&raw mut version).cast();
+    let mut chosen = OverrideVersion {
+        header: Header { kind: OVERRIDE_VERSION, next: (&raw mut version).cast() },
+        id: fsr4.map_or(0, |p| p.swap_chain),
+    };
+    create.header.next = if fsr4.is_some() { &raw mut chosen.header } else { (&raw mut version).cast() };
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
@@ -506,6 +709,19 @@ pub(crate) fn swap_chain(
             return None;
         }
     };
+    if let Some(p) = fsr4 {
+        let active = ffx.query.and_then(|query| provider_of(query, &mut context));
+        if !confirms(active.as_ref(), p.swap_chain, FSR4_SWAP_CHAIN) {
+            // Named: what answered instead (another provider, such as a driver's own override, or none).
+            tracing::warn!(expected = p.swap_chain, answered = ?active, "FSR 4 frame generation: the swap chain made is not provider {FSR4_SWAP_CHAIN}; made as before, generation off");
+            // SAFETY: the context just made, with no presents or callbacks queued (our reference to its swap chain
+            // goes after it, on return).
+            unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
+            return None;
+        }
+        tracing::info!("FSR 4 frame generation: FidelityFX confirmed swap chain provider {FSR4_SWAP_CHAIN}");
+    }
+    *GENERATOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *live() = Some(Live {
         swap_chain_context: context,
         swap_chain: swap_chain.as_raw(),
@@ -513,12 +729,14 @@ pub(crate) fn swap_chain(
         frame_id: 0,
         refused: None,
         last_fresh: None,
+        fsr4,
     });
     SWAP_CHAIN.store(true, Release);
     tracing::info!(
         width = desc.Width,
         height = desc.Height,
         format = desc.Format.0,
+        fsr4 = fsr4.is_some(),
         "FSR 3 frame generation: the swap chain is FidelityFX's frame interpolation swap chain"
     );
     Some(swap_chain)
@@ -629,7 +847,7 @@ pub(crate) fn before_present(
             tracing::info!(display = ?size, max_render = ?render, "FSR 3 frame generation: its context is made again for other sizes");
         }
         if live.framegen.is_none() && live.refused != Some((size, render)) {
-            match create_context(ffx, device, size, render, format, flags, hudless_format) {
+            match create_context(ffx, device, size, render, (format, hudless_format), flags, live.fsr4) {
                 Some(context) => {
                     tracing::info!(
                         display = ?size,
@@ -751,6 +969,7 @@ pub(crate) fn before_present(
             off = PRESENTS_OFF.swap(0, Relaxed),
             failed = FAILED.swap(0, Relaxed),
             hudless = HUDLESS_GIVEN.swap(0, Relaxed),
+            generator = generator_version().as_deref().unwrap_or("?"),
             "FSR 3 frame generation: presents with it on and off, failed prepares and presents given the colour without the interface, since the last line"
         );
     }
@@ -761,9 +980,9 @@ fn create_context(
     device: &ID3D12Device,
     size: [u32; 2],
     render: [u32; 2],
-    format: DXGI_FORMAT,
+    (format, hudless_format): (DXGI_FORMAT, DXGI_FORMAT),
     flags: u32,
-    hudless_format: DXGI_FORMAT,
+    fsr4: Option<Fsr4Providers>,
 ) -> Option<Box<Context>> {
     let mut backend = CreateBackend { header: Header::new(CREATE_BACKEND_DX12), device: device.as_raw() };
     // The colour without the interface in a format of its own (else the back buffer's is assumed).
@@ -780,7 +999,12 @@ fn create_context(
         max_render_size: render.into(),
         back_buffer_format: surface_format(format),
     };
-    create.header.next = (&raw mut version).cast();
+    // FSR 4: the generator chosen with the swap chain, by an override ahead of the version.
+    let mut chosen = OverrideVersion {
+        header: Header { kind: OVERRIDE_VERSION, next: (&raw mut version).cast() },
+        id: fsr4.map_or(0, |p| p.generator),
+    };
+    create.header.next = if fsr4.is_some() { &raw mut chosen.header } else { (&raw mut version).cast() };
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
@@ -788,6 +1012,18 @@ fn create_context(
         tracing::warn!(code, display = ?size, max_render = ?render, format = format.0, "FSR 3 frame generation: its context was not made; presents stay plain");
         return None;
     }
+    let active = ffx.query.and_then(|query| provider_of(query, &mut context));
+    if let Some(p) = fsr4 {
+        if !confirms(active.as_ref(), p.generator, FSR4_GENERATOR) {
+            // Named: what answered instead (another provider, such as a driver's own override, or none).
+            tracing::warn!(expected = p.generator, answered = ?active, "FSR 4 frame generation: the context made is not generator {FSR4_GENERATOR}; presents stay plain");
+            // SAFETY: the context just made; no callback names it yet.
+            unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
+            return None;
+        }
+        tracing::info!("FSR 4 frame generation: FidelityFX confirmed generator provider {FSR4_GENERATOR}");
+    }
+    *GENERATOR.lock().unwrap_or_else(|e| e.into_inner()) = active.map(|(_, name)| name);
     Some(context)
 }
 
@@ -886,6 +1122,65 @@ fn surface_format(format: DXGI_FORMAT) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LEONIDA_FSR_FRAMEGEN`: `1` FSR 3, `4` FSR 4, `auto` FSR 4 on AMD cards only, anything else off; the card is
+    /// read for `auto` only.
+    #[test]
+    fn the_switch_picks_fsr_3_fsr_4_or_by_the_card() {
+        let no_card = || -> bool { panic!("only auto reads the card") };
+        assert_eq!(kind_of(Some("1"), no_card), Kind::Fsr3);
+        assert_eq!(kind_of(Some(" 4 "), no_card), Kind::Fsr4);
+        for off in [None, Some(""), Some("0"), Some("2"), Some("yes")] {
+            assert_eq!(kind_of(off, no_card), Kind::Off, "{off:?}");
+        }
+        assert_eq!(kind_of(Some("auto"), || true), Kind::Fsr4);
+        assert_eq!(kind_of(Some("AUTO"), || false), Kind::Fsr3);
+    }
+
+    fn offer(list: &[(u64, &str)]) -> Vec<(u64, String)> {
+        list.iter().map(|(id, name)| (*id, (*name).to_owned())).collect()
+    }
+
+    /// FSR 4's generator and swap chain are chosen together; without either (a card before RDNA 4 is offered
+    /// 3.1.x only), AMD's default ones (FSR 3.1), not none.
+    #[test]
+    fn fsr_4_providers_are_both_found_or_fsr_3_1_is_used() {
+        let rdna4_gen = offer(&[(0x31, "3.1.5"), (0x40, "4.0.2")]);
+        let rdna4_sc = offer(&[(0x51, "3.1.5"), (0x60, "4.0.0")]);
+        assert_eq!(fsr4_providers(&rdna4_gen, &rdna4_sc), Some(Fsr4Providers { generator: 0x40, swap_chain: 0x60 }));
+        let rdna3_gen = offer(&[(0x31, "3.1.5")]);
+        assert_eq!(fsr4_providers(&rdna3_gen, &rdna4_sc), None);
+        assert_eq!(fsr4_providers(&rdna4_gen, &offer(&[(0x51, "3.1.5")])), None);
+        assert_eq!(fsr4_providers(&[], &[]), None);
+        // An id of 0 is no provider (the override's "none").
+        assert_eq!(fsr4_providers(&offer(&[(0, "4.0.2")]), &rdna4_sc), None);
+        // The exact versions: a 4.0.1 or 4.0.20 is not taken for 4.0.2.
+        assert_eq!(fsr4_providers(&offer(&[(7, "4.0.1"), (8, "4.0.20")]), &rdna4_sc), None);
+    }
+
+    /// A context made with the override counts only when `ffxQuery` names the provider asked for.
+    #[test]
+    fn only_the_provider_asked_for_confirms() {
+        assert!(confirms(Some(&(0x40, "4.0.2".to_owned())), 0x40, "4.0.2"));
+        assert!(!confirms(Some(&(0x31, "3.1.5".to_owned())), 0x40, "4.0.2"));
+        assert!(!confirms(Some(&(0x40, "4.0.1".to_owned())), 0x40, "4.0.2"));
+        assert!(!confirms(None, 0x40, "4.0.2"));
+    }
+
+    /// FSR 4's swap chain with the presenter's SDR back buffer; another format keeps FSR 3.1's.
+    #[test]
+    fn fsr_4_takes_the_sdr_back_buffer() {
+        assert!(fsr4_format(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!fsr4_format(DXGI_FORMAT_R16G16B16A16_FLOAT));
+    }
+
+    #[test]
+    fn query_layouts_match_the_headers() {
+        assert_eq!(std::mem::offset_of!(GetVersions, create_type), 16);
+        assert_eq!(std::mem::offset_of!(GetVersions, names), 48);
+        assert_eq!(std::mem::offset_of!(OverrideVersion, id), 16);
+        assert_eq!(std::mem::offset_of!(ProviderVersion, name), 24);
+    }
 
     #[test]
     fn layouts_match_the_headers() {
