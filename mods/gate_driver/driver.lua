@@ -31,6 +31,30 @@ M.defaults = {
   roam = { { 4, { "W" } }, { 0.4, { "W", "L" } }, { 4, { "W" } }, { 0.4, { "W", "J" } } },
 }
 
+-- The settings of a gate.txt (its text, or nil when there is none), one `key = value` a line: `mode`, `start = x,y,z`
+-- and any of `defaults` that is a number. What it does not know is left out, as is a `start` that is not three
+-- numbers (said through `log`, without its value).
+function M.parse_config(text, log)
+  local config = {}
+  for line in (text or ""):gmatch("[^\r\n]+") do
+    local key, value = line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
+    if key == "mode" and (value == "idle" or value == "roam") then
+      config.mode = value
+    elseif key == "start" then
+      local x, y, z = value:match("^([^,%s]+)%s*,%s*([^,%s]+)%s*,%s*([^,%s]+)$")
+      x, y, z = tonumber(x), tonumber(y), tonumber(z)
+      if x and y and z then
+        config.start = { x, y, z }
+      elseif log then
+        log("GATE", "start ignored: expected x,y,z")
+      end
+    elseif key and type(M.defaults[key]) == "number" and tonumber(value) then
+      config[key] = tonumber(value)
+    end
+  end
+  return config
+end
+
 function M.new(api, config)
   local cfg = {}
   for k, v in pairs(M.defaults) do cfg[k] = v end
@@ -66,7 +90,8 @@ function M:teleport_to_start()
   local start = self.cfg.start
   if self.teleported or type(start) ~= "table" then return 0 end
   self.teleported = true
-  local hold = self.cfg.start_hold
+  -- As the API clamps it (0 to 30 s), so that the wait below is the hold the call really has.
+  local hold = math.max(0, math.min(30, tonumber(self.cfg.start_hold) or M.defaults.start_hold))
   local called, moved, why
   if type(self.api.teleport) == "function" then
     called, moved, why = pcall(self.api.teleport, start[1], start[2], start[3], hold)
@@ -75,8 +100,10 @@ function M:teleport_to_start()
   end
   if called and moved then
     self:say("TELEPORT", "ok")
-    -- The marks measure from where the run goes on, and it is read once the title has moved the player.
+    -- The marks measure from where the run goes on. The teleport goes through the title's thread, so the place read
+    -- at once may be the old one: it is read once the hold is over (and a little more).
     self.home = nil
+    self.rehome_at = self.api.time() + hold + 0.5
     return hold
   end
   self:say("TELEPORT", "failed", plain(called and why or moved))
@@ -155,7 +182,9 @@ function M:step()
       self.state, self.want_press = "menus", true
     end
   else
-    if self.home == nil then self.home = self:position() end
+    if self.rehome_at and now >= self.rehome_at then
+      self.home, self.rehome_at = self:position(), nil
+    end
     if self.state == "roam" and (self.roam_until == nil or now >= self.roam_until) then
       local leg = self.cfg.roam[self.roam_step]
       self.api.hold(leg[2])

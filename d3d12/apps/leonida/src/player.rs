@@ -463,6 +463,22 @@ fn heading() -> Option<[f32; 2]> {
     (len > 1.0e-3).then(|| [sign * v[0] / len, sign * v[1] / len])
 }
 
+/// What the log says of one transform the teleport met or wrote. Never a place: a place in the title's world is
+/// game data, and this line goes to stderr, which the gate's runs keep in `leonida.log`.
+fn member_note(address: usize, layout: Layout, what: &str) -> String {
+    format!("Leonida: teleport: {address:#x} {} {what}", layout.name())
+}
+
+/// What a teleport returns (to a mod, the menu, the log): how many transforms it wrote and how long it holds, no
+/// place.
+fn done_line(written: usize, hold_ms: u32) -> String {
+    let mut line = format!("the player was moved; wrote {written} transform(s)");
+    if hold_ms > 0 {
+        line.push_str(&format!(", holding {hold_ms} ms"));
+    }
+    line
+}
+
 /// Moves the player to `to` (its primary transform's position), every other
 /// transform by the same amount, and writes them again every 5 ms for
 /// `hold_ms` so that the physics does not put the player back and it does not
@@ -491,7 +507,6 @@ pub fn teleport(to: [f32; 3], hold_ms: u32) -> Result<String, String> {
     let from = read_mat(main, main_layout).ok_or("The player's transform is not readable.")?.pos;
     let shift = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
     let mut targets: Vec<(usize, Layout, [f32; 3])> = Vec::new();
-    let mut line = format!("from ({:.1}, {:.1}, {:.1}) to ({:.1}, {:.1}, {:.1})", from[0], from[1], from[2], to[0], to[1], to[2]);
     if from == [0.0; 3] {
         return Err("The primary position reads all zeros: not a player position.".into());
     }
@@ -500,22 +515,12 @@ pub fn teleport(to: [f32; 3], hold_ms: u32) -> Result<String, String> {
         // Never a member that is all zeros or more than 5 m from the primary.
         let far = (0..3).map(|i| (m.pos[i] - from[i]).powi(2)).sum::<f32>().sqrt() > 5.0;
         if m.pos == [0.0; 3] || far {
-            say_err!("Leonida: teleport: {address:#x} {} skipped: it reads ({:.2}, {:.2}, {:.2}), not near the primary", layout.name(), m.pos[0], m.pos[1], m.pos[2]);
+            say_err!("{}", member_note(address, layout, "skipped: not near the primary"));
             continue;
         }
         let p = [m.pos[0] + shift[0], m.pos[1] + shift[1], m.pos[2] + shift[2]];
         let ok = write_pos(address, layout, p);
-        say_err!(
-            "Leonida: teleport: {address:#x} {} ({:.2}, {:.2}, {:.2}) -> ({:.2}, {:.2}, {:.2}): {}",
-            layout.name(),
-            m.pos[0],
-            m.pos[1],
-            m.pos[2],
-            p[0],
-            p[1],
-            p[2],
-            if ok { "written" } else { "write failed" }
-        );
+        say_err!("{}", member_note(address, layout, if ok { "written" } else { "write failed" }));
         if ok {
             targets.push((address, layout, p));
         }
@@ -523,7 +528,8 @@ pub fn teleport(to: [f32; 3], hold_ms: u32) -> Result<String, String> {
     if targets.is_empty() {
         return Err("The position could not be written (the memory is not writable).".into());
     }
-    line.push_str(&format!("; wrote {} transform(s)", targets.len()));
+    let written = targets.len();
+    let mut line = done_line(written, 0);
     let me = TELEPORTS.fetch_add(1, Ordering::AcqRel) + 1;
     if hold_ms > 0 {
         std::thread::Builder::new()
@@ -538,7 +544,7 @@ pub fn teleport(to: [f32; 3], hold_ms: u32) -> Result<String, String> {
                 }
             })
             .ok();
-        line.push_str(&format!(", holding {hold_ms} ms"));
+        line = done_line(written, hold_ms);
     }
     Ok(line)
 }
@@ -649,7 +655,8 @@ pub fn install(base: usize, size: usize) {
     });
     if let Ok(spec) = std::env::var("LEONIDA_TELEPORT") {
         let Some((delay, to, hold)) = parse_teleport(&spec) else {
-            say_err!("Leonida: LEONIDA_TELEPORT={spec}: expected <delay s>,<x>,<y>,<z>[,<hold ms>]");
+            // (Not the value: it is a place in the title's world.)
+            say_err!("Leonida: LEONIDA_TELEPORT: expected <delay s>,<x>,<y>,<z>[,<hold ms>]");
             return;
         };
         std::thread::Builder::new()
@@ -675,6 +682,22 @@ pub fn install(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lines a teleport writes name no place: they go to the log of a run the gate shares.
+    #[test]
+    fn a_teleport_says_no_place() {
+        let layout = Layout::R4;
+        for note in [
+            member_note(0x1234_5000, layout, "skipped: not near the primary"),
+            member_note(0x1234_5000, layout, "written"),
+            member_note(0x1234_5000, layout, "write failed"),
+        ] {
+            assert!(!note.contains('.') && !note.contains('('), "{note}");
+        }
+        let line = done_line(3, 3000);
+        assert_eq!(line, "the player was moved; wrote 3 transform(s), holding 3000 ms");
+        assert!(!line.contains('.'), "{line}");
+    }
 
     #[test]
     fn paths_round_trip() {

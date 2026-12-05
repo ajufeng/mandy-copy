@@ -212,13 +212,15 @@ ships disabled: a run enables a copy of it in a mods folder of its own (`LEONIDA
   can start after control and hold the player); `roam` shows it. With a cold pipeline cache the world can take
   minutes, and the player can stay held: `GATE CONTROL` then comes late, or `GATE FAIL no control` at 900 s.
 - **Start place (optional).** With `start = x,y,z` in `gate.txt`, once the probe has shown control the driver calls
-  `leonida.teleport(x, y, z, start_hold)` once (`start_hold` in seconds, 3 when not given, the call's own default),
+  `leonida.teleport(x, y, z, start_hold)` once (`start_hold` in seconds, 3 when not given, the call's own default;
+  held between 0 and 30, as the call does),
   then goes on in `idle` or `roam` from there. In `roam` the first leg waits for the hold, so no key is down while the
   teleport holds the player. It logs `GATE TELEPORT ok`, or `GATE TELEPORT failed <reason>` and carries on where the
   player stands: a teleport that does not work is not a failed run. Never the coordinates, nor the line the call
   returns (it holds them); the reason has its numbers replaced by `#`. A `start` that is not three numbers is logged as
   `GATE start ignored` and left out. Without `start`, `leonida.teleport` is never called and the run is as it was.
-  The marks (`from_control_m`) then measure from where the run goes on. Teleport by memory is not offered everywhere
+  The marks (`from_control_m`) then measure from where the run goes on, read half a second after the hold is over:
+  the teleport goes through the title's thread, so the place read at once may be the old one. Teleport by memory is not offered everywhere
   (`docs/mod-menu.md`, "Teleport by memory", status): where it is not, that is the `failed` line.
 - **Then.** `idle` (the default) stands still, for measuring. `roam` walks a fixed loop: W, with short J and L turns
   (the stand-in pad's right stick turns the camera).
@@ -237,7 +239,8 @@ ships disabled: a run enables a copy of it in a mods folder of its own (`LEONIDA
   `driver.lua`'s defaults (`give_up = 600`, `start_hold = 5`, ...), one a line.
 - **Coordinates are game data.** A `start` place is a place in the title's world: it stays in your local `gate.txt`,
   and never goes in a commit, a fixture, a test, an issue or a log you share. The tests use made-up places such as
-  `1,2,3`.
+  `1,2,3`. The runtime's own lines about a teleport (`log.txt` of the game actions, stderr, so `leonida.log` of a gate
+  run) carry no place either: they say that the player was set or moved, how many transforms were written, or why not.
 
 The logic is in `driver.lua`, which takes the calls it uses as an argument (`teleport` too, from `main.lua`).
 `crates/leonida-lua` tests it on a stub with a simulated clock: the teleport is called once with a `start`, a refusal

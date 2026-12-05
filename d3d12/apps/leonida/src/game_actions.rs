@@ -390,6 +390,20 @@ fn out_dir() -> PathBuf {
     std::env::temp_dir().join("leonida-actions")
 }
 
+impl Request {
+    /// The request as the log names it. A request that carries a place (a teleport, a lift, a warp) is named
+    /// without it: a place in the title's world is game data, and the log is shared (`log.txt`, stderr, the
+    /// gate's `leonida.log`).
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Request::Teleport { .. } => "Teleport".to_owned(),
+            Request::Lift(_) => "Lift".to_owned(),
+            Request::Warp { .. } => "Warp".to_owned(),
+            other => format!("{other:?}"),
+        }
+    }
+}
+
 /// A line for the console and the log file. Writes the file sink first, so a
 /// stderr nothing reads (a closed pipe at shutdown, from the title frame hook
 /// or the `leonida-game-actions` thread) still leaves the line in the file;
@@ -662,7 +676,8 @@ impl Game {
                 let here = self.position().ok_or("no player")?;
                 let to = if relative { [here[0] + to[0], here[1] + to[1], here[2] + to[2]] } else { to };
                 *WARP.lock().unwrap_or_else(|e| e.into_inner()) = Some((to, frames.max(1)));
-                Ok(format!("ped at {here:?}: its position is written as {to:?} for {frames} frames"))
+                // (No place in the line: a place in the title's world is game data, and this goes to the log.)
+                Ok(format!("the ped's position is written for {frames} frames"))
             }
             Request::Spawn(key) => {
                 self.ped().ok_or("no player")?;
@@ -700,13 +715,9 @@ impl Game {
                 unsafe { self.native(SET_ENTITY_COORDS, &[me[0], me[1], place[0], place[1], 0, 0, 0, 1, 0]) }?;
                 // SAFETY: forwarded from this function's contract.
                 let world = unsafe { self.world_position() };
-                Ok(format!(
-                    "the player set at ({:.1}, {:.1}, {:.1}); now at {world:?} in the world ({:?} as the ped keeps it)",
-                    to[0],
-                    to[1],
-                    to[2],
-                    self.position()
-                ))
+                // (No place in the line, as for the warp: it goes to the log. Whether the place in the world reads
+                // is all it says of it.)
+                Ok(format!("the player set by the title's own teleport; the place in the world reads: {}", world.is_some()))
             }
             Request::Lift(by) => {
                 // SAFETY: forwarded from this function's contract.
@@ -855,7 +866,7 @@ impl Game {
             // SAFETY: forwarded from this function's contract.
             match unsafe { self.perform(&request, frame) } {
                 Ok(line) => log(&format!("update {frame}: {line}")),
-                Err(why) => log(&format!("update {frame}: {request:?} not done: {why}")),
+                Err(why) => log(&format!("update {frame}: {} not done: {why}", request.label())),
             }
         }
         let never = NEVER_WANTED.load(Ordering::Relaxed);
@@ -901,7 +912,7 @@ impl Game {
             }
             let written = self.ped().is_some_and(|ped| mem::write(ped + places::ENTITY_POSITION_AT, &bytes));
             if left <= 1 || !written {
-                log(&format!("update {frame}: position write ended (written {written}); the ped is at {:?}", self.position()));
+                log(&format!("update {frame}: position write ended (written {written})"));
                 *warp = None;
             } else {
                 *warp = Some((to, left - 1));
@@ -1011,7 +1022,7 @@ pub fn warp(to: [f32; 3], hold_ms: u32) -> Option<Result<String, String>> {
     if [PLAYER_PED_ID, SET_ENTITY_COORDS].iter().all(|&hash| game.natives.find(hash).is_some()) {
         return Some(game.ready(&[], true).map(|()| {
             ask(Request::Teleport { to });
-            format!("asked the title to set the player at ({:.1}, {:.1}, {:.1})", to[0], to[1], to[2])
+            "asked the title to set the player".to_owned()
         }));
     }
     if !warp_allowed() {
@@ -1020,7 +1031,7 @@ pub fn warp(to: [f32; 3], hold_ms: u32) -> Option<Result<String, String>> {
     Some(game.ready(&[Site::PlayerPed], true).map(|()| {
         // About 30 updates a second.
         ask(Request::Warp { to, relative: false, frames: (hold_ms / 33).clamp(1, 600) });
-        format!("asked the title's thread to write the ped's position ({:.1}, {:.1}, {:.1}); an experiment", to[0], to[1], to[2])
+        "asked the title's thread to write the ped's position; an experiment".to_owned()
     }))
 }
 
@@ -1166,7 +1177,7 @@ fn run_script(script: Vec<(f32, Command)>) {
                     }
                 }
             };
-            log(&format!("at {at} s: asking {request:?} (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
+            log(&format!("at {at} s: asking {} (updates so far: {})", request.label(), FRAMES.load(Ordering::Relaxed)));
             ask(request);
         }
     });
@@ -1308,6 +1319,22 @@ mod spawn_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_with_a_place_is_logged_without_it() {
+        let places = [
+            Request::Teleport { to: [123.5, -45.25, 6.0] },
+            Request::Lift(77.5),
+            Request::Warp { to: [123.5, -45.25, 6.0], relative: false, frames: 30 },
+        ];
+        for request in places {
+            let label = request.label();
+            assert!(!label.chars().any(|c| c.is_ascii_digit()), "{label}");
+        }
+        assert_eq!(Request::Teleport { to: [1.0, 2.0, 3.0] }.label(), "Teleport");
+        // The others keep their full name.
+        assert_eq!(Request::Wanted(3).label(), "Wanted(3)");
+    }
 
     #[test]
     fn names_hash_as_the_title_hashes_them() {

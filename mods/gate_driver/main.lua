@@ -6,26 +6,7 @@
 
 local driver = require("driver")
 
-local config = {}
-local text = leonida.read_file("gate.txt")
-if text then
-  for line in text:gmatch("[^\r\n]+") do
-    local key, value = line:match("^%s*([%w_]+)%s*=%s*(.-)%s*$")
-    if key == "mode" and (value == "idle" or value == "roam") then
-      config.mode = value
-    elseif key == "start" then
-      local x, y, z = value:match("^([^,%s]+)%s*,%s*([^,%s]+)%s*,%s*([^,%s]+)$")
-      x, y, z = tonumber(x), tonumber(y), tonumber(z)
-      if x and y and z then
-        config.start = { x, y, z }
-      else
-        leonida.log("GATE", "start ignored: expected x,y,z")
-      end
-    elseif key and type(driver.defaults[key]) == "number" and tonumber(value) then
-      config[key] = tonumber(value)
-    end
-  end
-end
+local config = driver.parse_config(leonida.read_file("gate.txt"), leonida.log)
 
 local d = driver.new({
   time = leonida.time,

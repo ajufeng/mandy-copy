@@ -1391,9 +1391,10 @@ fn the_example_mod_ships_disabled_and_runs_when_enabled() {
 const GATE_HARNESS: &str = r#"
 local driver = require("driver")
 teleport_fails = nil
+teleport_lag = 0
 function run(config, seconds, ready_at, moves, jump_until)
   local t, f, held, pos = 0, 0, {}, { 0, 0, 0 }
-  local calls = {}
+  local calls, pending = {}, nil
   local d = driver.new({
     time = function() return t end,
     frame = function() return f end,
@@ -1401,13 +1402,18 @@ function run(config, seconds, ready_at, moves, jump_until)
       if t >= ready_at then return pos[1], pos[2], pos[3] end
       return nil, "not yet"
     end,
-    hold = function(list) held = {} for _, k in ipairs(list) do held[k] = true end end,
+    hold = function(list)
+      held = {}
+      for _, k in ipairs(list) do held[k] = true end
+      leonida.log("HOLD", string.format("t=%.1f", t), table.concat(list, "+"))
+    end,
     release = function() held = {} end,
     shot = function() return "shot.png" end,
     teleport = function(x, y, z, hold)
       calls[#calls + 1] = table.concat({ x, y, z, tostring(hold) }, ",")
       if teleport_fails then return nil, teleport_fails end
-      pos = { x, y, z }
+      -- The title's thread takes it some time (`teleport_lag`): the place read before is the old one.
+      pending = { x, y, z, t + teleport_lag }
       return string.format("from (0.0, 0.0, 0.0) to (%.1f, %.1f, %.1f)", x, y, z)
     end,
     log = function(...) leonida.log(...) end,
@@ -1415,6 +1421,9 @@ function run(config, seconds, ready_at, moves, jump_until)
   while t < seconds and d.state ~= "done" do
     t = t + 0.1
     f = f + 3
+    if pending and t >= pending[4] then
+      pos, pending = { pending[1], pending[2], pending[3] }, nil
+    end
     if moves and held.W and t >= ready_at then pos[1] = pos[1] + 0.5 end
     -- Until then the title moves the player itself, far, as a load or a cutscene does.
     if jump_until and t < jump_until and t >= ready_at then pos[2] = pos[2] + 100 end
@@ -1568,7 +1577,11 @@ fn a_jump_of_the_player_is_not_control() {
 #[test]
 fn the_gate_driver_teleports_to_its_start_once_and_never_logs_the_place() {
     // Made-up coordinates, as in every test: the real ones stay in a local gate.txt.
-    let log = gate_driver_logs(r#"run({ mode = "idle", start = { 1, 2, 3 }, start_hold = 2 }, 200, 50, true)"#);
+    // The title's thread takes 1.5 s to move the player: a place read at once would be the old one.
+    let log = gate_driver_logs(
+        r#"teleport_lag = 1.5
+run({ mode = "idle", start = { 1, 2, 3 }, start_hold = 2 }, 200, 50, true)"#,
+    );
     assert!(log.contains(&"CALLS 1 1,2,3,2".to_owned()), "{log:?}");
     assert_eq!(log.iter().filter(|l| *l == "GATE TELEPORT ok").count(), 1, "{log:?}");
     // After the probe showed control, and before the marks.
@@ -1591,10 +1604,42 @@ fn the_gate_driver_teleports_to_its_start_once_and_never_logs_the_place() {
             .all(|l| !l.contains("1,2,3") && !l.contains("to (")),
         "{log:?}"
     );
-    // In roam the first leg waits for the hold: no key while the teleport holds the player.
-    let log = gate_driver_logs(r#"run({ mode = "roam", start = { 1, 2, 3 } }, 200, 50, true)"#);
-    assert!(log.contains(&"CALLS 1 1,2,3,3".to_owned()), "{log:?}");
+    // In roam the first leg waits for the hold: no key is held between the teleport and CONTROL + start_hold.
+    let log = gate_driver_logs(r#"run({ mode = "roam", start = { 1, 2, 3 }, start_hold = 2 }, 200, 50, true)"#);
+    assert!(log.contains(&"CALLS 1 1,2,3,2".to_owned()), "{log:?}");
     assert_eq!(log.last().unwrap(), "END roam");
+    let control = seconds_of(log.iter().find(|l| l.starts_with("GATE CONTROL")).unwrap());
+    let teleport = log.iter().position(|l| l == "GATE TELEPORT ok").unwrap();
+    let first_hold = log[teleport..].iter().find(|l| l.starts_with("HOLD")).expect("no key held after it");
+    assert!(seconds_of(first_hold) >= control + 2.0 - 0.05, "{first_hold} after control at {control}: {log:?}");
+}
+
+#[test]
+fn the_gate_driver_clamps_start_hold_as_the_api_does() {
+    for (given, called) in [("99", "30"), ("-5", "0"), ("0", "0")] {
+        let log = gate_driver_logs(&format!(r#"run({{ start = {{ 1, 2, 3 }}, start_hold = {given} }}, 100, 50, true)"#));
+        assert!(log.contains(&format!("CALLS 1 1,2,3,{called}")), "{given}: {log:?}");
+    }
+}
+
+#[test]
+fn the_gate_driver_reads_its_start_from_the_text_of_gate_txt() {
+    // Spaces after the commas are fine; start_hold is taken.
+    let log = gate_driver_logs(
+        r#"run(driver.parse_config([[start = 1, 2, 3
+start_hold = 1.5
+mode = roam
+]], leonida.log), 100, 50, true)"#,
+    );
+    assert!(log.contains(&"CALLS 1 1,2,3,1.5".to_owned()), "{log:?}");
+    assert_eq!(log.last().unwrap(), "END roam");
+    // Not three numbers: said without the value, left out, no call.
+    for text in ["start = 1,2", "start = a,b,c", "start = 1,2,3,4", "start ="] {
+        let log = gate_driver_logs(&format!(r#"run(driver.parse_config("{text}", leonida.log), 100, 50, true)"#));
+        assert!(log.contains(&"GATE start ignored: expected x,y,z".to_owned()), "{text}: {log:?}");
+        assert!(log.iter().any(|l| l.starts_with("CALLS 0")), "{text}: {log:?}");
+        assert!(!log.iter().any(|l| l.starts_with("GATE TELEPORT")), "{text}: {log:?}");
+    }
 }
 
 #[test]
