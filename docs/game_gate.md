@@ -52,9 +52,22 @@ The run folder (under `-RunRoot`, by default `<Data>\gate-runs`, refused inside 
 | `summary.json` | The result, below |
 | `memory.csv` | One row per runtime memory line (every 5 s, builds with diagnostics): time, private bytes, of them in physical memory, the PC's memory free and left to commit, the card's video memory budget and in use, the shared memory in use, the objects let go that wait for their submissions, and the reaper thread's queue. Its header is `t_s,private_mb,in_memory_mb,pc_free_mb,pc_commit_left_mb,vram_budget_mb,vram_in_use_mb,shared_in_use_mb,waiting_objects,reaper_queue`. The video memory columns come from the video memory line nearest the memory line, and the last two from the census line nearest it, each within 2 s; a cell is empty when there is none. Only when the run has memory lines: a summary made again from a log without them removes an older `memory.csv` |
 
+## Exporting numeric telemetry
+
+Run `python -I tools/game_gate.py summary <run dir> --archive` to write a verified `run.zip` beside the local
+`summary.json`. The archive contains `frame-samples.csv` (time, FPS, draws, drops and pipelines being made),
+`presents.csv` (one time per present), `memory.csv` (the sidecar's columns, with a header even when empty) and
+`SHA256SUMS`. CSV times are relative to the run start. The ZIP entries are built from parsed numbers and fixed
+column names.
+
+The tool stages the ZIP in the run folder, reads the entries back to verify their SHA-256 checksums, and replaces
+`run.zip` only after successful verification. An archive error returns code 2 and keeps the written summary and
+any previous archive.
+
 ## summary.json (`leonida-gate-summary/1`)
 
-Times are seconds since the run started. The summary holds numbers, switch names and verdicts only. It never holds a path, a user or machine name, or text the title printed. A fault is told by the kind of module it was in, not by its name or address.
+Times are seconds since the run started. The summary is a local report and can include caller-supplied run labels
+and play arguments. Fault records identify the kind of module involved.
 
 | Field | Meaning |
 | --- | --- |

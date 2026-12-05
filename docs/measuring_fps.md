@@ -49,6 +49,30 @@ The standard errors in `findings.md` are mostly 0.2 to 0.6 ms for a standing run
 2 ms for a walking one (up to 2.24). Two separate
 runs of one setting differed by 7 ms in one of its tables (75.0 and 82.1 ms).
 
+## Correlate ExecuteIndirect census and CPU phases
+
+With a diagnostics build, capture with `LEONIDA_LOG=info,leonida_gpu::frame=debug`. Use a fresh
+timing file because the exporter appends. Keep the `LEONIDA_FRAME_TIMES` output as `frames.txt` and the
+runtime log as `leonida.log` (or `stderr.log`). The log needs the `LEONIDA_INDIRECT_CENSUS=1` lines,
+`leonida_gpu::frame=debug` Present markers, and the `LEONIDA_AB` phase summaries for the CPU
+comparison. A directory or ZIP with those files at its root is sufficient.
+
+~~~powershell
+python -I scripts/indirect_census.py capture.zip --output indirect-census.json
+~~~
+
+Each aligned census block needs 300 consecutive host frame numbers with one Present marker
+inside each frame's timestamp bracket. A bounded join uses two consecutive verified census
+boundaries. A capture that starts after the first frame reports an unknown missing-boundary
+count. CPU deltas use complete phase pairs that differ in one bit. The report checks
+the phase's host count after the one-second warm-up and lists bounded census blocks wholly
+inside that phase. If the capture contains `short-stop.json`, its `DlaaUtc` or `DlssUtc`,
+`EndRequestedUtc`, and `CloseUtc` markers constrain the window. A cut through a phase,
+a missing Present, or a truncated phase suppresses the affected pair's delta. An unplaceable
+diagnostic row fails the report because it can change which boundaries or phases are complete.
+
+Census totals count clamp passes. Use GPU timestamps to measure how long those passes took.
+
 ## 3. When only separate runs will do
 
 A change of code, or a switch that cannot be turned in play, needs separate runs:

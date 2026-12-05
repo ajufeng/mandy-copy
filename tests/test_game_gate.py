@@ -3,6 +3,7 @@ formats (no game data). The contract test checks that those formats are still in
 import contextlib
 import csv
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -12,6 +13,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -708,6 +712,76 @@ class Contract(unittest.TestCase):
                 # Rust strings continued over lines (a backslash at the end of a line) read as one.
                 text = re.sub(r"\\\r?\n\s*", "", f.read())
             self.assertIn(words, text, f"{path} no longer says {words!r}: update tools/game_gate.py")
+
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = Fake(world_seconds=1)
+        self.folder = Path(self.fake.dir)
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.fake.meta["name"] = "synthetic-private-name"
+        self.fake.meta["play_args"] = "synthetic-private-path"
+        self.fake.frames(1, 3, 10.0, 1000)
+        self.fake.memory(2, 1000, 2000)
+        self.fake.clean_stop(3)
+        self.fake.log.append(f"{stamp(2)}  INFO leonida_gpu::host: synthetic-private-log")
+        self.fake.crashes.append("synthetic-private-save")
+        self.fake.summarize()
+
+    def test_summary_cli_archives_only_generated_telemetry(self):
+        cmd = [sys.executable, "-I", os.path.join(ROOT, "tools", "game_gate.py"), "summary", self.fake.dir]
+        plain = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertFalse((self.folder / "run.zip").exists())
+        summary = (self.folder / "summary.json").read_bytes()
+        archived = subprocess.run(cmd + ["--archive"], capture_output=True, text=True)
+        self.assertEqual(archived.returncode, plain.returncode, archived.stderr)
+        self.assertEqual((self.folder / "summary.json").read_bytes(), summary)
+        with zipfile.ZipFile(self.folder / "run.zip") as archive:
+            names = ("frame-samples.csv", "presents.csv", "memory.csv")
+            self.assertCountEqual(archive.namelist(), (*names, "SHA256SUMS"))
+            self.assertTrue(all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in archive.infolist()))
+            checksums = []
+            for name in sorted(names):
+                payload = archive.read(name)
+                checksums.append(f"{hashlib.sha256(payload).hexdigest()}  {name}\n")
+                self.assertNotIn(b"synthetic-private", payload)
+                self.assertGreater(len(payload.splitlines()), 1)
+            self.assertEqual(archive.read("SHA256SUMS").decode("ascii"), "".join(checksums))
+            self.assertEqual(archive.read("presents.csv").splitlines()[:2], [b"t_s", b"1.0"])
+            self.assertIn(b"2.0,1000,500,15000,3000,8000,2000,500,0,0", archive.read("memory.csv"))
+        first_zip = (self.folder / "run.zip").read_bytes()
+        second = subprocess.run(cmd + ["--archive"], capture_output=True, text=True)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual((self.folder / "run.zip").read_bytes(), first_zip)
+
+    def test_summary_survives_archive_publish_error(self):
+        (self.folder / "run.zip").mkdir()
+        cmd = [sys.executable, "-I", os.path.join(ROOT, "tools", "game_gate.py"), "summary", self.fake.dir, "--archive"]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("run.zip not written", result.stderr)
+        self.assertIn('"result": "PASS"', (self.folder / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(self.folder.glob("*.partial")), [])
+
+    def test_bad_checksum_is_rejected(self):
+        archive = self.folder / "broken.zip"
+        with zipfile.ZipFile(archive, "w") as output:
+            output.writestr("presents.csv", b"changed")
+            output.writestr("SHA256SUMS", b"0" * 64 + b"  presents.csv\n")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            game_gate.verify_run_archive(archive, {"presents.csv": "0" * 64})
+
+    def test_failed_verification_preserves_previous_archive(self):
+        archive = self.folder / "run.zip"
+        run = game_gate.Run(self.fake.dir)
+        game_gate.write_run_archive(run, self.folder)
+        saved = archive.read_bytes()
+        with mock.patch.object(game_gate, "verify_run_archive", side_effect=ValueError("synthetic verification failure")):
+            with self.assertRaisesRegex(ValueError, "synthetic verification failure"):
+                game_gate.write_run_archive(run, self.folder)
+        self.assertEqual(archive.read_bytes(), saved)
+        self.assertEqual(list(self.folder.glob("*.partial")), [])
 
 
 if __name__ == "__main__":
