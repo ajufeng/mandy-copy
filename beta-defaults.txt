@@ -18,3 +18,11 @@ LEONIDA_HDR=1
 # d3d12\scripts\play-nvidia.ps1, beta texture block) on an RTX 4070: the same frame rate, a shorter longest frame and
 # less video memory in two pairs. LEONIDA_ALLOCATOR_TRIM=0 turns it off.
 LEONIDA_ALLOCATOR_TRIM=1
+
+# Texture smoothing (2026-12-05, after Darner's launcher: 24 ms a pass, 8 ms a frame): a pass over textures stops after
+# 24 ms (250 by default) and all of a frame's passes together after 8 ms (#3291, off by default); what does not fit waits
+# for the next frame. RTX 4070, automatic teleport tour (6 jumps, running between them), per-frame times: frames over
+# 100 ms 28 -> 10, 99th percentile 113 -> 84 ms, same frame rate (first pair). A texture may show a frame or two later.
+# LEONIDA_TEXTURE_STAGE_MS=250 and LEONIDA_TEXTURE_FRAME_MS=0 put it back.
+LEONIDA_TEXTURE_STAGE_MS=24
+LEONIDA_TEXTURE_FRAME_MS=8
