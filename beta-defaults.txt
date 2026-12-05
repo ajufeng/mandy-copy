@@ -13,3 +13,8 @@ LEONIDA_MIP_BIAS=1
 # #3462: HDR10 output. Only acts when Windows HDR is on for the screen the game shows on; otherwise one warning line
 # in the log and the picture stays SDR, as before. LEONIDA_HDR=0 turns it off.
 LEONIDA_HDR=1
+
+# Memory batch (2026-12-05): the allocator trimmed now and then. With LEONIDA_TEXTURE_NO_WAIT=1 (set in
+# d3d12\scripts\play-nvidia.ps1, beta texture block) on an RTX 4070: the same frame rate, a shorter longest frame and
+# less video memory in two pairs. LEONIDA_ALLOCATOR_TRIM=0 turns it off.
+LEONIDA_ALLOCATOR_TRIM=1

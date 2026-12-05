@@ -738,6 +738,15 @@ if ($betaAmd.Count -and -not $relayChosen -and $settings.ContainsKey('LEONIDA_RE
     Write-Host "Beta (#3403): AMD card ($($betaAmd[0].Name)): LEONIDA_RELAY left unset, the relay is off on AMD (fewer device losses, fewer frames a second); -More @{LEONIDA_RELAY='2'} turns it back on."
 }
 # End of the beta relay block.
+# Beta branch only (BETA.md, memory batch 2026-12-05): textures drawn without waiting for their pages. The play set above
+# says LEONIDA_TEXTURE_NO_WAIT=0, so beta-defaults.txt alone could not turn it on: unless the player chose it (-More or
+# the launcher's Advanced mode, the F1 menu's file), it is 1 here. On an RTX 4070 (two pairs on/off with
+# LEONIDA_ALLOCATOR_TRIM=1, also in beta-defaults.txt): the same frame rate, the longest frame about 70 ms shorter and
+# 130-220 MB less video memory both times. A texture that arrives while the runtime remaps may show a frame later.
+# LEONIDA_TEXTURE_NO_WAIT=0 turns it back off.
+$noWaitChosen = $More.ContainsKey('LEONIDA_TEXTURE_NO_WAIT') -or $menu.Contains('LEONIDA_TEXTURE_NO_WAIT')
+if (-not $noWaitChosen) { $settings['LEONIDA_TEXTURE_NO_WAIT'] = '1' }
+# End of the beta texture block.
 # Beta branch only (BETA.md, #3404): AMD's FSR 4 upscaler by default on the AMD cards it is made for. When the cards the
 # title may run on (-Adapter's, else all; the relay block's list above) hold an AMD card, no NVIDIA card, the upscale
 # would be the stretch and nobody chose LEONIDA_UPSCALE (-More or the launcher's Advanced mode, the F1 menu's file, the

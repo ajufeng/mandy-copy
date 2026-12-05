@@ -38,6 +38,7 @@ its commit), plus the build below.
 - Updated on 2026-12-04: `main` at `6491bc1a1` merged in (#3486: LEONIDA_AB phases report CPU time; #3487: the gate ignores crashes.log entries older than the run, LEONIDA_SUSPEND_DEADLINE_MS; nothing changes for players by default).
 - Updated on 2026-12-04: `main` at `0036195a7` merged in (#3455: the launcher's What's new page, Direct3D 12 runtime menu, play log, F1/launcher sync, game file checks, mod manager fixes for the installed app).
 - Updated on 2026-12-04: `main` at `0036195a7` merged in (#3455: the launcher's What's new page, Direct3D 12 runtime menu, play log, F1/launcher sync, game file checks, mod manager fixes for the installed app; `release.yml` conflict resolved with main's version).
+- Updated on 2026-12-05: memory batch at OreoFR's request (no rebuild): `LEONIDA_TEXTURE_NO_WAIT=1` (textures drawn without waiting; set in `d3d12/scripts/play-nvidia.ps1`, beta texture block, since the play set says 0) and `LEONIDA_ALLOCATOR_TRIM=1` (`beta-defaults.txt`). RTX 4070, two pairs on/off: same frame rate, longest frame about 70 ms shorter, 130-220 MB less video memory. `=0` turns either off.
   the upscale record now (#3378's "motion vectors jittered" keeps bit 2, #3404's FSR 4 moved to bit 3, the field of view
   in the high half), and FSR 4's context takes the title's flags, its jitter flag included, as DLSS does. Whichever of
   the two is merged into `main` second needs the same fit.
